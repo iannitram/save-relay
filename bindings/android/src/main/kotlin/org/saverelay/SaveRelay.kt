@@ -65,7 +65,7 @@ class SaveRelay(
      * request's `Range` header, return the 206 answer with its `Content-Range` and
      * `Dropbox-API-Result` headers unchanged, use `Accept-Encoding: identity` and
      * `Content-Type: application/octet-stream` (a bodiless POST otherwise gets a form type and a
-     * 400 from Dropbox), and stop at `maxResponseBytes`.
+     * 400 from Dropbox), and stop reading after `maxResponseBytes + 1` bytes, returning them.
      */
     fun gameFilesDownload(appId: String?, destDir: String?, stateDir: String?): String =
         take(nativeGameFilesDownload(appId, destDir, stateDir))

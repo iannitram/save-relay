@@ -318,7 +318,8 @@ public final class SaveRelay {
     // from a background queue, never the main thread, and poll `gameFilesProgress` from
     // another. The `SaveRelayNetwork` it runs over must send the request's `Range` header, give
     // back the 206 answer with its `Content-Range` and `Dropbox-API-Result` headers unchanged,
-    // send `Accept-Encoding: identity`, and stop at `maxResponseBytes`. A force-quit, a dead
+    // send `Accept-Encoding: identity`, and stop reading after `maxResponseBytes + 1` bytes,
+    // returning them (a longer answer is refused as too large, not retried). A force-quit, a dead
     // battery or a dropped network loses at most one chunk; call `gameFilesDownload` again at
     // the next launch and it continues.
 

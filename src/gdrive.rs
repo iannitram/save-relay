@@ -321,24 +321,29 @@ impl Drive {
                 refreshed = true;
                 continue;
             }
-            let rate_limited = response.status == 403
-                && serde_json::from_slice::<Value>(&response.body)
-                    .ok()
-                    .and_then(|body| body["error"]["errors"].as_array().cloned())
-                    .is_some_and(|errors| {
-                        errors.iter().any(|error| {
-                            matches!(
-                                error["reason"].as_str(),
-                                Some("rateLimitExceeded" | "userRateLimitExceeded")
-                            )
-                        })
-                    });
+            let reasons = if response.status == 403 {
+                error_reasons(&response.body)
+            } else {
+                Vec::new()
+            };
+            let rate_limited = reasons.iter().any(|reason| {
+                matches!(
+                    reason.as_str(),
+                    "rateLimitExceeded" | "userRateLimitExceeded"
+                )
+            });
             if response.status == 429
                 || response.status >= 500 && response.status <= 599
                 || rate_limited
             {
                 if retries == 3 {
-                    return Err(Error::Server(format!("drive: HTTP {}", response.status)));
+                    // A rate-limited 403 that outlasts the retries is still a rate limit:
+                    // say 429, so it stays retryable and is never read as a refusal.
+                    return Err(Error::Server(if rate_limited {
+                        "drive: HTTP 429 (rate limited)".into()
+                    } else {
+                        format!("drive: HTTP {}", response.status)
+                    }));
                 }
                 let seconds = response
                     .header_value("Retry-After")
@@ -353,6 +358,10 @@ impl Drive {
                 200..=299 => Ok(response),
                 status if pass.contains(&status) => Ok(response),
                 404 => Err(Error::NotFound(path.into())),
+                403 => Err(Error::Server(match reasons.first() {
+                    Some(reason) => format!("drive: HTTP 403 ({reason})"),
+                    None => "drive: HTTP 403".into(),
+                })),
                 status => Err(Error::Server(format!("drive: HTTP {status}"))),
             };
         }
@@ -697,6 +706,41 @@ impl Drive {
     }
 }
 
+/// The `error.errors[].reason` values of a Drive error body, in order. Only short ASCII-letter
+/// reasons are kept, so no other service text reaches an error message.
+fn error_reasons(body: &[u8]) -> Vec<String> {
+    serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|body| body["error"]["errors"].as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|error| error["reason"].as_str())
+        .filter(|reason| {
+            !reason.is_empty()
+                && reason.len() <= 64
+                && reason.bytes().all(|byte| byte.is_ascii_alphabetic())
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The ids in a `files.list` page whose `mimeType` is a Google Workspace type other than a
+/// folder (`application/vnd.google-apps.*`): files with no stored bytes.
+fn google_native_ids(body: &[u8]) -> Vec<String> {
+    serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|page| page["files"].as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter(|file| {
+            file["mimeType"].as_str().is_some_and(|mime| {
+                mime.starts_with("application/vnd.google-apps.") && mime != FOLDER_MIME
+            })
+        })
+        .filter_map(|file| file["id"].as_str().map(str::to_owned))
+        .collect()
+}
+
 fn oldest(files: Vec<DriveFile>) -> Vec<DriveFile> {
     let mut by_name = BTreeMap::<String, DriveFile>::new();
     for file in files {
@@ -719,15 +763,46 @@ const GAME_METADATA_BYTES: usize = 64 * 1024;
 /// The fields a game-file metadata check asks for.
 const GAME_FIELDS: &str = "id,name,mimeType,size,version,trashed";
 
-/// A 403 that is not a rate limit, on a game file: under `drive.file` the app reads only files
-/// it created or was given, and the scope is never widened.
+/// A 403 that is not a rate limit, on a game file, by Drive's reason. Only an access reason
+/// names `drive.file` (the app reads only files it created or was given; the scope is never
+/// widened); a file Drive flags as abusive, a Google Docs-type file and a download policy each
+/// say so instead. `acknowledgeAbuse` is never set.
 fn no_access(error: Error, path: &str) -> Error {
-    match error {
-        Error::Server(message) if message == "drive: HTTP 403" => Error::Server(format!(
-            "drive: HTTP 403 for {path}: this app may read only files it created or was given (drive.file)"
-        )),
-        other => other,
-    }
+    let Error::Server(message) = &error else {
+        return error;
+    };
+    let Some(rest) = message.strip_prefix("drive: HTTP 403") else {
+        return error;
+    };
+    let reason = rest
+        .strip_prefix(" (")
+        .and_then(|rest| rest.strip_suffix(')'))
+        .unwrap_or("");
+    let why = match reason {
+        "" | "appNotAuthorizedToFile" | "insufficientFilePermissions" | "forbidden" => {
+            "this app may read only files it created or was given (drive.file)"
+        }
+        "cannotDownloadAbusiveFile" => {
+            "Drive flagged this file as malware or abuse and will not serve it; replace the file"
+        }
+        "fileNotDownloadable" => {
+            "this is a Google Docs, Sheets or Slides file, not a stored file; upload the real file"
+        }
+        "downloadQuotaExceeded" => {
+            "Drive's download quota for this file is used up; try again later"
+        }
+        "domainPolicy" | "cannotDownloadFile" => {
+            "a Drive or domain policy does not allow downloading this file"
+        }
+        _ => "Drive refused the download",
+    };
+    let shown = if reason.is_empty() {
+        String::new()
+    } else {
+        format!(" ({reason})")
+    };
+    // A fixed 403 status first, then the path: digits in the path never decide the class.
+    Error::Server(format!("drive: HTTP 403{shown} for {path}: {why}"))
 }
 
 /// A lookup or metadata answer past its bound is a service error, not a range problem.
@@ -743,13 +818,13 @@ impl Drive {
     /// paginated `files.list` (at most `GAME_LOOKUP_PAGES` pages of `GAME_LOOKUP_BYTES`).
     /// None is `NotFound(path)` (under `drive.file` that includes a file the app may not see);
     /// two or more is an error naming the path, never a pick, unlike save sync's oldest-wins.
-    fn game_child(&self, parent: &DriveFile, name: &str, path: &str) -> Result<DriveFile> {
+    fn game_child(&self, parent: &DriveFile, name: &str, path: &str) -> Result<(DriveFile, bool)> {
         let base = format!(
             "{API}/files?q={}&fields={LIST_FIELDS}&spaces=drive&pageSize=100",
             encode_segment(&children_query(&parent.id, Some(name)))
         );
         let mut url = base.clone();
-        let mut found: Option<DriveFile> = None;
+        let mut found: Option<(DriveFile, bool)> = None;
         for _ in 0..GAME_LOOKUP_PAGES {
             let response = self
                 .send(
@@ -759,13 +834,15 @@ impl Drive {
                 )
                 .map_err(|error| too_long(error, path, "a folder listing page"))?;
             let page = parse_files(&response.text())?;
+            let native = google_native_ids(&response.body);
             for file in page.files.into_iter().filter(|file| file.name == name) {
                 if found.is_some() {
                     return Err(Error::Server(format!(
                         "drive: more than one item is named '{name}' on the way to {path}; remove or rename the extra one"
                     )));
                 }
-                found = Some(file);
+                let is_native = native.contains(&file.id);
+                found = Some((file, is_native));
             }
             match page.next_page {
                 None => return found.ok_or_else(|| Error::NotFound(path.into())),
@@ -783,14 +860,21 @@ impl Drive {
     fn game_file(&self, path: &str) -> Result<DriveFile> {
         crate::gamefiles::check_file_path(path)?;
         let mut current = root();
+        let mut native = false;
         for part in path.split('/') {
             if !current.is_dir {
                 return Err(Error::NotFound(path.into()));
             }
-            current = self.game_child(&current, part, path)?;
+            (current, native) = self.game_child(&current, part, path)?;
         }
         if current.is_dir {
             return Err(Error::NotFound(path.into()));
+        }
+        if native {
+            // Docs, Sheets and Slides have no stored bytes to fetch in ranges; never ask.
+            return Err(Error::Server(format!(
+                "drive: {path} is a Google Docs, Sheets or Slides file, not a stored file; upload the real file"
+            )));
         }
         if current.version == 0 {
             return Err(Error::Server(format!("drive: no version for {path}")));

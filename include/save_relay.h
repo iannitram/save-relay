@@ -30,7 +30,10 @@ typedef struct SaveRelayHttpRequest {
   const char *headers;
   const uint8_t *body;
   size_t body_len;
-  /* Stop reading the answer after this many bytes and fail; 0 means no bound. */
+  /* Read at most this many bytes plus one, then stop; 0 means no bound. Hand a longer answer
+   * to save_relay_http_respond anyway (its body_len past this bound): it is refused and counted
+   * as too large (a range the server ignored, or a manifest over its limit), not as a failed
+   * connection to retry. */
   size_t max_response_bytes;
 } SaveRelayHttpRequest;
 
@@ -56,7 +59,9 @@ typedef struct SaveRelayHost {
 
 /* For the `http` callback: hand over the answer. `headers` is "Name: value" lines or NULL;
  * `body` may be NULL with body_len 0. Returns 0, or 1 on invalid input or panic.
- * Non-UTF-8 headers and NULL bodies with nonzero lengths are refused. */
+ * Non-UTF-8 headers and NULL bodies with nonzero lengths are refused. A body_len past the
+ * request's max_response_bytes is refused (1) and recorded as an answer that is too large,
+ * whatever the callback returns afterwards. */
 int save_relay_http_respond(SaveRelayHttpSink *sink, uint16_t status, const char *headers,
                             const uint8_t *body, size_t body_len);
 
@@ -89,7 +94,8 @@ char *save_relay_sign_in_finish(const char *redirect_url);
  * service this device is set up for, `game-files/<app_id>/manifest.json` and
  * `game-files/<app_id>/files/...` in its folder: Dropbox's App folder, the Nextcloud account's
  * WebDAV files root, or My Drive under the drive.file scope (only files the app created or was
- * given; duplicate names in a path fail). Needs the sign-in or setup that service uses. `dest_dir` is where the
+ * given; duplicate names in a path fail, and a file Drive hides from the app is
+ * "not_yet_uploaded" with a message saying Drive may be hiding it). Needs the sign-in or setup that service uses. `dest_dir` is where the
  * files go and `state_dir` is where the library keeps its checkpoints and `.part` files: both
  * app-private, on the same file system, neither inside the other and neither the saves folder.
  * Each answer is the usual JSON envelope (commands "game-files-plan", "game-files-download",

@@ -151,12 +151,30 @@ impl Error {
     }
 }
 
-/// `Server("dropbox 503")`-style messages: true for 429 and 5xx.
+/// The prefixes a `Server` message puts its HTTP status after (`"dropbox 503"`,
+/// `"drive: HTTP 429 (rate limited)"`, `"webdav 500"`, `"token endpoint: 502"`). Only a status
+/// right after one of these counts: digits elsewhere (a path or a name such as `track500.pak`)
+/// never make an error retryable.
+const STATUS_PREFIXES: [&str; 6] = [
+    "dropbox ",
+    "drive: HTTP ",
+    "webdav ",
+    "token endpoint: ",
+    "device endpoint: ",
+    "answer ",
+];
+
+/// `Server("dropbox 503")`-style messages: true for 429 and 5xx right after a known prefix.
 fn retryable_status(message: &str) -> bool {
-    message
-        .split(|c: char| !c.is_ascii_digit())
-        .find(|part| part.len() == 3)
-        .and_then(|part| part.parse::<u16>().ok())
+    STATUS_PREFIXES
+        .iter()
+        .find_map(|prefix| message.strip_prefix(prefix))
+        .and_then(|rest| {
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            (digits == 3)
+                .then(|| rest[..3].parse::<u16>().ok())
+                .flatten()
+        })
         .is_some_and(|status| status == 429 || (500..=599).contains(&status))
 }
 
@@ -221,5 +239,44 @@ impl std::error::Error for Error {}
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Error {
         Error::Io(e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod class_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_status_after_a_known_prefix_is_retryable() {
+        for message in [
+            "dropbox 429",
+            "dropbox 503: busy",
+            "drive: HTTP 500",
+            "drive: HTTP 429 (rate limited)",
+            "webdav 502",
+            "token endpoint: 503",
+            "answer 500 to a byte range",
+        ] {
+            assert_eq!(
+                Error::Server(message.into()).class(),
+                Class::Retryable,
+                "{message}"
+            );
+        }
+        for message in [
+            "drive: more than one item is named '500.bin' on the way to game-files/x/files/500.bin; remove or rename the extra one",
+            "drive: no version for game-files/x500/files/disc 503.bin",
+            "drive: HTTP 403 for track 429/a.bin",
+            "webdav 404 for game-files/x/files/500.bin",
+            "dropbox 409: path/500",
+            "GET game-files/x/503.bin: 404",
+            "dropbox 5000",
+        ] {
+            assert_eq!(
+                Error::Server(message.into()).class(),
+                Class::Fatal,
+                "{message}"
+            );
+        }
     }
 }

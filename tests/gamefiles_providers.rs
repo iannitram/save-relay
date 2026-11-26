@@ -95,6 +95,27 @@ struct Script {
     duplicates: bool,
     /// Drive: every listing page has a next page and no files.
     endless_pages: bool,
+    /// Drive: list a child of this name twice.
+    duplicate_name: Option<&'static str>,
+    /// Answer matching requests with an HTTP status instead (see `Fail`).
+    fail: Option<Fail>,
+    /// Drive: after this many content answers, every file is trashed.
+    trash_after: Option<u32>,
+    /// Drive: files are trashed (metadata says so; listings, which ask for
+    /// `trashed = false`, leave them out).
+    trashed: bool,
+    /// Drive: files are Google Docs (`application/vnd.google-apps.document`).
+    native: bool,
+}
+
+/// A scripted HTTP failure: `status` (with a Drive `error.errors[].reason` when given) on
+/// every content request after the first `skip` (Drive: on listings instead, with `listing`).
+#[derive(Clone, Copy)]
+struct Fail {
+    status: u16,
+    reason: Option<&'static str>,
+    skip: u32,
+    listing: bool,
 }
 
 struct Sim {
@@ -137,21 +158,42 @@ fn decode(text: &str) -> String {
     String::from_utf8(out).unwrap()
 }
 
-/// A Drive id for a service path ("" is My Drive's `root`).
+/// A Drive id for a service path ("" is My Drive's `root`): the path's bytes in hex, so an id
+/// never needs quoting in `q` or encoding in a URL, whatever the name holds.
 fn drive_id(path: &str) -> String {
     if path.is_empty() {
         "root".into()
     } else {
-        format!("n~{}", path.replace('/', "~"))
+        let hex: String = path.bytes().map(|b| format!("{b:02x}")).collect();
+        format!("n{hex}")
     }
 }
 
 fn drive_path(id: &str) -> String {
     if id == "root" {
-        String::new()
-    } else {
-        id.trim_start_matches("n~").replace('~', "/")
+        return String::new();
     }
+    let hex = id.trim_start_matches('n');
+    let bytes: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect();
+    String::from_utf8(bytes).unwrap()
+}
+
+/// A `q` string literal's text, from just after its opening `'`: up to the closing `'`, with
+/// Drive's `\'` and `\\` escapes undone. Returns the text and what follows the literal.
+fn q_literal(text: &str) -> (String, &str) {
+    let mut out = String::new();
+    let mut chars = text.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '\\' => out.push(chars.next().expect("an escape has a character").1),
+            '\'' => return (out, &text[i + 1..]),
+            other => out.push(other),
+        }
+    }
+    panic!("unterminated q literal: {text}");
 }
 
 fn json_response(status: u16, value: Value) -> Response {
@@ -278,6 +320,14 @@ impl Scripted {
         sim.content_answers += 1;
         if sim
             .script
+            .trash_after
+            .is_some_and(|after| sim.content_answers >= after)
+        {
+            sim.script.trash_after = None;
+            sim.script.trashed = true;
+        }
+        if sim
+            .script
             .revise_after
             .is_some_and(|after| sim.content_answers >= after)
         {
@@ -287,6 +337,28 @@ impl Scripted {
             }
         }
         response
+    }
+
+    /// The answer each service gives for a scripted failure status.
+    fn failure(&self, fail: Fail) -> Response {
+        match self.kind {
+            Kind::Dropbox => json_response(
+                fail.status,
+                json!({"error_summary": "too_many_requests/..", "error": {".tag": "too_many_requests"}}),
+            ),
+            Kind::Nextcloud => Response::new(fail.status, "busy"),
+            Kind::Drive => {
+                let errors: Vec<Value> = fail
+                    .reason
+                    .map(|reason| json!({"domain": "global", "reason": reason}))
+                    .into_iter()
+                    .collect();
+                json_response(
+                    fail.status,
+                    json!({"error": {"code": fail.status, "errors": errors, "message": "scripted"}}),
+                )
+            }
+        }
     }
 
     fn not_found(&self) -> Response {
@@ -302,8 +374,15 @@ impl Scripted {
         let mut value = json!({
             "id": drive_id(path),
             "name": name,
-            "mimeType": if folder { "application/vnd.google-apps.folder" } else { "application/octet-stream" },
+            "mimeType": if folder {
+                "application/vnd.google-apps.folder"
+            } else if sim.script.native {
+                "application/vnd.google-apps.document"
+            } else {
+                "application/octet-stream"
+            },
             "createdTime": "2026-01-01T00:00:00Z",
+            "trashed": !folder && sim.script.trashed,
         });
         if let Some(file) = sim.files.get(path) {
             value["size"] = json!(file.bytes.len().to_string());
@@ -332,15 +411,20 @@ impl Scripted {
                 .find_map(|pair| pair.strip_prefix("q="))
                 .map(decode)
                 .unwrap();
-            let parent = q.split('\'').nth(1).unwrap().to_string();
-            let name = q.rsplit_once("name = '").unwrap().1.trim_end_matches('\'');
+            let (parent, rest) = q_literal(q.strip_prefix('\'').unwrap());
+            let rest = rest
+                .strip_prefix(" in parents and trashed = false and name = '")
+                .unwrap_or_else(|| panic!("unexpected q: {q}"));
+            let (name, rest) = q_literal(rest);
+            assert!(rest.is_empty(), "unexpected q: {q}");
+            let name = name.as_str();
             let prefix = drive_path(&parent);
             let child = if prefix.is_empty() {
                 name.to_string()
             } else {
                 format!("{prefix}/{name}")
             };
-            let exists = sim.files.contains_key(&child)
+            let exists = (sim.files.contains_key(&child) && !sim.script.trashed)
                 || sim
                     .files
                     .keys()
@@ -348,7 +432,7 @@ impl Scripted {
             let mut files = Vec::new();
             if exists {
                 files.push(self.drive_meta(sim, &child, name));
-                if sim.script.duplicates {
+                if sim.script.duplicates || sim.script.duplicate_name == Some(name) {
                     let mut twin = self.drive_meta(sim, &child, name);
                     twin["id"] = json!(format!("{}-twin", drive_id(&child)));
                     files.push(twin);
@@ -398,6 +482,21 @@ impl Transport for Scripted {
             Kind::Nextcloud => request.method == "GET",
             Kind::Drive => request.url.ends_with("?alt=media"),
         };
+        let listing = self.kind == Kind::Drive && request.url.starts_with(&format!("{API}/files?"));
+        if let Some(fail) = sim.script.fail {
+            let matches = if fail.listing {
+                listing
+            } else {
+                content_request
+            };
+            if matches && fail.skip > 0 {
+                sim.script.fail.as_mut().unwrap().skip -= 1;
+            } else if matches {
+                seen.content = content_request;
+                sim.log.push(seen);
+                return Ok(self.failure(fail));
+            }
+        }
         if content_request && sim.script.drop_next > 0 {
             sim.script.drop_next -= 1;
             seen.content = true;
@@ -832,6 +931,12 @@ fn a_missing_manifest_or_file_is_not_yet_uploaded() {
         let error = go().unwrap_err();
         assert_eq!(error.code(), "not_yet_uploaded", "{kind:?}: {error:?}");
         assert!(error.to_string().contains("later.bin"), "{error}");
+        // Only on Drive may the app be unable to see a file that is there (drive.file).
+        assert_eq!(
+            error.to_string().contains("Drive hides it"),
+            kind == Kind::Drive,
+            "{kind:?}: {error}"
+        );
     }
 }
 
@@ -912,4 +1017,192 @@ fn sources_name_their_service() {
         .map(|kind| source(*kind, &Scripted::new(*kind)).service())
         .collect();
     assert_eq!(names, ["dropbox", "nextcloud", "gdrive"]);
+}
+
+/// A game of one file at `rel` on a fresh service of `kind`.
+fn setup_one(kind: Kind, name: &str, rel: &str, bytes: &[u8]) -> Case {
+    let service = Scripted::new(kind);
+    service.put_game(&[(rel, bytes)]);
+    let root = folder(&format!("providers-{name}-{kind:?}"));
+    let source = source(kind, &service);
+    Case {
+        kind,
+        service,
+        source,
+        dest: root.join("game"),
+        state: root.join("state"),
+    }
+}
+
+fn fail(status: u16, reason: Option<&'static str>, skip: u32) -> Option<Fail> {
+    Some(Fail {
+        status,
+        reason,
+        skip,
+        listing: false,
+    })
+}
+
+#[test]
+fn every_provider_classes_429_and_503_as_retryable_on_the_manifest_and_on_a_chunk() {
+    for kind in KINDS {
+        for status in [429, 503] {
+            // skip 0: the manifest read; skip 1: the first payload chunk.
+            for skip in [0, 1] {
+                let (case, ..) = setup(kind, &format!("status-{status}-{skip}"));
+                case.service.script(|s| s.fail = fail(status, None, skip));
+                let error = case.run().unwrap_err();
+                assert_eq!(
+                    error.class(),
+                    Class::Retryable,
+                    "{kind:?} {status} skip {skip}: {error:?}"
+                );
+                assert_eq!(error.code(), "server_error", "{kind:?}: {error:?}");
+                assert!(case.installed("data/big.bin").is_none());
+            }
+        }
+        // Once the service recovers, the next run completes.
+        let (case, big, _) = setup(kind, "status-recovers");
+        case.service.script(|s| s.fail = fail(503, None, 1));
+        assert!(case.run().is_err());
+        case.service.script(|s| s.fail = None);
+        assert_eq!(case.run().unwrap().state, State::Complete, "{kind:?}");
+        assert_eq!(case.installed("data/big.bin").unwrap(), big, "{kind:?}");
+    }
+}
+
+#[test]
+fn drive_rate_limit_403s_stay_retryable_and_other_403s_name_their_reason() {
+    for reason in ["rateLimitExceeded", "userRateLimitExceeded"] {
+        for listing in [false, true] {
+            let (case, ..) = setup(Kind::Drive, &format!("rate-{reason}-{listing}"));
+            case.service.script(|s| {
+                s.fail = Some(Fail {
+                    status: 403,
+                    reason: Some(reason),
+                    skip: 1,
+                    listing,
+                })
+            });
+            let error = case.run().unwrap_err();
+            assert_eq!(
+                error.class(),
+                Class::Retryable,
+                "{reason} {listing}: {error:?}"
+            );
+            assert!(error.to_string().contains("429 (rate limited)"), "{error}");
+            assert!(!error.to_string().contains("drive.file"), "{error}");
+        }
+    }
+    let cases = [
+        (None, "drive.file"),
+        (Some("appNotAuthorizedToFile"), "drive.file"),
+        (Some("insufficientFilePermissions"), "drive.file"),
+        (Some("cannotDownloadAbusiveFile"), "malware"),
+        (Some("fileNotDownloadable"), "Google Docs"),
+        (Some("downloadQuotaExceeded"), "quota"),
+    ];
+    for (reason, says) in cases {
+        for skip in [0, 1] {
+            let (case, ..) = setup(
+                Kind::Drive,
+                &format!("403-{}-{skip}", reason.unwrap_or("none")),
+            );
+            case.service.script(|s| s.fail = fail(403, reason, skip));
+            let error = case.run().unwrap_err();
+            assert_eq!(error.class(), Class::Fatal, "{reason:?}: {error:?}");
+            let text = error.to_string();
+            assert!(text.contains(says), "{reason:?}: {text}");
+            assert_eq!(
+                text.contains("drive.file"),
+                says == "drive.file",
+                "{reason:?}: {text}"
+            );
+            assert!(text.contains(&format!("game-files/{APP}/")), "{text}");
+        }
+    }
+}
+
+#[test]
+fn every_provider_fetches_names_with_spaces_unicode_percent_and_apostrophes() {
+    let rel = "Tony's Game/disc 1 ü 100%/it's here.bin";
+    for kind in KINDS {
+        let bytes = body(9, 150_000);
+        let case = setup_one(kind, "names", rel, &bytes);
+        let done = case.run().unwrap();
+        assert_eq!(done.state, State::Complete, "{kind:?}");
+        assert_eq!(case.installed(rel).unwrap(), bytes, "{kind:?}");
+        let named: Vec<_> = case
+            .service
+            .ranged()
+            .into_iter()
+            .filter(|seen| seen.path.as_deref() == Some(remote_file_path(APP, rel).as_str()))
+            .collect();
+        assert_eq!(
+            named.len(),
+            150_000usize.div_ceil(CHUNK as usize),
+            "{kind:?}"
+        );
+        if kind == Kind::Nextcloud {
+            let url = &named[0].url;
+            for raw in [" ", "'", "ü", "%/"] {
+                assert!(!url.contains(raw), "{url} has a raw {raw:?}");
+            }
+            assert!(
+                url.contains("Tony%27s%20Game/disc%201%20%C3%BC%20100%25/"),
+                "{url}"
+            );
+        }
+        case.assert_bounded();
+    }
+}
+
+#[test]
+fn drive_errors_whose_names_look_like_a_status_stay_fatal() {
+    // Two items named "500.bin": the duplicate refusal must not read the 500 as a status.
+    let case = setup_one(Kind::Drive, "dupe-500", "503/500.bin", b"five hundred");
+    case.service.script(|s| s.duplicate_name = Some("500.bin"));
+    let error = case.run().unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("more than one item is named '500.bin'"),
+        "{error}"
+    );
+    assert_eq!(error.class(), Class::Fatal, "{error:?}");
+
+    let rel = "track 429/disc 503.bin";
+    let case = setup_one(Kind::Drive, "no-version-429", rel, b"x");
+    case.service.script(|s| s.no_version = true);
+    let error = case
+        .source
+        .fetch(&remote_file_path(APP, rel), 0, 1)
+        .unwrap_err();
+    assert!(error.to_string().contains("no version"), "{error}");
+    assert_eq!(error.class(), Class::Fatal, "{error:?}");
+}
+
+#[test]
+fn a_drive_file_trashed_mid_download_stops_before_its_chunk_is_appended() {
+    let (case, ..) = setup(Kind::Drive, "trashed");
+    // The manifest is the first content answer; the files are trashed after the first chunk.
+    case.service.script(|s| s.trash_after = Some(2));
+    let error = case.run().unwrap_err();
+    assert_eq!(error.code(), "not_yet_uploaded", "{error:?}");
+    assert!(error.to_string().contains("data/big.bin"), "{error}");
+    assert!(case.installed("data/big.bin").is_none());
+    assert_eq!(case.service.ranged().len(), 1, "no chunk after the trash");
+}
+
+#[test]
+fn a_google_docs_file_on_drive_is_refused_before_any_media_request() {
+    let (case, ..) = setup(Kind::Drive, "native");
+    case.service.script(|s| s.native = true);
+    let error = case.run().unwrap_err();
+    assert_eq!(error.class(), Class::Fatal, "{error:?}");
+    assert!(error.to_string().contains("Google Docs"), "{error}");
+    assert!(
+        case.service.log().iter().all(|seen| !seen.content),
+        "no alt=media request"
+    );
 }

@@ -248,6 +248,17 @@ fn revised(rel: &str) -> Error {
     ))
 }
 
+/// What a missing file may also mean on this service. Under Drive's `drive.file` scope the
+/// app sees only files it created or was given: a file put there through Drive's web site or
+/// desktop app stays invisible however long the app waits, so the message says so.
+fn hidden_hint(source: &dyn GameSource) -> &'static str {
+    if source.service() == "gdrive" {
+        " (or Drive hides it: this app sees only files it created or was given, and a file          uploaded through Drive's web site or desktop app is not given to it)"
+    } else {
+        ""
+    }
+}
+
 fn conflict(rel: &str, why: &str) -> Error {
     Error::DestinationConflict(format!("{rel}: {why}; it is left as it is"))
 }
@@ -361,7 +372,8 @@ fn load_manifest(
             .read_bounded(&path, MANIFEST_MAX_BYTES)
             .map_err(|error| match error {
                 Error::NotFound(_) => Error::NotYetUploaded(format!(
-                    "the manifest for {app_id} is not in the service folder"
+                    "the manifest for {app_id} is not in the service folder{}",
+                    hidden_hint(source)
                 )),
                 other => other,
             })
@@ -562,8 +574,9 @@ impl Run<'_> {
                 Err(Error::RemoteRevised(_)) => return Ok(Chunk::Revised),
                 Err(Error::NotFound(_)) => {
                     return Err(Error::NotYetUploaded(format!(
-                        "{} is not in the service folder",
-                        entry.path
+                        "{} is not in the service folder{}",
+                        entry.path,
+                        hidden_hint(source)
                     )))
                 }
                 Err(other) => return Err(other),

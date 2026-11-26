@@ -77,7 +77,8 @@ pub struct SaveRelayHttpRequest {
     pub headers: *const c_char,
     pub body: *const u8,
     pub body_len: usize,
-    /// Stop reading the answer after this many bytes and fail; 0 means no bound.
+    /// Read at most this many bytes plus one; 0 means no bound. A longer answer is still handed
+    /// to `save_relay_http_respond`, which refuses it as too large (not a connection failure).
     pub max_response_bytes: usize,
 }
 
@@ -86,6 +87,8 @@ pub struct SaveRelayHttpSink {
     response: Option<Response>,
     /// The request's `max_response_bytes`: a longer answer is refused before it is copied.
     max_response_bytes: Option<usize>,
+    /// The app handed over an answer longer than `max_response_bytes` (refused, not copied).
+    too_large: bool,
 }
 
 struct Host {
@@ -220,6 +223,11 @@ impl CredentialStore for HostCreds {
 
 struct HostTransport(Arc<Host>);
 
+/// An answer longer than the request's `max_response_bytes` (`gamefiles::over_bound` knows it).
+fn too_large() -> Error {
+    Error::Unreachable("the answer is larger than allowed".into())
+}
+
 impl Transport for HostTransport {
     fn send(&self, request: &Request) -> Result<Response> {
         let bad = |what: &str| Error::Unreachable(format!("request {what} is not sendable"));
@@ -244,14 +252,19 @@ impl Transport for HostTransport {
         let mut sink = SaveRelayHttpSink {
             response: None,
             max_response_bytes: request.max_response_bytes,
+            too_large: false,
         };
         // SAFETY: every pointer in `native` lives through the call.
         let status = unsafe { (self.0.http)(self.0.user_data as *mut c_void, &native, &mut sink) };
+        // An answer past the bound is the same error the Rust transport gives, whatever the
+        // callback returned: game files read it as `range_unsupported` (a whole file for a
+        // range) or `manifest_invalid`, never as a dropped connection to retry.
+        if sink.too_large {
+            return Err(too_large());
+        }
         match (status, sink.response) {
             (0, Some(response)) => match request.max_response_bytes {
-                Some(max) if response.body.len() > max => Err(Error::Unreachable(
-                    "the answer is larger than allowed".into(),
-                )),
+                Some(max) if response.body.len() > max => Err(too_large()),
                 _ => Ok(response),
             },
             (0, None) => Err(Error::Unreachable("the app gave no answer".into())),
@@ -262,6 +275,8 @@ impl Transport for HostTransport {
 
 /// The app's `http` callback hands its answer here. `headers` is `Name: value` lines (may be
 /// null); `body` may be null with `body_len` 0. Returns 0, or 1 on invalid input or panic.
+/// A `body_len` past the request's `max_response_bytes` is refused (1) before anything is read
+/// and recorded as an answer that is too large, whatever the callback then returns.
 ///
 /// # Safety
 /// `sink` must be the pointer the callback received; `headers` a NUL-terminated string or null;
@@ -276,10 +291,11 @@ pub unsafe extern "C" fn save_relay_http_respond(
 ) -> c_int {
     catch_unwind(AssertUnwindSafe(|| {
         let Some(sink) = sink.as_mut() else { return 1 };
-        if (body.is_null() && body_len != 0)
-            || body_len > isize::MAX as usize
-            || sink.max_response_bytes.is_some_and(|max| body_len > max)
-        {
+        if sink.max_response_bytes.is_some_and(|max| body_len > max) {
+            sink.too_large = true;
+            return 1;
+        }
+        if (body.is_null() && body_len != 0) || body_len > isize::MAX as usize {
             return 1;
         }
         let headers = match optional_text(headers, "headers") {
@@ -999,6 +1015,7 @@ mod range_sink_tests {
         let mut sink = SaveRelayHttpSink {
             response: None,
             max_response_bytes: Some(2),
+            too_large: false,
         };
         let bytes = [0u8; 3];
         // SAFETY: the sink and the byte pointer live through the call.
@@ -1013,6 +1030,7 @@ mod range_sink_tests {
         };
         assert_eq!(result, 1);
         assert!(sink.response.is_none());
+        assert!(sink.too_large);
     }
 
     #[test]
@@ -1020,6 +1038,7 @@ mod range_sink_tests {
         let mut sink = SaveRelayHttpSink {
             response: None,
             max_response_bytes: Some(3),
+            too_large: false,
         };
         let bytes = [7u8; 3];
         // SAFETY: as above.
@@ -1034,5 +1053,79 @@ mod range_sink_tests {
         };
         assert_eq!(result, 0);
         assert_eq!(sink.response.unwrap().body, bytes);
+    }
+
+    unsafe extern "C" fn no_cred_get(
+        _: *mut c_void,
+        _: *const c_char,
+        _: *mut u8,
+        _: usize,
+        _: *mut usize,
+    ) -> c_int {
+        1
+    }
+    unsafe extern "C" fn no_cred_set(_: *mut c_void, _: *const c_char, _: *const c_char) -> c_int {
+        0
+    }
+    unsafe extern "C" fn no_cred_delete(_: *mut c_void, _: *const c_char) -> c_int {
+        0
+    }
+
+    /// A server that ignores Range: the app's callback hands over a 200 with one byte more
+    /// than the request's bound, then returns what `user_data` says (0, or 1 as a host that
+    /// gives up on a refused answer would).
+    unsafe extern "C" fn whole_file(
+        user_data: *mut c_void,
+        request: *const SaveRelayHttpRequest,
+        sink: *mut SaveRelayHttpSink,
+    ) -> c_int {
+        let max = (*request).max_response_bytes;
+        assert!(max > 0, "every game-file request is bounded");
+        let body = vec![b'x'; max + 1];
+        let refused =
+            save_relay_http_respond(sink, 200, std::ptr::null(), body.as_ptr(), body.len());
+        assert_eq!(refused, 1);
+        user_data as usize as c_int
+    }
+
+    fn host_source(returns: c_int) -> crate::webdav::WebDav {
+        let host = Arc::new(Host {
+            user_data: returns as usize,
+            vars: PathVars {
+                home: PathBuf::from("h"),
+                data: PathBuf::from("d"),
+                config: PathBuf::from("c"),
+                documents: None,
+            },
+            cred_get: no_cred_get,
+            cred_set: no_cred_set,
+            cred_delete: no_cred_delete,
+            http: whole_file,
+            remote: None,
+            transport: None,
+            clients: ClientSet::shipped(),
+        });
+        crate::webdav::WebDav::new(
+            "https://cloud.example.test/remote.php/dav/files/player",
+            "player",
+            Secret::new("app-password"),
+            Arc::new(HostTransport(host)),
+        )
+    }
+
+    #[test]
+    fn an_answer_past_the_bound_through_the_app_callback_is_never_retryable() {
+        for returns in [0, 1] {
+            let source = host_source(returns);
+            let error = source
+                .fetch("game-files/app/files/big.bin", 0, 1024)
+                .unwrap_err();
+            assert_eq!(error.code(), "range_unsupported", "{returns}: {error:?}");
+            assert_eq!(error.class(), crate::error::Class::Fatal);
+            let error = source
+                .read_bounded("game-files/app/manifest.json", 1000)
+                .unwrap_err();
+            assert_eq!(error.code(), "manifest_invalid", "{returns}: {error:?}");
+        }
     }
 }
