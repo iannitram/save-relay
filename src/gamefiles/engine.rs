@@ -684,6 +684,9 @@ impl Run<'_> {
         // TODO(#309): publish with a handle-relative no-replace rename (renameat2/RENAME_NOREPLACE,
         // MoveFileEx without replace) in place of this path-based link-or-check-then-rename.
         let (part, _) = self.part_paths(&entry.path);
+        if entry.exec {
+            manifest::make_executable(&part).map_err(|e| io("cannot mark executable", &part, e))?;
+        }
         match fs::hard_link(&part, target) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {

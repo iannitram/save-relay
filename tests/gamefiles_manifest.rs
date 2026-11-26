@@ -84,7 +84,6 @@ fn unsafe_and_unportable_paths_are_refused() {
         "a.b/c-d_e",
         "console",
         "com10",
-        "lpt0",
         ".hidden/x",
         "ünï/cødé",
     ] {
@@ -243,4 +242,187 @@ fn legacy_mode_refuses_player_data_and_a_bad_root_but_keeps_every_other_rule() {
         let result = parse_with(json.as_bytes(), "acnh-universal", Mode::Legacy { root });
         assert!(matches!(result, Err(Error::Usage(_))), "root {root:?}");
     }
+}
+
+// ---- #309 manifest lane: folding, reserved names, optional fields, device-owned paths ----
+
+fn files_json(paths: &[&str]) -> String {
+    let entries: Vec<String> = paths
+        .iter()
+        .map(|p| format!(r#"{{"path":"{p}","size":1,"sha256":"{HASH}"}}"#))
+        .collect();
+    format!(
+        r#"{{"version":1,"app_id":"g","files":[{}]}}"#,
+        entries.join(",")
+    )
+}
+
+fn no_app_id(json: &str) -> String {
+    json.replace(r#""app_id":"g","#, "")
+}
+
+#[test]
+fn full_case_folding_and_normalization_collide() {
+    // Final sigma, sharp s, long s, NFC against NFD, capital sharp s, and prefix forms.
+    for (a, b) in [
+        ("a\u{3c3}", "a\u{3c2}"),
+        ("Stra\u{df}e", "strasse"),
+        ("\u{17f}.bin", "s.bin"),
+        ("caf\u{e9}.bin", "cafe\u{301}.bin"),
+        ("\u{c4}", "A\u{308}"),
+        ("\u{1e9e}", "ss"),
+    ] {
+        rejected(&files_json(&[a, b]));
+    }
+    rejected(&files_json(&["A\u{308}", "\u{c4}/x"]));
+    rejected(&files_json(&["\u{3a3}", "\u{3c2}/x"]));
+    parse(files_json(&["a\u{3c3}", "a\u{3c3}b"]).as_bytes(), "g").unwrap();
+}
+
+#[test]
+fn windows_reserved_names_in_every_spelling_are_refused() {
+    for name in [
+        "COM0",
+        "lpt0",
+        "Com0.txt",
+        "COM\u{b9}",
+        "lpt\u{b2}.bin",
+        "COM\u{b3}",
+        "CONIN$",
+        "conout$",
+        "CONOUT$.txt",
+        "NUL .txt",
+        "aux  .x",
+        "dir/Prn .a",
+        "CON",
+        "com9",
+        "LPT9.log",
+    ] {
+        rejected(&one(name));
+    }
+    for name in ["com10", "console", "conin", "nulx", "com", "lpt"] {
+        parse(one(name).as_bytes(), "g").unwrap();
+    }
+}
+
+#[test]
+fn device_owned_paths_are_refused_in_every_mode() {
+    for path in [
+        "user",
+        "user/save.dat",
+        "USER/x",
+        "config.ini",
+        "Config.INI",
+        "root/user",
+        "root/user/a",
+        "ROOT/User/a",
+        "root/config.ini",
+        "Root/CONFIG.ini",
+    ] {
+        let json = files_json(&[path]);
+        assert!(
+            matches!(parse(json.as_bytes(), "g"), Err(Error::ManifestInvalid(_))),
+            "standard {path}"
+        );
+        assert!(
+            matches!(legacy(&no_app_id(&json)), Err(Error::ManifestInvalid(_))),
+            "legacy {path}"
+        );
+    }
+    // Neighbours stay fine; logs and manifest.json are refused by legacy mode only.
+    for path in [
+        "users/a",
+        "root/users",
+        "root/a/user",
+        "a/config.ini",
+        "root",
+        "root/data",
+    ] {
+        parse(files_json(&[path]).as_bytes(), "g").unwrap();
+    }
+    parse(files_json(&["logs/a", "manifest.json"]).as_bytes(), "g").unwrap();
+    assert!(legacy(&no_app_id(&files_json(&["logs/a"]))).is_err());
+}
+
+#[test]
+fn optional_fields_build_id_nx_game_abi_and_exec() {
+    let linux = format!(
+        r#"{{"version":1,"build_id":"2026.11-a1","nx_game_abi":"nx-1","files":[{{"path":"bin/game","size":3,"sha256":"{HASH}","exec":true}},{{"path":"data/a.bin","size":3,"sha256":"{HASH}"}}]}}"#
+    );
+    // The #325 Linux shape has no app_id: it parses in legacy (host-trusted) mode ...
+    let m = legacy(&linux).unwrap();
+    assert_eq!(m.build_id.as_deref(), Some("2026.11-a1"));
+    assert_eq!(m.nx_game_abi.as_deref(), Some("nx-1"));
+    assert!(m.files[0].exec);
+    assert!(!m.files[1].exec);
+    // ... and with an app_id in standard mode; without one, standard mode still refuses it.
+    let named = linux.replace(r#""files""#, r#""app_id":"g","files""#);
+    assert!(parse(named.as_bytes(), "g").unwrap().files[0].exec);
+    rejected(&linux);
+    // Absent fields stay absent.
+    let plain = parse(one("a").as_bytes(), "g").unwrap();
+    assert!(plain.build_id.is_none() && plain.nx_game_abi.is_none() && !plain.files[0].exec);
+    // Bounds, characters, types and unknown fields.
+    for bad in [
+        r#""build_id":"""#.to_string(),
+        format!(r#""build_id":"{}""#, "x".repeat(129)),
+        r#""build_id":"a\nb""#.to_string(),
+        "\"nx_game_abi\":\"caf\u{e9}\"".to_string(),
+        r#""nx_game_abi":7"#.to_string(),
+    ] {
+        rejected(&one("a").replace(r#""files""#, &format!(r#"{bad},"files""#)));
+    }
+    let longest = format!(r#""build_id":"{}","files""#, "x".repeat(128));
+    parse(one("a").replace(r#""files""#, &longest).as_bytes(), "g").unwrap();
+    rejected(&one("a").replace(r#""size":3"#, r#""size":3,"exec":"yes""#));
+    rejected(&one("a").replace(r#""size":3"#, r#""size":3,"exec":true,"exec":false"#));
+    rejected(&one("a").replace(r#""files""#, r#""abi":"x","files""#));
+}
+
+#[test]
+fn acnh_android_shape_parses_in_legacy_mode_only() {
+    let acnh = format!(
+        r#"{{"version":1,"files":[{{"path":"romfs/a.bin","size":3,"sha256":"{HASH}"}},{{"path":"main.bin","size":9,"sha256":"{HASH}"}}]}}"#
+    );
+    assert_eq!(legacy(&acnh).unwrap().total_bytes, 12);
+    assert!(parse(acnh.as_bytes(), "acnh-universal").is_err());
+}
+
+#[test]
+fn legacy_universal_layout_is_allowlisted_by_host_os() {
+    use save_relay::gamefiles::{HostOs, Layout};
+    assert_eq!(
+        Layout::legacy_universal("acnh", HostOs::Android).unwrap(),
+        Layout::Legacy {
+            root: "acnh-universal-game/android".into()
+        }
+    );
+    for (token, os) in [
+        ("android", HostOs::Android),
+        ("ios", HostOs::Ios),
+        ("linux", HostOs::Linux),
+        ("macos", HostOs::Macos),
+        ("windows", HostOs::Windows),
+    ] {
+        assert_eq!(HostOs::from_token(token), Some(os));
+        assert_eq!(os.token(), token);
+        Layout::legacy_universal("my-port2", os)
+            .unwrap()
+            .validate()
+            .unwrap();
+    }
+    for token in [
+        "", "Android", "../x", "android/", "linux ", "freebsd", "ios\n",
+    ] {
+        assert_eq!(HostOs::from_token(token), None, "{token:?}");
+    }
+    for app in [
+        "", "A", "a b", "a/b", "../x", "a..", "-a", "a-", "a--b", "a.b", "a\u{e9}",
+    ] {
+        assert!(
+            Layout::legacy_universal(app, HostOs::Linux).is_err(),
+            "{app:?}"
+        );
+    }
+    assert!(HostOs::current().is_some());
 }

@@ -40,7 +40,86 @@ pub enum Layout {
     Inline { manifest: Vec<u8>, prefix: String },
 }
 
+/// The operating system a host runs on, as the allowlisted legacy layout names it. The value
+/// comes from the host's own code (`HostOs::current`, or a token its code validated), never
+/// from a remote manifest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostOs {
+    Android,
+    Ios,
+    Linux,
+    Macos,
+    Windows,
+}
+
+impl HostOs {
+    /// The OS this build runs on (Android is its own target, not Linux).
+    pub fn current() -> Option<HostOs> {
+        if cfg!(target_os = "android") {
+            Some(HostOs::Android)
+        } else if cfg!(target_os = "ios") {
+            Some(HostOs::Ios)
+        } else if cfg!(target_os = "linux") {
+            Some(HostOs::Linux)
+        } else if cfg!(target_os = "macos") {
+            Some(HostOs::Macos)
+        } else if cfg!(target_os = "windows") {
+            Some(HostOs::Windows)
+        } else {
+            None
+        }
+    }
+
+    /// The folder token: exactly `android`, `ios`, `linux`, `macos` or `windows`.
+    pub fn token(self) -> &'static str {
+        match self {
+            HostOs::Android => "android",
+            HostOs::Ios => "ios",
+            HostOs::Linux => "linux",
+            HostOs::Macos => "macos",
+            HostOs::Windows => "windows",
+        }
+    }
+
+    /// Validate a token (case-sensitive, exact) from a host's own configuration.
+    pub fn from_token(token: &str) -> Option<HostOs> {
+        [
+            HostOs::Android,
+            HostOs::Ios,
+            HostOs::Linux,
+            HostOs::Macos,
+            HostOs::Windows,
+        ]
+        .into_iter()
+        .find(|os| os.token() == token)
+    }
+}
+
 impl Layout {
+    /// The legacy layout of a "Universal" port, `<app>-universal-game/<os>` (ACNH:
+    /// `acnh-universal-game/android`). `app` is the short port name (`acnh`: lowercase
+    /// letters and digits joined by single hyphens) and `os` the host's, so a remote
+    /// manifest can never pick either part.
+    pub fn legacy_universal(app: &str, os: HostOs) -> Result<Layout> {
+        let ok = !app.is_empty()
+            && app.len() <= 64
+            && app.split('-').all(|part| {
+                !part.is_empty()
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            });
+        if !ok {
+            return Err(crate::error::Error::Usage(
+                "a legacy app name is lowercase letters and digits, joined by single hyphens"
+                    .into(),
+            ));
+        }
+        Ok(Layout::Legacy {
+            root: format!("{app}-universal-game/{}", os.token()),
+        })
+    }
+
     /// The `Remote` path of the manifest, or `None` when the caller supplied it.
     pub fn manifest_path(&self, app_id: &str) -> Option<String> {
         match self {

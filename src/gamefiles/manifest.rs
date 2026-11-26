@@ -21,6 +21,10 @@ pub struct Entry {
     pub path: String,
     pub size: u64,
     pub sha256: String,
+    /// The file must be executable once installed (mode 0755 on Unix; ignored on Windows,
+    /// which has no execute bit). Default false.
+    #[serde(default)]
+    pub exec: bool,
 }
 
 /// A validated manifest.
@@ -28,6 +32,10 @@ pub struct Entry {
 pub struct Manifest {
     pub app_id: String,
     pub files: Vec<Entry>,
+    /// Optional publisher build label (docs/assets.md "Manifest v1"); informational.
+    pub build_id: Option<String>,
+    /// Optional ABI label of the Switch-game runtime the files target; informational.
+    pub nx_game_abi: Option<String>,
     pub total_bytes: u64,
     /// SHA-256 of the exact manifest bytes (hex): the session identity.
     pub digest: String,
@@ -38,6 +46,8 @@ pub struct Manifest {
 struct Raw {
     version: u64,
     app_id: Option<String>,
+    build_id: Option<String>,
+    nx_game_abi: Option<String>,
     files: Vec<Entry>,
 }
 
@@ -107,6 +117,31 @@ impl<'de> Visitor<'de> for NoDuplicateKeys {
     }
 }
 
+/// A label field (`build_id`, `nx_game_abi`): 1 to 128 bytes of printable ASCII.
+fn check_label(name: &str, value: &Option<String>) -> Result<()> {
+    match value {
+        Some(v)
+            if v.is_empty() || v.len() > 128 || !v.bytes().all(|b| (0x20..0x7f).contains(&b)) =>
+        {
+            Err(invalid(format!(
+                "{name} must be 1 to 128 printable ASCII characters"
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Whether a (folded) payload path is a place the device owns, in every layout: the player's
+/// `user/` folder and `config.ini`, bare or one level down under `root/` (the layout of the
+/// ported games). Compared on the folded key, so case and Unicode forms cannot dodge it.
+fn device_owned(key: &str) -> bool {
+    let mut parts = key.split('/');
+    matches!(
+        (parts.next(), parts.next()),
+        (Some("user" | "config.ini"), _) | (Some("root"), Some("user" | "config.ini"))
+    )
+}
+
 fn invalid(message: impl Into<String>) -> Error {
     Error::ManifestInvalid(message.into())
 }
@@ -128,9 +163,14 @@ pub fn check_app_id(app_id: &str) -> Result<()> {
 }
 
 /// A case- and Unicode-insensitive form of one path segment, so names that a case-insensitive
-/// or normalizing file system would treat as one compare equal. Simple Unicode default case
-/// folding with NFKD, applied twice as the Unicode FAQ prescribes; it is a safe superset for
-/// the common targets (NTFS, APFS, ext4, exFAT) but not a claim to model every locale.
+/// or normalizing file system would treat as one compare equal. It models NTFS (simple case
+/// folding by an upcase table, no normalization), APFS and HFS+ (normalization-insensitive,
+/// case-insensitive when so formatted) and exFAT (upcase table) by being stricter than each:
+/// full Unicode default case folding (`ß` = `ss`, `ς` = `σ`, `ſ` = `s`, so `Straße` and
+/// `STRASSE` collide) combined with canonical and compatibility decomposition (NFD, then NFKD
+/// with the fold re-applied, as the Unicode FAQ prescribes for a stable key). A manifest that
+/// passes cannot hold two names any of those systems would open as one file. It does not model
+/// locale tailoring (Turkish dotless i) or 8.3 short names.
 pub(crate) fn fold_segment(segment: &str) -> String {
     segment
         .chars()
@@ -161,7 +201,7 @@ fn reserved_device_name(folded: &str) -> bool {
         "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
     ) || (stem.len() == 4
         && (stem.starts_with("COM") || stem.starts_with("LPT"))
-        && matches!(stem.as_bytes()[3], b'1'..=b'9'))
+        && stem.as_bytes()[3].is_ascii_digit())
 }
 
 /// Why `path` cannot be a payload path, or `None` when it is fine.
@@ -238,6 +278,8 @@ pub fn parse_with(bytes: &[u8], app_id: &str, mode: Mode<'_>) -> Result<Manifest
         (None, Mode::Standard) => return Err(invalid("app_id is missing")),
         _ => {}
     }
+    check_label("build_id", &raw.build_id)?;
+    check_label("nx_game_abi", &raw.nx_game_abi)?;
     if raw.files.is_empty() || raw.files.len() > MAX_FILES {
         return Err(invalid("files must hold 1 to 100000 entries"));
     }
@@ -262,14 +304,14 @@ pub fn parse_with(bytes: &[u8], app_id: &str, mode: Mode<'_>) -> Result<Manifest
             .checked_add(entry.size)
             .ok_or_else(|| invalid("the total size overflows"))?;
         let key = fold_path(&entry.path);
-        if let Mode::Legacy { .. } = mode {
-            let first = key.split('/').next().unwrap_or("");
-            if matches!(first, "user" | "config.ini" | "logs") || key == "manifest.json" {
-                return Err(invalid(format!(
-                    "a path names player data or the manifest itself: {}",
-                    shown(&entry.path)
-                )));
-            }
+        let first = key.split('/').next().unwrap_or("");
+        let legacy_only =
+            matches!(mode, Mode::Legacy { .. }) && (first == "logs" || key == "manifest.json");
+        if device_owned(&key) || legacy_only {
+            return Err(invalid(format!(
+                "a path names device-owned data or the manifest itself: {}",
+                shown(&entry.path)
+            )));
         }
         if !folded.insert(key) {
             return Err(invalid(format!(
@@ -310,9 +352,27 @@ pub fn parse_with(bytes: &[u8], app_id: &str, mode: Mode<'_>) -> Result<Manifest
     Ok(Manifest {
         app_id: app_id.to_string(),
         files: raw.files,
+        build_id: raw.build_id,
+        nx_game_abi: raw.nx_game_abi,
         total_bytes: total,
         digest,
     })
+}
+
+/// Make a verified part executable before it is published (`Entry::exec`): mode 0755 on Unix,
+/// nothing on Windows. The mode travels with the inode, so the published name has it from the
+/// first moment.
+pub(crate) fn make_executable(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
 }
 
 /// A path for a message: short and without control characters.
