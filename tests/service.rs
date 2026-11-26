@@ -88,7 +88,7 @@ fn serializes_as_its_key() {
 }
 
 #[test]
-fn game_sources_open_for_dropbox_and_say_range_unsupported_for_the_other_services() {
+fn game_sources_open_for_every_service_and_need_its_sign_in() {
     use save_relay::creds::MemoryStore;
     use save_relay::local::Config;
     use save_relay::service::open_game_source;
@@ -121,14 +121,40 @@ fn game_sources_open_for_dropbox_and_say_range_unsupported_for_the_other_service
         )
         .map(|_| ())
     };
-    for server in ["https://cloud.example.org", "gdrive"] {
-        match open(server) {
-            Err(Error::RangeUnsupported(message)) => {
-                assert!(message.contains("not yet"), "{message}")
-            }
-            other => panic!("{server}: expected range_unsupported, got {other:?}"),
-        }
+    // All three services have a source (#309): without a stored sign-in each is "not set up",
+    // never "range unsupported", and no request is sent.
+    for server in ["https://cloud.example.org", "gdrive", "dropbox"] {
+        assert!(
+            matches!(open(server), Err(Error::NotSetUp)),
+            "{server}: {:?}",
+            open(server)
+        );
     }
-    // Dropbox is the implemented source: without a sign-in it is "not set up", not unsupported.
-    assert!(matches!(open("dropbox"), Err(Error::NotSetUp)));
+    use save_relay::creds::{CredentialStore, Secret};
+    let signed_in = |server: &str, account: &str| {
+        let store = MemoryStore::new();
+        store.set(account, &Secret::new("stored")).unwrap();
+        open_game_source(
+            &config(server),
+            &store,
+            Arc::new(Silent),
+            save_relay::stamp::now,
+            &clients,
+        )
+        .map(|opened| opened.source.service())
+    };
+    let nextcloud =
+        save_relay::creds::account("https://cloud.example.org", "me@example.org").unwrap();
+    assert_eq!(
+        signed_in("https://cloud.example.org", &nextcloud).unwrap(),
+        "nextcloud"
+    );
+    assert_eq!(
+        signed_in("gdrive", "gdrive:me@example.org").unwrap(),
+        "gdrive"
+    );
+    assert_eq!(
+        signed_in("dropbox", "dropbox:me@example.org").unwrap(),
+        "dropbox"
+    );
 }

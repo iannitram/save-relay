@@ -1,8 +1,9 @@
 //! Resumable per-game file downloads (docs/assets.md, #305, #309): a thin mobile app asks for
 //! the rest of its game, and this module fetches it from the owner's own service folder in
 //! bounded byte ranges, so a dead battery, a killed app or a dropped network costs at most one
-//! chunk. Dropbox is the first `GameSource` (`dropbox::Dropbox`); the engine knows nothing
-//! provider-specific.
+//! chunk. Three services implement `GameSource`: Dropbox (`dropbox::Dropbox`), Nextcloud over
+//! WebDAV (`webdav::WebDav`) and Google Drive (`gdrive::Drive`); the engine knows nothing
+//! provider-specific, and `tests/gamefiles_providers.rs` runs one contract against all three.
 //!
 //! - `manifest`: the strict v1 manifest (relative path, size, SHA-256) and its path rules.
 //! - `engine`: plan, run (checkpointed `.part` files, resume, verify, no-replace publish),
@@ -16,7 +17,7 @@
 pub mod engine;
 pub mod manifest;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use serde::Serialize;
 
 /// The state folder name the compatibility wrappers keep inside the game folder
@@ -131,8 +132,9 @@ pub struct RangeAnswer {
     pub content_range: Option<String>,
     pub content_encoding: Option<String>,
     pub content_type: Option<String>,
-    /// The service's identity for this version of the file (Dropbox: the `rev`), when it
-    /// gives one. A change between chunks stops the download.
+    /// The service's identity for this version of the file, when it gives one: Dropbox's
+    /// `rev`, Nextcloud's strong `ETag` (a weak one is `None`), Drive's `<file id>:<version>`.
+    /// A change between chunks stops the download.
     pub identity: Option<String>,
     pub body: Vec<u8>,
 }
@@ -150,6 +152,87 @@ pub trait GameSource {
     /// reading bounded to `len` bytes even when the service ignores the range.
     /// A missing file is `Error::NotFound`.
     fn fetch(&self, path: &str, start: u64, len: u64) -> Result<RangeAnswer>;
+    /// `fetch`, for a file whose earlier chunks came from the version `expected` (the identity
+    /// an earlier answer carried, kept in the checkpoint across restarts). A service that can
+    /// make the server refuse another version (WebDAV `If-Match`) or check it before sending
+    /// (Drive's version) does so, and answers `Error::RemoteRevised` when it differs: the
+    /// engine then discards the partial copy without retrying the same request. The default
+    /// ignores `expected`; the engine still compares every answer's identity.
+    fn fetch_matching(
+        &self,
+        path: &str,
+        start: u64,
+        len: u64,
+        expected: Option<&str>,
+    ) -> Result<RangeAnswer> {
+        let _ = expected;
+        self.fetch(path, start, len)
+    }
+}
+
+/// Room for a service error body on a range request, so a short range does not turn a 401,
+/// 404 or 503 answer into "longer than the range". Every source bounds a range answer to
+/// `range_response_bound(len)`; the exact length of a 206 body is still checked by
+/// `engine::validate` against its Content-Range.
+pub const RANGE_RESPONSE_FLOOR: usize = 64 * 1024;
+
+/// The `max_response_bytes` of a range request for `len` bytes: `max(len, RANGE_RESPONSE_FLOOR)`.
+pub fn range_response_bound(len: u64) -> usize {
+    usize::try_from(len)
+        .unwrap_or(usize::MAX)
+        .max(RANGE_RESPONSE_FLOOR)
+}
+
+/// The last byte of `start..start + len` (`Range: bytes=start-end`); no bytes or an overflow is
+/// `Error::Usage`.
+pub(crate) fn range_end(start: u64, len: u64) -> Result<u64> {
+    if len == 0 {
+        return Err(Error::Usage("a range of no bytes".into()));
+    }
+    start
+        .checked_add(len - 1)
+        .ok_or_else(|| Error::Usage("range end overflows".into()))
+}
+
+/// A body past the bound the request set (a server that ignored `Range` and sent the whole
+/// file) is a range problem, not a retryable network error. The message names the path only.
+pub(crate) fn over_bound(error: Error, path: &str) -> Error {
+    let longer = || {
+        Error::RangeUnsupported(format!(
+            "the answer for {path} is longer than the range asked for"
+        ))
+    };
+    match &error {
+        Error::Server(message) if message.contains("exceeds the") => longer(),
+        Error::Unreachable(message) if message.contains("larger than allowed") => longer(),
+        _ => error,
+    }
+}
+
+/// `over_bound` for a whole-file read (the manifest): longer than `max` is `ManifestInvalid`.
+pub(crate) fn over_manifest_bound(error: Error, path: &str, max: usize) -> Error {
+    match over_bound(error, path) {
+        Error::RangeUnsupported(_) => Error::ManifestInvalid(if max == MANIFEST_MAX_BYTES {
+            "longer than 4 MiB".into()
+        } else {
+            format!("longer than {max} bytes")
+        }),
+        other => other,
+    }
+}
+
+/// A service path for a game file: not empty, no `\`, and no empty, `.` or `..` segment.
+/// Anything else is `Error::NotFound(path)`, before any request is sent.
+pub(crate) fn check_file_path(path: &str) -> Result<()> {
+    if path.is_empty()
+        || path.contains('\\')
+        || path
+            .split('/')
+            .any(|segment| matches!(segment, "" | "." | ".."))
+    {
+        return Err(Error::NotFound(path.into()));
+    }
+    Ok(())
 }
 
 /// Where a run stands.

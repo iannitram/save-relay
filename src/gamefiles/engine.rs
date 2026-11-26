@@ -9,7 +9,8 @@
 //! lock             held (OS file lock) for the whole run; one writer per state directory
 //! session.json     service, app id, manifest digest, `ready` once every file is published
 //! parts/<id>.part  a file's bytes so far (<id> = the first 32 hex of SHA-256 of its path)
-//! parts/<id>.json  size, SHA-256, service identity (Dropbox rev) and the last durable offset
+//! parts/<id>.json  size, SHA-256, service identity (Dropbox rev, Nextcloud strong ETag,
+//!                  Drive `<id>:<version>`) and the last durable offset
 //! ```
 //!
 //! The `.part` bytes beyond the checkpoint's durable offset are never trusted: a restart cuts
@@ -232,6 +233,19 @@ fn ensure_parents(dest: &Path, rel: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// What one chunk request brought: a validated answer, or word that the file is another
+/// version now.
+enum Chunk {
+    Answer(RangeAnswer),
+    Revised,
+}
+
+fn revised(rel: &str) -> Error {
+    Error::RemoteRevised(format!(
+        "{rel} is a different version now; run again to fetch it from the start"
+    ))
 }
 
 fn conflict(rel: &str, why: &str) -> Error {
@@ -530,20 +544,31 @@ impl Run<'_> {
         }
     }
 
-    fn fetch_chunk(&mut self, entry: &Entry, start: u64, len: u64) -> Result<Option<RangeAnswer>> {
+    /// One validated chunk, `Ok(None)` when stopped while waiting. `expected` is the identity
+    /// the earlier chunks came from. A source that reports another version
+    /// (`Error::RemoteRevised`) is not retried: the same request would be refused again.
+    fn fetch_chunk(
+        &mut self,
+        entry: &Entry,
+        start: u64,
+        len: u64,
+        expected: Option<&str>,
+    ) -> Result<Option<Chunk>> {
         let path = self.options.layout.file_path(self.app_id, &entry.path);
         let source = self.source;
         retrying(self.options, self.stop, || {
-            let answer = source
-                .fetch(&path, start, len)
-                .map_err(|error| match error {
-                    Error::NotFound(_) => Error::NotYetUploaded(format!(
+            let answer = match source.fetch_matching(&path, start, len, expected) {
+                Ok(answer) => answer,
+                Err(Error::RemoteRevised(_)) => return Ok(Chunk::Revised),
+                Err(Error::NotFound(_)) => {
+                    return Err(Error::NotYetUploaded(format!(
                         "{} is not in the service folder",
                         entry.path
-                    )),
-                    other => other,
-                })?;
-            validate(answer, start, len, entry.size)
+                    )))
+                }
+                Err(other) => return Err(other),
+            };
+            validate(answer, start, len, entry.size).map(Chunk::Answer)
         })
     }
 
@@ -591,18 +616,22 @@ impl Run<'_> {
                 return Ok(Fetched::Stopped);
             }
             let len = self.options.chunk.min(entry.size - partial.durable);
-            let Some(answer) = self.fetch_chunk(entry, partial.durable, len)? else {
-                return Ok(Fetched::Stopped);
+            let expected = partial.rev.clone();
+            let answer = match self.fetch_chunk(entry, partial.durable, len, expected.as_deref())? {
+                None => return Ok(Fetched::Stopped),
+                Some(Chunk::Answer(answer)) => answer,
+                Some(Chunk::Revised) => {
+                    drop(file);
+                    self.drop_partial(&entry.path);
+                    return Err(revised(&entry.path));
+                }
             };
             if let Some(identity) = &answer.identity {
                 match &partial.rev {
                     Some(old) if old != identity => {
                         drop(file);
                         self.drop_partial(&entry.path);
-                        return Err(Error::RemoteRevised(format!(
-                            "{} is a different version now; run again to fetch it from the start",
-                            entry.path
-                        )));
+                        return Err(revised(&entry.path));
                     }
                     _ => partial.rev = Some(identity.clone()),
                 }

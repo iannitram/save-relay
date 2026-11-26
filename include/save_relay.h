@@ -87,17 +87,19 @@ char *save_relay_sign_in_finish(const char *redirect_url);
 
 /* Game files (docs/assets.md, #305, #309): resumable download of an app's files from the
  * service this device is set up for, `game-files/<app_id>/manifest.json` and
- * `game-files/<app_id>/files/...` in its folder. Dropbox works today; Nextcloud and Google
- * Drive answer error.class "fatal" with code "range_unsupported" until they are implemented.
- * Needs the sign-in or setup that service uses. `dest_dir` is where the
+ * `game-files/<app_id>/files/...` in its folder: Dropbox's App folder, the Nextcloud account's
+ * WebDAV files root, or My Drive under the drive.file scope (only files the app created or was
+ * given; duplicate names in a path fail). Needs the sign-in or setup that service uses. `dest_dir` is where the
  * files go and `state_dir` is where the library keeps its checkpoints and `.part` files: both
  * app-private, on the same file system, neither inside the other and neither the saves folder.
  * Each answer is the usual JSON envelope (commands "game-files-plan", "game-files-download",
  * "game-files-progress", "game-files-cancel", "game-files-cleanup"); an error envelope also has
  * error.class: "retryable", "not_yet_uploaded", "reauth_needed" or "fatal". Every request asks
- * for a bounded range through the `http` callback, which must send the Range header, return the
- * 206 answer with its Content-Range and Dropbox-API-Result headers untouched, send no
- * Accept-Encoding but identity, and honour max_response_bytes. */
+ * for a bounded range through the `http` callback, which must send the Range and If-Match
+ * headers, return the 206 answer with its Content-Range, ETag and Dropbox-API-Result headers
+ * untouched, send no Accept-Encoding but identity, and honour max_response_bytes. A file that
+ * changes on the service mid-download is code "remote_revised" (class "retryable": the next
+ * call restarts that file). */
 
 /* What a download would do, from file sizes only; changes nothing. data: files and bytes
  * present, partial and missing, and the files in the way. Blocks for one request. */

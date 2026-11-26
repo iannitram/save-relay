@@ -15,6 +15,7 @@
 pub mod guard;
 
 use crate::error::{Error, Result};
+use crate::gamefiles::{GameSource, RangeAnswer};
 use crate::http::{Request, Response, Transport};
 use crate::oauth::TokenSource;
 use crate::remote::{Precondition, Remote, RemoteEntry};
@@ -285,17 +286,18 @@ impl Drive {
     }
 
     fn send(&self, request: Request, path: &str, held_since: Option<u64>) -> Result<Response> {
-        self.send_inner(request, path, held_since, false)
+        self.send_inner(request, path, held_since, &[])
     }
 
-    // Keep raw 409 only for the claim step. Never include response bodies in errors: an
-    // API or proxy can echo credentials. Recheck a guarded upload's deadline on every retry.
+    // `pass` lists statuses handed back raw: 409 for the claim step, 416 for a game-file range.
+    // Never include response bodies in errors: an API or proxy can echo credentials. Recheck a
+    // guarded upload's deadline on every retry.
     fn send_inner(
         &self,
         request: Request,
         path: &str,
         held_since: Option<u64>,
-        claiming: bool,
+        pass: &[u16],
     ) -> Result<Response> {
         let mut refreshed = false;
         let mut retries = 0;
@@ -349,7 +351,7 @@ impl Drive {
             }
             return match response.status {
                 200..=299 => Ok(response),
-                409 if claiming => Ok(response),
+                status if pass.contains(&status) => Ok(response),
                 404 => Err(Error::NotFound(path.into())),
                 status => Err(Error::Server(format!("drive: HTTP {status}"))),
             };
@@ -511,7 +513,7 @@ impl Drive {
                     ),
                 &file.name,
                 None,
-                true,
+                &[409],
             )?;
             let claim = if response.status == 409 {
                 let taken = self
@@ -706,6 +708,205 @@ fn oldest(files: Vec<DriveFile>) -> Vec<DriveFile> {
         }
     }
     by_name.into_values().collect()
+}
+
+/// The most `files.list` pages one path segment of a game file may take to resolve.
+const GAME_LOOKUP_PAGES: usize = 16;
+/// The longest `files.list` page a game-file lookup reads.
+const GAME_LOOKUP_BYTES: usize = 256 * 1024;
+/// The longest `files.get` metadata answer a game-file check reads.
+const GAME_METADATA_BYTES: usize = 64 * 1024;
+/// The fields a game-file metadata check asks for.
+const GAME_FIELDS: &str = "id,name,mimeType,size,version,trashed";
+
+/// A 403 that is not a rate limit, on a game file: under `drive.file` the app reads only files
+/// it created or was given, and the scope is never widened.
+fn no_access(error: Error, path: &str) -> Error {
+    match error {
+        Error::Server(message) if message == "drive: HTTP 403" => Error::Server(format!(
+            "drive: HTTP 403 for {path}: this app may read only files it created or was given (drive.file)"
+        )),
+        other => other,
+    }
+}
+
+/// A lookup or metadata answer past its bound is a service error, not a range problem.
+fn too_long(error: Error, path: &str, what: &str) -> Error {
+    match crate::gamefiles::over_bound(error, path) {
+        Error::RangeUnsupported(_) => Error::Server(format!("drive: {what} is too long")),
+        other => no_access(other, path),
+    }
+}
+
+impl Drive {
+    /// The one child called `name` of folder `parent`, for the game file `path`: a bounded,
+    /// paginated `files.list` (at most `GAME_LOOKUP_PAGES` pages of `GAME_LOOKUP_BYTES`).
+    /// None is `NotFound(path)` (under `drive.file` that includes a file the app may not see);
+    /// two or more is an error naming the path, never a pick, unlike save sync's oldest-wins.
+    fn game_child(&self, parent: &DriveFile, name: &str, path: &str) -> Result<DriveFile> {
+        let base = format!(
+            "{API}/files?q={}&fields={LIST_FIELDS}&spaces=drive&pageSize=100",
+            encode_segment(&children_query(&parent.id, Some(name)))
+        );
+        let mut url = base.clone();
+        let mut found: Option<DriveFile> = None;
+        for _ in 0..GAME_LOOKUP_PAGES {
+            let response = self
+                .send(
+                    Request::new("GET", &url).max_response_bytes(GAME_LOOKUP_BYTES),
+                    path,
+                    None,
+                )
+                .map_err(|error| too_long(error, path, "a folder listing page"))?;
+            let page = parse_files(&response.text())?;
+            for file in page.files.into_iter().filter(|file| file.name == name) {
+                if found.is_some() {
+                    return Err(Error::Server(format!(
+                        "drive: more than one item is named '{name}' on the way to {path}; remove or rename the extra one"
+                    )));
+                }
+                found = Some(file);
+            }
+            match page.next_page {
+                None => return found.ok_or_else(|| Error::NotFound(path.into())),
+                Some(next) => url = format!("{base}&pageToken={}", encode_segment(&next)),
+            }
+        }
+        Err(Error::Server(
+            "drive: too many listing pages looking up a game file".into(),
+        ))
+    }
+
+    /// The game file at `path`, resolved afresh from My Drive's root one segment at a time. A
+    /// folder, or a missing segment, is `NotFound(path)`; a file without a version (or version
+    /// 0) is an error, never taken as version 0.
+    fn game_file(&self, path: &str) -> Result<DriveFile> {
+        crate::gamefiles::check_file_path(path)?;
+        let mut current = root();
+        for part in path.split('/') {
+            if !current.is_dir {
+                return Err(Error::NotFound(path.into()));
+            }
+            current = self.game_child(&current, part, path)?;
+        }
+        if current.is_dir {
+            return Err(Error::NotFound(path.into()));
+        }
+        if current.version == 0 {
+            return Err(Error::Server(format!("drive: no version for {path}")));
+        }
+        Ok(current)
+    }
+
+    /// `file`'s current metadata; trashed is `NotFound(path)`.
+    fn game_metadata(&self, file: &DriveFile, path: &str) -> Result<DriveFile> {
+        let response = self
+            .send(
+                Request::new(
+                    "GET",
+                    &format!(
+                        "{API}/files/{}?fields={GAME_FIELDS}",
+                        encode_segment(&file.id)
+                    ),
+                )
+                .max_response_bytes(GAME_METADATA_BYTES),
+                path,
+                None,
+            )
+            .map_err(|error| too_long(error, path, "a metadata answer"))?;
+        let trashed = serde_json::from_slice::<Value>(&response.body)
+            .ok()
+            .and_then(|value| value["trashed"].as_bool())
+            .unwrap_or(false);
+        if trashed {
+            return Err(Error::NotFound(path.into()));
+        }
+        parse_file(&response.text())
+    }
+
+    fn media_url(file: &DriveFile) -> String {
+        format!("{API}/files/{}?alt=media", encode_segment(&file.id))
+    }
+}
+
+/// Game files from Drive under `drive.file` (docs/assets.md). Each request resolves the path
+/// afresh (bounded lookups, duplicates refused), so a chunk costs one `files.list` per path
+/// segment, the media request and one metadata check. The identity is `<file id>:<version>`:
+/// a resumed or later chunk whose file now has another id or version is `remote_revised`
+/// before any bytes are asked for, and a version or size that changed while a chunk was in
+/// flight is `remote_revised` after it. These checks do not bind the media bytes atomically:
+/// only the final size and SHA-256 against the manifest allow publication.
+impl GameSource for Drive {
+    fn service(&self) -> &'static str {
+        "gdrive"
+    }
+
+    fn read_bounded(&self, path: &str, max: usize) -> Result<Vec<u8>> {
+        let max = max.min(crate::gamefiles::MANIFEST_MAX_BYTES);
+        let file = self.game_file(path)?;
+        let response = self
+            .send(
+                Request::new("GET", &Self::media_url(&file))
+                    .header("Accept-Encoding", "identity")
+                    .max_response_bytes(max),
+                path,
+                None,
+            )
+            .map_err(|error| {
+                no_access(
+                    crate::gamefiles::over_manifest_bound(error, path, max),
+                    path,
+                )
+            })?;
+        Ok(response.body)
+    }
+
+    fn fetch(&self, path: &str, start: u64, len: u64) -> Result<RangeAnswer> {
+        self.fetch_matching(path, start, len, None)
+    }
+
+    fn fetch_matching(
+        &self,
+        path: &str,
+        start: u64,
+        len: u64,
+        expected: Option<&str>,
+    ) -> Result<RangeAnswer> {
+        let end = crate::gamefiles::range_end(start, len)?;
+        let file = self.game_file(path)?;
+        let identity = format!("{}:{}", file.id, file.version);
+        if expected.is_some_and(|want| want != identity) {
+            return Err(Error::RemoteRevised(format!(
+                "{path} is another file or version on Drive now"
+            )));
+        }
+        let response = self
+            .send_inner(
+                Request::new("GET", &Self::media_url(&file))
+                    .header("Range", &format!("bytes={start}-{end}"))
+                    .header("Accept-Encoding", "identity")
+                    .max_response_bytes(crate::gamefiles::range_response_bound(len)),
+                path,
+                None,
+                &[416],
+            )
+            .map_err(|error| no_access(crate::gamefiles::over_bound(error, path), path))?;
+        let after = self.game_metadata(&file, path)?;
+        if after.version != file.version || after.size != file.size {
+            return Err(Error::RemoteRevised(format!(
+                "{path} changed on Drive while a chunk was read"
+            )));
+        }
+        let header = |name: &str| response.header_value(name).map(str::to_string);
+        Ok(RangeAnswer {
+            status: response.status,
+            content_range: header("Content-Range"),
+            content_encoding: header("Content-Encoding"),
+            content_type: header("Content-Type"),
+            identity: Some(identity),
+            body: response.body,
+        })
+    }
 }
 
 impl Remote for Drive {

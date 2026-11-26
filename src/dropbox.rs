@@ -10,7 +10,9 @@
 //! `http::Transport` with a bearer token from `oauth::TokenSource`.
 
 use crate::error::{Error, Result};
-use crate::gamefiles::{GameSource, RangeAnswer};
+use crate::gamefiles::{
+    over_bound, over_manifest_bound, range_end, range_response_bound, GameSource, RangeAnswer,
+};
 use crate::http::{Request, Response, Transport};
 use crate::oauth::TokenSource;
 use crate::remote::{Precondition, Remote, RemoteEntry};
@@ -386,11 +388,7 @@ impl Dropbox {
 }
 
 /// The longest body `GameSource::read_bounded` accepts for a manifest (docs/assets.md).
-const MAX_SMALL_FILE: usize = 4 * 1024 * 1024;
-/// Room for a service error body on a range request, so a short range does not turn a 409,
-/// 401 or 503 answer into "longer than the range". The exact length of a 206 body is checked
-/// by `gamefiles::engine::validate` against its Content-Range.
-const ERROR_BODY_ALLOWANCE: usize = 64 * 1024;
+const MAX_SMALL_FILE: usize = crate::gamefiles::MANIFEST_MAX_BYTES;
 
 impl GameSource for Dropbox {
     fn service(&self) -> &'static str {
@@ -411,23 +409,14 @@ impl GameSource for Dropbox {
             Op::Get,
             path,
         );
-        match response {
-            Ok(response) => Ok(response.body),
-            Err(error) => Err(match too_large(error, path) {
-                Error::RangeUnsupported(_) => Error::ManifestInvalid("longer than 4 MiB".into()),
-                other => other,
-            }),
-        }
+        response
+            .map(|response| response.body)
+            .map_err(|error| over_manifest_bound(error, path, MAX_SMALL_FILE))
     }
 
     fn fetch(&self, path: &str, start: u64, len: u64) -> Result<RangeAnswer> {
         checked(path)?;
-        if len == 0 {
-            return Err(Error::Usage("a range of no bytes".into()));
-        }
-        let end = start
-            .checked_add(len - 1)
-            .ok_or_else(|| Error::Usage("range end overflows".into()))?;
+        let end = range_end(start, len)?;
         let response = self.send(
             Request::new("POST", &format!("{CONTENT}/files/download"))
                 .header("Content-Type", "application/octet-stream")
@@ -437,15 +426,11 @@ impl GameSource for Dropbox {
                     "Dropbox-API-Arg",
                     &header_json(&json!({"path": api_path(path)})),
                 )
-                .max_response_bytes(
-                    usize::try_from(len)
-                        .unwrap_or(usize::MAX)
-                        .max(ERROR_BODY_ALLOWANCE),
-                ),
+                .max_response_bytes(range_response_bound(len)),
             Op::Range,
             path,
         );
-        let response = response.map_err(|error| too_large(error, path))?;
+        let response = response.map_err(|error| over_bound(error, path))?;
         let header = |name: &str| response.header_value(name).map(str::to_string);
         Ok(RangeAnswer {
             status: response.status,
@@ -457,22 +442,6 @@ impl GameSource for Dropbox {
                 .and_then(|result| parse_rev(result).ok()),
             body: response.body,
         })
-    }
-}
-
-/// A body past the bound the request set (a server that ignored `Range` and sent the whole
-/// file) is a range problem, not a retryable network error.
-fn too_large(error: Error, path: &str) -> Error {
-    match &error {
-        Error::Server(message) if message.contains("exceeds the") => Error::RangeUnsupported(
-            format!("the answer for {path} is longer than the range asked for"),
-        ),
-        Error::Unreachable(message) if message.contains("larger than allowed") => {
-            Error::RangeUnsupported(format!(
-                "the answer for {path} is longer than the range asked for"
-            ))
-        }
-        _ => error,
     }
 }
 

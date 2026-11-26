@@ -761,7 +761,7 @@ impl Drop for RunningGuard {
 }
 
 /// Run `work` with the game-file source of the configured service, then keep a rotated
-/// refresh token. Nextcloud and Google Drive answer `range_unsupported` until their sources land.
+/// refresh token. Every service has a source (`service::open_game_source`).
 fn with_game_source<T>(
     host: &Arc<Host>,
     work: impl FnOnce(&dyn GameSource) -> Result<T>,
