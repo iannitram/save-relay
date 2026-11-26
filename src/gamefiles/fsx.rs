@@ -21,7 +21,9 @@
 //!
 //! The roots (`dest_dir`, `state_dir`) are what the host chose, so they may themselves sit
 //! behind links (`/data/user/0` -> `/data/data` on Android, `/var` on macOS); the engine
-//! canonicalizes them once and opens the canonical path.
+//! canonicalizes them once and opens the canonical path. On Linux and Android the folders
+//! above a root are crossed with search-only (`O_PATH`) handles and elsewhere in one `open`
+//! of the canonical path, because an app sandbox lets the app search but not read-open them.
 //!
 //! A plain-entry failure (a link or a file where a folder belongs, a link where a file
 //! belongs) is `io::ErrorKind::InvalidData`; see [`is_not_plain`].
@@ -129,21 +131,46 @@ mod imp {
                     "an absolute folder is required",
                 ));
             }
-            let mut fd = fs::open("/", DIR_FLAGS, Mode::empty()).map_err(io_err)?;
-            for component in path.components() {
-                match component {
-                    Component::RootDir => {}
-                    Component::Normal(name) => {
-                        fd = fs::openat(&fd, name, DIR_FLAGS, Mode::empty()).map_err(dir_err)?
-                    }
-                    _ => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "a canonical folder is required",
-                        ))
-                    }
+            // Only the last component needs read permission. An app's sandbox usually lets it
+            // search (x) but not read (r) the folders above its own (`/data` on Android is
+            // 0771 system:system), and a read-open of such an ancestor fails with EACCES. So
+            // the ancestors are traversed with a search-only handle where the kernel has one
+            // (O_PATH), and elsewhere the canonical path is opened in one call, which needs
+            // search permission on each ancestor only. The path is canonical (the engine
+            // resolved it once and the roots are the host's own choice), so there is no link
+            // to follow above the last component, and O_NOFOLLOW refuses one there.
+            let components: Vec<Component> = path.components().collect();
+            for component in &components {
+                if !matches!(component, Component::RootDir | Component::Normal(_)) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "a canonical folder is required",
+                    ));
                 }
             }
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            let fd = {
+                let walk = DIR_FLAGS.difference(OFlags::RDONLY).union(OFlags::PATH);
+                let mut fd = fs::open("/", walk, Mode::empty()).map_err(io_err)?;
+                let names: Vec<&std::ffi::OsStr> = components
+                    .iter()
+                    .filter_map(|c| match c {
+                        Component::Normal(name) => Some(*name),
+                        _ => None,
+                    })
+                    .collect();
+                match names.split_last() {
+                    None => fs::open("/", DIR_FLAGS, Mode::empty()).map_err(io_err)?,
+                    Some((last, ancestors)) => {
+                        for name in ancestors {
+                            fd = fs::openat(&fd, *name, walk, Mode::empty()).map_err(dir_err)?;
+                        }
+                        fs::openat(&fd, *last, DIR_FLAGS, Mode::empty()).map_err(dir_err)?
+                    }
+                }
+            };
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            let fd = fs::open(path, DIR_FLAGS, Mode::empty()).map_err(dir_err)?;
             Ok(Dir { fd })
         }
 

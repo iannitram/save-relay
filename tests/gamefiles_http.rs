@@ -251,3 +251,80 @@ fn a_killed_process_resumes_from_the_last_durable_chunk_with_no_wasted_download(
         resent <= missing + manifest(APP, &[("big.bin", &big), ("small.bin", &small)]).len() as u64
     );
 }
+
+fn waits_options(waits: &Arc<std::sync::Mutex<Vec<std::time::Duration>>>) -> Options {
+    let record = waits.clone();
+    Options {
+        sleep: Arc::new(move |d| record.lock().unwrap().push(d)),
+        ..options()
+    }
+}
+
+#[test]
+fn a_429_retry_after_is_honoured_by_the_engines_wait() {
+    let (big, small) = files();
+    let server = RangeServer::start();
+    server.put_game(APP, &[("big.bin", &big), ("small.bin", &small)]);
+    server.fail_with(&[429]);
+    server.retry_after(Some(7));
+    let root = folder("http-retry-after");
+    let (dest, state) = (root.join("game"), root.join("state"));
+    let waits = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let dropbox = dropbox(server.transport());
+    let done = engine::run(
+        &dropbox,
+        APP,
+        &dest,
+        &state,
+        &waits_options(&waits),
+        &AtomicBool::new(false),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(done.state, State::Complete);
+    // One failed request, one wait: the 7 s the service asked for, not the engine's own 1 s.
+    assert_eq!(
+        *waits.lock().unwrap(),
+        vec![std::time::Duration::from_secs(7)]
+    );
+}
+
+#[test]
+fn a_huge_retry_after_is_capped() {
+    let (big, small) = files();
+    let server = RangeServer::start();
+    server.put_game(APP, &[("big.bin", &big), ("small.bin", &small)]);
+    server.fail_with(&[429]);
+    server.retry_after(Some(86_400));
+    let root = folder("http-retry-after-cap");
+    let waits = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let dropbox = dropbox(server.transport());
+    engine::run(
+        &dropbox,
+        APP,
+        &root.join("game"),
+        &root.join("state"),
+        &waits_options(&waits),
+        &AtomicBool::new(false),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(
+        *waits.lock().unwrap(),
+        vec![std::time::Duration::from_secs(60)]
+    );
+}
+
+#[test]
+fn a_206_without_a_valid_rev_is_a_server_error_and_installs_nothing() {
+    let (big, small) = files();
+    let server = RangeServer::start();
+    server.put_game(APP, &[("big.bin", &big), ("small.bin", &small)]);
+    server.no_rev(true);
+    let root = folder("http-no-rev");
+    let (dest, state) = (root.join("game"), root.join("state"));
+    let error = run(&server, &dest, &state, &AtomicBool::new(false), &mut |_| {})
+        .expect_err("an answer that cannot be bound to a version is refused");
+    assert!(matches!(error, Error::Server(_)), "{error:?}");
+    assert!(!dest.join("big.bin").exists());
+}

@@ -19,6 +19,13 @@ pub enum Error {
     Unreachable(String),
     /// The server answered, but not as its API should (unexpected status or body).
     Server(String),
+    /// The service is busy (HTTP 429, or any 5xx that names a wait): retry later. Carries the
+    /// seconds its `Retry-After` header asked for, when it sent one, so a caller that waits
+    /// can wait at least that long. Code `server_error`, class `retryable`.
+    RateLimited {
+        message: String,
+        retry_after_secs: Option<u64>,
+    },
     /// A state file (the server's `state.json` or a last-synced record) is unreadable.
     StateInvalid(String),
     /// The server's state changed between read and write (HTTP 412): another machine pushed.
@@ -61,11 +68,13 @@ pub enum Error {
     /// Game files (docs/assets.md): the service ignored or mangled a byte range, so the file
     /// cannot be fetched in resumable chunks.
     RangeUnsupported(String),
-    /// Game files: the file on the service changed while it was being fetched (another
-    /// revision answered). The partial copy is discarded; run again to restart that file.
+    /// Game files: the finished file's size on the service differs from the manifest's, so it
+    /// is not the file the manifest describes. Class `fatal`: running again reads the same
+    /// answer. (A changed revision is `RemoteRevised`, same code, class `retryable`.)
     RemoteChanged(String),
     /// Game files: another revision answered between chunks. The partial copy is already
-    /// discarded, so a plain retry restarts that file and succeeds: class `retryable`.
+    /// discarded, so a plain retry restarts that file and succeeds: class `retryable`. Same
+    /// code as `RemoteChanged`; a host that retries keys on the class, not the code.
     RemoteRevised(String),
     /// Game files: the finished file's size or SHA-256 differs from the manifest. Never installed.
     IntegrityFailed(String),
@@ -112,7 +121,7 @@ impl Error {
             Error::NotSetUp => "not_set_up",
             Error::AuthFailed => "auth_failed",
             Error::Unreachable(_) => "server_unreachable",
-            Error::Server(_) => "server_error",
+            Error::Server(_) | Error::RateLimited { .. } => "server_error",
             Error::StateInvalid(_) => "state_invalid",
             Error::Changed | Error::ChangedRepair(_) | Error::MissingDriveClaim { .. } => {
                 "changed_on_server"
@@ -142,7 +151,10 @@ impl Error {
     /// answer (a 4xx the service will repeat) is `Fatal`.
     pub fn class(&self) -> Class {
         match self {
-            Error::Unreachable(_) | Error::Busy(_) | Error::RemoteRevised(_) => Class::Retryable,
+            Error::Unreachable(_)
+            | Error::Busy(_)
+            | Error::RemoteRevised(_)
+            | Error::RateLimited { .. } => Class::Retryable,
             Error::Server(message) if retryable_status(message) => Class::Retryable,
             Error::NotYetUploaded(_) => Class::NotYetUploaded,
             Error::ReauthNeeded(_) | Error::AuthFailed | Error::NotSetUp => Class::ReauthNeeded,
@@ -172,7 +184,9 @@ impl fmt::Display for Error {
             Error::NotSetUp => write!(f, "this machine is not set up: run `save-relay setup`"),
             Error::AuthFailed => write!(f, "the server refused the user name or app password"),
             Error::Unreachable(m) => write!(f, "the server is unreachable: {m}"),
-            Error::Server(m) => write!(f, "server error: {m}"),
+            Error::Server(m) | Error::RateLimited { message: m, .. } => {
+                write!(f, "server error: {m}")
+            }
             Error::StateInvalid(m) => write!(f, "state file: {m}"),
             Error::ChangedRepair(message) => write!(f, "{message}"),
             Error::MissingDriveClaim { path, .. } => write!(

@@ -336,8 +336,25 @@ impl Dropbox {
                     (self.sleep)(Duration::from_secs(seconds));
                     retries += 1;
                 }
-                // Never echo service-controlled text, which may contain a token.
-                Outcome::Retry | Outcome::Err(Error::Server(_)) => {
+                // Out of waits: the caller (the engine) owns the rest of the retrying, and
+                // is told how long the service asked it to wait. Never echo service-controlled
+                // text, which may contain a token.
+                Outcome::Retry => {
+                    let message = format!("dropbox {}", response.status);
+                    return Err(
+                        match response
+                            .header_value("Retry-After")
+                            .and_then(|s| s.trim().parse::<u64>().ok())
+                        {
+                            Some(seconds) => Error::RateLimited {
+                                message,
+                                retry_after_secs: Some(seconds),
+                            },
+                            None => Error::Server(message),
+                        },
+                    );
+                }
+                Outcome::Err(Error::Server(_)) => {
                     return Err(Error::Server(format!("dropbox {}", response.status)));
                 }
                 Outcome::Err(error) => return Err(error),

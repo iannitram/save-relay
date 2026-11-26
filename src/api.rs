@@ -466,6 +466,7 @@ pub fn exit_code(error: &Error) -> i32 {
         | Error::SignInFailed(_) => 4,
         Error::Unreachable(_)
         | Error::Server(_)
+        | Error::RateLimited { .. }
         | Error::RangeUnsupported(_)
         | Error::RemoteChanged(_)
         | Error::RemoteRevised(_)

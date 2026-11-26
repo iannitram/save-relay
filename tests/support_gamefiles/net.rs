@@ -20,6 +20,10 @@ struct ServerState {
     ignore_range: bool,
     drop_next: u32,
     fail: Vec<u16>,
+    /// `Retry-After` seconds sent with each scripted failure.
+    retry_after: Option<u64>,
+    /// Leave `rev` out of `Dropbox-API-Result`.
+    no_rev: bool,
     log: Vec<(String, Option<String>)>,
     bytes_sent: u64,
 }
@@ -42,6 +46,8 @@ impl RangeServer {
             ignore_range: false,
             drop_next: 0,
             fail: Vec::new(),
+            retry_after: None,
+            no_rev: false,
             log: Vec::new(),
             bytes_sent: 0,
         }));
@@ -64,6 +70,8 @@ impl RangeServer {
                 ignore_range: false,
                 drop_next: 0,
                 fail: Vec::new(),
+                retry_after: None,
+                no_rev: false,
                 log: Vec::new(),
                 bytes_sent: 0,
             })),
@@ -97,6 +105,14 @@ impl RangeServer {
     /// Answer the next requests with these statuses (an error JSON body), in order.
     pub fn fail_with(&self, statuses: &[u16]) {
         self.state.lock().unwrap().fail = statuses.to_vec();
+    }
+    /// Send `Retry-After: seconds` with every scripted failure (`None`: no header).
+    pub fn retry_after(&self, seconds: Option<u64>) {
+        self.state.lock().unwrap().retry_after = seconds;
+    }
+    /// Answer without a `rev` in `Dropbox-API-Result`.
+    pub fn no_rev(&self, on: bool) {
+        self.state.lock().unwrap().no_rev = on;
     }
     /// (path, Range header) of every download so far.
     pub fn log(&self) -> Vec<(String, Option<String>)> {
@@ -154,10 +170,14 @@ fn serve(mut stream: TcpStream, state: Arc<Mutex<ServerState>>) {
     }
     if !st.fail.is_empty() {
         let status = st.fail.remove(0);
+        let retry = st
+            .retry_after
+            .map(|s| format!("Retry-After: {s}\r\n"))
+            .unwrap_or_default();
         let json = br#"{"error_summary":"scripted failure for the test, longer than ten bytes"}"#;
         let _ = write!(
             stream,
-            "HTTP/1.1 {status} Scripted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 {status} Scripted\r\n{retry}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             json.len()
         );
         let _ = stream.write_all(json);
@@ -178,7 +198,11 @@ fn serve(mut stream: TcpStream, state: Arc<Mutex<ServerState>>) {
         .get(&path)
         .cloned()
         .unwrap_or_else(|| "rev-1".into());
-    let result = format!(r#"{{"rev":"{rev}","size":{}}}"#, file.len());
+    let result = if st.no_rev {
+        format!(r#"{{"size":{}}}"#, file.len())
+    } else {
+        format!(r#"{{"rev":"{rev}","size":{}}}"#, file.len())
+    };
     let parsed = range.as_deref().and_then(|r| {
         let (a, b) = r.strip_prefix("bytes=")?.split_once('-')?;
         Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))

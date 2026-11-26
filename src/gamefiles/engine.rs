@@ -210,8 +210,9 @@ fn is_part_name(name: &str) -> bool {
 }
 
 /// Whether the library owns this state folder. A marker says so; so does an empty folder, and
-/// a folder that holds a valid session and nothing but this library's names (sessions made
-/// before the marker existed). `claim` writes the marker; nothing else is ever adopted.
+/// a folder that holds nothing but this library's names (`lock`, `parts`, `session.json`)
+/// with a valid session or only this library's part names under `parts` (folders made before
+/// the marker existed). `claim` writes the marker; nothing else is ever adopted.
 fn owned(state: &Dir) -> Result<bool> {
     match state
         .stat(MARKER)
@@ -229,7 +230,24 @@ fn owned(state: &Dir) -> Result<bool> {
     if names.is_empty() {
         return Ok(true);
     }
-    Ok(names.iter().all(|n| is_state_name(n)) && read_session(state).is_some())
+    if !names.iter().all(|n| is_state_name(n)) {
+        return Ok(false);
+    }
+    // Only this library's names are here. A valid session proves it; so does a folder whose
+    // `parts` holds nothing but this library's part names (a run that stopped before it wrote
+    // `session.json`, or whose cleanup took it away, leaves `lock` and perhaps `parts`).
+    if read_session(state).is_some() {
+        return Ok(true);
+    }
+    match state.sub("parts", false) {
+        Ok(parts) => Ok(parts
+            .names()
+            .map_err(|e| io_in("cannot list", "parts", e))?
+            .iter()
+            .all(|n| is_part_name(n))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(_) => Ok(false),
+    }
 }
 
 fn not_owned() -> Error {
@@ -530,6 +548,23 @@ fn backoff(attempt: u32) -> Duration {
     Duration::from_secs((1u64 << (attempt - 1).min(5)).min(30))
 }
 
+/// The longest a service's `Retry-After` is honoured for one wait; a hostile or buggy header
+/// cannot park a run for longer.
+const MAX_RETRY_AFTER_SECS: u64 = 60;
+
+/// How long to wait before retry number `attempt` after `error`: the backoff, or the service's
+/// own `Retry-After` when that is longer (never over `MAX_RETRY_AFTER_SECS`).
+fn retry_wait(error: &Error, attempt: u32) -> Duration {
+    let asked = match error {
+        Error::RateLimited {
+            retry_after_secs: Some(seconds),
+            ..
+        } => Duration::from_secs((*seconds).min(MAX_RETRY_AFTER_SECS)),
+        _ => Duration::ZERO,
+    };
+    backoff(attempt).max(asked)
+}
+
 /// Run `request`, retrying a retryable failure with a wait. `None` when stopped while waiting.
 fn retrying<T>(
     options: &Options,
@@ -542,7 +577,7 @@ fn retrying<T>(
             Ok(value) => return Ok(Some(value)),
             Err(error) if error.class() == Class::Retryable && attempt < options.retries => {
                 attempt += 1;
-                if wait(options, stop, backoff(attempt)) {
+                if wait(options, stop, retry_wait(&error, attempt)) {
                     return Ok(None);
                 }
             }

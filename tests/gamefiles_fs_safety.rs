@@ -161,25 +161,46 @@ fn an_existing_destination_file_is_never_replaced_by_a_publish() {
     );
 }
 
-#[test]
-fn a_file_that_appears_at_the_target_during_the_run_is_not_replaced() {
-    let s = setup("race");
+/// A hook that plants `bytes` at `dir/small.bin` when the second file (`small.bin`, after
+/// `big.bin`) has had its checkpoint removed: the last step before the no-replace publish.
+fn plant_before_small_publishes(s: &Setup, bytes: Vec<u8>) -> Options {
     let target = s.dest.join("dir").join("small.bin");
-    let planted = target.clone();
+    let seen = Arc::new(Mutex::new(0usize));
     let mut options = s.options.clone();
     options.crash_at = Some(Arc::new(move |b| {
-        if b == Boundary::Verified {
-            if let Some(parent) = planted.parent() {
-                let _ = fs::create_dir_all(parent);
+        if b == Boundary::CheckpointRemoved {
+            let mut n = seen.lock().unwrap();
+            *n += 1;
+            if *n == 2 {
+                fs::write(&target, &bytes).unwrap();
             }
-            let _ = fs::write(&planted, b"raced in");
         }
         false
     }));
-    let _ = s.run_options(&options);
-    if target.exists() {
-        assert_eq!(fs::read(&target).unwrap(), b"raced in");
-    }
+    options
+}
+
+#[test]
+fn a_different_file_that_appears_between_hash_and_publish_is_not_replaced() {
+    let s = setup("race");
+    let target = s.dest.join("dir").join("small.bin");
+    let error = s
+        .run_options(&plant_before_small_publishes(&s, b"raced in".to_vec()))
+        .expect_err("the no-replace publish must refuse");
+    assert_eq!(error.code(), "destination_conflict", "{error}");
+    assert_eq!(fs::read(&target).unwrap(), b"raced in");
+    no_stray_files(&s.dest);
+}
+
+#[test]
+fn an_identical_file_that_appears_between_hash_and_publish_is_adopted() {
+    let s = setup("race-same");
+    let done = s
+        .run_options(&plant_before_small_publishes(&s, s.small.clone()))
+        .expect("identical bytes are adopted");
+    assert_eq!(done.state, State::Complete);
+    s.assert_installed();
+    no_stray_files(&s.dest);
 }
 
 #[test]
@@ -277,7 +298,7 @@ fn a_changed_identity_between_runs_restarts_the_file_and_installs_the_new_bytes(
 }
 
 #[test]
-fn a_short_206_body_is_not_trusted() {
+fn a_short_body_that_disagrees_with_its_content_range_is_refused() {
     let s = setup("short");
     s.source.set_hook(|_, _, _, mut answer| {
         let keep = answer.body.len() / 2;
@@ -285,6 +306,309 @@ fn a_short_206_body_is_not_trusted() {
         Ok(answer)
     });
     let error = s.run().expect_err("a short body must not be accepted");
-    let _ = error;
+    assert_eq!(error.code(), "range_unsupported", "{error}");
     assert!(!s.dest.join("big.bin").exists());
+}
+
+/// Shorten every answer to `keep` bytes, with a `Content-Range` that says so: a valid,
+/// smaller, contiguous 206.
+fn shorten_answers(s: &Setup, keep: usize) {
+    s.source.set_hook(move |_, start, _, mut answer| {
+        if answer.body.len() > keep {
+            answer.body.truncate(keep);
+            let total = answer
+                .content_range
+                .as_deref()
+                .unwrap()
+                .rsplit('/')
+                .next()
+                .unwrap()
+                .to_string();
+            answer.content_range =
+                Some(format!("bytes {start}-{}/{total}", start + keep as u64 - 1));
+        }
+        Ok(answer)
+    });
+}
+
+fn checkpoint_durable(state: &Path) -> Vec<u64> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(state.join("parts")).unwrap().flatten() {
+        if entry.path().extension().is_some_and(|e| e == "json") {
+            let json: serde_json::Value =
+                serde_json::from_slice(&fs::read(entry.path()).unwrap()).unwrap();
+            found.push(json["durable"].as_u64().unwrap());
+        }
+    }
+    found
+}
+
+#[test]
+fn a_valid_shorter_206_advances_by_its_length_and_the_next_request_resumes_there() {
+    let s = setup("short-valid");
+    shorten_answers(&s, 300);
+    assert!(s
+        .run_options(&s.crashing_at(Boundary::Checkpointed, 2))
+        .is_err());
+    assert_eq!(checkpoint_durable(&s.state), vec![600]);
+    s.source.clear_log();
+    let done = s.run().unwrap();
+    assert_eq!(done.state, State::Complete);
+    s.assert_installed();
+    let starts: Vec<u64> = s
+        .source
+        .fetches()
+        .iter()
+        .filter(|(p, _, _)| p.ends_with("/files/big.bin"))
+        .map(|(_, start, _)| *start)
+        .collect();
+    assert_eq!(starts.first(), Some(&600), "{starts:?}");
+    assert!(
+        starts.windows(2).all(|w| w[1] == w[0] + 300),
+        "each request starts where the last short answer ended: {starts:?}"
+    );
+}
+
+#[test]
+fn bytes_held_without_an_identity_are_not_extended_by_an_answer_that_has_one() {
+    let s = setup("identity-appears");
+    let none = Arc::new(AtomicBool::new(true));
+    let flag = none.clone();
+    s.source.set_hook(move |_, _, _, mut answer| {
+        if flag.load(Ordering::SeqCst) {
+            answer.identity = None;
+        }
+        Ok(answer)
+    });
+    assert!(s
+        .run_options(&s.crashing_at(Boundary::Checkpointed, 1))
+        .is_err());
+    none.store(false, Ordering::SeqCst);
+    let error = s.run().expect_err("held bytes have no identity to bind to");
+    assert_eq!(error.class(), Class::Retryable, "{error}");
+    assert_eq!(error.code(), "remote_changed");
+    s.source.clear_hook();
+    let done = s.run().unwrap();
+    assert_eq!(done.state, State::Complete);
+    s.assert_installed();
+}
+
+#[test]
+fn the_two_remote_changed_cases_are_told_apart_by_class() {
+    use save_relay::Error;
+    let revised = Error::RemoteRevised("x".into());
+    let size = Error::RemoteChanged("x".into());
+    assert_eq!(
+        (revised.code(), size.code()),
+        ("remote_changed", "remote_changed")
+    );
+    assert_eq!(revised.class(), Class::Retryable);
+    assert_eq!(size.class(), Class::Fatal);
+    let limited = Error::RateLimited {
+        message: "dropbox 429".into(),
+        retry_after_secs: Some(3),
+    };
+    assert_eq!(
+        (limited.code(), limited.class()),
+        ("server_error", Class::Retryable)
+    );
+}
+
+fn write_session(s: &Setup, service: &str, dest: &str) {
+    let json = serde_json::json!({
+        "version": 1, "app_id": APP, "service": service, "layout": "standard",
+        "dest": dest, "manifest_sha256": "0", "ready": false
+    });
+    fs::write(s.state.join("session.json"), json.to_string()).unwrap();
+}
+
+fn canonical_dest(s: &Setup) -> String {
+    fs::canonicalize(&s.dest)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Stop mid-way, apply `edit`, and count the bytes the next run fetches for `big.bin`.
+fn refetched_after(s: &Setup, edit: impl FnOnce()) -> u64 {
+    assert!(s
+        .run_options(&s.crashing_at(Boundary::Checkpointed, 2))
+        .is_err());
+    edit();
+    s.source.clear_log();
+    s.run().unwrap();
+    s.assert_installed();
+    s.source
+        .fetches()
+        .iter()
+        .filter(|(p, _, _)| p.ends_with("/files/big.bin"))
+        .map(|(_, _, len)| *len)
+        .sum()
+}
+
+#[test]
+fn partials_of_another_service_or_destination_are_discarded_and_matching_ones_kept() {
+    let s = setup("reset-keep");
+    let kept = refetched_after(&s, || {});
+    assert!(kept < 3500, "an unchanged session resumes: fetched {kept}");
+    let s = setup("reset-service");
+    let other_service = refetched_after(&s, || write_session(&s, "other", &canonical_dest(&s)));
+    assert_eq!(other_service, 3500, "another service's partials start over");
+    let s = setup("reset-dest");
+    let other_dest = refetched_after(&s, || write_session(&s, "memory", "/somewhere/else"));
+    assert_eq!(
+        other_dest, 3500,
+        "partials for another destination start over"
+    );
+}
+
+#[test]
+fn a_state_folder_with_only_this_librarys_names_is_adopted_without_a_session() {
+    let s = setup("markerless-lock");
+    fs::create_dir_all(&s.state).unwrap();
+    fs::write(s.state.join("lock"), b"").unwrap();
+    let done = s.run().expect("a folder with only `lock` is ours");
+    assert_eq!(done.state, State::Complete);
+    s.assert_installed();
+
+    let other = setup("markerless-parts");
+    fs::create_dir_all(other.state.join("parts")).unwrap();
+    fs::write(other.state.join("lock"), b"").unwrap();
+    fs::write(
+        other
+            .state
+            .join("parts")
+            .join(format!("{}.part", "a".repeat(32))),
+        b"x",
+    )
+    .unwrap();
+    engine::cleanup(&other.state).expect("cleanup adopts that shape too");
+    assert!(!other.state.join("parts").exists());
+}
+
+#[test]
+fn a_foreign_file_inside_parts_keeps_the_folder_unowned() {
+    let s = setup("markerless-foreign");
+    fs::create_dir_all(s.state.join("parts")).unwrap();
+    fs::write(s.state.join("parts").join("notes.txt"), b"mine").unwrap();
+    let error = s.run().expect_err("not ours");
+    assert_eq!(error.code(), "destination_conflict");
+    assert_eq!(
+        fs::read(s.state.join("parts").join("notes.txt")).unwrap(),
+        b"mine"
+    );
+}
+
+#[test]
+fn a_retry_after_from_the_service_lengthens_the_engines_wait() {
+    use save_relay::Error;
+    let s = setup("retry-after");
+    let waits = Arc::new(Mutex::new(Vec::new()));
+    let record = waits.clone();
+    let mut options = s.options.clone();
+    options.sleep = Arc::new(move |d| record.lock().unwrap().push(d));
+    let first = Arc::new(AtomicBool::new(true));
+    s.source.set_hook(move |_, _, _, answer| {
+        if first.swap(false, Ordering::SeqCst) {
+            return Err(Error::RateLimited {
+                message: "dropbox 429".into(),
+                retry_after_secs: Some(9),
+            });
+        }
+        Ok(answer)
+    });
+    s.run_options(&options).unwrap();
+    assert_eq!(
+        *waits.lock().unwrap(),
+        vec![std::time::Duration::from_secs(9)]
+    );
+}
+
+#[cfg(unix)]
+mod links {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    fn started(name: &str) -> (Setup, PathBuf) {
+        let s = setup(name);
+        assert!(s
+            .run_options(&s.crashing_at(Boundary::Checkpointed, 1))
+            .is_err());
+        let outside = s.dest.parent().unwrap().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret"), b"untouched").unwrap();
+        (s, outside)
+    }
+
+    fn untouched(outside: &Path) {
+        assert_eq!(fs::read(outside.join("secret")).unwrap(), b"untouched");
+        assert_eq!(
+            fs::read_dir(outside).unwrap().count(),
+            1,
+            "nothing was added outside"
+        );
+    }
+
+    #[test]
+    fn a_parts_folder_that_is_a_link_is_refused() {
+        let (s, outside) = started("link-parts");
+        fs::remove_dir_all(s.state.join("parts")).unwrap();
+        symlink(&outside, s.state.join("parts")).unwrap();
+        let error = s.run().expect_err("must not stage through a link");
+        assert_eq!(error.code(), "destination_conflict", "{error}");
+        untouched(&outside);
+    }
+
+    #[test]
+    fn a_lock_file_that_is_a_link_is_refused() {
+        let (s, outside) = started("link-lock");
+        fs::remove_file(s.state.join("lock")).unwrap();
+        symlink(outside.join("secret"), s.state.join("lock")).unwrap();
+        let error = s.run().expect_err("must not lock through a link");
+        assert_eq!(error.code(), "destination_conflict", "{error}");
+        untouched(&outside);
+    }
+
+    #[test]
+    fn a_session_file_that_is_a_link_is_never_written_through() {
+        let (s, outside) = started("link-session");
+        fs::remove_file(s.state.join("session.json")).unwrap();
+        symlink(outside.join("secret"), s.state.join("session.json")).unwrap();
+        let _ = s.run();
+        untouched(&outside);
+    }
+
+    #[test]
+    fn a_part_that_is_a_link_is_never_written_through() {
+        let (s, outside) = started("link-part");
+        let part = fs::read_dir(s.state.join("parts"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|e| e == "part"))
+            .unwrap();
+        fs::remove_file(&part).unwrap();
+        symlink(outside.join("secret"), &part).unwrap();
+        let done = s.run().expect("the file restarts from byte 0");
+        assert_eq!(done.state, State::Complete);
+        s.assert_installed();
+        untouched(&outside);
+    }
+
+    #[test]
+    fn a_destination_below_a_folder_that_cannot_be_read_is_installed() {
+        // The app sandbox case: the folders above the roots can be searched but not read
+        // (Android's /data is 0771 system:system). Mode 0311 is the same for the owner.
+        let mut s = setup("unreadable-ancestor");
+        let outer = s.dest.parent().unwrap().join("outer");
+        s.dest = outer.join("game");
+        s.state = outer.join("state");
+        fs::create_dir_all(&outer).unwrap();
+        fs::set_permissions(&outer, fs::Permissions::from_mode(0o311)).unwrap();
+        let result = s.run();
+        fs::set_permissions(&outer, fs::Permissions::from_mode(0o755)).unwrap();
+        let done = result.expect("search permission on ancestors is enough");
+        assert_eq!(done.state, State::Complete);
+        s.assert_installed();
+    }
 }
