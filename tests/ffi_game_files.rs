@@ -299,6 +299,10 @@ const CHUNK: u64 = 200_000;
 #[derive(Default)]
 struct GateState {
     armed: bool,
+    /// Hold the next request of any kind (the manifest's, before any file chunk).
+    armed_first: bool,
+    /// Panic in the next request instead of answering it.
+    panic_next: bool,
     reached: u32,
     released: bool,
 }
@@ -320,6 +324,18 @@ impl Gate {
     fn arm(&self) {
         *self.state.lock().unwrap() = GateState {
             armed: true,
+            ..GateState::default()
+        };
+    }
+    fn arm_first_request(&self) {
+        *self.state.lock().unwrap() = GateState {
+            armed_first: true,
+            ..GateState::default()
+        };
+    }
+    fn arm_panic(&self) {
+        *self.state.lock().unwrap() = GateState {
+            panic_next: true,
             ..GateState::default()
         };
     }
@@ -347,6 +363,22 @@ struct GatedTransport {
 
 impl Transport for GatedTransport {
     fn send(&self, request: &Request) -> save_relay::Result<Response> {
+        {
+            let mut state = self.gate.state.lock().unwrap();
+            if state.panic_next {
+                state.panic_next = false;
+                drop(state);
+                panic!("test transport panic");
+            }
+            if state.armed_first {
+                state.armed_first = false;
+                state.reached += 1;
+                self.gate.changed.notify_all();
+                while !state.released {
+                    state = self.gate.changed.wait(state).unwrap();
+                }
+            }
+        }
         let start = request
             .header_value("range")
             .and_then(|r| r.strip_prefix("bytes="))
@@ -649,4 +681,62 @@ fn progress_belongs_to_the_run_and_ends_terminal_after_an_early_failure() {
 
     // The version of the game-files interface is exported.
     assert_eq!(save_relay_game_files_version(), 1);
+}
+
+#[test]
+fn progress_shows_the_new_run_from_the_claim_and_ends_in_error_for_failures_the_engine_never_saw() {
+    let rig = rig("ffi-progress-early");
+    let done = rig.download("ios-three");
+    assert_eq!(done["data"]["state"], "complete", "{done}");
+
+    // The run is held at its first request (the manifest's): it already shows as the new
+    // app's `running`, not the finished run's `complete`.
+    rig.gate.arm_first_request();
+    let worker = rig.download_on_thread("ios-two");
+    rig.gate.wait_reached();
+    let live = envelope(save_relay_game_files_progress());
+    assert_eq!(live["data"]["app_id"], "ios-two", "{live}");
+    assert_eq!(live["data"]["state"], "running", "{live}");
+    rig.gate.release();
+    assert_eq!(worker.join().unwrap()["data"]["state"], "complete");
+
+    // A failure before the engine observes anything: both folders are the same, which is
+    // rejected while the folders are prepared. The progress is the new app's `error`, not the
+    // earlier run's `complete`; and the slot is free again.
+    let same = rig.root.join("same-folder");
+    let same_c = c(same.to_str().unwrap());
+    let rejected = envelope(unsafe {
+        save_relay_game_files_download(c("ios-three").as_ptr(), same_c.as_ptr(), same_c.as_ptr())
+    });
+    assert_eq!(rejected["ok"], false, "{rejected}");
+    let after = envelope(save_relay_game_files_progress());
+    assert_eq!(after["data"]["app_id"], "ios-three", "{after}");
+    assert_eq!(after["data"]["state"], "error", "{after}");
+    let again = rig.download("ios-three");
+    assert_eq!(again["data"]["state"], "complete", "{again}");
+
+    // A usage error after the claim (an app id that is not valid) does the same.
+    let (d, s) = rig.folders("ios-three");
+    let invalid = envelope(unsafe {
+        save_relay_game_files_download(c("../x").as_ptr(), d.as_ptr(), s.as_ptr())
+    });
+    assert_eq!(invalid["error"]["code"], "usage", "{invalid}");
+    let after = envelope(save_relay_game_files_progress());
+    assert_eq!(after["data"]["app_id"], "../x", "{after}");
+    assert_eq!(after["data"]["state"], "error", "{after}");
+}
+
+#[test]
+fn a_panic_in_a_download_ends_in_error_and_frees_the_slot() {
+    let rig = rig("ffi-progress-panic");
+    rig.gate.arm_panic();
+    let crashed = rig.download("ios-two");
+    assert_eq!(crashed["ok"], false, "{crashed}");
+    assert_eq!(crashed["error"]["code"], "io", "{crashed}");
+    let progress = envelope(save_relay_game_files_progress());
+    assert_eq!(progress["data"]["app_id"], "ios-two", "{progress}");
+    assert_eq!(progress["data"]["state"], "error", "{progress}");
+    // Not busy: the next run goes through.
+    let next = rig.download("ios-two");
+    assert_eq!(next["data"]["state"], "complete", "{next}");
 }

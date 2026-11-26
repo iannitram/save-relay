@@ -138,7 +138,10 @@ char *save_relay_sign_in_finish(const char *redirect_url);
  * null before any download. A download sets its own progress to state "running" for its app as
  * soon as it has started, never the previous run's; it always ends in a terminal state:
  * "complete", "cancelled" or "error" (an error envelope came back from the download call).
- * Poll it about twice a second. A call refused with "busy" or a usage error does not change it.
+ * Poll it about twice a second. Only a call refused because another download
+ * holds the slot in this process ("busy"), or with a null or invalid-UTF-8 argument, leaves it
+ * unchanged. A call that fails after it took the slot (an invalid app_id, bad folders, a state
+ * folder another process holds, not set up, a panic) shows its own app_id with state "error".
  *
  * ERRORS. An error envelope of a game-files command has error.class: "retryable" (network
  * trouble, 429/5xx, "busy"; try again, later), "not_yet_uploaded" (the manifest or a file is not

@@ -55,22 +55,34 @@ private final class HostBox {
     }
 }
 
-/// The box the native library currently calls back into. The library keeps the `user_data` of
-/// the last host it accepted for as long as it may use it, and a game-file download calls back
-/// for minutes or hours, so the box is owned here, not by a `SaveRelay` instance: it stays alive
-/// until a later `SaveRelay` is accepted by the library (which refuses, error code "busy", while
-/// a download runs), and a `SaveRelay` that is released never frees memory the library still uses.
+/// The boxes the native library may call back into. The library keeps the `user_data` of the
+/// host it accepted for as long as any call may use it (a game-file download calls back for
+/// minutes or hours, and a plan, pull or push for as long as one request), and it can replace the
+/// host while such a call is in flight. So a box is never freed once the library has accepted it:
+/// replaced boxes move to `retired` and stay allocated (a few words and the app's two objects per
+/// `SaveRelay` created, so create one for the life of the app). A refused box was never handed on
+/// and is released at once.
 private enum ActiveHost {
     static let lock = NSLock()
     static var box: Unmanaged<HostBox>?
+    static var retired: [Unmanaged<HostBox>] = []
 
-    /// Make `retained` the active box and release the one it replaces.
-    static func replace(with retained: Unmanaged<HostBox>) {
+    /// Call `native` with `retained` under the lock that also orders the swap, so the box this
+    /// process keeps as current is the one the library installed last even when several
+    /// instances are created at once. `native` does not call back into the app. Returns whether
+    /// the library accepted the host.
+    static func install(_ retained: Unmanaged<HostBox>, accept native: () -> Bool) -> Bool {
         lock.lock()
-        let old = box
+        defer { lock.unlock() }
+        guard native() else {
+            retained.release()
+            return false
+        }
+        if let old = box {
+            retired.append(old)
+        }
         box = retained
-        lock.unlock()
-        old?.release()
+        return true
     }
 }
 
@@ -207,34 +219,31 @@ public final class SaveRelay {
     ) {
         let box = HostBox(credentials: credentials, network: network)
         let retained = Unmanaged.passRetained(box)
-        let line = home.withCString { homePointer in
-            data.withCString { dataPointer in
-                config.withCString { configPointer in
-                    withOptionalCString(documents) { documentsPointer in
-                        var host = SaveRelayHost(
-                            user_data: retained.toOpaque(),
-                            home: homePointer,
-                            data: dataPointer,
-                            config: configPointer,
-                            documents: documentsPointer,
-                            cred_get: hostCredentialGet,
-                            cred_set: hostCredentialSet,
-                            cred_delete: hostCredentialDelete,
-                            http: hostHttp
-                        )
-                        return takeString(save_relay_init(&host))
+        var line = ""
+        self.isReady = ActiveHost.install(retained) {
+            line = home.withCString { homePointer in
+                data.withCString { dataPointer in
+                    config.withCString { configPointer in
+                        withOptionalCString(documents) { documentsPointer in
+                            var host = SaveRelayHost(
+                                user_data: retained.toOpaque(),
+                                home: homePointer,
+                                data: dataPointer,
+                                config: configPointer,
+                                documents: documentsPointer,
+                                cred_get: hostCredentialGet,
+                                cred_set: hostCredentialSet,
+                                cred_delete: hostCredentialDelete,
+                                http: hostHttp
+                            )
+                            return takeString(save_relay_init(&host))
+                        }
                     }
                 }
             }
+            return line.contains("\"ok\":true")
         }
         self.initialized = line
-        self.isReady = line.contains("\"ok\":true")
-        if self.isReady {
-            ActiveHost.replace(with: retained)
-        } else {
-            // Refused: the library still uses the previous host and its box.
-            retained.release()
-        }
     }
 
     public func pull(

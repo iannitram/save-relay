@@ -18,19 +18,31 @@ class SaveRelay(
     documents: String? = null,
     host: SaveRelayHost,
 ) : AutoCloseable {
-    val initialized: String = take(nativeInit(home, data, config, documents, host))
+    /**
+     * The answer of the native init. The library and this wrapper's own bookkeeping change the
+     * current host under one lock, so several instances created at once agree with the library
+     * on which one is current.
+     */
+    val initialized: String =
+        synchronized(registry) {
+            take(nativeInit(home, data, config, documents, host)).also { line ->
+                // Only an instance the library accepted owns the host: a refused one (`busy`,
+                // while a download runs) must never tear down the running download's host.
+                if (line.contains("\"ok\":true")) current = this
+            }
+        }
 
-    private val lifecycle = Any()
+    /**
+     * Whether the library accepted this instance's host. A refused instance (`busy`, because a
+     * download was running) is not connected: its calls would use whichever host is active, so
+     * create it again once the download has returned.
+     */
+    val isReady: Boolean = initialized.contains("\"ok\":true")
+
+    @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
+    private val lifecycle = java.lang.Object()
     private var activeDownloads = 0
     private var closeRequested = false
-
-    init {
-        // Only an instance the library accepted owns the host: a refused one (`busy`, while a
-        // download runs) must never tear down the running download's host when it is closed.
-        if (initialized.contains("\"ok\":true")) {
-            synchronized(registry) { current = this }
-        }
-    }
 
     fun pull(manifestJson: String?, savesDir: String?, resolve: String? = null): String =
         take(nativePull(manifestJson, savesDir, resolve))
@@ -145,21 +157,24 @@ class SaveRelay(
         take(nativeGameFilesStatus(manifestJson, destDir))
 
     /**
-     * Cancels a running download and releases the native host. If a download is running the
-     * release waits until its call has returned (it is cancelled first, so that is after the
-     * current chunk): the native side never calls a host that was released. Idempotent.
+     * Cancels a running download, waits until its call has returned (it is cancelled first, so
+     * that is after the current chunk plus, at worst, a retry wait) and then releases the native
+     * host. Because it returns only after the host is released, a new [SaveRelay] created right
+     * afterwards is accepted. It can therefore block: call it off the main thread whenever a
+     * download may be running. Without a running download it returns at once. Idempotent.
      */
     override fun close() {
-        val releaseNow: Boolean
         synchronized(lifecycle) {
             if (closeRequested) return
             closeRequested = true
-            releaseNow = activeDownloads == 0
-            if (!releaseNow) {
+            // A cancel that arrives before the download call has claimed the library's run slot
+            // is not remembered, so keep asking until the call has returned.
+            while (activeDownloads > 0) {
                 take(nativeGameFilesCancel())
+                lifecycle.wait(CANCEL_REPEAT_MS)
             }
         }
-        if (releaseNow) releaseHost()
+        releaseHost()
     }
 
     /** Runs a download call, counting it so [close] cannot release the host under it. */
@@ -174,11 +189,10 @@ class SaveRelay(
         try {
             return call()
         } finally {
-            val release = synchronized(lifecycle) {
+            synchronized(lifecycle) {
                 activeDownloads--
-                closeRequested && activeDownloads == 0
+                lifecycle.notifyAll()
             }
-            if (release) releaseHost()
         }
     }
 
@@ -272,6 +286,9 @@ class SaveRelay(
     companion object {
         /** The game-file interface version this wrapper was written against (`save_relay_game_files_version`). */
         const val GAME_FILES_VERSION = 1
+
+        /** How often [close] repeats its cancel while it waits for a download to return. */
+        private const val CANCEL_REPEAT_MS = 200L
 
         private val registry = Any()
         private var current: SaveRelay? = null

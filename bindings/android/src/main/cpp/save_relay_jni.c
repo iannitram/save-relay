@@ -11,8 +11,9 @@
  * as long as any call uses it, and a game-file download calls back into the app for minutes or
  * hours. So the callbacks never read a process-wide global ref: they get a `HostRef` as
  * `user_data`, and the Java object it names is released only under the write lock, which waits
- * for every callback in flight (they hold the read lock) and makes later callbacks fail cleanly
- * (a retryable network error) instead of touching a deleted reference.
+ * for the callbacks that are just taking their reference (the read lock is held only for that,
+ * never across the Java call, so a slow request cannot stall init or close) and makes later
+ * callbacks fail cleanly (a retryable network error) instead of touching a deleted reference.
  *
  *   - nativeInit builds a new HostRef and hands it to save_relay_init. The library refuses
  *     (error code "busy") to replace the host while a download runs; then the new HostRef is
@@ -32,25 +33,23 @@ typedef struct HostRef {
 static JavaVM *g_vm = NULL;
 static HostRef *g_current = NULL;
 static pthread_rwlock_t g_lock = PTHREAD_RWLOCK_INITIALIZER;
+/* Serialises nativeInit (the library's install and our swap of g_current) and nativeShutdown, so
+ * the order this file's bookkeeping sees is the order the library installed hosts in. Taken
+ * before g_lock; never held by a callback. */
+static pthread_mutex_t g_init_lock = PTHREAD_MUTEX_INITIALIZER;
 
-/* Read-lock `user_data` for one callback. Returns NULL (nothing locked) when the host is gone. */
-static HostRef *acquire_host(void *user_data) {
-  HostRef *ref = (HostRef *)user_data;
-  if (ref == NULL) {
-    return NULL;
-  }
+/* A local reference to the host's Java object, or NULL once it was released. The read lock is
+ * held only while the reference is taken, never across the Java call: a slow request must not
+ * make nativeShutdown or nativeInit (write lock) wait for the network. The local reference keeps
+ * the object alive for the call even if the global one is deleted meanwhile. */
+static jobject host_object(JNIEnv *env, HostRef *ref) {
+  jobject object = NULL;
   pthread_rwlock_rdlock(&g_lock);
-  if (ref->host == NULL) {
-    pthread_rwlock_unlock(&g_lock);
-    return NULL;
+  if (ref->host != NULL) {
+    object = (*env)->NewLocalRef(env, ref->host);
   }
-  return ref;
-}
-
-static void release_host(HostRef *ref) {
-  if (ref != NULL) {
-    pthread_rwlock_unlock(&g_lock);
-  }
+  pthread_rwlock_unlock(&g_lock);
+  return object;
 }
 
 static JNIEnv *get_env(int *attached) {
@@ -81,17 +80,21 @@ static int host_credential_get(void *user_data, const char *account,
                                uint8_t *buf, size_t cap, size_t *len) {
   int attached = 0;
   int result = 2;
-  HostRef *ref = acquire_host(user_data);
+  HostRef *ref = (HostRef *)user_data;
   JNIEnv *env = ref == NULL ? NULL : get_env(&attached);
-  if (env == NULL || buf == NULL || len == NULL) {
+  jobject target = env == NULL ? NULL : host_object(env, ref);
+  if (target != NULL && (buf == NULL || len == NULL)) {
+    (*env)->DeleteLocalRef(env, target);
+    target = NULL;
+  }
+  if (target == NULL) {
     release_env(attached);
-    release_host(ref);
     return 2;
   }
   jstring jaccount = (*env)->NewStringUTF(env, account);
   if (jaccount != NULL) {
     jbyteArray secret = (jbyteArray)(*env)->CallObjectMethod(
-        env, ref->host, ref->credential_get, jaccount);
+        env, target, ref->credential_get, jaccount);
     if ((*env)->ExceptionCheck(env)) {
       (*env)->ExceptionClear(env);
     } else if (secret == NULL) {
@@ -111,8 +114,8 @@ static int host_credential_get(void *user_data, const char *account,
     }
     (*env)->DeleteLocalRef(env, jaccount);
   }
+  (*env)->DeleteLocalRef(env, target);
   release_env(attached);
-  release_host(ref);
   return result;
 }
 
@@ -120,17 +123,17 @@ static int host_credential_set(void *user_data, const char *account,
                                const char *secret) {
   int attached = 0;
   int result = 2;
-  HostRef *ref = acquire_host(user_data);
+  HostRef *ref = (HostRef *)user_data;
   JNIEnv *env = ref == NULL ? NULL : get_env(&attached);
-  if (env == NULL) {
+  jobject target = env == NULL ? NULL : host_object(env, ref);
+  if (target == NULL) {
     release_env(attached);
-    release_host(ref);
     return 2;
   }
   jstring jaccount = (*env)->NewStringUTF(env, account);
   jstring jsecret = (*env)->NewStringUTF(env, secret);
   if (jaccount != NULL && jsecret != NULL) {
-    jboolean ok = (*env)->CallBooleanMethod(env, ref->host,
+    jboolean ok = (*env)->CallBooleanMethod(env, target,
                                             ref->credential_set, jaccount,
                                             jsecret);
     if ((*env)->ExceptionCheck(env)) {
@@ -145,24 +148,24 @@ static int host_credential_set(void *user_data, const char *account,
   if (jsecret != NULL) {
     (*env)->DeleteLocalRef(env, jsecret);
   }
+  (*env)->DeleteLocalRef(env, target);
   release_env(attached);
-  release_host(ref);
   return result;
 }
 
 static int host_credential_delete(void *user_data, const char *account) {
   int attached = 0;
   int result = 2;
-  HostRef *ref = acquire_host(user_data);
+  HostRef *ref = (HostRef *)user_data;
   JNIEnv *env = ref == NULL ? NULL : get_env(&attached);
-  if (env == NULL) {
+  jobject target = env == NULL ? NULL : host_object(env, ref);
+  if (target == NULL) {
     release_env(attached);
-    release_host(ref);
     return 2;
   }
   jstring jaccount = (*env)->NewStringUTF(env, account);
   if (jaccount != NULL) {
-    jboolean ok = (*env)->CallBooleanMethod(env, ref->host,
+    jboolean ok = (*env)->CallBooleanMethod(env, target,
                                             ref->credential_delete, jaccount);
     if ((*env)->ExceptionCheck(env)) {
       (*env)->ExceptionClear(env);
@@ -171,8 +174,8 @@ static int host_credential_delete(void *user_data, const char *account) {
     }
     (*env)->DeleteLocalRef(env, jaccount);
   }
+  (*env)->DeleteLocalRef(env, target);
   release_env(attached);
-  release_host(ref);
   return result;
 }
 
@@ -183,11 +186,11 @@ static int host_http(void *user_data, const SaveRelayHttpRequest *request,
   }
   int attached = 0;
   int result = 1;
-  HostRef *ref = acquire_host(user_data);
+  HostRef *ref = (HostRef *)user_data;
   JNIEnv *env = ref == NULL ? NULL : get_env(&attached);
-  if (env == NULL) {
+  jobject target = env == NULL ? NULL : host_object(env, ref);
+  if (target == NULL) {
     release_env(attached);
-    release_host(ref);
     return 1;
   }
 
@@ -205,7 +208,7 @@ static int host_http(void *user_data, const SaveRelayHttpRequest *request,
   if (method != NULL && url != NULL && body != NULL &&
       !(*env)->ExceptionCheck(env)) {
     jbyteArray answer = (jbyteArray)(*env)->CallObjectMethod(
-        env, ref->host, ref->http, method, url, headers, body,
+        env, target, ref->http, method, url, headers, body,
         (jlong)request->max_response_bytes);
     if ((*env)->ExceptionCheck(env)) {
       (*env)->ExceptionClear(env);
@@ -258,8 +261,8 @@ static int host_http(void *user_data, const SaveRelayHttpRequest *request,
   if (body != NULL) {
     (*env)->DeleteLocalRef(env, body);
   }
+  (*env)->DeleteLocalRef(env, target);
   release_env(attached);
-  release_host(ref);
   return result;
 }
 
@@ -323,6 +326,7 @@ JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeInit(
     }
   }
 
+  pthread_mutex_lock(&g_init_lock);
   char *line;
   if (fresh != NULL && fresh->host != NULL && home_text != NULL &&
       data_text != NULL && config_text != NULL) {
@@ -354,6 +358,7 @@ JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeInit(
     }
     free(fresh);
   }
+  pthread_mutex_unlock(&g_init_lock);
 
   LEAVE_STRING(home, home_text);
   LEAVE_STRING(data, data_text);
@@ -382,14 +387,17 @@ JNIEXPORT void JNICALL Java_org_saverelay_SaveRelay_nativeFree(
 JNIEXPORT void JNICALL Java_org_saverelay_SaveRelay_nativeShutdown(
     JNIEnv *env, jobject thiz) {
   (void)thiz;
-  /* Waits for every callback in flight; later ones fail cleanly. The library's own copy of
+  /* Later callbacks fail cleanly; ones already calling Java keep their own local reference.
+   * The library's own copy of
    * `user_data` stays valid memory (HostRef structs are never freed). */
+  pthread_mutex_lock(&g_init_lock);
   pthread_rwlock_wrlock(&g_lock);
   if (g_current != NULL && g_current->host != NULL) {
     (*env)->DeleteGlobalRef(env, g_current->host);
     g_current->host = NULL;
   }
   pthread_rwlock_unlock(&g_lock);
+  pthread_mutex_unlock(&g_init_lock);
 }
 
 JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativePull(
