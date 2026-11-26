@@ -85,9 +85,50 @@ char *save_relay_sign_in_start(const char *service, const char *redirect_uri, co
                                const char *root);
 char *save_relay_sign_in_finish(const char *redirect_url);
 
-/* Resumable per-game asset downloads through the configured Dropbox App folder (#305).
- * `manifest_json` is a GameFilesManifest JSON (`game_id`, optional `remote_root`, `files`).
- * `dest_dir` is the local game directory; `.part` files resume across power loss or restarts. */
+/* Game files (docs/assets.md, #305, #309): resumable download of an app's files from the
+ * service this device is set up for, `game-files/<app_id>/manifest.json` and
+ * `game-files/<app_id>/files/...` in its folder. Dropbox works today; Nextcloud and Google
+ * Drive answer error.class "fatal" with code "range_unsupported" until they are implemented.
+ * Needs the sign-in or setup that service uses. `dest_dir` is where the
+ * files go and `state_dir` is where the library keeps its checkpoints and `.part` files: both
+ * app-private, on the same file system, neither inside the other and neither the saves folder.
+ * Each answer is the usual JSON envelope (commands "game-files-plan", "game-files-download",
+ * "game-files-progress", "game-files-cancel", "game-files-cleanup"); an error envelope also has
+ * error.class: "retryable", "not_yet_uploaded", "reauth_needed" or "fatal". Every request asks
+ * for a bounded range through the `http` callback, which must send the Range header, return the
+ * 206 answer with its Content-Range and Dropbox-API-Result headers untouched, send no
+ * Accept-Encoding but identity, and honour max_response_bytes. */
+
+/* What a download would do, from file sizes only; changes nothing. data: files and bytes
+ * present, partial and missing, and the files in the way. Blocks for one request. */
+char *save_relay_game_files_plan(const char *app_id, const char *dest_dir, const char *state_dir);
+
+/* Download or resume everything missing. Blocks until it finishes, fails or is cancelled, so
+ * call it from a background thread. A killed process, a dead battery or a dropped network loses
+ * at most one chunk; call it again to continue. data: the final progress, state "complete" or
+ * "cancelled". One download runs at a time (error code "busy"). */
+char *save_relay_game_files_download(const char *app_id, const char *dest_dir,
+                                     const char *state_dir);
+
+/* data: the latest progress of the running or last download (state, files_done, files_total,
+ * bytes_done, bytes_total, current), or null before any. Cheap; poll it twice a second. */
+char *save_relay_game_files_progress(void);
+
+/* Stop the running download after its current chunk is durable; the download call returns
+ * "cancelled" and a later download continues. data.running says whether one was running. */
+char *save_relay_game_files_cancel(void);
+
+/* Remove the checkpoints and `.part` files in `state_dir` (never the game folder), so the next
+ * download starts unfinished files again. Refused (error code "busy") while a download runs. */
+char *save_relay_game_files_cleanup(const char *state_dir);
+
+/* Compatibility wrappers (#324), kept with the same signatures and envelope commands
+ * ("game-files", "game-files-status"); they run the same engine as the functions above.
+ * `manifest_json` is `{"version":1,"game_id":...,"remote_root":...,"files":[{path,size,sha256}]}`:
+ * the files live at `game-files/<game_id>/<path>` (or under `remote_root`, a plain relative
+ * path). `dest_dir` is the game folder; the library keeps its checkpoints in
+ * `<dest_dir>/.save-relay-game-files/`. A file already in `dest_dir` that does not match the
+ * manifest is a conflict and is never overwritten. New code should use the functions above. */
 char *save_relay_download_game_files(const char *manifest_json, const char *dest_dir);
 char *save_relay_game_files_status(const char *manifest_json, const char *dest_dir);
 

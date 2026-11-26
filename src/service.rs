@@ -9,6 +9,7 @@ use crate::clients::{Client, ClientSet};
 use crate::creds::{self, CredentialStore, Secret};
 use crate::dropbox::Dropbox;
 use crate::error::{Error, Result};
+use crate::gamefiles::GameSource;
 use crate::gdrive::Drive;
 use crate::http::Transport;
 use crate::local::Config;
@@ -191,19 +192,30 @@ pub fn open_with(
     })
 }
 
-/// Open the configured Dropbox backend directly for resumable game-file downloads (#305).
-pub fn open_dropbox(
+/// A game-file source opened for the configured service, with the token source (when the
+/// service uses OAuth) so the caller can persist a rotated refresh token afterwards.
+pub struct OpenedGameSource {
+    pub source: Box<dyn GameSource>,
+    pub tokens: Option<TokenSource>,
+}
+
+/// The game-file source (`gamefiles::GameSource`) of the service this machine is set up for.
+/// Dropbox is implemented; Nextcloud and Google Drive answer `Error::RangeUnsupported` naming
+/// the service until their range sources land (#309). Every game-file entry point opens its
+/// source here, so no caller is tied to one service.
+pub fn open_game_source(
     config: &Config,
     store: &dyn CredentialStore,
     transport: Arc<dyn Transport>,
     clock: Clock,
     clients: &ClientSet,
-) -> Result<(Dropbox, TokenSource)> {
+) -> Result<OpenedGameSource> {
     let service = Service::from_server(&config.server)?;
     if service != Service::Dropbox {
-        return Err(Error::Usage(
-            "resumable game-file downloads require Dropbox".into(),
-        ));
+        return Err(Error::RangeUnsupported(format!(
+            "game files are not yet available through {}; Dropbox is the only service so far",
+            service.label()
+        )));
     }
     let refresh = store
         .get(&token_account(service, &config.user)?)?
@@ -213,7 +225,10 @@ pub fn open_dropbox(
         oauth::provider(service).ok_or_else(|| Error::Usage("no OAuth provider".into()))?;
     let tokens = TokenSource::new(provider, client, refresh, transport.clone(), clock);
     let handle = tokens.clone();
-    Ok((Dropbox::new(tokens, transport), handle))
+    Ok(OpenedGameSource {
+        source: Box::new(Dropbox::new(tokens, transport)),
+        tokens: Some(handle),
+    })
 }
 
 /// The `Remote` of an OAuth service over `tokens`.

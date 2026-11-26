@@ -21,17 +21,19 @@ use crate::clients::{self, Client, ClientSet};
 use crate::creds::{CredentialStore, Secret};
 use crate::error::{Error, Result};
 use crate::game_files::{self, GameFilesManifest};
+use crate::gamefiles::{engine, GameSource, Progress};
 use crate::http::{Request, Response, Transport};
 use crate::local::LocalStore;
 use crate::manifest::Manifest;
 use crate::oauth::{self, PlatformSignIn};
 use crate::platform::{AppDirs, PathVars};
 use crate::remote::{MemoryRemote, Remote};
-use crate::service::Service;
+use crate::service::{self, Service};
 use crate::stamp;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// The largest secret `cred_get` may hand back (a refresh token is a few hundred bytes).
@@ -82,6 +84,8 @@ pub struct SaveRelayHttpRequest {
 /// Where the app's `http` callback puts the answer (`save_relay_http_respond`). Opaque.
 pub struct SaveRelayHttpSink {
     response: Option<Response>,
+    /// The request's `max_response_bytes`: a longer answer is refused before it is copied.
+    max_response_bytes: Option<usize>,
 }
 
 struct Host {
@@ -237,7 +241,10 @@ impl Transport for HostTransport {
             body_len: request.body.len(),
             max_response_bytes: request.max_response_bytes.unwrap_or(0),
         };
-        let mut sink = SaveRelayHttpSink { response: None };
+        let mut sink = SaveRelayHttpSink {
+            response: None,
+            max_response_bytes: request.max_response_bytes,
+        };
         // SAFETY: every pointer in `native` lives through the call.
         let status = unsafe { (self.0.http)(self.0.user_data as *mut c_void, &native, &mut sink) };
         match (status, sink.response) {
@@ -269,7 +276,10 @@ pub unsafe extern "C" fn save_relay_http_respond(
 ) -> c_int {
     catch_unwind(AssertUnwindSafe(|| {
         let Some(sink) = sink.as_mut() else { return 1 };
-        if (body.is_null() && body_len != 0) || body_len > isize::MAX as usize {
+        if (body.is_null() && body_len != 0)
+            || body_len > isize::MAX as usize
+            || sink.max_response_bytes.is_some_and(|max| body_len > max)
+        {
             return 1;
         }
         let headers = match optional_text(headers, "headers") {
@@ -299,10 +309,16 @@ pub unsafe extern "C" fn save_relay_http_respond(
 
 /// Run a closure for one command and turn any failure or panic into its error envelope.
 fn guard(command: &str, body: impl FnOnce() -> Result<String>) -> *mut c_char {
+    // The game-files commands tell the app what to do next (`error.class`).
+    let failure = if command.starts_with("game-files") {
+        api::failure_with_class
+    } else {
+        api::failure
+    };
     let line = match catch_unwind(AssertUnwindSafe(body)) {
         Ok(Ok(line)) => line,
-        Ok(Err(error)) => api::failure(command, &error),
-        Err(_) => api::failure(command, &Error::Io("internal error".into())),
+        Ok(Err(error)) => failure(command, &error),
+        Err(_) => failure(command, &Error::Io("internal error".into())),
     };
     CString::new(line.replace('\0', ""))
         .unwrap_or_default()
@@ -728,6 +744,192 @@ pub unsafe extern "C" fn save_relay_setup(
     })
 }
 
+/// The one game-file download at a time this library runs (`save_relay_game_files_download`).
+static GAME_FILES_RUNNING: AtomicBool = AtomicBool::new(false);
+/// Set by `save_relay_game_files_cancel`; read between chunks.
+static GAME_FILES_STOP: AtomicBool = AtomicBool::new(false);
+/// The latest progress of the running (or last) download.
+static GAME_FILES_PROGRESS: Mutex<Option<Progress>> = Mutex::new(None);
+
+/// Clears the running flag however the download ends.
+struct RunningGuard;
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        GAME_FILES_RUNNING.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Run `work` with the game-file source of the configured service, then keep a rotated
+/// refresh token. Nextcloud and Google Drive answer `range_unsupported` until their sources land.
+fn with_game_source<T>(
+    host: &Arc<Host>,
+    work: impl FnOnce(&dyn GameSource) -> Result<T>,
+) -> Result<T> {
+    let store = LocalStore::new(AppDirs::from_vars(&host.vars));
+    let creds = HostCreds(host.clone());
+    let config = store.load_config()?.ok_or(Error::NotSetUp)?;
+    let opened = service::open_game_source(
+        &config,
+        &creds,
+        transport_for(host),
+        stamp::now,
+        &host.clients,
+    )?;
+    let result = work(opened.source.as_ref());
+    if let Some(new_refresh) = opened.tokens.as_ref().and_then(|tokens| tokens.rotated()) {
+        let service = Service::from_server(&config.server)?;
+        let _ = creds.set(
+            &crate::service::token_account(service, &config.user)?,
+            &new_refresh,
+        );
+    }
+    result
+}
+
+/// What a game-file download would do: reads the app's manifest from the service and compares
+/// it with `dest_dir` and `state_dir` by file size, changing nothing. Returns the envelope
+/// `game-files-plan` whose `data` is the plan (files and bytes present, partial and missing,
+/// and the files in the way). `dest_dir` is where the game's files go and `state_dir` where
+/// the library keeps its checkpoints; both are app-private folders on the same file system,
+/// neither inside the other and neither the saves folder. Blocks for one request.
+///
+/// # Safety
+/// Each pointer is null (refused) or a NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn save_relay_game_files_plan(
+    app_id: *const c_char,
+    dest_dir: *const c_char,
+    state_dir: *const c_char,
+) -> *mut c_char {
+    guard("game-files-plan", || {
+        let host = host()?;
+        let (app_id, dest, state) = (
+            text(app_id, "app_id")?,
+            text(dest_dir, "dest_dir")?,
+            text(state_dir, "state_dir")?,
+        );
+        let plan = with_game_source(&host, |source| {
+            engine::plan(
+                source,
+                app_id,
+                std::path::Path::new(dest),
+                std::path::Path::new(state),
+                &engine::Options::default(),
+            )
+        })?;
+        Ok(api::success("game-files-plan", &plan))
+    })
+}
+
+/// Download (or resume) every file of `app_id` that `dest_dir` does not have yet. Blocks until
+/// it finishes, fails or is cancelled, so call it from a background thread; poll
+/// `save_relay_game_files_progress` from another. A killed process, a dead battery or a dropped
+/// network loses at most one chunk: call it again and it continues. Returns the envelope
+/// `game-files-download` whose `data` is the final progress, with `state` `complete`, or
+/// `cancelled` after `save_relay_game_files_cancel`; a failure is the usual error envelope
+/// with a `class` of `retryable`, `not_yet_uploaded`, `reauth_needed` or `fatal`. One download
+/// runs at a time (`busy`).
+///
+/// # Safety
+/// As `save_relay_game_files_plan`.
+#[no_mangle]
+pub unsafe extern "C" fn save_relay_game_files_download(
+    app_id: *const c_char,
+    dest_dir: *const c_char,
+    state_dir: *const c_char,
+) -> *mut c_char {
+    guard("game-files-download", || {
+        let host = host()?;
+        let (app_id, dest, state) = (
+            text(app_id, "app_id")?,
+            text(dest_dir, "dest_dir")?,
+            text(state_dir, "state_dir")?,
+        );
+        // Clear the stop flag before claiming the slot, so a cancel that lands after the claim
+        // is never wiped. A refused (busy) call must not clear the running download's flag.
+        let stale_stop = !GAME_FILES_RUNNING.load(Ordering::SeqCst);
+        if stale_stop {
+            GAME_FILES_STOP.store(false, Ordering::SeqCst);
+        }
+        if GAME_FILES_RUNNING.swap(true, Ordering::SeqCst) {
+            return Err(Error::Busy(
+                "a game-file download is already running".into(),
+            ));
+        }
+        let _running = RunningGuard;
+        let mut observe = |progress: &Progress| {
+            *GAME_FILES_PROGRESS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(progress.clone());
+        };
+        let done = with_game_source(&host, |source| {
+            engine::run(
+                source,
+                app_id,
+                std::path::Path::new(dest),
+                std::path::Path::new(state),
+                &engine::Options::default(),
+                &GAME_FILES_STOP,
+                &mut observe,
+            )
+        })?;
+        Ok(api::success("game-files-download", &done))
+    })
+}
+
+/// The latest progress of the running or last game-file download: the envelope
+/// `game-files-progress` whose `data` has `state`, `files_done`, `files_total`, `bytes_done`,
+/// `bytes_total` and `current`, or `null` before any download. Cheap; poll it twice a second.
+#[no_mangle]
+pub extern "C" fn save_relay_game_files_progress() -> *mut c_char {
+    guard("game-files-progress", || {
+        let progress = GAME_FILES_PROGRESS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        Ok(api::success("game-files-progress", &progress))
+    })
+}
+
+/// Ask the running download to stop after the chunk it is on has been made durable. The
+/// download call then returns `cancelled`, and a later download continues from there. The
+/// envelope `game-files-cancel` says in `data.running` whether a download was running.
+#[no_mangle]
+pub extern "C" fn save_relay_game_files_cancel() -> *mut c_char {
+    guard("game-files-cancel", || {
+        let running = GAME_FILES_RUNNING.load(Ordering::SeqCst);
+        if running {
+            GAME_FILES_STOP.store(true, Ordering::SeqCst);
+        }
+        Ok(api::success(
+            "game-files-cancel",
+            &serde_json::json!({ "running": running }),
+        ))
+    })
+}
+
+/// Remove the library's checkpoints and `.part` files in `state_dir` (never anything in the
+/// game folder), so the next download starts every unfinished file again. Refused with `busy`
+/// while a download runs.
+///
+/// # Safety
+/// `state_dir` is null (refused) or a NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn save_relay_game_files_cleanup(state_dir: *const c_char) -> *mut c_char {
+    guard("game-files-cleanup", || {
+        let state = text(state_dir, "state_dir")?;
+        if GAME_FILES_RUNNING.load(Ordering::SeqCst) {
+            return Err(Error::Busy("a game-file download is running".into()));
+        }
+        engine::cleanup(std::path::Path::new(state))?;
+        *GAME_FILES_PROGRESS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        Ok(api::success("game-files-cleanup", &serde_json::json!({})))
+    })
+}
+
 /// Free a string any function above returned. Null is ignored.
 ///
 /// # Safety
@@ -741,7 +943,8 @@ pub unsafe extern "C" fn save_relay_free(pointer: *mut c_char) {
     }));
 }
 
-/// Download per-game asset files from the configured Dropbox App folder resumably (#305).
+/// Compatibility wrapper (#324) over the `gamefiles` engine: download the files of an inline
+/// manifest from the configured service resumably. New code uses `save_relay_game_files_download`.
 ///
 /// # Safety
 /// `manifest_json` and `dest_dir` must be NUL-terminated UTF-8 strings.
@@ -755,30 +958,20 @@ pub unsafe extern "C" fn save_relay_download_game_files(
         let manifest_str = text(manifest_json, "manifest_json")?;
         let dest = text(dest_dir, "dest_dir")?;
         let manifest = GameFilesManifest::parse(manifest_str)?;
-        let store = LocalStore::new(AppDirs::from_vars(&host.vars));
-        let config = store.load_config()?.ok_or(Error::NotSetUp)?;
-        let creds = HostCreds(host.clone());
-        let transport = transport_for(&host);
-        let (dropbox, tokens) =
-            crate::service::open_dropbox(&config, &creds, transport, stamp::now, &host.clients)?;
-        let result = game_files::download_game_files(
-            &dropbox,
-            &manifest,
-            std::path::Path::new(dest),
-            game_files::DEFAULT_CHUNK_SIZE,
-        );
-        if let Some(new_refresh) = tokens.rotated() {
-            let _ = creds.set(
-                &crate::service::token_account(Service::Dropbox, &config.user)?,
-                &new_refresh,
-            );
-        }
-        let report = result?;
+        let report = with_game_source(&host, |source| {
+            game_files::download_game_files(
+                source,
+                &manifest,
+                std::path::Path::new(dest),
+                game_files::DEFAULT_CHUNK_SIZE,
+            )
+        })?;
         Ok(api::success("game-files", &report))
     })
 }
 
-/// Inspect local completion and `.part` resume progress for `manifest_json` in `dest_dir` (#305).
+/// Compatibility wrapper (#324): what `dest_dir` already holds of an inline manifest, offline.
+/// New code uses `save_relay_game_files_plan`.
 ///
 /// # Safety
 /// `manifest_json` and `dest_dir` must be NUL-terminated UTF-8 strings.
@@ -795,4 +988,51 @@ pub unsafe extern "C" fn save_relay_game_files_status(
         let status = game_files::status_game_files(&manifest, std::path::Path::new(dest))?;
         Ok(api::success("game-files-status", &status))
     })
+}
+
+#[cfg(test)]
+mod range_sink_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_oversized_response_before_copying() {
+        let mut sink = SaveRelayHttpSink {
+            response: None,
+            max_response_bytes: Some(2),
+        };
+        let bytes = [0u8; 3];
+        // SAFETY: the sink and the byte pointer live through the call.
+        let result = unsafe {
+            save_relay_http_respond(
+                &mut sink,
+                200,
+                std::ptr::null(),
+                bytes.as_ptr(),
+                bytes.len(),
+            )
+        };
+        assert_eq!(result, 1);
+        assert!(sink.response.is_none());
+    }
+
+    #[test]
+    fn accepts_a_response_within_the_bound() {
+        let mut sink = SaveRelayHttpSink {
+            response: None,
+            max_response_bytes: Some(3),
+        };
+        let bytes = [7u8; 3];
+        // SAFETY: as above.
+        let result = unsafe {
+            save_relay_http_respond(
+                &mut sink,
+                206,
+                std::ptr::null(),
+                bytes.as_ptr(),
+                bytes.len(),
+            )
+        };
+        assert_eq!(result, 0);
+        assert_eq!(sink.response.unwrap().body, bytes);
+    }
 }

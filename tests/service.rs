@@ -86,3 +86,49 @@ fn serializes_as_its_key() {
         assert_eq!(serde_json::from_str::<Service>(&text).unwrap(), s);
     }
 }
+
+#[test]
+fn game_sources_open_for_dropbox_and_say_range_unsupported_for_the_other_services() {
+    use save_relay::creds::MemoryStore;
+    use save_relay::local::Config;
+    use save_relay::service::open_game_source;
+    use std::sync::Arc;
+
+    struct Silent;
+    impl save_relay::http::Transport for Silent {
+        fn send(
+            &self,
+            _: &save_relay::http::Request,
+        ) -> save_relay::Result<save_relay::http::Response> {
+            Err(Error::Unreachable("no network in this test".into()))
+        }
+    }
+    let config = |server: &str| Config {
+        format: 1,
+        server: server.into(),
+        user: "me@example.org".into(),
+        root: "save-relay".into(),
+        device: "pc".into(),
+    };
+    let clients = save_relay::clients::ClientSet::shipped();
+    let open = |server: &str| {
+        open_game_source(
+            &config(server),
+            &MemoryStore::new(),
+            Arc::new(Silent),
+            save_relay::stamp::now,
+            &clients,
+        )
+        .map(|_| ())
+    };
+    for server in ["https://cloud.example.org", "gdrive"] {
+        match open(server) {
+            Err(Error::RangeUnsupported(message)) => {
+                assert!(message.contains("not yet"), "{message}")
+            }
+            other => panic!("{server}: expected range_unsupported, got {other:?}"),
+        }
+    }
+    // Dropbox is the implemented source: without a sign-in it is "not set up", not unsupported.
+    assert!(matches!(open("dropbox"), Err(Error::NotSetUp)));
+}
