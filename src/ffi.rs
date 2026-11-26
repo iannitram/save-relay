@@ -21,7 +21,7 @@ use crate::clients::{self, Client, ClientSet};
 use crate::creds::{CredentialStore, Secret};
 use crate::error::{Error, Result};
 use crate::game_files::{self, GameFilesManifest};
-use crate::gamefiles::{engine, GameSource, Progress};
+use crate::gamefiles::{engine, GameSource, Progress, State};
 use crate::http::{Request, Response, Transport};
 use crate::local::LocalStore;
 use crate::manifest::Manifest;
@@ -33,7 +33,7 @@ use crate::stamp;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// The largest secret `cred_get` may hand back (a refresh token is a few hundred bytes).
@@ -360,7 +360,18 @@ fn build_host(
 }
 
 fn install(host: Host) -> Result<String> {
-    *HOST.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(host));
+    // The run slot is taken first (the order `claim_download` uses), so a download that holds
+    // the old host can never overlap a replacement: its callbacks stay valid until it returns.
+    let slot = lock(&DOWNLOAD);
+    if slot.active.is_some() {
+        return Err(Error::Busy(
+            "a game-file download is running; cancel it and wait for it to return before \
+             calling save_relay_init again"
+                .into(),
+        ));
+    }
+    *lock(&HOST) = Some(Arc::new(host));
+    drop(slot);
     Ok(api::success("init", &serde_json::json!({})))
 }
 
@@ -744,20 +755,114 @@ pub unsafe extern "C" fn save_relay_setup(
     })
 }
 
-/// The one game-file download at a time this library runs (`save_relay_game_files_download`).
-static GAME_FILES_RUNNING: AtomicBool = AtomicBool::new(false);
-/// Set by `save_relay_game_files_cancel`; read between chunks.
-static GAME_FILES_STOP: AtomicBool = AtomicBool::new(false);
-/// The latest progress of the running (or last) download.
+/// What the one-download-at-a-time slot holds. Claiming, cancelling, cleaning up and replacing
+/// the host all happen under this one lock, so none of them can interleave with another.
+struct DownloadSlot {
+    /// The run in flight, if any.
+    active: Option<ActiveRun>,
+    /// The id the next claimed run gets.
+    next_run: u64,
+}
+
+struct ActiveRun {
+    id: u64,
+    /// This run's own stop flag: a cancel can only ever reach the run that was active when it
+    /// took the lock, and a new run starts with a fresh flag. `None` for the compatibility
+    /// download, which cannot be cancelled but still holds the slot.
+    stop: Option<Arc<AtomicBool>>,
+}
+
+static DOWNLOAD: Mutex<DownloadSlot> = Mutex::new(DownloadSlot {
+    active: None,
+    next_run: 1,
+});
+/// The latest progress of the running (or last) download. Lock order: `DOWNLOAD`, then this.
 static GAME_FILES_PROGRESS: Mutex<Option<Progress>> = Mutex::new(None);
+/// Tests: the chunk size the C functions ask for (0 = the default).
+static GAME_FILES_CHUNK: AtomicU64 = AtomicU64::new(0);
 
-/// Clears the running flag however the download ends.
-struct RunningGuard;
+/// The version of the game-files part of the C interface (`save_relay_game_files_version`).
+/// Raised only for a change a host must notice; existing signatures never change within one.
+pub const GAME_FILES_ABI_VERSION: c_int = 1;
 
-impl Drop for RunningGuard {
-    fn drop(&mut self) {
-        GAME_FILES_RUNNING.store(false, Ordering::SeqCst);
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Tests: make the C functions ask for `bytes` per request instead of the 4 MiB default, so a
+/// small fixture spans several chunks. 0 restores the default.
+#[doc(hidden)]
+pub fn set_game_files_chunk_for_tests(bytes: u64) {
+    GAME_FILES_CHUNK.store(bytes, Ordering::SeqCst);
+}
+
+fn game_files_options() -> engine::Options {
+    let mut options = engine::Options::default();
+    let chunk = GAME_FILES_CHUNK.load(Ordering::SeqCst);
+    if chunk > 0 {
+        options.chunk = chunk;
     }
+    options
+}
+
+/// Holds the slot for one run; however the run ends (return, error or panic) the progress is
+/// left in a terminal state and the slot is freed.
+struct RunGuard {
+    id: u64,
+    reports_progress: bool,
+}
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        let mut slot = lock(&DOWNLOAD);
+        if self.reports_progress {
+            // A run that did not reach `complete` or `cancelled` ended in an error or a panic:
+            // a poller waiting for a terminal state must see one.
+            if let Some(progress) = lock(&GAME_FILES_PROGRESS).as_mut() {
+                if matches!(progress.state, State::Ready | State::Running) {
+                    progress.state = State::Error;
+                }
+            }
+        }
+        if slot.active.as_ref().is_some_and(|run| run.id == self.id) {
+            slot.active = None;
+        }
+    }
+}
+
+/// Take the slot, or fail with `busy`. The host is read under the same lock, so a replacement
+/// (`save_relay_init`) either happens before the run, which then uses it, or is refused.
+/// A cancellable run (`app_id` given) starts with a fresh stop flag and a `running` progress.
+fn claim_download(app_id: Option<&str>) -> Result<(Arc<Host>, RunGuard, Arc<AtomicBool>)> {
+    let mut slot = lock(&DOWNLOAD);
+    if slot.active.is_some() {
+        return Err(Error::Busy(
+            "a game-file download is already running".into(),
+        ));
+    }
+    let host = host()?;
+    let id = slot.next_run;
+    slot.next_run += 1;
+    let stop = Arc::new(AtomicBool::new(false));
+    slot.active = Some(ActiveRun {
+        id,
+        stop: app_id.map(|_| stop.clone()),
+    });
+    if let Some(app_id) = app_id {
+        let mut progress = Progress::new(app_id);
+        progress.state = State::Running;
+        *lock(&GAME_FILES_PROGRESS) = Some(progress);
+    }
+    Ok((
+        host,
+        RunGuard {
+            id,
+            reports_progress: app_id.is_some(),
+        },
+        stop,
+    ))
 }
 
 /// Run `work` with the game-file source of the configured service, then keep a rotated
@@ -815,7 +920,7 @@ pub unsafe extern "C" fn save_relay_game_files_plan(
                 app_id,
                 std::path::Path::new(dest),
                 std::path::Path::new(state),
-                &engine::Options::default(),
+                &game_files_options(),
             )
         })?;
         Ok(api::success("game-files-plan", &plan))
@@ -840,28 +945,14 @@ pub unsafe extern "C" fn save_relay_game_files_download(
     state_dir: *const c_char,
 ) -> *mut c_char {
     guard("game-files-download", || {
-        let host = host()?;
         let (app_id, dest, state) = (
             text(app_id, "app_id")?,
             text(dest_dir, "dest_dir")?,
             text(state_dir, "state_dir")?,
         );
-        // Clear the stop flag before claiming the slot, so a cancel that lands after the claim
-        // is never wiped. A refused (busy) call must not clear the running download's flag.
-        let stale_stop = !GAME_FILES_RUNNING.load(Ordering::SeqCst);
-        if stale_stop {
-            GAME_FILES_STOP.store(false, Ordering::SeqCst);
-        }
-        if GAME_FILES_RUNNING.swap(true, Ordering::SeqCst) {
-            return Err(Error::Busy(
-                "a game-file download is already running".into(),
-            ));
-        }
-        let _running = RunningGuard;
+        let (host, _run, stop) = claim_download(Some(app_id))?;
         let mut observe = |progress: &Progress| {
-            *GAME_FILES_PROGRESS
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(progress.clone());
+            *lock(&GAME_FILES_PROGRESS) = Some(progress.clone());
         };
         let done = with_game_source(&host, |source| {
             engine::run(
@@ -869,8 +960,8 @@ pub unsafe extern "C" fn save_relay_game_files_download(
                 app_id,
                 std::path::Path::new(dest),
                 std::path::Path::new(state),
-                &engine::Options::default(),
-                &GAME_FILES_STOP,
+                &game_files_options(),
+                &stop,
                 &mut observe,
             )
         })?;
@@ -884,10 +975,7 @@ pub unsafe extern "C" fn save_relay_game_files_download(
 #[no_mangle]
 pub extern "C" fn save_relay_game_files_progress() -> *mut c_char {
     guard("game-files-progress", || {
-        let progress = GAME_FILES_PROGRESS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
+        let progress = lock(&GAME_FILES_PROGRESS).clone();
         Ok(api::success("game-files-progress", &progress))
     })
 }
@@ -898,15 +986,29 @@ pub extern "C" fn save_relay_game_files_progress() -> *mut c_char {
 #[no_mangle]
 pub extern "C" fn save_relay_game_files_cancel() -> *mut c_char {
     guard("game-files-cancel", || {
-        let running = GAME_FILES_RUNNING.load(Ordering::SeqCst);
-        if running {
-            GAME_FILES_STOP.store(true, Ordering::SeqCst);
-        }
+        // Under the claim's lock: the cancel reaches the run that is active right now, never a
+        // later one, and a call that is only waiting to start cannot erase it.
+        let slot = lock(&DOWNLOAD);
+        let running = match slot.active.as_ref().and_then(|run| run.stop.as_ref()) {
+            Some(stop) => {
+                stop.store(true, Ordering::SeqCst);
+                true
+            }
+            None => false,
+        };
+        drop(slot);
         Ok(api::success(
             "game-files-cancel",
             &serde_json::json!({ "running": running }),
         ))
     })
+}
+
+/// The version of the game-files functions (`GAME_FILES_ABI_VERSION`, 1 today): a host built
+/// against one header can check at start-up that the library it loaded speaks the same one.
+#[no_mangle]
+pub extern "C" fn save_relay_game_files_version() -> c_int {
+    GAME_FILES_ABI_VERSION
 }
 
 /// Remove the library's checkpoints and `.part` files in `state_dir` (never anything in the
@@ -919,13 +1021,15 @@ pub extern "C" fn save_relay_game_files_cancel() -> *mut c_char {
 pub unsafe extern "C" fn save_relay_game_files_cleanup(state_dir: *const c_char) -> *mut c_char {
     guard("game-files-cleanup", || {
         let state = text(state_dir, "state_dir")?;
-        if GAME_FILES_RUNNING.load(Ordering::SeqCst) {
+        // Held across the cleanup: a download cannot start between the check and the removal,
+        // and cannot have its fresh progress wiped by the reset below.
+        let slot = lock(&DOWNLOAD);
+        if slot.active.is_some() {
             return Err(Error::Busy("a game-file download is running".into()));
         }
         engine::cleanup(std::path::Path::new(state))?;
-        *GAME_FILES_PROGRESS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        *lock(&GAME_FILES_PROGRESS) = None;
+        drop(slot);
         Ok(api::success("game-files-cleanup", &serde_json::json!({})))
     })
 }
@@ -954,10 +1058,12 @@ pub unsafe extern "C" fn save_relay_download_game_files(
     dest_dir: *const c_char,
 ) -> *mut c_char {
     guard("game-files", || {
-        let host = host()?;
         let manifest_str = text(manifest_json, "manifest_json")?;
         let dest = text(dest_dir, "dest_dir")?;
         let manifest = GameFilesManifest::parse(manifest_str)?;
+        // Holds the one-download slot like the functions above (so it also keeps
+        // `save_relay_init` out), but is not cancellable and reports no progress.
+        let (host, _run, _stop) = claim_download(None)?;
         let report = with_game_source(&host, |source| {
             game_files::download_game_files(
                 source,

@@ -60,7 +60,8 @@ typedef struct SaveRelayHost {
 int save_relay_http_respond(SaveRelayHttpSink *sink, uint16_t status, const char *headers,
                             const uint8_t *body, size_t body_len);
 
-/* Tell the library what the app supplies. A second call replaces the first. */
+/* Tell the library what the app supplies. A second call replaces the first, except while a
+ * game-file download runs: then it answers error code "busy" and keeps the first. */
 char *save_relay_init(const SaveRelayHost *host);
 
 /* `resolve` is NULL, "keep-server" or "keep-local" (the answer to a `conflict`). */
@@ -85,37 +86,98 @@ char *save_relay_sign_in_start(const char *service, const char *redirect_uri, co
                                const char *root);
 char *save_relay_sign_in_finish(const char *redirect_url);
 
-/* Game files (docs/assets.md, #305, #309): resumable download of an app's files from the
- * service this device is set up for, `game-files/<app_id>/manifest.json` and
- * `game-files/<app_id>/files/...` in its folder. Dropbox works today; Nextcloud and Google
- * Drive answer error.class "fatal" with code "range_unsupported" until they are implemented.
- * Needs the sign-in or setup that service uses. `dest_dir` is where the
- * files go and `state_dir` is where the library keeps its checkpoints and `.part` files: both
- * app-private, on the same file system, neither inside the other and neither the saves folder.
- * Each answer is the usual JSON envelope (commands "game-files-plan", "game-files-download",
- * "game-files-progress", "game-files-cancel", "game-files-cleanup"); an error envelope also has
- * error.class: "retryable", "not_yet_uploaded", "reauth_needed" or "fatal". Every request asks
- * for a bounded range through the `http` callback, which must send the Range header, return the
- * 206 answer with its Content-Range and Dropbox-API-Result headers untouched, send no
- * Accept-Encoding but identity, and honour max_response_bytes. */
+/* ---------------------------------------------------------------------------------------------
+ * Game files (docs/assets.md, #305, #309, #310): resumable download of an app's files.
+ *
+ * VERSION. save_relay_game_files_version() returns the version of this part of the interface
+ * (1). Within one version no signature, envelope command or error code listed here changes; a
+ * host built against this header may compare the number at start-up and refuse a library that
+ * answers something else.
+ *
+ * SERVICE. The files come from whichever service this device is signed in to or set up for
+ * (Dropbox, Nextcloud or Google Drive): `game-files/<app_id>/manifest.json` and
+ * `game-files/<app_id>/files/...` in its folder. The calls and answers are the same for every
+ * service; a service answers error.class "fatal" with code "range_unsupported" until its
+ * game-file source is available. Needs the sign-in or setup that service uses.
+ *
+ * FOLDERS. `dest_dir` is where the files go and `state_dir` is where the library keeps its
+ * checkpoints and `.part` files: both app-private, on the same file system, neither inside the
+ * other and neither the saves folder.
+ *
+ * THREADING. Every function may block. save_relay_game_files_download blocks until the download
+ * finishes, fails or is cancelled (minutes to hours), and plan, download and the compatibility
+ * download make network requests through the `http` callback: call them from a background
+ * thread (a foreground service on Android, a background queue or task on iOS), never from the
+ * UI thread. save_relay_game_files_progress and save_relay_game_files_cancel return at once and
+ * are meant to be called from another thread while a download runs. Every function may be called
+ * from any thread. The library never creates threads and never schedules work: the app owns
+ * foreground and background execution, and decides when to call download again after the OS
+ * stopped it.
+ *
+ * ONE DOWNLOAD AT A TIME PER PROCESS. A second download (either download function) while one
+ * runs answers error code "busy" (class "retryable") and leaves the running one untouched.
+ * While a download runs, save_relay_game_files_cleanup and save_relay_init also answer "busy".
+ *
+ * HOST LIFETIME. The `http` and credential callbacks, and the `user_data` they get, must stay
+ * valid until save_relay_game_files_download has returned: cancel it, wait for it to return,
+ * and only then replace or tear down the host. save_relay_init refuses (error code "busy") to
+ * replace the host while a download runs, so a running download always uses the host it started
+ * with. The Kotlin and Swift wrappers follow this rule themselves (see their doc comments).
+ *
+ * CANCEL. save_relay_game_files_cancel asks the running download to stop. The request is
+ * remembered only for the run that is running when it arrives (data.running is true); the run
+ * stops after the chunk in flight is durable (a request being retried may delay it by its retry
+ * wait), and its download call returns state "cancelled". A later download continues where it stopped. A
+ * cancel while nothing runs answers data.running false and changes nothing: it is not kept for
+ * the next run. A host that cancels a download it has just started on another thread, before
+ * that thread has entered save_relay_game_files_download, must remember the user's cancel itself
+ * (do not call download), or cancel again once save_relay_game_files_progress reports the run.
+ *
+ * PROGRESS. save_relay_game_files_progress answers data: the latest progress of the running or
+ * last download (state, app_id, files_done, files_total, bytes_done, bytes_total, current), or
+ * null before any download. A download sets its own progress to state "running" for its app as
+ * soon as it has started, never the previous run's; it always ends in a terminal state:
+ * "complete", "cancelled" or "error" (an error envelope came back from the download call).
+ * Poll it about twice a second. A call refused with "busy" or a usage error does not change it.
+ *
+ * ERRORS. An error envelope of a game-files command has error.class: "retryable" (network
+ * trouble, 429/5xx, "busy"; try again, later), "not_yet_uploaded" (the manifest or a file is not
+ * in the service folder yet), "reauth_needed" (sign in again) or "fatal" (do not retry
+ * unchanged). error.code is stable within a version: "busy", "not_set_up", "usage",
+ * "not_yet_uploaded", "range_unsupported", "remote_changed", "integrity_failed",
+ * "destination_conflict", "manifest_invalid", "io" and the usual network and sign-in codes.
+ *
+ * DURABILITY. A killed process, a dead battery or a dropped network loses at most one chunk. Call
+ * download again at the next launch; it continues. Cleanup is the only call that discards
+ * partial files.
+ *
+ * HTTP CALLBACK. Every request asks for a bounded range: the `http` callback must send the Range
+ * header, return the 206 answer with its Content-Range and Dropbox-API-Result headers untouched,
+ * send no Accept-Encoding but identity, and honour max_response_bytes. It holds one chunk in
+ * memory (4 MiB by default), never a file.
+ * ------------------------------------------------------------------------------------------- */
+
+/* The version of the game-files interface above: 1. Not an envelope; no allocation. */
+int save_relay_game_files_version(void);
 
 /* What a download would do, from file sizes only; changes nothing. data: files and bytes
  * present, partial and missing, and the files in the way. Blocks for one request. */
 char *save_relay_game_files_plan(const char *app_id, const char *dest_dir, const char *state_dir);
 
 /* Download or resume everything missing. Blocks until it finishes, fails or is cancelled, so
- * call it from a background thread. A killed process, a dead battery or a dropped network loses
- * at most one chunk; call it again to continue. data: the final progress, state "complete" or
- * "cancelled". One download runs at a time (error code "busy"). */
+ * call it from a background thread. data: the final progress, state "complete" or "cancelled".
+ * One download runs at a time per process (error code "busy"). */
 char *save_relay_game_files_download(const char *app_id, const char *dest_dir,
                                      const char *state_dir);
 
-/* data: the latest progress of the running or last download (state, files_done, files_total,
- * bytes_done, bytes_total, current), or null before any. Cheap; poll it twice a second. */
+/* data: the latest progress of the running or last download (state, app_id, files_done,
+ * files_total, bytes_done, bytes_total, current), or null before any. Cheap; poll it twice a
+ * second. */
 char *save_relay_game_files_progress(void);
 
 /* Stop the running download after its current chunk is durable; the download call returns
- * "cancelled" and a later download continues. data.running says whether one was running. */
+ * "cancelled" and a later download continues. data.running says whether a download was running
+ * and received the request; it is false (and nothing is remembered) when none was. */
 char *save_relay_game_files_cancel(void);
 
 /* Remove the checkpoints and `.part` files in `state_dir` (never the game folder), so the next
@@ -128,7 +190,13 @@ char *save_relay_game_files_cleanup(const char *state_dir);
  * the files live at `game-files/<game_id>/<path>` (or under `remote_root`, a plain relative
  * path). `dest_dir` is the game folder; the library keeps its checkpoints in
  * `<dest_dir>/.save-relay-game-files/`. A file already in `dest_dir` that does not match the
- * manifest is a conflict and is never overwritten. New code should use the functions above. */
+ * manifest is a conflict and is never overwritten. New code should use the functions above.
+ *
+ * save_relay_download_game_files follows the same rules as save_relay_game_files_download:
+ * background thread, one download at a time per process ("busy"), the host must outlive it. It
+ * cannot be cancelled and reports no progress (cancel answers running false for it);
+ * save_relay_game_files_status reads the folder only, offline, and may be called from any
+ * thread. */
 char *save_relay_download_game_files(const char *manifest_json, const char *dest_dir);
 char *save_relay_game_files_status(const char *manifest_json, const char *dest_dir);
 

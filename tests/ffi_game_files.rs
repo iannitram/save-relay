@@ -11,8 +11,11 @@ use save_relay::ffi::*;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex};
 use support_gamefiles::*;
+
+/// The C functions keep process-wide state (host, download slot, progress): one test at a time.
+static SERIAL: Mutex<()> = Mutex::new(());
 
 static SECRETS: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 
@@ -90,6 +93,7 @@ fn envelope(pointer: *mut c_char) -> Value {
 
 #[test]
 fn plan_download_cancel_resume_progress_and_cleanup_through_the_c_functions() {
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     let root = folder("ffi");
     let (home, data, config) = (root.join("h"), root.join("d"), root.join("c"));
     for dir in [&home, &data, &config] {
@@ -159,7 +163,11 @@ fn plan_download_cancel_resume_progress_and_cleanup_through_the_c_functions() {
     assert_eq!(plan["data"]["files_total"], 2);
     assert_eq!(plan["data"]["bytes_to_fetch"], 701_234);
 
-    // Progress before any download is null.
+    // Progress before any download is null (cleanup forgets an earlier test's download).
+    assert_eq!(
+        envelope(unsafe { save_relay_game_files_cleanup(state_c.as_ptr()) })["ok"],
+        true
+    );
     let idle = envelope(save_relay_game_files_progress());
     assert!(idle["data"].is_null(), "{idle}");
 
@@ -278,4 +286,367 @@ fn plan_download_cancel_resume_progress_and_cleanup_through_the_c_functions() {
         std::fs::read(compat_dest.join("data/p.bin")).unwrap(),
         b"mine"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Control: cancel mid-file, one download at a time, progress per run, init while running.
+// ---------------------------------------------------------------------------------------------
+
+use save_relay::http::{Request, Response, Transport};
+
+const CHUNK: u64 = 200_000;
+
+#[derive(Default)]
+struct GateState {
+    armed: bool,
+    reached: u32,
+    released: bool,
+}
+
+/// Holds the first download request that starts at or after `CHUNK` (a mid-file chunk) of an
+/// armed gate until the test releases it.
+struct Gate {
+    state: Mutex<GateState>,
+    changed: Condvar,
+}
+
+impl Gate {
+    fn new() -> Arc<Gate> {
+        Arc::new(Gate {
+            state: Mutex::new(GateState::default()),
+            changed: Condvar::new(),
+        })
+    }
+    fn arm(&self) {
+        *self.state.lock().unwrap() = GateState {
+            armed: true,
+            ..GateState::default()
+        };
+    }
+    fn wait_reached(&self) {
+        let mut state = self.state.lock().unwrap();
+        while state.reached == 0 {
+            let (next, timeout) = self
+                .changed
+                .wait_timeout(state, std::time::Duration::from_secs(30))
+                .unwrap();
+            assert!(!timeout.timed_out(), "the download never reached the gate");
+            state = next;
+        }
+    }
+    fn release(&self) {
+        self.state.lock().unwrap().released = true;
+        self.changed.notify_all();
+    }
+}
+
+struct GatedTransport {
+    inner: Arc<LocalTransport>,
+    gate: Arc<Gate>,
+}
+
+impl Transport for GatedTransport {
+    fn send(&self, request: &Request) -> save_relay::Result<Response> {
+        let start = request
+            .header_value("range")
+            .and_then(|r| r.strip_prefix("bytes="))
+            .and_then(|r| r.split('-').next())
+            .and_then(|a| a.parse::<u64>().ok());
+        if start.is_some_and(|a| a >= CHUNK) {
+            let mut state = self.gate.state.lock().unwrap();
+            if state.armed {
+                state.armed = false;
+                state.reached += 1;
+                self.gate.changed.notify_all();
+                while !state.released {
+                    state = self.gate.changed.wait(state).unwrap();
+                }
+            }
+        }
+        self.inner.send(request)
+    }
+}
+
+struct Rig {
+    root: std::path::PathBuf,
+    server: RangeServer,
+    gate: Arc<Gate>,
+    big: Vec<u8>,
+    small: Vec<u8>,
+    _serial: std::sync::MutexGuard<'static, ()>,
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        set_game_files_chunk_for_tests(0);
+    }
+}
+
+fn native_host(dir: &CString) -> SaveRelayHost {
+    SaveRelayHost {
+        user_data: std::ptr::null_mut(),
+        home: dir.as_ptr(),
+        data: dir.as_ptr(),
+        config: dir.as_ptr(),
+        documents: std::ptr::null(),
+        cred_get: Some(cred_get),
+        cred_set: Some(cred_set),
+        cred_delete: Some(cred_delete),
+        http: Some(http),
+    }
+}
+
+/// Init with a gated local transport, sign in to Dropbox, and publish the game `ios-two`
+/// (a 700 kB file that spans four 200 kB chunks, and a small one) and `ios-three`.
+fn rig(name: &str) -> Rig {
+    let serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    set_game_files_chunk_for_tests(CHUNK);
+    let root = folder(name);
+    let (home, data, config) = (root.join("h"), root.join("d"), root.join("c"));
+    for dir in [&home, &data, &config] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let big = body(4, 700_000);
+    let small = body(5, 1234);
+    let server = RangeServer::start();
+    server.put_game("ios-two", &[("big.bin", &big), ("sub/small.bin", &small)]);
+    server.put_game("ios-three", &[("one.bin", &small)]);
+    let gate = Gate::new();
+    let transport = Arc::new(GatedTransport {
+        inner: server.transport(),
+        gate: gate.clone(),
+    });
+    let paths = [&home, &data, &config].map(|p| c(p.to_str().unwrap()));
+    let host = SaveRelayHost {
+        home: paths[0].as_ptr(),
+        data: paths[1].as_ptr(),
+        config: paths[2].as_ptr(),
+        ..native_host(&paths[0])
+    };
+    let init: Value = serde_json::from_str(&unsafe {
+        init_with_net(&host, None, Some(transport), ClientSet::shipped())
+    })
+    .unwrap();
+    assert_eq!(init["ok"], true, "{init}");
+    let started = envelope(unsafe {
+        save_relay_sign_in_start(
+            c("dropbox").as_ptr(),
+            c("saverelay://oauth").as_ptr(),
+            c("phone").as_ptr(),
+            std::ptr::null(),
+        )
+    });
+    let url = started["data"]["url"].as_str().unwrap();
+    let sign_state = url
+        .split("state=")
+        .nth(1)
+        .unwrap()
+        .split('&')
+        .next()
+        .unwrap();
+    let redirect = format!("saverelay://oauth?code={SIGN_IN_CODE}&state={sign_state}");
+    let finished = envelope(unsafe { save_relay_sign_in_finish(c(&redirect).as_ptr()) });
+    assert_eq!(finished["ok"], true, "{finished}");
+    Rig {
+        root,
+        server,
+        gate,
+        big,
+        small,
+        _serial: serial,
+    }
+}
+
+impl Rig {
+    /// `ios-two` uses `game` and `state`; any other app has folders of its own (a state folder
+    /// belongs to one game).
+    fn folders(&self, app: &str) -> (CString, CString) {
+        let (game, state) = match app {
+            "ios-two" => ("game".to_string(), "state".to_string()),
+            other => (format!("game-{other}"), format!("state-{other}")),
+        };
+        (
+            c(self.root.join(game).to_str().unwrap()),
+            c(self.root.join(state).to_str().unwrap()),
+        )
+    }
+    fn download_on_thread(&self, app: &str) -> std::thread::JoinHandle<Value> {
+        let (d, s) = self.folders(app);
+        let a = c(app);
+        std::thread::spawn(move || {
+            envelope(unsafe { save_relay_game_files_download(a.as_ptr(), d.as_ptr(), s.as_ptr()) })
+        })
+    }
+    fn download(&self, app: &str) -> Value {
+        let (d, s) = self.folders(app);
+        let a = c(app);
+        envelope(unsafe { save_relay_game_files_download(a.as_ptr(), d.as_ptr(), s.as_ptr()) })
+    }
+}
+
+#[test]
+fn ffi_cancel_mid_file_then_download_resumes_from_the_part() {
+    let rig = rig("ffi-cancel-mid-file");
+    rig.gate.arm();
+    let worker = rig.download_on_thread("ios-two");
+    // The download is now inside big.bin: chunk one is durable, chunk two is in flight.
+    rig.gate.wait_reached();
+    let reply = envelope(save_relay_game_files_cancel());
+    assert_eq!(reply["data"]["running"], true, "{reply}");
+    rig.gate.release();
+    let first = worker.join().unwrap();
+    assert_eq!(first["ok"], true, "{first}");
+    assert_eq!(first["data"]["state"], "cancelled", "{first}");
+    assert_eq!(first["data"]["files_done"], 0, "{first}");
+
+    // A real partial exists: strictly between nothing and the whole file.
+    let part_lens: Vec<u64> = std::fs::read_dir(rig.root.join("state/parts"))
+        .unwrap()
+        .map(|e| e.unwrap())
+        .filter(|e| e.path().extension().is_some_and(|x| x == "part"))
+        .map(|e| e.metadata().unwrap().len())
+        .collect();
+    assert_eq!(part_lens.len(), 1, "{part_lens:?}");
+    assert!(
+        part_lens[0] >= CHUNK && part_lens[0] < rig.big.len() as u64,
+        "{part_lens:?}"
+    );
+    assert!(!rig.root.join("game/big.bin").exists());
+    let after = envelope(save_relay_game_files_progress());
+    assert_eq!(after["data"]["state"], "cancelled", "{after}");
+    assert!(after["data"]["bytes_done"].as_u64().unwrap() >= CHUNK);
+
+    // The second download continues from the durable offset, not from byte 0.
+    rig.server.clear_log();
+    let second = rig.download("ios-two");
+    assert_eq!(second["data"]["state"], "complete", "{second}");
+    let starts: Vec<u64> = rig
+        .server
+        .log()
+        .iter()
+        .filter(|(path, _)| path.ends_with("big.bin"))
+        .filter_map(|(_, range)| {
+            range
+                .as_deref()?
+                .strip_prefix("bytes=")?
+                .split('-')
+                .next()?
+                .parse()
+                .ok()
+        })
+        .collect();
+    assert!(!starts.is_empty(), "{starts:?}");
+    assert!(starts[0] >= CHUNK, "resumed from {starts:?}");
+    assert_eq!(
+        std::fs::read(rig.root.join("game/big.bin")).unwrap(),
+        rig.big
+    );
+    assert_eq!(
+        std::fs::read(rig.root.join("game/sub/small.bin")).unwrap(),
+        rig.small
+    );
+}
+
+#[test]
+fn concurrent_download_calls_never_drop_or_inherit_a_cancel() {
+    let rig = rig("ffi-concurrent");
+    // A cancel with nothing running is answered as such and does not linger for the next run.
+    assert_eq!(
+        envelope(save_relay_game_files_cancel())["data"]["running"],
+        false
+    );
+
+    rig.gate.arm();
+    let winner = rig.download_on_thread("ios-two");
+    rig.gate.wait_reached();
+    // Five more callers race for the slot while the winner is mid-file; all are refused and
+    // none of them may touch the winner's stop flag.
+    let barrier = Arc::new(std::sync::Barrier::new(5));
+    let losers: Vec<_> = (0..5)
+        .map(|_| {
+            let (d, s) = rig.folders("ios-two");
+            let (a, barrier) = (c("ios-two"), barrier.clone());
+            std::thread::spawn(move || {
+                barrier.wait();
+                envelope(unsafe {
+                    save_relay_game_files_download(a.as_ptr(), d.as_ptr(), s.as_ptr())
+                })
+            })
+        })
+        .collect();
+    for loser in losers {
+        let refused = loser.join().unwrap();
+        assert_eq!(refused["error"]["code"], "busy", "{refused}");
+        assert_eq!(refused["error"]["class"], "retryable");
+    }
+    // Cleanup and a second init are refused while it runs; the host it uses stays in place.
+    let (_, state_two) = rig.folders("ios-two");
+    let cleanup = envelope(unsafe { save_relay_game_files_cleanup(state_two.as_ptr()) });
+    assert_eq!(cleanup["error"]["code"], "busy", "{cleanup}");
+    let other = rig.root.join("again");
+    std::fs::create_dir_all(&other).unwrap();
+    let other_c = c(other.to_str().unwrap());
+    let host = native_host(&other_c);
+    let reinit: Value =
+        serde_json::from_str(&unsafe { init_with_net(&host, None, None, ClientSet::shipped()) })
+            .unwrap();
+    assert_eq!(reinit["ok"], false, "{reinit}");
+    assert_eq!(reinit["error"]["code"], "busy", "{reinit}");
+
+    // The cancel reaches the winner, which is the only run there is.
+    let reply = envelope(save_relay_game_files_cancel());
+    assert_eq!(reply["data"]["running"], true, "{reply}");
+    rig.gate.release();
+    let first = winner.join().unwrap();
+    assert_eq!(first["data"]["state"], "cancelled", "{first}");
+
+    // The next run does not inherit the cancel: it completes.
+    let next = rig.download("ios-two");
+    assert_eq!(next["data"]["state"], "complete", "{next}");
+    // With nothing active, a cancel is "not running" and is not kept for the next run.
+    assert_eq!(
+        envelope(save_relay_game_files_cancel())["data"]["running"],
+        false
+    );
+    let after_idle_cancel = rig.download("ios-three");
+    assert_eq!(
+        after_idle_cancel["data"]["state"], "complete",
+        "{after_idle_cancel}"
+    );
+    assert_eq!(after_idle_cancel["data"]["files_done"], 1);
+    // The library accepts a new init once nothing runs.
+    let ok_init: Value =
+        serde_json::from_str(&unsafe { init_with_net(&host, None, None, ClientSet::shipped()) })
+            .unwrap();
+    assert_eq!(ok_init["ok"], true, "{ok_init}");
+}
+
+#[test]
+fn progress_belongs_to_the_run_and_ends_terminal_after_an_early_failure() {
+    let rig = rig("ffi-progress");
+    let done = rig.download("ios-three");
+    assert_eq!(done["data"]["state"], "complete", "{done}");
+    let finished = envelope(save_relay_game_files_progress());
+    assert_eq!(finished["data"]["state"], "complete");
+
+    // A new run starts with its own progress at once, never the previous run's `complete`.
+    rig.gate.arm();
+    let worker = rig.download_on_thread("ios-two");
+    rig.gate.wait_reached();
+    let live = envelope(save_relay_game_files_progress());
+    assert_eq!(live["data"]["app_id"], "ios-two", "{live}");
+    assert_eq!(live["data"]["state"], "running", "{live}");
+    rig.gate.release();
+    assert_eq!(worker.join().unwrap()["data"]["state"], "complete");
+
+    // A failure before the engine reports anything (here: the game is not uploaded) leaves
+    // the progress of that run in `error`, not the earlier run's `complete` or a stuck `running`.
+    let ghost = rig.download("ghost");
+    assert_eq!(ghost["error"]["code"], "not_yet_uploaded", "{ghost}");
+    let failed = envelope(save_relay_game_files_progress());
+    assert_eq!(failed["data"]["app_id"], "ghost", "{failed}");
+    assert_eq!(failed["data"]["state"], "error", "{failed}");
+
+    // The version of the game-files interface is exported.
+    assert_eq!(save_relay_game_files_version(), 1);
 }

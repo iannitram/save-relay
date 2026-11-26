@@ -1,5 +1,16 @@
 package org.saverelay
 
+/**
+ * save-relay for Android. Create one instance for the process and keep it (an application-level
+ * singleton): the native library holds one host (credentials and network) at a time, and the
+ * newest successfully initialised instance owns it.
+ *
+ * Threading: every method may block on the network or the disk, so call all of them off the main
+ * thread. The game-file methods are meant to be used from several threads at once: run
+ * [gameFilesDownload] on one background thread (a foreground service for gigabytes) and call
+ * [gameFilesProgress] and [gameFilesCancel] from others; they return at once. One download runs
+ * at a time per process. See `include/save_relay.h` for the full contract (version 1).
+ */
 class SaveRelay(
     home: String,
     data: String,
@@ -9,7 +20,17 @@ class SaveRelay(
 ) : AutoCloseable {
     val initialized: String = take(nativeInit(home, data, config, documents, host))
 
-    private var closed = false
+    private val lifecycle = Any()
+    private var activeDownloads = 0
+    private var closeRequested = false
+
+    init {
+        // Only an instance the library accepted owns the host: a refused one (`busy`, while a
+        // download runs) must never tear down the running download's host when it is closed.
+        if (initialized.contains("\"ok\":true")) {
+            synchronized(registry) { current = this }
+        }
+    }
 
     fun pull(manifestJson: String?, savesDir: String?, resolve: String? = null): String =
         take(nativePull(manifestJson, savesDir, resolve))
@@ -47,42 +68,126 @@ class SaveRelay(
     fun signInFinish(redirectUrl: String?): String =
         take(nativeSignInFinish(redirectUrl))
 
-    // Game files: resumable downloads from Dropbox (docs/assets.md, #305). `destDir` is where an
-    // app's files go and `stateDir` where the library keeps its checkpoints and `.part` files:
-    // app-private, on the same file system, neither inside the other, neither the saves folder.
-    // Every answer is the usual JSON envelope; an error also carries `error.class`
-    // ("retryable", "not_yet_uploaded", "reauth_needed" or "fatal").
+    // Game files: resumable downloads (docs/assets.md, #305, #309, #310). They come from whichever
+    // service this device is signed in to or set up for (Dropbox today; Nextcloud and Google Drive
+    // when their source is available, answering `range_unsupported` until then). `destDir` is
+    // where an app's files go and `stateDir` where the library keeps its checkpoints and `.part`
+    // files: app-private, on the same file system, neither inside the other, neither the saves
+    // folder. Every answer is the usual JSON envelope; an error also carries `error.class`
+    // ("retryable", "not_yet_uploaded", "reauth_needed" or "fatal"). Contract version
+    // [GAME_FILES_VERSION]; the header `include/save_relay.h` is the reference.
 
-    /** What a download would do, from file sizes only (nothing is written). */
+    /** The version of the game-file interface the loaded native library speaks (see [GAME_FILES_VERSION]). */
+    fun gameFilesVersion(): Int = nativeGameFilesVersion()
+
+    /**
+     * What a download would do, from file sizes only (nothing is written). Makes one network
+     * request: call it off the main thread.
+     */
     fun gameFilesPlan(appId: String?, destDir: String?, stateDir: String?): String =
         take(nativeGameFilesPlan(appId, destDir, stateDir))
 
     /**
-     * Downloads or resumes everything missing. Blocks until it finishes, fails or is cancelled:
-     * run it on a background thread (a foreground service for gigabytes) and poll
-     * [gameFilesProgress] from another. A killed process or a dropped network loses at most one
-     * chunk; call it again and it continues. The host's `SaveRelayHost.http` must send the
-     * request's `Range` header, return the 206 answer with its `Content-Range` and
-     * `Dropbox-API-Result` headers unchanged, use `Accept-Encoding: identity` and
-     * `Content-Type: application/octet-stream` (a bodiless POST otherwise gets a form type and a
-     * 400 from Dropbox), and stop at `maxResponseBytes`.
+     * Downloads or resumes everything missing. Blocks until it finishes, fails or is cancelled
+     * (minutes to hours): run it on a background thread, never the main thread (a foreground
+     * service for gigabytes), and poll [gameFilesProgress] from another. One download runs at
+     * a time per process; a second call answers error code `busy` (class `retryable`) and
+     * leaves the running one alone. A cancel ([gameFilesCancel]) stops it after the current
+     * chunk is durable and the answer's `data.state` is `cancelled`; a killed process or a
+     * dropped network loses at most one chunk. Call it again and it continues.
+     *
+     * The host's `SaveRelayHost.http` must send the request's `Range` header, return the 206
+     * answer with its `Content-Range` and `Dropbox-API-Result` headers unchanged, use
+     * `Accept-Encoding: identity` and `Content-Type: application/octet-stream` (a bodiless POST
+     * otherwise gets a form type and a 400 from Dropbox), and stop at `maxResponseBytes`.
+     *
+     * [close] while this runs cancels it and releases the host only after it has returned.
      */
     fun gameFilesDownload(appId: String?, destDir: String?, stateDir: String?): String =
-        take(nativeGameFilesDownload(appId, destDir, stateDir))
+        trackedDownload("game-files-download") {
+            take(nativeGameFilesDownload(appId, destDir, stateDir))
+        }
 
-    /** The latest progress of the running or last download (`data` is null before any). */
+    /**
+     * The latest progress of the running or last download (`data` is null before any): `state`
+     * (`running`, `complete`, `cancelled` or `error`), `app_id`, `files_done`, `files_total`,
+     * `bytes_done`, `bytes_total`, `current`. Returns at once; poll about twice a second from a
+     * thread other than the one running the download.
+     */
     fun gameFilesProgress(): String = take(nativeGameFilesProgress())
 
-    /** Stops the running download after its current chunk is durable. */
+    /**
+     * Stops the running download after its current chunk is durable (its [gameFilesDownload]
+     * call then returns `cancelled`); a later download continues. `data.running` says whether a
+     * download was running. A cancel while none runs is not remembered for the next one: if you
+     * cancel a download you have only just handed to another thread, keep your own flag and do
+     * not start it, or cancel again once [gameFilesProgress] shows it running. Returns at once.
+     */
     fun gameFilesCancel(): String = take(nativeGameFilesCancel())
 
-    /** Removes the checkpoints and `.part` files in [stateDir] (never the game folder). */
+    /**
+     * Removes the checkpoints and `.part` files in [stateDir] (never the game folder). Answers
+     * `busy` while a download runs.
+     */
     fun gameFilesCleanup(stateDir: String?): String = take(nativeGameFilesCleanup(stateDir))
 
+    /**
+     * Compatibility (#324): downloads the files of an inline manifest, through the same engine
+     * and with the same rules as [gameFilesDownload] (background thread, one download at a time
+     * per process, resumable). It cannot be cancelled and reports no progress. New code uses
+     * [gameFilesDownload].
+     */
+    fun downloadGameFiles(manifestJson: String?, destDir: String?): String =
+        trackedDownload("game-files") { take(nativeDownloadGameFiles(manifestJson, destDir)) }
+
+    /** Compatibility (#324): what [destDir] holds of an inline manifest, read offline. */
+    fun gameFilesStatus(manifestJson: String?, destDir: String?): String =
+        take(nativeGameFilesStatus(manifestJson, destDir))
+
+    /**
+     * Cancels a running download and releases the native host. If a download is running the
+     * release waits until its call has returned (it is cancelled first, so that is after the
+     * current chunk): the native side never calls a host that was released. Idempotent.
+     */
     override fun close() {
-        if (!closed) {
-            closed = true
-            nativeShutdown()
+        val releaseNow: Boolean
+        synchronized(lifecycle) {
+            if (closeRequested) return
+            closeRequested = true
+            releaseNow = activeDownloads == 0
+            if (!releaseNow) {
+                take(nativeGameFilesCancel())
+            }
+        }
+        if (releaseNow) releaseHost()
+    }
+
+    /** Runs a download call, counting it so [close] cannot release the host under it. */
+    private fun trackedDownload(command: String, call: () -> String): String {
+        synchronized(lifecycle) {
+            if (closeRequested) {
+                return "{\"ok\":false,\"command\":\"$command\",\"error\":{\"class\":\"fatal\"," +
+                    "\"code\":\"usage\",\"message\":\"SaveRelay is closed\"}}"
+            }
+            activeDownloads++
+        }
+        try {
+            return call()
+        } finally {
+            val release = synchronized(lifecycle) {
+                activeDownloads--
+                closeRequested && activeDownloads == 0
+            }
+            if (release) releaseHost()
+        }
+    }
+
+    private fun releaseHost() {
+        synchronized(registry) {
+            if (current === this) {
+                current = null
+                nativeShutdown()
+            }
         }
     }
 
@@ -158,7 +263,19 @@ class SaveRelay(
 
     private external fun nativeGameFilesCleanup(stateDir: String?): Long
 
+    private external fun nativeGameFilesVersion(): Int
+
+    private external fun nativeDownloadGameFiles(manifestJson: String?, destDir: String?): Long
+
+    private external fun nativeGameFilesStatus(manifestJson: String?, destDir: String?): Long
+
     companion object {
+        /** The game-file interface version this wrapper was written against (`save_relay_game_files_version`). */
+        const val GAME_FILES_VERSION = 1
+
+        private val registry = Any()
+        private var current: SaveRelay? = null
+
         init {
             System.loadLibrary("save_relay")
         }

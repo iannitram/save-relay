@@ -55,6 +55,25 @@ private final class HostBox {
     }
 }
 
+/// The box the native library currently calls back into. The library keeps the `user_data` of
+/// the last host it accepted for as long as it may use it, and a game-file download calls back
+/// for minutes or hours, so the box is owned here, not by a `SaveRelay` instance: it stays alive
+/// until a later `SaveRelay` is accepted by the library (which refuses, error code "busy", while
+/// a download runs), and a `SaveRelay` that is released never frees memory the library still uses.
+private enum ActiveHost {
+    static let lock = NSLock()
+    static var box: Unmanaged<HostBox>?
+
+    /// Make `retained` the active box and release the one it replaces.
+    static func replace(with retained: Unmanaged<HostBox>) {
+        lock.lock()
+        let old = box
+        box = retained
+        lock.unlock()
+        old?.release()
+    }
+}
+
 private func takeString(_ pointer: UnsafeMutablePointer<CChar>!) -> String {
     guard let pointer = pointer else { return "" }
     defer { save_relay_free(pointer) }
@@ -159,9 +178,24 @@ private func hostHttp(
     return result == 0 ? 0 : 1
 }
 
+/// save-relay for iOS. Keep one instance for the life of the app: the native library holds one
+/// host (credentials and network) at a time, and the newest instance the library accepted owns
+/// it. Check `isReady` (or `initialized`) after creating one.
+///
+/// Threading: every method may block on the network or the disk, so call them all off the main
+/// thread. The game-file methods are meant to be used from several threads at once: run
+/// `gameFilesDownload` on one background queue and call `gameFilesProgress` and
+/// `gameFilesCancel` from others; they return at once. One download runs at a time per process.
+/// `include/save_relay.h` is the reference for the contract (game-files version 1).
 public final class SaveRelay {
+    /// The game-file interface version this wrapper was written against
+    /// (`save_relay_game_files_version`).
+    public static let gameFilesVersion: Int32 = 1
+
     public let initialized: String
-    private let retainedHost: Unmanaged<HostBox>
+    /// Whether the native library accepted this instance's host. It refuses (error code "busy")
+    /// while a game-file download runs; a refused instance uses the host that is already active.
+    public let isReady: Bool
 
     public init(
         home: String,
@@ -173,8 +207,7 @@ public final class SaveRelay {
     ) {
         let box = HostBox(credentials: credentials, network: network)
         let retained = Unmanaged.passRetained(box)
-        self.retainedHost = retained
-        self.initialized = home.withCString { homePointer in
+        let line = home.withCString { homePointer in
             data.withCString { dataPointer in
                 config.withCString { configPointer in
                     withOptionalCString(documents) { documentsPointer in
@@ -194,10 +227,14 @@ public final class SaveRelay {
                 }
             }
         }
-    }
-
-    deinit {
-        retainedHost.release()
+        self.initialized = line
+        self.isReady = line.contains("\"ok\":true")
+        if self.isReady {
+            ActiveHost.replace(with: retained)
+        } else {
+            // Refused: the library still uses the previous host and its box.
+            retained.release()
+        }
     }
 
     public func pull(
@@ -306,23 +343,37 @@ public final class SaveRelay {
         }
     }
 
-    // MARK: Game files (resumable downloads from Dropbox; docs/assets.md, #305)
+    // MARK: Game files (resumable downloads; docs/assets.md, #305, #309, #310)
     //
-    // `destDir` is where an app's game files go; `stateDir` is where the library keeps its
-    // checkpoints and `.part` files. Both are app-private folders on the same file system,
-    // neither inside the other, neither the saves folder. All five answer with the usual JSON
-    // envelope; an error envelope also carries `error.class` ("retryable", "not_yet_uploaded",
-    // "reauth_needed" or "fatal").
+    // They come from whichever service this device is signed in to or set up for (Dropbox
+    // today; Nextcloud and Google Drive when their source is available, answering
+    // `range_unsupported` until then). `destDir` is where an app's game files go; `stateDir` is
+    // where the library keeps its checkpoints and `.part` files. Both are app-private folders on
+    // the same file system, neither inside the other, neither the saves folder. Every method
+    // answers with the usual JSON envelope; an error envelope also carries `error.class`
+    // ("retryable", "not_yet_uploaded", "reauth_needed" or "fatal").
     //
-    // `gameFilesDownload` blocks until the download finishes, fails or is cancelled: call it
-    // from a background queue, never the main thread, and poll `gameFilesProgress` from
-    // another. The `SaveRelayNetwork` it runs over must send the request's `Range` header, give
-    // back the 206 answer with its `Content-Range` and `Dropbox-API-Result` headers unchanged,
-    // send `Accept-Encoding: identity`, and stop at `maxResponseBytes`. A force-quit, a dead
-    // battery or a dropped network loses at most one chunk; call `gameFilesDownload` again at
-    // the next launch and it continues.
+    // `gameFilesDownload` blocks until the download finishes, fails or is cancelled (minutes to
+    // hours): call it from a background queue, never the main thread, and poll
+    // `gameFilesProgress` from another. One download runs at a time per process; a second call
+    // answers error code "busy" (class "retryable"). The `SaveRelayNetwork` it runs over must
+    // send the request's `Range` header, give back the 206 answer with its `Content-Range` and
+    // `Dropbox-API-Result` headers unchanged, send `Accept-Encoding: identity`, and stop at
+    // `maxResponseBytes`. A force-quit, a dead battery or a dropped network loses at most one
+    // chunk; call `gameFilesDownload` again at the next launch and it continues. The library
+    // does not schedule anything: the app decides when to download and when to call again.
+    //
+    // The instance and its credentials/network stay alive while a download runs (a method call
+    // keeps `self` alive), and creating another `SaveRelay` during a download is refused.
 
-    /// What a download would do, from file sizes only (nothing is written).
+    /// The version of the game-file interface the loaded native library speaks; compare it with
+    /// `SaveRelay.gameFilesVersion`.
+    public func nativeGameFilesVersion() -> Int32 {
+        save_relay_game_files_version()
+    }
+
+    /// What a download would do, from file sizes only (nothing is written). Makes one network
+    /// request: call it off the main thread.
     public func gameFilesPlan(appId: String?, destDir: String?, stateDir: String?) -> String {
         withOptionalCString(appId) { appPointer in
             withOptionalCString(destDir) { destPointer in
@@ -333,7 +384,8 @@ public final class SaveRelay {
         }
     }
 
-    /// Download or resume everything missing. Blocks; see the note above.
+    /// Download or resume everything missing. Blocks; see the note above. A cancel makes it
+    /// return with `data.state` "cancelled" after the current chunk is durable.
     public func gameFilesDownload(appId: String?, destDir: String?, stateDir: String?) -> String {
         withOptionalCString(appId) { appPointer in
             withOptionalCString(destDir) { destPointer in
@@ -344,20 +396,49 @@ public final class SaveRelay {
         }
     }
 
-    /// The latest progress of the running or last download (`data` is null before any).
+    /// The latest progress of the running or last download (`data` is null before any): `state`
+    /// ("running", "complete", "cancelled" or "error"), `app_id`, `files_done`, `files_total`,
+    /// `bytes_done`, `bytes_total`, `current`. Returns at once; poll about twice a second from a
+    /// queue other than the one running the download.
     public func gameFilesProgress() -> String {
         takeString(save_relay_game_files_progress())
     }
 
     /// Stop the running download after its current chunk is durable; a later download continues.
+    /// `data.running` says whether a download was running. A cancel while none runs is not
+    /// remembered for the next one: if you cancel a download you have only just handed to another
+    /// queue, keep your own flag and do not start it, or cancel again once `gameFilesProgress`
+    /// shows it running. Returns at once.
     public func gameFilesCancel() -> String {
         takeString(save_relay_game_files_cancel())
     }
 
-    /// Remove the checkpoints and `.part` files in `stateDir` (never the game folder).
+    /// Remove the checkpoints and `.part` files in `stateDir` (never the game folder). Answers
+    /// "busy" while a download runs.
     public func gameFilesCleanup(stateDir: String?) -> String {
         withOptionalCString(stateDir) { statePointer in
             takeString(save_relay_game_files_cleanup(statePointer))
+        }
+    }
+
+    /// Compatibility (#324): download the files of an inline manifest through the same engine and
+    /// with the same rules as `gameFilesDownload` (background queue, one download at a time per
+    /// process, resumable). It cannot be cancelled and reports no progress. New code uses
+    /// `gameFilesDownload`.
+    public func downloadGameFiles(manifestJson: String?, destDir: String?) -> String {
+        withOptionalCString(manifestJson) { manifestPointer in
+            withOptionalCString(destDir) { destPointer in
+                takeString(save_relay_download_game_files(manifestPointer, destPointer))
+            }
+        }
+    }
+
+    /// Compatibility (#324): what `destDir` already holds of an inline manifest, read offline.
+    public func gameFilesStatus(manifestJson: String?, destDir: String?) -> String {
+        withOptionalCString(manifestJson) { manifestPointer in
+            withOptionalCString(destDir) { destPointer in
+                takeString(save_relay_game_files_status(manifestPointer, destPointer))
+            }
         }
     }
 }
