@@ -6,23 +6,26 @@
 //! State directory (`state_dir`, private to this library):
 //!
 //! ```text
-//! lock             held (OS file lock) for the whole run; one writer per state directory
-//! session.json     service, app id, manifest digest, `ready` once every file is published
-//! parts/<id>.part  a file's bytes so far (<id> = the first 32 hex of SHA-256 of its path)
-//! parts/<id>.json  size, SHA-256, service identity (Dropbox rev) and the last durable offset
+//! .save-relay-state  ownership marker, written when the library first uses the folder
+//! lock               held (OS file lock) for the whole run; one writer per state directory
+//! session.json       service, app id, destination, manifest digest, `ready` once all published
+//! parts/<id>.part    a file's bytes so far (<id> = the first 32 hex of SHA-256 of its path)
+//! parts/<id>.json    size, SHA-256, service identity (Dropbox rev) and the last durable offset
 //! ```
 //!
-//! The `.part` bytes beyond the checkpoint's durable offset are never trusted: a restart cuts
-//! them off. A file is fetched only when it is not already in the destination; a file that is
-//! there must hash to the manifest's SHA-256 (it is then adopted) or the run stops with
-//! `destination_conflict`, and nothing in the destination is ever overwritten.
+//! The library deletes inside a state folder only when it carries the ownership marker (or is
+//! empty, or holds nothing but this library's own files and a valid session), and then only the
+//! names it creates. The `.part` bytes beyond the checkpoint's durable offset are never trusted:
+//! a restart cuts them off. A file is fetched only when it is not already in the destination; a
+//! file that is there must hash to the manifest's SHA-256 (it is then adopted) or the run stops
+//! with `destination_conflict`, and nothing in the destination is ever overwritten.
 //!
-//! Known limits (docs/assets.md lists the full design): destination paths are checked with
-//! `symlink_metadata` before use rather than opened through directory handles (TODO(#309):
-//! handle-relative no-follow open, create and no-replace rename), so a hostile process that can
-//! already write inside the app-private folders could race it; every file is fetched one at a
-//! time; updating a file this library installed earlier is a conflict.
+//! Every destination and state path is traversed, created, opened and published through
+//! directory handles that never follow a link (`fsx` lists what each platform guarantees and
+//! the one residual Windows risk). Other limits (docs/assets.md): every file is fetched one at
+//! a time; updating a file this library installed earlier is a conflict.
 
+use super::fsx::{self, is_not_plain, Dir, Kind, Meta, SMALL_MAX};
 use super::manifest::{self, Entry, Manifest};
 use super::{
     GameSource, Layout, Plan, Progress, RangeAnswer, Report, State, DEFAULT_CHUNK,
@@ -31,13 +34,30 @@ use super::{
 use crate::error::{Class, Error, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::collections::{HashMap, HashSet};
+use std::fs::{File, TryLockError};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+
+/// A point in a run where a crash is simulated by a test (`Options::crash_at`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Boundary {
+    /// A chunk is written and synced; its checkpoint is not.
+    ChunkSynced,
+    /// A chunk's checkpoint is durable.
+    Checkpointed,
+    /// The finished part hashed correctly; the checkpoint is still there.
+    Verified,
+    /// The checkpoint is removed; the part is not published yet.
+    CheckpointRemoved,
+    /// The file is in the destination; its part is still in the state folder.
+    Published,
+    /// Every file is published; `session.json` does not say `ready` yet.
+    BeforeReady,
+}
 
 /// How a run behaves; `Options::default()` is what the C interface uses.
 #[derive(Clone)]
@@ -49,8 +69,24 @@ pub struct Options {
     pub retries: u32,
     /// Where the manifest and payload live (`Layout::Standard` for the C interface).
     pub layout: Layout,
-    /// How to wait; tests pass a no-op.
+    /// How to wait; tests pass a no-op. The default is interruptible: it sleeps in short
+    /// slices and the run's cancel flag ends the wait. A custom function is called once per
+    /// wait and the flag is checked after it.
     pub sleep: Arc<dyn Fn(Duration) + Send + Sync>,
+    /// Folders that must never be the destination or the state folder, nor hold or sit
+    /// inside one (the configured save folders). The service or FFI layer fills this; an
+    /// empty list checks nothing.
+    pub protected: Vec<PathBuf>,
+    /// Test hook: when it returns true at a `Boundary`, the run stops there with an error and
+    /// cleans nothing up, as a killed process would.
+    pub crash_at: Option<Arc<dyn Fn(Boundary) -> bool + Send + Sync>>,
+}
+
+type SleepFn = Arc<dyn Fn(Duration) + Send + Sync>;
+
+fn default_sleep() -> &'static SleepFn {
+    static SLEEP: OnceLock<SleepFn> = OnceLock::new();
+    SLEEP.get_or_init(|| Arc::new(std::thread::sleep))
 }
 
 impl Default for Options {
@@ -59,59 +95,214 @@ impl Default for Options {
             chunk: DEFAULT_CHUNK,
             retries: 5,
             layout: Layout::Standard,
-            sleep: Arc::new(std::thread::sleep),
+            sleep: default_sleep().clone(),
+            protected: Vec::new(),
+            crash_at: None,
         }
     }
 }
 
+/// Wait `duration` (cut short when `stop` is set, with the default sleeper). `true` when stopped.
+fn wait(options: &Options, stop: &AtomicBool, duration: Duration) -> bool {
+    if !Arc::ptr_eq(&options.sleep, default_sleep()) {
+        (options.sleep)(duration);
+        return stop.load(Ordering::SeqCst);
+    }
+    let slice = Duration::from_millis(50);
+    let mut left = duration;
+    while !stop.load(Ordering::SeqCst) {
+        if left.is_zero() {
+            return false;
+        }
+        let step = left.min(slice);
+        std::thread::sleep(step);
+        left -= step;
+    }
+    true
+}
+
 struct Dirs {
-    dest: PathBuf,
-    state: PathBuf,
-    parts: PathBuf,
+    dest: Dir,
+    state: Dir,
+    parts: Dir,
+    /// The canonical destination, recorded in the session.
+    dest_id: String,
 }
 
 fn io(what: &str, path: &Path, error: std::io::Error) -> Error {
     Error::Io(format!("{what} {}: {error}", path.display()))
 }
 
-/// Create both directories, and refuse a pair where one holds the other. The one exception is
-/// a layout with a nested state folder, whose state folder must be exactly
-/// `<dest>/.save-relay-game-files`.
-fn prepare(dest: &Path, state: &Path, layout: &Layout) -> Result<Dirs> {
-    for dir in [dest, state] {
-        fs::create_dir_all(dir).map_err(|e| io("cannot create", dir, e))?;
+fn io_in(what: &str, name: &str, error: std::io::Error) -> Error {
+    if is_not_plain(&error) {
+        Error::DestinationConflict(format!(
+            "{what} {name}: a link or the wrong kind of entry is in the way"
+        ))
+    } else {
+        Error::Io(format!("{what} {name}: {error}"))
     }
-    let dest = fs::canonicalize(dest).map_err(|e| io("cannot resolve", dest, e))?;
-    let state = fs::canonicalize(state).map_err(|e| io("cannot resolve", state, e))?;
+}
+
+/// Whether `inner` is `outer` or below it (component-wise; case-blind where the file system is).
+fn within(inner: &Path, outer: &Path) -> bool {
+    #[cfg(any(windows, target_os = "macos", target_os = "ios"))]
+    {
+        let fold = |p: &Path| -> Vec<String> {
+            p.components()
+                .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+                .collect()
+        };
+        let (i, o) = (fold(inner), fold(outer));
+        i.len() >= o.len() && i[..o.len()] == o[..]
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "ios")))]
+    {
+        inner.starts_with(outer)
+    }
+}
+
+/// Resolve and judge the pair of roots before anything is created: separate (except the
+/// nested layout), and clear of the protected save folders.
+fn judge_roots(dest: &Path, state: &Path, layout: &Layout, protected: &[PathBuf]) -> Result<()> {
+    let dest = fsx::resolve_lenient(dest).map_err(|e| io("cannot resolve", dest, e))?;
+    let state = fsx::resolve_lenient(state).map_err(|e| io("cannot resolve", state, e))?;
     let nested_ok = layout.nested_state() && state == dest.join(INLINE_STATE_DIR);
-    if !nested_ok && (dest.starts_with(&state) || state.starts_with(&dest)) {
+    if !nested_ok && (within(&dest, &state) || within(&state, &dest)) {
         return Err(Error::DestinationConflict(
             "the game folder and the state folder must be separate folders, neither inside the other"
                 .into(),
         ));
     }
-    let parts = state.join("parts");
-    fs::create_dir_all(&parts).map_err(|e| io("cannot create", &parts, e))?;
-    Ok(Dirs { dest, state, parts })
+    for saves in protected {
+        let saves = fsx::resolve_lenient(saves).unwrap_or_else(|_| saves.clone());
+        for (name, root) in [("game folder", &dest), ("state folder", &state)] {
+            if within(root, &saves) || within(&saves, root) {
+                return Err(Error::DestinationConflict(format!(
+                    "the {name} may not be, hold or sit inside a save folder ({})",
+                    saves.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+const MARKER: &str = ".save-relay-state";
+const MARKER_TEXT: &[u8] =
+    b"save-relay game-files state folder; the library deletes only its own staging here\n";
+
+/// Names this library creates in a state folder.
+fn is_state_name(name: &str) -> bool {
+    matches!(
+        name,
+        "lock" | "parts" | "session.json" | "session.json.tmp" | MARKER
+    )
+}
+
+/// `<32 hex>.part`, `.json` or `.json.tmp`: what the library creates under `parts/`.
+fn is_part_name(name: &str) -> bool {
+    let Some((id, ext)) = name.split_once('.') else {
+        return false;
+    };
+    id.len() == 32
+        && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && matches!(ext, "part" | "json" | "json.tmp")
+}
+
+/// Whether the library owns this state folder. A marker says so; so does an empty folder, and
+/// a folder that holds a valid session and nothing but this library's names (sessions made
+/// before the marker existed). `claim` writes the marker; nothing else is ever adopted.
+fn owned(state: &Dir) -> Result<bool> {
+    match state
+        .stat(MARKER)
+        .map_err(|e| io_in("cannot read", MARKER, e))?
+    {
+        Some(Meta {
+            kind: Kind::File, ..
+        }) => return Ok(true),
+        Some(_) => return Ok(false),
+        None => {}
+    }
+    let names = state
+        .names()
+        .map_err(|e| io_in("cannot list", "the state folder", e))?;
+    if names.is_empty() {
+        return Ok(true);
+    }
+    Ok(names.iter().all(|n| is_state_name(n)) && read_session(state).is_some())
+}
+
+fn not_owned() -> Error {
+    Error::DestinationConflict(
+        "that folder is not a save-relay state folder (no ownership marker), so nothing in it is touched"
+            .into(),
+    )
+}
+
+fn claim(state: &Dir) -> Result<()> {
+    if !owned(state)? {
+        return Err(not_owned());
+    }
+    match state.create_new(MARKER) {
+        Ok(mut file) => {
+            file.write_all(MARKER_TEXT)
+                .and_then(|_| file.sync_all())
+                .map_err(|e| io_in("cannot write", MARKER, e))?;
+            state
+                .sync()
+                .map_err(|e| io_in("cannot sync", "the state folder", e))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(io_in("cannot create", MARKER, e)),
+    }
+}
+
+/// Create (if needed) and open both roots, refuse an unowned state folder, create `parts`,
+/// and check that staging and destination share a file system.
+fn prepare(dest: &Path, state: &Path, layout: &Layout, protected: &[PathBuf]) -> Result<Dirs> {
+    judge_roots(dest, state, layout, protected)?;
+    for dir in [dest, state] {
+        fsx::create_dir_all_synced(dir).map_err(|e| io("cannot create", dir, e))?;
+    }
+    let dest_c = std::fs::canonicalize(dest).map_err(|e| io("cannot resolve", dest, e))?;
+    let state_c = std::fs::canonicalize(state).map_err(|e| io("cannot resolve", state, e))?;
+    let dest_dir = Dir::open(&dest_c).map_err(|e| io("cannot open", &dest_c, e))?;
+    let state_dir = Dir::open(&state_c).map_err(|e| io("cannot open", &state_c, e))?;
+    claim(&state_dir)?;
+    let parts = state_dir
+        .sub("parts", true)
+        .map_err(|e| io_in("cannot open", "parts", e))?;
+    let same = dest_dir
+        .device()
+        .and_then(|d| parts.device().map(|p| d == p))
+        .map_err(|e| io("cannot inspect", &dest_c, e))?;
+    if !same {
+        return Err(Error::DestinationConflict(
+            "the game folder and the state folder are on different volumes; a download is staged in the state folder and moved into the game folder, so both must be on one volume"
+                .into(),
+        ));
+    }
+    Ok(Dirs {
+        dest: dest_dir,
+        state: state_dir,
+        parts,
+        dest_id: dest_c.to_string_lossy().into_owned(),
+    })
 }
 
 /// The OS-held lock that makes one run the only writer of a state folder. A crash releases it.
 struct Lock(#[allow(dead_code)] File);
 
-fn acquire(state: &Path) -> Result<Lock> {
-    let path = state.join("lock");
-    let file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(&path)
-        .map_err(|e| io("cannot open", &path, e))?;
+fn acquire(state: &Dir) -> Result<Lock> {
+    let file = state
+        .open_rw("lock", true)
+        .map_err(|e| io_in("cannot open", "lock", e))?;
     match file.try_lock() {
         Ok(()) => Ok(Lock(file)),
         Err(TryLockError::WouldBlock) => Err(Error::Busy(
             "another download is using this game folder".into(),
         )),
-        Err(TryLockError::Error(e)) => Err(io("cannot lock", &path, e)),
+        Err(TryLockError::Error(e)) => Err(io_in("cannot lock", "lock", e)),
     }
 }
 
@@ -123,6 +314,9 @@ struct Session {
     /// The layout key (`Layout::key`); sessions written before it existed were `standard`.
     #[serde(default = "standard_layout")]
     layout: String,
+    /// The canonical destination the partials were staged for; a different one resets them.
+    #[serde(default)]
+    dest: String,
     manifest_sha256: String,
     ready: bool,
 }
@@ -131,16 +325,17 @@ fn standard_layout() -> String {
     "standard".into()
 }
 
-fn read_session(state: &Path) -> Option<Session> {
-    let bytes = fs::read(state.join("session.json")).ok()?;
+fn read_session(state: &Dir) -> Option<Session> {
+    let bytes = state.read_small("session.json", SMALL_MAX).ok()??;
     serde_json::from_slice(&bytes)
         .ok()
         .filter(|s: &Session| s.version == 1)
 }
 
-fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
+fn write_json(dir: &Dir, name: &str, value: &impl Serialize) -> Result<()> {
     let bytes = serde_json::to_vec(value).map_err(|e| Error::Io(e.to_string()))?;
-    craft_atomic::atomic_write(path, &bytes).map_err(|e| io("cannot write", path, e))
+    dir.write_atomic(name, &bytes)
+        .map_err(|e| io_in("cannot write", name, e))
 }
 
 /// A file's checkpoint: what its `.part` is a prefix of, and how much of it is durable.
@@ -172,18 +367,28 @@ fn part_id(path: &str) -> String {
     manifest::hex(&Sha256::digest(path.as_bytes()))[..32].to_string()
 }
 
-fn read_partial(parts: &Path, path: &str) -> Option<Partial> {
-    let bytes = fs::read(parts.join(format!("{}.json", part_id(path)))).ok()?;
+fn part_name(path: &str) -> String {
+    format!("{}.part", part_id(path))
+}
+
+fn json_name(path: &str) -> String {
+    format!("{}.json", part_id(path))
+}
+
+fn read_partial(parts: &Dir, path: &str) -> Option<Partial> {
+    let bytes = parts.read_small(&json_name(path), SMALL_MAX).ok()??;
     serde_json::from_slice(&bytes).ok()
 }
 
-/// SHA-256 and length of a file, streamed.
-fn sha256_file(path: &Path) -> std::io::Result<(u64, String)> {
-    let mut file = File::open(path)?;
+/// SHA-256 and length of an open file, streamed; `None` when `stop` was set meanwhile.
+fn sha256_stream(mut file: File, stop: &AtomicBool) -> std::io::Result<Option<(u64, String)>> {
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 256 * 1024];
     let mut length = 0u64;
     loop {
+        if stop.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
         let n = file.read(&mut buffer)?;
         if n == 0 {
             break;
@@ -191,51 +396,72 @@ fn sha256_file(path: &Path) -> std::io::Result<(u64, String)> {
         hasher.update(&buffer[..n]);
         length += n as u64;
     }
-    Ok((length, manifest::hex(&hasher.finalize())))
+    Ok(Some((length, manifest::hex(&hasher.finalize()))))
 }
 
-fn sync_dir(dir: &Path) {
-    #[cfg(unix)]
-    if let Ok(handle) = File::open(dir) {
-        let _ = handle.sync_all();
-    }
-    #[cfg(not(unix))]
-    let _ = dir;
-}
-
-fn final_path(dest: &Path, rel: &str) -> PathBuf {
-    let mut path = dest.to_path_buf();
-    path.extend(rel.split('/'));
-    path
-}
-
-/// Create the folders above `rel` inside `dest`, refusing a link or a file where a folder
-/// belongs.
-fn ensure_parents(dest: &Path, rel: &str) -> Result<()> {
-    // TODO(#309): create each folder relative to the parent's directory handle, no-follow.
-    let mut current = dest.to_path_buf();
-    let segments: Vec<&str> = rel.split('/').collect();
-    for segment in &segments[..segments.len() - 1] {
-        current.push(segment);
-        match fs::symlink_metadata(&current) {
-            Ok(md) if md.file_type().is_dir() => {}
-            Ok(_) => {
-                return Err(Error::DestinationConflict(format!(
-                    "{} is in the way of {rel}",
-                    current.display()
-                )))
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                fs::create_dir(&current).map_err(|e| io("cannot create", &current, e))?
-            }
-            Err(e) => return Err(io("cannot read", &current, e)),
-        }
-    }
-    Ok(())
+/// Hash a file in `dir` without being stoppable (read-only status calls and the rare
+/// re-check after a publish race).
+fn sha256_named(dir: &Dir, name: &str) -> std::io::Result<(u64, String)> {
+    let never = AtomicBool::new(false);
+    let file = dir.open_read(name)?;
+    Ok(sha256_stream(file, &never)?.expect("never stopped"))
 }
 
 fn conflict(rel: &str, why: &str) -> Error {
     Error::DestinationConflict(format!("{rel}: {why}; it is left as it is"))
+}
+
+/// What the destination holds at a manifest path.
+enum Found {
+    Missing,
+    Entry(Meta),
+    /// A link or a file stands where a folder belongs.
+    Blocked,
+}
+
+fn segments(rel: &str) -> (Vec<&str>, &str) {
+    let mut parts: Vec<&str> = rel.split('/').collect();
+    let leaf = parts.pop().unwrap_or(rel);
+    (parts, leaf)
+}
+
+/// Look at `rel` under `dest` without creating or following anything.
+fn probe(dest: &Dir, rel: &str) -> Result<Found> {
+    let (folders, leaf) = segments(rel);
+    let mut current: Option<Dir> = None;
+    for folder in folders {
+        let base = current.as_ref().unwrap_or(dest);
+        match base.sub(folder, false) {
+            Ok(next) => current = Some(next),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Found::Missing),
+            Err(e) if is_not_plain(&e) => return Ok(Found::Blocked),
+            Err(e) => return Err(io_in("cannot read", folder, e)),
+        }
+    }
+    let base = current.as_ref().unwrap_or(dest);
+    match base.stat(leaf).map_err(|e| io_in("cannot read", leaf, e))? {
+        Some(meta) => Ok(Found::Entry(meta)),
+        None => Ok(Found::Missing),
+    }
+}
+
+/// The folder that holds `rel` and its file name, creating missing folders (each synced) and
+/// refusing a link or a file where a folder belongs.
+fn parent_of<'r>(dest: &Dir, rel: &'r str) -> Result<(Dir, &'r str)> {
+    let (folders, leaf) = segments(rel);
+    let mut current = dest
+        .try_clone()
+        .map_err(|e| Error::Io(format!("cannot open the game folder: {e}")))?;
+    for folder in folders {
+        current = current.sub(folder, true).map_err(|e| {
+            if is_not_plain(&e) {
+                Error::DestinationConflict(format!("{folder} is in the way of {rel}"))
+            } else {
+                io_in("cannot create", folder, e)
+            }
+        })?;
+    }
+    Ok((current, leaf))
 }
 
 /// Judge one ranged answer for the request `start..start + len` of a file of `size` bytes
@@ -316,8 +542,7 @@ fn retrying<T>(
             Ok(value) => return Ok(Some(value)),
             Err(error) if error.class() == Class::Retryable && attempt < options.retries => {
                 attempt += 1;
-                (options.sleep)(backoff(attempt));
-                if stop.load(Ordering::SeqCst) {
+                if wait(options, stop, backoff(attempt)) {
                     return Ok(None);
                 }
             }
@@ -358,6 +583,44 @@ fn load_manifest(
     }
 }
 
+/// Open an existing folder for reading only (never creating anything); `None` when it is not
+/// there or cannot be opened without following a link.
+fn open_existing(path: &Path) -> Option<Dir> {
+    Dir::open(&std::fs::canonicalize(path).ok()?).ok()
+}
+
+fn open_parts_readonly(state_dir: &Path) -> Option<Dir> {
+    open_existing(state_dir)?.sub("parts", false).ok()
+}
+
+/// Bytes of a file's `.part` a run would resume from: the checkpoint's durable offset when the
+/// checkpoint is this file's and the part (a plain file, not shared with another name) holds it.
+fn resumable(parts: Option<&Dir>, entry: &Entry) -> u64 {
+    let Some(parts) = parts else {
+        return 0;
+    };
+    read_partial(parts, &entry.path)
+        .filter(|p| p.matches(entry) && p.durable <= entry.size)
+        .filter(|p| {
+            parts
+                .stat(&part_name(&entry.path))
+                .ok()
+                .flatten()
+                .is_some_and(|m| m.kind == Kind::File && m.nlink == 1 && m.len >= p.durable)
+        })
+        .map_or(0, |p| p.durable)
+}
+
+/// The existing folder that holds `rel` and its file name; nothing is created.
+fn existing_parent<'r>(dest: &Dir, rel: &'r str) -> Option<(Dir, &'r str)> {
+    let (folders, leaf) = segments(rel);
+    let mut current = dest.try_clone().ok()?;
+    for folder in folders {
+        current = current.sub(folder, false).ok()?;
+    }
+    Some((current, leaf))
+}
+
 /// What a run would do, from the manifest on the service and the sizes of what is on disk.
 pub fn plan(
     source: &dyn GameSource,
@@ -369,7 +632,8 @@ pub fn plan(
     let never = AtomicBool::new(false);
     let manifest = load_manifest(source, app_id, options, &never)?
         .ok_or_else(|| Error::Io("stopped".into()))?;
-    let parts = state_dir.join("parts");
+    let dest = open_existing(dest);
+    let parts = open_parts_readonly(state_dir);
     let mut plan = Plan {
         app_id: app_id.to_string(),
         files_total: manifest.files.len() as u64,
@@ -390,25 +654,23 @@ pub fn plan(
         }
     };
     for entry in &manifest.files {
-        match fs::symlink_metadata(final_path(dest, &entry.path)) {
-            Ok(md) if md.file_type().is_file() && md.len() == entry.size => {
+        let found = match &dest {
+            Some(dest) => probe(dest, &entry.path)?,
+            None => Found::Missing,
+        };
+        match found {
+            Found::Entry(meta) if meta.kind == Kind::File && meta.len == entry.size => {
                 plan.files_present += 1;
                 plan.bytes_present += entry.size;
                 continue;
             }
-            Ok(_) => {
+            Found::Entry(_) | Found::Blocked => {
                 note_conflict(&mut plan, &entry.path);
                 continue;
             }
-            Err(_) => {}
+            Found::Missing => {}
         }
-        let have = read_partial(&parts, &entry.path)
-            .filter(|p| p.matches(entry) && p.durable <= entry.size)
-            .filter(|p| {
-                fs::metadata(parts.join(format!("{}.part", part_id(&entry.path))))
-                    .is_ok_and(|md| md.len() >= p.durable)
-            })
-            .map_or(0, |p| p.durable);
+        let have = resumable(parts.as_ref(), entry);
         if have > 0 {
             plan.files_partial += 1;
             plan.bytes_partial += have;
@@ -421,26 +683,39 @@ pub fn plan(
 }
 
 /// Remove this library's staging for a state folder (the `.part` files and checkpoints), never
-/// anything in the game folder. The next run starts every unfinished file again.
+/// anything in the game folder and never in a folder the library does not own (one without its
+/// ownership marker is refused with `destination_conflict`). The next run starts every
+/// unfinished file again.
 pub fn cleanup(state_dir: &Path) -> Result<()> {
-    if !state_dir.exists() {
+    let Ok(canonical) = std::fs::canonicalize(state_dir) else {
         return Ok(());
+    };
+    let state = Dir::open(&canonical).map_err(|e| io("cannot open", &canonical, e))?;
+    if !owned(&state)? {
+        return Err(not_owned());
     }
-    let _lock = acquire(state_dir)?;
-    for name in ["parts", "session.json"] {
-        let path = state_dir.join(name);
-        let removed = if path.is_dir() {
-            fs::remove_dir_all(&path)
-        } else {
-            fs::remove_file(&path)
-        };
-        match removed {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(io("cannot remove", &path, e)),
+    let _lock = acquire(&state)?;
+    match state.sub("parts", false) {
+        Ok(parts) => {
+            let names = parts
+                .names()
+                .map_err(|e| io_in("cannot list", "parts", e))?;
+            for name in names.iter().filter(|n| is_part_name(n)) {
+                parts
+                    .remove(name)
+                    .map_err(|e| io_in("cannot remove", name, e))?;
+            }
+            drop(parts);
+            // Only an empty folder goes; anything else in it is not ours to delete.
+            let _ = state.remove_dir("parts");
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io_in("cannot open", "parts", e)),
     }
-    Ok(())
+    state
+        .remove("session.json")
+        .and_then(|_| state.sync())
+        .map_err(|e| io_in("cannot remove", "session.json", e))
 }
 
 enum Fetched {
@@ -470,18 +745,17 @@ impl Run<'_> {
         (self.observe)(&self.progress);
     }
 
-    fn part_paths(&self, rel: &str) -> (PathBuf, PathBuf) {
-        let id = part_id(rel);
-        (
-            self.dirs.parts.join(format!("{id}.part")),
-            self.dirs.parts.join(format!("{id}.json")),
-        )
+    /// Stop here like a killed process would, when a test asked for it.
+    fn boundary(&self, at: Boundary) -> Result<()> {
+        match &self.options.crash_at {
+            Some(hook) if hook(at) => Err(Error::Io(format!("crash injected at {at:?}"))),
+            _ => Ok(()),
+        }
     }
 
     fn drop_partial(&self, rel: &str) {
-        let (part, json) = self.part_paths(rel);
-        let _ = fs::remove_file(part);
-        let _ = fs::remove_file(json);
+        let _ = self.dirs.parts.remove(&part_name(rel));
+        let _ = self.dirs.parts.remove(&json_name(rel));
     }
 
     fn finish(&mut self, entry: &Entry) {
@@ -492,29 +766,28 @@ impl Run<'_> {
     }
 
     /// Delete `.part` files and checkpoints that do not belong to this manifest, this service
-    /// or a still-matching file.
+    /// or a still-matching file. Only names this library makes are ever deleted.
     fn sweep(&self, manifest: &Manifest, reset_all: bool) {
         let wanted: HashMap<String, &Entry> = manifest
             .files
             .iter()
             .map(|e| (part_id(&e.path), e))
             .collect();
-        let Ok(listing) = fs::read_dir(&self.dirs.parts) else {
+        let Ok(names) = self.dirs.parts.names() else {
             return;
         };
-        let mut keep = std::collections::HashSet::new();
-        let names: Vec<String> = listing
-            .filter_map(|e| e.ok())
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .collect();
+        let mut keep = HashSet::new();
         for name in &names {
             let Some(id) = name.strip_suffix(".json") else {
                 continue;
             };
             let kept = !reset_all
                 && wanted.get(id).is_some_and(|entry| {
-                    fs::read(self.dirs.parts.join(name))
+                    self.dirs
+                        .parts
+                        .read_small(name, SMALL_MAX)
                         .ok()
+                        .flatten()
                         .and_then(|b| serde_json::from_slice::<Partial>(&b).ok())
                         .is_some_and(|p| p.matches(entry))
                 });
@@ -524,8 +797,8 @@ impl Run<'_> {
             }
         }
         for name in names {
-            if !keep.contains(&name) {
-                let _ = fs::remove_file(self.dirs.parts.join(name));
+            if is_part_name(&name) && !keep.contains(&name) {
+                let _ = self.dirs.parts.remove(&name);
             }
         }
     }
@@ -548,38 +821,72 @@ impl Run<'_> {
     }
 
     /// Settle the `.part` against its checkpoint and open it for writing at `partial.durable`.
-    fn open_part(&self, part: &Path, partial: &mut Partial) -> Result<File> {
-        // TODO(#309): open the staging file through a directory handle with no-follow, not by path.
-        let usable = match fs::symlink_metadata(part) {
-            Ok(md) if md.file_type().is_file() => {
-                md.len() >= partial.durable && partial.durable <= partial.size
+    /// A part that is a link, a folder, shorter than its checkpoint, or has another name
+    /// (a hard link count above 1: the installed file may share its inode) is discarded, never
+    /// written through.
+    fn open_part(&self, name: &str, partial: &mut Partial) -> Result<File> {
+        let parts = &self.dirs.parts;
+        let read = |e| io_in("cannot read", name, e);
+        let mut usable = match parts.stat(name).map_err(read)? {
+            Some(md) if md.kind == Kind::File && md.nlink == 1 => {
+                md.len >= partial.durable && partial.durable <= partial.size
             }
-            Ok(_) => {
-                // A link or folder where our file belongs: it is ours to remove, not to follow.
-                let _ = fs::remove_file(part).or_else(|_| fs::remove_dir_all(part));
+            Some(md) => {
+                // A link, a folder or a shared inode where our file belongs: unlink the name
+                // (the other name of a shared inode is untouched) and start the file again.
+                if md.kind == Kind::Dir {
+                    let _ = parts.remove_dir(name);
+                } else {
+                    parts.remove(name).map_err(read)?;
+                }
                 false
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-            Err(e) => return Err(io("cannot read", part, e)),
+            None => false,
         };
-        if !usable {
-            partial.durable = 0;
-            partial.rev = None;
+        for _ in 0..2 {
+            if !usable {
+                partial.durable = 0;
+                partial.rev = None;
+            }
+            let created = parts.stat(name).map_err(read)?.is_none();
+            let file = parts
+                .open_rw(name, true)
+                .map_err(|e| io_in("cannot open", name, e))?;
+            if fsx::nlink(&file).map_err(read)? > 1 {
+                // Raced: another name appeared between the check and the open.
+                drop(file);
+                parts.remove(name).map_err(read)?;
+                usable = false;
+                continue;
+            }
+            if created {
+                parts.sync().map_err(read)?;
+            }
+            // Bytes past the durable offset may be torn or unsynced: cut them off.
+            file.set_len(partial.durable)
+                .map_err(|e| io_in("cannot resize", name, e))?;
+            return Ok(file);
         }
-        let file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(part)
-            .map_err(|e| io("cannot open", part, e))?;
-        // Bytes past the durable offset may be torn or unsynced: cut them off.
-        file.set_len(partial.durable)
-            .map_err(|e| io("cannot resize", part, e))?;
-        Ok(file)
+        Err(conflict(
+            &partial.path,
+            "the staging file keeps another name",
+        ))
+    }
+
+    /// The file changed (or cannot be bound to what is staged): drop the partial; the next run
+    /// restarts this file. Retryable, code `remote_changed`.
+    fn restart(&self, file: File, entry: &Entry, why: &str) -> Error {
+        drop(file);
+        self.drop_partial(&entry.path);
+        Error::RemoteRevised(format!(
+            "{} {why}; run again to fetch it from the start",
+            entry.path
+        ))
     }
 
     fn download(&mut self, entry: &Entry) -> Result<Fetched> {
-        let (part, json) = self.part_paths(&entry.path);
+        let part = part_name(&entry.path);
+        let json = json_name(&entry.path);
         let mut partial = read_partial(&self.dirs.parts, &entry.path)
             .filter(|p| p.matches(entry))
             .unwrap_or_else(|| Partial::fresh(entry));
@@ -594,36 +901,57 @@ impl Run<'_> {
             let Some(answer) = self.fetch_chunk(entry, partial.durable, len)? else {
                 return Ok(Fetched::Stopped);
             };
-            if let Some(identity) = &answer.identity {
-                match &partial.rev {
-                    Some(old) if old != identity => {
-                        drop(file);
-                        self.drop_partial(&entry.path);
-                        return Err(Error::RemoteRevised(format!(
-                            "{} is a different version now; run again to fetch it from the start",
-                            entry.path
-                        )));
-                    }
-                    _ => partial.rev = Some(identity.clone()),
+            // Identity is bound before a byte is appended. An answer without one cannot be
+            // bound to bytes already held, and an answer with one cannot be bound to held
+            // bytes that never had one: both fail closed and restart the file.
+            match (&answer.identity, &partial.rev) {
+                (Some(new), Some(old)) if new != old => {
+                    return Err(self.restart(file, entry, "is a different version now"))
                 }
+                (Some(_), None) if partial.durable > 0 => {
+                    return Err(self.restart(
+                        file,
+                        entry,
+                        "now reports a version, but the bytes already held have none",
+                    ))
+                }
+                (Some(new), _) => partial.rev = Some(new.clone()),
+                (None, Some(_)) => {
+                    return Err(self.restart(
+                        file,
+                        entry,
+                        "was answered without its version, which the bytes already held need",
+                    ))
+                }
+                (None, None) => {}
             }
             file.seek(SeekFrom::Start(partial.durable))
                 .and_then(|_| file.write_all(&answer.body))
                 .and_then(|_| file.sync_data())
-                .map_err(|e| io("cannot write", &part, e))?;
+                .map_err(|e| io_in("cannot write", &part, e))?;
+            self.boundary(Boundary::ChunkSynced)?;
             partial.durable += answer.body.len() as u64;
             self.bytes_fetched += answer.body.len() as u64;
             if partial.durable < entry.size {
-                write_json(&json, &partial)?;
+                write_json(&self.dirs.parts, &json, &partial)?;
+                self.boundary(Boundary::Checkpointed)?;
             }
             self.notify(partial.durable);
         }
-        file.sync_all().map_err(|e| io("cannot sync", &part, e))?;
+        file.sync_all()
+            .map_err(|e| io_in("cannot sync", &part, e))?;
         drop(file);
-        let intact = sha256_file(&part)
-            .map_err(|e| io("cannot read", &part, e))
-            .map(|(length, hash)| length == entry.size && hash == entry.sha256)?;
-        if intact {
+        let reader = self
+            .dirs
+            .parts
+            .open_read(&part)
+            .map_err(|e| io_in("cannot read", &part, e))?;
+        let Some((length, hash)) =
+            sha256_stream(reader, self.stop).map_err(|e| io_in("cannot read", &part, e))?
+        else {
+            return Ok(Fetched::Stopped);
+        };
+        if length == entry.size && hash == entry.sha256 {
             Ok(Fetched::Verified)
         } else {
             self.drop_partial(&entry.path);
@@ -633,22 +961,25 @@ impl Run<'_> {
 
     /// Make `entry` present and verified. `false` when stopped on request.
     fn install(&mut self, entry: &Entry) -> Result<bool> {
-        let target = final_path(&self.dirs.dest, &entry.path);
-        ensure_parents(&self.dirs.dest, &entry.path)?;
+        let (parent, leaf) = parent_of(&self.dirs.dest, &entry.path)?;
         self.progress.current = Some(entry.path.clone());
-        match fs::symlink_metadata(&target) {
-            Ok(md) if !md.file_type().is_file() => {
+        let read = |e| io_in("cannot read", &entry.path, e);
+        match parent.stat(leaf).map_err(read)? {
+            Some(md) if md.kind != Kind::File => {
                 return Err(conflict(
                     &entry.path,
                     "something that is not a file is there",
                 ))
             }
-            Ok(md) if md.len() != entry.size => {
+            Some(md) if md.len != entry.size => {
                 return Err(conflict(&entry.path, "a file of another size is there"))
             }
-            Ok(_) => {
+            Some(_) => {
                 self.notify(0);
-                let (_, hash) = sha256_file(&target).map_err(|e| io("cannot read", &target, e))?;
+                let file = parent.open_read(leaf).map_err(read)?;
+                let Some((_, hash)) = sha256_stream(file, self.stop).map_err(read)? else {
+                    return Ok(false);
+                };
                 if hash != entry.sha256 {
                     return Err(conflict(&entry.path, "a different file is there"));
                 }
@@ -656,8 +987,7 @@ impl Run<'_> {
                 self.finish(entry);
                 return Ok(true);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(io("cannot read", &target, e)),
+            None => {}
         }
         for attempt in 0..2 {
             match self.download(entry)? {
@@ -672,47 +1002,50 @@ impl Run<'_> {
                 }
             }
         }
-        self.publish(entry, &target)?;
+        self.boundary(Boundary::Verified)?;
+        self.publish(entry, &parent, leaf)?;
+        self.boundary(Boundary::Published)?;
         self.downloaded_files += 1;
         self.finish(entry);
         Ok(true)
     }
 
-    /// Move the verified part to its final name without replacing anything: a hard link
-    /// fails if the name exists; where links are unavailable, a rename after a check.
-    fn publish(&self, entry: &Entry, target: &Path) -> Result<()> {
-        // TODO(#309): publish with a handle-relative no-replace rename (renameat2/RENAME_NOREPLACE,
-        // MoveFileEx without replace) in place of this path-based link-or-check-then-rename.
-        let (part, _) = self.part_paths(&entry.path);
-        match fs::hard_link(&part, target) {
-            Ok(()) => {}
+    /// Move the verified part to its final name without replacing anything (`fsx::Dir::publish`:
+    /// a no-replace rename, never an overwrite). The checkpoint goes first and durably, so a
+    /// crash can never leave a checkpointed part that shares its inode with the installed file;
+    /// a crash after that costs this one file's staging, not correctness.
+    fn publish(&self, entry: &Entry, parent: &Dir, leaf: &str) -> Result<()> {
+        let parts = &self.dirs.parts;
+        let sync = |e| io_in("cannot sync", "the staging folder", e);
+        parts.remove(&json_name(&entry.path)).map_err(sync)?;
+        parts.sync().map_err(sync)?;
+        self.boundary(Boundary::CheckpointRemoved)?;
+        match parts.publish(&part_name(&entry.path), parent, leaf) {
+            Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let same = sha256_file(target)
+                let same = sha256_named(parent, leaf)
                     .is_ok_and(|(length, hash)| length == entry.size && hash == entry.sha256);
-                if !same {
-                    return Err(conflict(&entry.path, "a different file appeared meanwhile"));
+                if same {
+                    Ok(())
+                } else {
+                    Err(conflict(&entry.path, "a different file appeared meanwhile"))
                 }
             }
-            Err(_) => {
-                if fs::symlink_metadata(target).is_ok() {
-                    return Err(conflict(&entry.path, "a file appeared meanwhile"));
-                }
-                fs::rename(&part, target).map_err(|e| io("cannot move into place", target, e))?;
-            }
+            Err(e) => Err(Error::Io(format!(
+                "cannot move {} into place without replacing anything: {e}",
+                entry.path
+            ))),
         }
-        if let Some(parent) = target.parent() {
-            sync_dir(parent);
-        }
-        Ok(())
     }
 }
 
 /// Fetch every file of `app_id` that is not yet in `dest`, resuming from `state_dir`.
 ///
 /// Returns the final `Progress`: `Complete`, or `Cancelled` when `stop` was set (checked
-/// between chunks, so the stop lands after a durable checkpoint and a later run continues).
-/// Any other end is an `Err`; the checkpoint stays for the next run, and the observer is told
-/// `State::Error` first. `observe` is called after every chunk and file.
+/// between chunks, while hashing and while waiting to retry, so the stop lands after a durable
+/// checkpoint and a later run continues). Any other end is an `Err`; the checkpoint stays for
+/// the next run, and the observer is told `State::Error` first. `observe` is called after
+/// every chunk and file.
 pub fn run(
     source: &dyn GameSource,
     app_id: &str,
@@ -739,7 +1072,7 @@ pub fn run_report(
     options.layout.validate()?;
     let mut options = options.clone();
     options.chunk = options.chunk.clamp(1, MAX_CHUNK);
-    let dirs = prepare(dest, state_dir, &options.layout)?;
+    let dirs = prepare(dest, state_dir, &options.layout, &options.protected)?;
     let _lock = acquire(&dirs.state)?;
     let mut run = Run {
         source,
@@ -782,7 +1115,8 @@ pub struct LocalStatus {
 }
 
 pub fn local_status(manifest: &Manifest, dest: &Path, state_dir: &Path) -> Result<LocalStatus> {
-    let parts = state_dir.join("parts");
+    let dest = open_existing(dest);
+    let parts = open_parts_readonly(state_dir);
     let mut status = LocalStatus {
         files_total: manifest.files.len() as u64,
         files_complete: 0,
@@ -791,22 +1125,23 @@ pub fn local_status(manifest: &Manifest, dest: &Path, state_dir: &Path) -> Resul
         bytes_total: manifest.total_bytes,
     };
     for entry in &manifest.files {
-        let target = final_path(dest, &entry.path);
-        let intact = fs::symlink_metadata(&target)
-            .is_ok_and(|md| md.file_type().is_file() && md.len() == entry.size)
-            && sha256_file(&target).is_ok_and(|(_, hash)| hash == entry.sha256);
+        let intact = match &dest {
+            Some(dest) => match probe(dest, &entry.path)? {
+                Found::Entry(meta) if meta.kind == Kind::File && meta.len == entry.size => {
+                    existing_parent(dest, &entry.path).is_some_and(|(parent, leaf)| {
+                        sha256_named(&parent, leaf).is_ok_and(|(_, hash)| hash == entry.sha256)
+                    })
+                }
+                _ => false,
+            },
+            None => false,
+        };
         if intact {
             status.files_complete += 1;
             status.bytes_on_disk += entry.size;
             continue;
         }
-        let have = read_partial(&parts, &entry.path)
-            .filter(|p| p.matches(entry) && p.durable <= entry.size)
-            .filter(|p| {
-                fs::metadata(parts.join(format!("{}.part", part_id(&entry.path))))
-                    .is_ok_and(|md| md.len() >= p.durable)
-            })
-            .map_or(0, |p| p.durable);
+        let have = resumable(parts.as_ref(), entry);
         if have > 0 {
             status.files_partial += 1;
             status.bytes_on_disk += have;
@@ -835,9 +1170,10 @@ impl Run<'_> {
                     old.app_id
                 )));
             }
-            // Another service's identities (revisions) mean nothing here.
-            // Nor do partials fetched from another remote location.
-            reset_all = old.service != service || old.layout != layout;
+            // Another service's identities (revisions) mean nothing here. Nor do partials
+            // fetched from another remote location, or staged for another destination.
+            reset_all =
+                old.service != service || old.layout != layout || old.dest != self.dirs.dest_id;
         }
         self.sweep(&manifest, reset_all);
         let session = Session {
@@ -845,18 +1181,21 @@ impl Run<'_> {
             app_id: self.app_id.to_string(),
             service: service.to_string(),
             layout,
+            dest: self.dirs.dest_id.clone(),
             manifest_sha256: manifest.digest.clone(),
             ready: false,
         };
-        write_json(&self.dirs.state.join("session.json"), &session)?;
+        write_json(&self.dirs.state, "session.json", &session)?;
         self.notify(0);
         for entry in &manifest.files {
             if self.stop.load(Ordering::SeqCst) || !self.install(entry)? {
                 return Ok(self.stopped());
             }
         }
+        self.boundary(Boundary::BeforeReady)?;
         write_json(
-            &self.dirs.state.join("session.json"),
+            &self.dirs.state,
+            "session.json",
             &Session {
                 ready: true,
                 ..session

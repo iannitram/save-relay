@@ -292,6 +292,19 @@ impl Dropbox {
     }
 
     fn send(&self, request: Request, op: Op, path: &str) -> Result<Response> {
+        self.send_with(request, op, path, 3)
+    }
+
+    /// `send` with `max_retries` waits on 429/5xx inside the call. The game-file reads pass 0:
+    /// the engine owns their retry budget and waits in stop-aware slices, so a cancel is never
+    /// stuck behind this loop's sleeps and the budgets do not multiply.
+    fn send_with(
+        &self,
+        request: Request,
+        op: Op,
+        path: &str,
+        max_retries: u32,
+    ) -> Result<Response> {
         let mut refreshed = false;
         let mut retries = 0;
         loop {
@@ -300,14 +313,21 @@ impl Dropbox {
                 .clone()
                 .header("Authorization", &format!("Bearer {}", token.expose()));
             let response = self.transport.send(&outgoing)?;
-            match classify(op, response.status, &response.text(), path) {
+            // The body is read for an error summary only on an error status: a successful range
+            // answer is up to 32 MiB of payload, never copied into a String.
+            let outcome = if matches!(response.status, 200 | 206) {
+                classify(op, response.status, "", path)
+            } else {
+                classify(op, response.status, &response.text(), path)
+            };
+            match outcome {
                 Outcome::Ok => return Ok(response),
                 Outcome::Refresh if !refreshed => {
                     self.tokens.invalidate();
                     refreshed = true;
                 }
                 Outcome::Refresh => return Err(Error::ReauthNeeded("Dropbox".into())),
-                Outcome::Retry if retries < 3 => {
+                Outcome::Retry if retries < max_retries => {
                     let seconds = response
                         .header_value("Retry-After")
                         .and_then(|s| s.parse::<u64>().ok())
@@ -399,7 +419,7 @@ impl GameSource for Dropbox {
 
     fn read_bounded(&self, path: &str, max: usize) -> Result<Vec<u8>> {
         checked(path)?;
-        let response = self.send(
+        let response = self.send_with(
             Request::new("POST", &format!("{CONTENT}/files/download"))
                 .header("Content-Type", "application/octet-stream")
                 .header("Accept-Encoding", "identity")
@@ -410,6 +430,7 @@ impl GameSource for Dropbox {
                 .max_response_bytes(max.min(MAX_SMALL_FILE)),
             Op::Get,
             path,
+            0,
         );
         match response {
             Ok(response) => Ok(response.body),
@@ -428,7 +449,7 @@ impl GameSource for Dropbox {
         let end = start
             .checked_add(len - 1)
             .ok_or_else(|| Error::Usage("range end overflows".into()))?;
-        let response = self.send(
+        let response = self.send_with(
             Request::new("POST", &format!("{CONTENT}/files/download"))
                 .header("Content-Type", "application/octet-stream")
                 .header("Accept-Encoding", "identity")
@@ -444,17 +465,26 @@ impl GameSource for Dropbox {
                 ),
             Op::Range,
             path,
+            0,
         );
         let response = response.map_err(|error| too_large(error, path))?;
         let header = |name: &str| response.header_value(name).map(str::to_string);
+        // A 206 is bound to the file version by its `rev`: without a valid one the engine
+        // could not tell a replaced file from this one, so it is an error, never `None`.
+        let identity = response
+            .header_value("Dropbox-API-Result")
+            .and_then(|result| parse_rev(result).ok());
+        if response.status == 206 && identity.is_none() {
+            return Err(Error::Server(
+                "dropbox: a ranged answer without a valid rev in Dropbox-API-Result".into(),
+            ));
+        }
         Ok(RangeAnswer {
             status: response.status,
             content_range: header("Content-Range"),
             content_encoding: header("Content-Encoding"),
             content_type: header("Content-Type"),
-            identity: response
-                .header_value("Dropbox-API-Result")
-                .and_then(|result| parse_rev(result).ok()),
+            identity,
             body: response.body,
         })
     }

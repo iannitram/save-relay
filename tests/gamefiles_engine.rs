@@ -290,7 +290,7 @@ fn a_changed_revision_stops_before_the_chunk_is_appended_and_the_next_run_restar
         .insert(format!("game-files/{APP}/files/big.bin"), "rev-2".into());
     let error = s.run().unwrap_err();
     assert!(matches!(error, Error::RemoteRevised(_)), "{error:?}");
-    assert_eq!(error.code(), "remote_revised");
+    assert_eq!(error.code(), "remote_changed"); // the contract's code (docs/assets.md); class stays retryable
     assert_eq!(error.class(), save_relay::error::Class::Retryable);
     assert!(
         before > 0 && !part.exists(),

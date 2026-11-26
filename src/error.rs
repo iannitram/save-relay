@@ -129,7 +129,7 @@ impl Error {
             Error::Io(_) => "io",
             Error::RangeUnsupported(_) => "range_unsupported",
             Error::RemoteChanged(_) => "remote_changed",
-            Error::RemoteRevised(_) => "remote_revised",
+            Error::RemoteRevised(_) => "remote_changed",
             Error::IntegrityFailed(_) => "integrity_failed",
             Error::DestinationConflict(_) => "destination_conflict",
             Error::Busy(_) => "busy",

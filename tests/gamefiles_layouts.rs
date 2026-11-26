@@ -51,6 +51,7 @@ fn run(
         retries: 0,
         sleep: Arc::new(|_| {}),
         layout,
+        ..Options::default()
     };
     engine::run(
         source,

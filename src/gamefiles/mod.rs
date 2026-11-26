@@ -14,6 +14,7 @@
 //! `save_relay_download_game_files` (`game_files`).
 
 pub mod engine;
+pub(crate) mod fsx;
 pub mod manifest;
 
 use crate::error::Result;
