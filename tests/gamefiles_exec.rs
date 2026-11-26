@@ -60,3 +60,43 @@ fn exec_entries_are_published_executable_and_others_are_not() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn adopted_exec_file_without_mode_bits_becomes_executable() {
+    use std::os::unix::fs::PermissionsExt;
+    let program = body(1, 700);
+    let source = MemorySource::new(APP, &[("bin/game", &program)]);
+    let json = format!(
+        r#"{{"version":1,"app_id":"{APP}","files":[{{"path":"bin/game","size":{},"sha256":"{}","exec":true}}]}}"#,
+        program.len(),
+        sha(&program)
+    );
+    source
+        .files
+        .lock()
+        .unwrap()
+        .insert(format!("game-files/{APP}/manifest.json"), json.into_bytes());
+    let root = folder("exec-adopt");
+    let dest = root.join("game");
+    fs::create_dir_all(dest.join("bin")).unwrap();
+    fs::write(dest.join("bin/game"), &program).unwrap();
+    fs::set_permissions(dest.join("bin/game"), fs::Permissions::from_mode(0o644)).unwrap();
+    let progress = engine::run(
+        &*source,
+        APP,
+        &dest,
+        &root.join("state"),
+        &Options::default(),
+        &AtomicBool::new(false),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(progress.state, State::Complete);
+    let mode = fs::metadata(dest.join("bin/game"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o755);
+}

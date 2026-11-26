@@ -652,6 +652,12 @@ impl Run<'_> {
                 if hash != entry.sha256 {
                     return Err(conflict(&entry.path, "a different file is there"));
                 }
+                // The bytes are the manifest's own, so the execute bit it names is safe to
+                // apply: a copy that lost its mode (FAT, zip) must still launch.
+                if entry.exec {
+                    manifest::make_executable(&target)
+                        .map_err(|e| io("cannot mark executable", &target, e))?;
+                }
                 self.skipped_files += 1;
                 self.finish(entry);
                 return Ok(true);
