@@ -31,7 +31,8 @@ fn dropbox_code_flow_url_has_no_redirect() {
     let want = "https://www.dropbox.com/oauth2/authorize?client_id=key1&response_type=code\
         &scope=account_info.read%20files.metadata.read%20files.metadata.write\
         %20files.content.read%20files.content.write\
-        &code_challenge=CH&code_challenge_method=S256&state=ST&token_access_type=offline";
+        &code_challenge=CH&code_challenge_method=S256&state=ST&token_access_type=offline\
+        &force_reauthentication=true";
     assert_eq!(url, want);
     let with = authorize_url(&DROPBOX, "key1", "http://127.0.0.1:53710/", "CH", "ST");
     assert!(with.contains("&redirect_uri=http%3A%2F%2F127.0.0.1%3A53710%2F&response_type"));

@@ -42,6 +42,7 @@ fn a_platform_sign_in_uses_the_apps_redirect_and_the_desktop_pkce_parts() {
     assert!(dropbox.url.contains("code_challenge_method=S256"));
     assert!(dropbox.url.contains("redirect_uri=saverelay%3A%2F%2Foauth"));
     assert!(dropbox.url.contains("token_access_type=offline"));
+    assert!(dropbox.url.ends_with("&force_reauthentication=true"));
     assert!(dropbox.url.contains(&format!("state={}", dropbox.state)));
     assert!(dropbox.url.contains("client_id=dropbox-key"));
     assert!(dropbox.url.contains("files.content.write"));

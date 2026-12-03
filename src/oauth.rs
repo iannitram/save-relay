@@ -59,14 +59,17 @@ pub const GOOGLE: Provider = Provider {
 };
 
 /// Dropbox: an App folder app, so these scopes reach only `Apps/<app>/`.
-/// `token_access_type=offline` makes Dropbox return a refresh token.
+/// `token_access_type=offline` makes Dropbox return a refresh token. `force_reauthentication=true`
+/// asks for the login before the consent page: with an expired browser session, Continue on the
+/// consent page went to the login, which then reopened `/1/oauth2/authorize_submit` with a GET, a
+/// 404 (#340).
 pub const DROPBOX: Provider = Provider {
     service: Service::Dropbox,
     authorize_url: "https://www.dropbox.com/oauth2/authorize",
     token_url: "https://api.dropboxapi.com/oauth2/token",
     device_url: None,
     scope: "account_info.read files.metadata.read files.metadata.write files.content.read files.content.write",
-    extra: &[("token_access_type", "offline")],
+    extra: &[("token_access_type", "offline"), ("force_reauthentication", "true")],
 };
 
 /// The provider for a service; `None` for Nextcloud.
