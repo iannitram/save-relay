@@ -59,6 +59,20 @@ class SaveRelay(
     fun checkpoint(manifestJson: String?, savesDir: String?, resolve: String? = null): String =
         take(nativeCheckpoint(manifestJson, savesDir, resolve))
 
+    /**
+     * The final push of an activity that is being destroyed: [push] on a worker, waited for at
+     * most [timeoutMs] (about 3000 on Android), so the main thread never hangs. Done in time:
+     * [push]'s envelope. Not done: error code `busy`; the push goes on while the process lives,
+     * and its push-waiting flag (`push_waiting` in [status]) makes the next [pull] send the saves
+     * first. A second call while one runs answers `busy` at once.
+     */
+    fun pushBounded(
+        manifestJson: String?,
+        savesDir: String?,
+        resolve: String? = null,
+        timeoutMs: Int = FINAL_PUSH_TIMEOUT_MS,
+    ): String = take(nativePushBounded(manifestJson, savesDir, resolve, timeoutMs))
+
     fun status(manifestJson: String?, savesDir: String?): String =
         take(nativeStatus(manifestJson, savesDir))
 
@@ -261,6 +275,13 @@ class SaveRelay(
         resolve: String?,
     ): Long
 
+    private external fun nativePushBounded(
+        manifestJson: String?,
+        savesDir: String?,
+        resolve: String?,
+        timeoutMs: Int,
+    ): Long
+
     private external fun nativeStatus(manifestJson: String?, savesDir: String?): Long
 
     private external fun nativeSetup(
@@ -307,6 +328,9 @@ class SaveRelay(
     companion object {
         /** The game-file interface version this wrapper was written against (`save_relay_game_files_version`). */
         const val GAME_FILES_VERSION = 1
+
+        /** The wait [pushBounded] uses by default: what a destroyed activity can spare. */
+        const val FINAL_PUSH_TIMEOUT_MS = 3000
 
         /** How often [close] repeats its cancel while it waits for a download to return. */
         private const val CANCEL_REPEAT_MS = 200L

@@ -606,6 +606,62 @@ pub unsafe extern "C" fn save_relay_checkpoint(
     })
 }
 
+/// Set while a `save_relay_push_bounded` push runs, so a second one does not queue behind it.
+static FINAL_PUSH: AtomicBool = AtomicBool::new(false);
+
+/// The final push of an app that is ending (an Android activity being destroyed, an iOS app in
+/// `applicationWillTerminate`): `save_relay_push` on a worker thread, waited for at most
+/// `timeout_ms` (more than 0), so the calling thread never hangs. Done in time: the push's own
+/// envelope. Not done in time: error code `busy` (class `retryable`); the push goes on while the
+/// process lives, and its push-waiting flag (raised before it sent anything) tells the next start
+/// (`status`'s `push_waiting`), whose `pull` sends the saves first. A second call while one runs
+/// answers `busy` at once. Ported from ACNH-Universal's `FinalPush::run_bounded` (#365).
+///
+/// # Safety
+/// As `save_relay_pull`.
+#[no_mangle]
+pub unsafe extern "C" fn save_relay_push_bounded(
+    manifest_json: *const c_char,
+    saves_dir: *const c_char,
+    resolve: *const c_char,
+    timeout_ms: u32,
+) -> *mut c_char {
+    guard("push", || {
+        if timeout_ms == 0 {
+            return Err(Error::Usage("timeout_ms must be more than 0".into()));
+        }
+        // Copied to owned strings here: the app frees its pointers when this returns.
+        let args = game_args("push", manifest_json, saves_dir, resolve, true)?;
+        if FINAL_PUSH.swap(true, Ordering::SeqCst) {
+            return Err(Error::Busy("a final push is already running".into()));
+        }
+        let (done, finished) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("save-relay final push".into())
+            .spawn(move || {
+                let line = catch_unwind(AssertUnwindSafe(|| run_json("push", args, None)))
+                    .unwrap_or_else(|_| Err(Error::Io("internal error".into())));
+                FINAL_PUSH.store(false, Ordering::SeqCst);
+                let _ = done.send(line);
+            });
+        if spawned.is_err() {
+            FINAL_PUSH.store(false, Ordering::SeqCst);
+            return Err(Error::Io(
+                "the final push could not start its thread".into(),
+            ));
+        }
+        match finished.recv_timeout(std::time::Duration::from_millis(timeout_ms.into())) {
+            Ok(line) => line,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err(Error::Io("internal error".into()))
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(Error::Busy(format!(
+                "the push did not finish within {timeout_ms} ms; it goes on while the app runs, and the saves stay marked waiting for the next start"
+            ))),
+        }
+    })
+}
+
 /// What a pull or push would do, changing nothing. Returns the `--json` envelope (`status`).
 ///
 /// # Safety

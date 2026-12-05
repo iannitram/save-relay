@@ -187,6 +187,68 @@ impl Device {
     }
 }
 
+impl Device {
+    /// `init` with any remote (a slow one for the bounded push).
+    fn init_remote(&self, remote: Arc<dyn save_relay::remote::Remote + Send + Sync>) -> Value {
+        let path = |sub: &str| CString::new(self.root.join(sub).to_str().unwrap()).unwrap();
+        let (home, data, config) = (path("home"), path("data"), path("config"));
+        let host = SaveRelayHost {
+            user_data: self.state as *const Mutex<App> as *mut c_void,
+            home: home.as_ptr(),
+            data: data.as_ptr(),
+            config: config.as_ptr(),
+            documents: std::ptr::null(),
+            cred_get: Some(cred_get),
+            cred_set: Some(cred_set),
+            cred_delete: Some(cred_delete),
+            http: Some(http),
+        };
+        serde_json::from_str(&unsafe {
+            init_with_net(&host, Some(remote), None, ClientSet::shipped())
+        })
+        .unwrap()
+    }
+}
+
+/// A `MemoryRemote` whose writes wait `delay_ms` each while `slow` is set.
+struct SlowRemote {
+    inner: Arc<MemoryRemote>,
+    slow: std::sync::atomic::AtomicBool,
+    delay_ms: u64,
+}
+
+impl save_relay::remote::Remote for SlowRemote {
+    fn list(&self, dir: &str) -> save_relay::error::Result<Vec<save_relay::remote::RemoteEntry>> {
+        self.inner.list(dir)
+    }
+    fn get(&self, path: &str) -> save_relay::error::Result<(Vec<u8>, String)> {
+        self.inner.get(path)
+    }
+    fn put(
+        &self,
+        path: &str,
+        bytes: &[u8],
+        pre: &save_relay::remote::Precondition,
+    ) -> save_relay::error::Result<String> {
+        if self.slow.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(self.delay_ms));
+        }
+        self.inner.put(path, bytes, pre)
+    }
+    fn mkcol(&self, dir: &str) -> save_relay::error::Result<()> {
+        self.inner.mkcol(dir)
+    }
+    fn copy(&self, from: &str, to: &str) -> save_relay::error::Result<()> {
+        self.inner.copy(from, to)
+    }
+    fn move_to(&self, from: &str, to: &str) -> save_relay::error::Result<()> {
+        self.inner.move_to(from, to)
+    }
+    fn delete(&self, path: &str) -> save_relay::error::Result<()> {
+        self.inner.delete(path)
+    }
+}
+
 /// Read, parse and free a returned string.
 fn envelope(pointer: *mut c_char) -> Value {
     assert!(!pointer.is_null());
@@ -639,4 +701,73 @@ fn a_checkpoint_keeps_the_mark_and_the_push_clears_it() {
 
     let bad = checkpoint(&phone.saves(), Some("keep-both"));
     assert_eq!(bad["ok"], false, "{bad}");
+}
+
+fn push_bounded(dir: &Path, timeout_ms: u32) -> Value {
+    envelope(unsafe {
+        save_relay_push_bounded(
+            c(MANIFEST).as_ptr(),
+            c(dir.to_str().unwrap()).as_ptr(),
+            std::ptr::null(),
+            timeout_ms,
+        )
+    })
+}
+
+fn push_waiting(dir: &Path) -> bool {
+    let status = envelope(unsafe {
+        save_relay_status(c(MANIFEST).as_ptr(), c(dir.to_str().unwrap()).as_ptr())
+    });
+    assert_eq!(status["ok"], true, "{status}");
+    status["data"]["push_waiting"].as_bool().unwrap()
+}
+
+/// #365: the bounded final push answers with the push's envelope in time, says `busy` when it
+/// is not done in time (the flag then tells the next start), and does not run two at once.
+#[test]
+fn the_bounded_final_push_answers_in_time_or_leaves_the_push_waiting() {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let memory = Arc::new(MemoryRemote::new());
+    let server = Arc::new(SlowRemote {
+        inner: memory.clone(),
+        slow: std::sync::atomic::AtomicBool::new(false),
+        delay_ms: 400,
+    });
+    let phone = Device::new("phone-bounded");
+    assert_eq!(phone.init_remote(server.clone())["ok"], true);
+    assert_eq!(setup("phone")["ok"], true);
+
+    assert_eq!(push_bounded(&phone.saves(), 0)["error"]["code"], "usage");
+
+    std::fs::write(phone.saves().join("slot1.sav"), b"chapter one").unwrap();
+    let done = push_bounded(&phone.saves(), 10_000);
+    assert_eq!(done["command"], "push");
+    assert_eq!(action(&done), "pushed");
+    assert!(!push_waiting(&phone.saves()));
+
+    // Each write now takes 400 ms: a 50 ms bound runs out.
+    server.slow.store(true, std::sync::atomic::Ordering::SeqCst);
+    std::fs::write(phone.saves().join("slot1.sav"), b"chapter two").unwrap();
+    let late = push_bounded(&phone.saves(), 50);
+    assert_eq!(late["ok"], false, "{late}");
+    assert_eq!(late["command"], "push");
+    assert_eq!(late["error"]["code"], "busy");
+    assert!(push_waiting(&phone.saves()), "the flag is up while it runs");
+    let second = push_bounded(&phone.saves(), 50);
+    assert_eq!(second["error"]["code"], "busy", "{second}");
+
+    // The late push goes on and finishes; then the flag is down.
+    server
+        .slow
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while push_waiting(&phone.saves()) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the late push never finished"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let again = push_bounded(&phone.saves(), 10_000);
+    assert_eq!(action(&again), "noop");
 }

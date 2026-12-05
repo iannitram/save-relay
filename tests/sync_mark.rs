@@ -651,3 +651,92 @@ fn a_deferred_checkpoint_changes_nothing() {
     assert_eq!(mark(&w.remote), launched);
     assert_eq!(amd.store.load_session(GAME).unwrap(), session);
 }
+
+// #365: every push and checkpoint raises the push-waiting flag before it sends anything; only a
+// sync that leaves the saves in step lowers it. `status` reports it.
+
+fn waiting(m: &Machine, remote: &MemoryRemote, now: u64) -> bool {
+    status(&m.session(remote, now), &m.game, &m.store)
+        .unwrap()
+        .push_waiting
+}
+
+#[test]
+fn a_push_that_goes_leaves_no_push_waiting_flag() {
+    let w = World::new();
+    let amd = w.machine(AMD);
+    amd.save("one");
+    assert_eq!(amd.push(&w.remote, NOW).sync.action, Action::Pushed);
+    assert!(!amd.store.push_waiting(GAME));
+    assert!(!waiting(&amd, &w.remote, NOW + 1));
+    amd.save("two");
+    assert_eq!(
+        amd.checkpoint(&w.remote, NOW + 60).sync.action,
+        Action::Pushed
+    );
+    assert!(!amd.store.push_waiting(GAME));
+}
+
+#[test]
+fn a_deferred_push_raises_the_flag_and_the_next_start_sends_the_saves_and_lowers_it() {
+    let w = World::new();
+    let amd = w.machine(AMD);
+    amd.save("one");
+    amd.push(&w.remote, NOW);
+    amd.pull(&w.remote, NOW + 60, None, false);
+
+    amd.save("two");
+    w.remote.set_reachable(false);
+    assert_eq!(amd.push(&w.remote, NOW + 120).sync.action, Action::Deferred);
+    w.remote.set_reachable(true);
+    assert!(amd.store.push_waiting(GAME));
+    assert!(waiting(&amd, &w.remote, NOW + 150));
+
+    let data = amd.pull(&w.remote, NOW + 180, None, false);
+    assert_eq!(data.sync.action, Action::Pushed);
+    assert!(!amd.store.push_waiting(GAME));
+}
+
+#[test]
+fn a_conflicting_push_keeps_the_flag_until_it_is_settled() {
+    let w = World::new();
+    let amd = w.machine(AMD);
+    let tablet = w.machine(TABLET);
+    tablet.save("tablet");
+    tablet.push(&w.remote, NOW);
+    amd.save("amd");
+    assert_eq!(amd.push(&w.remote, NOW + 60).sync.action, Action::Conflict);
+    assert!(amd.store.push_waiting(GAME));
+
+    let data = push(
+        &amd.session(&w.remote, NOW + 120),
+        &amd.game,
+        &amd.store,
+        Some(Resolve::KeepLocal),
+    )
+    .unwrap();
+    assert_eq!(data.sync.action, Action::Pushed);
+    assert!(!amd.store.push_waiting(GAME));
+}
+
+#[test]
+fn the_flag_keeps_its_first_since_and_clearing_twice_is_fine() {
+    let w = World::new();
+    let amd = w.machine(AMD);
+    amd.store.mark_push_waiting(GAME, NOW).unwrap();
+    assert!(amd.store.push_waiting(GAME));
+    // Raising it again keeps the first `since`.
+    amd.store.mark_push_waiting(GAME, NOW + 60).unwrap();
+    let text = fs::read_to_string(
+        w.root
+            .join(AMD)
+            .join("data")
+            .join("push-waiting")
+            .join(format!("{GAME}.json")),
+    )
+    .unwrap();
+    assert!(text.contains(&NOW.to_string()), "{text}");
+    amd.store.clear_push_waiting(GAME).unwrap();
+    amd.store.clear_push_waiting(GAME).unwrap();
+    assert!(!amd.store.push_waiting(GAME));
+}

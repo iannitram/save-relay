@@ -310,6 +310,32 @@ public final class SaveRelay {
         }
     }
 
+    /// The final push of an app that is ending (`applicationWillTerminate`): `push` on a worker,
+    /// waited for at most `timeoutMs`, so the main thread never hangs. Done in time: `push`'s
+    /// envelope. Not done: error code `busy`; the push-waiting flag (`push_waiting` in `status`)
+    /// makes the next `pull` send the saves first.
+    public func pushBounded(
+        manifestJson: String?,
+        savesDir: String?,
+        resolve: String? = nil,
+        timeoutMs: UInt32 = 3000
+    ) -> String {
+        withOptionalCString(manifestJson) { manifestPointer in
+            withOptionalCString(savesDir) { savesPointer in
+                withOptionalCString(resolve) { resolvePointer in
+                    takeString(
+                        save_relay_push_bounded(
+                            manifestPointer,
+                            savesPointer,
+                            resolvePointer,
+                            timeoutMs
+                        )
+                    )
+                }
+            }
+        }
+    }
+
     public func status(manifestJson: String?, savesDir: String?) -> String {
         withOptionalCString(manifestJson) { manifestPointer in
             withOptionalCString(savesDir) { savesPointer in
