@@ -282,11 +282,10 @@ fn a_changed_identity_between_runs_restarts_the_file_and_installs_the_new_bytes(
     assert!(s
         .run_options(&s.crashing_at(Boundary::Checkpointed, 1))
         .is_err());
-    s.source
-        .revs
-        .lock()
-        .unwrap()
-        .insert(format!("game-files/{APP}/files/big.bin"), "rev-2".into());
+    s.source.revs.lock().unwrap().insert(
+        format!("game-files/{APP}/{OS}/files/big.bin"),
+        "rev-2".into(),
+    );
     let first = s.run();
     if let Err(error) = &first {
         assert_eq!(error.code(), "remote_changed");

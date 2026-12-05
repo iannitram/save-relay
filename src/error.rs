@@ -81,6 +81,14 @@ pub enum Error {
     /// Game files: a file in the destination is not ours or is not what the manifest says;
     /// it is never overwritten.
     DestinationConflict(String),
+    /// Game files: the device has too little free space for what is still to fetch (checked
+    /// before a file is fetched), or a write failed because the volume is full. The checkpoint
+    /// stays. Class `fatal`: running again fails the same way until space is freed.
+    StorageFull(String),
+    /// The account on the service is full, and the service said so on an upload (Dropbox
+    /// `insufficient_space`, WebDAV 507, Drive `storageQuotaExceeded`). The string is the
+    /// service's label. Nothing was written; class `fatal` until space is freed there.
+    AccountFull(String),
     /// Game files: another download already holds this destination.
     Busy(String),
     /// Game files: the manifest or a file it lists is not on the service (yet). The owner may
@@ -141,6 +149,8 @@ impl Error {
             Error::RemoteRevised(_) => "remote_changed",
             Error::IntegrityFailed(_) => "integrity_failed",
             Error::DestinationConflict(_) => "destination_conflict",
+            Error::StorageFull(_) => "storage_full",
+            Error::AccountFull(_) => "account_full",
             Error::Busy(_) => "busy",
             Error::NotYetUploaded(_) => "not_yet_uploaded",
         }
@@ -242,6 +252,11 @@ impl fmt::Display for Error {
             Error::RemoteRevised(m) => write!(f, "the file was replaced on the server meanwhile: {m}"),
             Error::IntegrityFailed(m) => write!(f, "the downloaded file is not what the manifest lists: {m}"),
             Error::DestinationConflict(m) => write!(f, "{m}"),
+            Error::StorageFull(m) => write!(f, "{m}"),
+            Error::AccountFull(s) => write!(
+                f,
+                "the {s} account is full: free some space there (or get more), then run this again"
+            ),
             Error::Busy(m) => write!(f, "{m}"),
             Error::NotYetUploaded(m) => write!(f, "not on the server yet: {m}"),
         }

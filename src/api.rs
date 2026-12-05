@@ -475,8 +475,10 @@ pub fn exit_code(error: &Error) -> i32 {
         | Error::Changed
         | Error::ChangedRepair(_)
         | Error::MissingDriveClaim { .. }
+        | Error::AccountFull(_)
         | Error::NotFound(_) => 5,
         Error::Io(_)
+        | Error::StorageFull(_)
         | Error::IntegrityFailed(_)
         | Error::DestinationConflict(_)
         | Error::Busy(_) => 1,
