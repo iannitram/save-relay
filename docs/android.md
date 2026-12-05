@@ -6,19 +6,19 @@ This note records platform rules verified on Android 15 (API 35) devices so ever
 
 ## When a phone app pulls and pushes
 
-These are the moments an Android app calls save-relay, as ACNH-Universal's Android app ships them (links below), fitted to the owner's rule for phones (ruling Q11 of 2026-11-25: write the open-elsewhere mark at launch; clear it with a successful push when the app pauses or goes to the background; a failed push leaves the mark up as a warning). Nothing here is device-verified in this repo.
+These are the moments an Android app calls save-relay, as ACNH-Universal's Android app ships them (links below), under the owner's rule for phones (Q11 as changed by owner ruling 2026-12-05, "Keep the lock until quit": the open-elsewhere mark is written at launch and stays until the game quits; the background push is a checkpoint that keeps it; a failed push leaves it up as a warning). Nothing here is device-verified in this repo.
 
 | Moment | Call | Notes |
 |---|---|---|
 | Before Play | `pull` on a worker thread, with a "syncing" screen | Start the game only after `ok`, or when save sync is not set up. `conflict`: ask, then `pull` again with `keep-server` or `keep-local`. `held`: show the other device and offer Check again; the C interface has no play-anyway yet (ROADMAP P4). Offline: keep the person on the screen with Retry rather than starting on an old save. A pull writes the mark (Q11). |
-| App goes to the background (`onPause` / `APP_CMD_PAUSE`) | `push` on a worker thread; return at once | A successful push clears the mark (Q11); a failed one leaves it up. The process may be frozen or killed right after, so never block the main thread on it. |
-| Game quits, or the activity is destroyed | `push`, waited for at most about 3 s | The main thread must not hang while Android ends the activity. Write your own "push waiting" flag file before the push starts and remove it when it succeeds; if the wait runs out, leave the flag. |
+| App goes to the background (`onPause` / `APP_CMD_PAUSE`) | `checkpoint` on a worker thread; return at once | The saves go up, but this device keeps its mark and its play session: another device still sees the game as open here (#364). The process may be frozen or killed right after, so never block the main thread on it. |
+| Game quits, or the activity is destroyed | `push`, waited for at most about 3 s | The real quit: a successful `push` clears the mark. The main thread must not hang while Android ends the activity. Write your own "push waiting" flag file before the push starts and remove it when it succeeds; if the wait runs out, leave the flag. |
 | Next start | `push` first when the flag is there, then `pull` | The flag file is what saves the progress of a push that did not finish in time. |
 | A restart or "back to the start screen" inside the app | the bounded push above, after saying "Saving..." on screen | Draw the notice before the push starts: a blank pause of seconds reads as a crash. |
 
 - **One sync at a time.** Run the pull, the background push and the final push through one lock in the app, and let only the first caller run the final push (the others return at once).
 - **The bound is the app's.** The C interface has no bounded push and no waiting flag today: the app runs `push` on its own worker and waits on it. Moving both into the library is not decided.
-- **ACNH's variant.** ACNH-Universal's background push is a checkpoint: it keeps this device marked as playing through the background push and writes the mark back right after (its own Rust over save-relay, `crates/core/src/relay.rs` `SaveRelay::checkpoint`). That differs from Q11, which clears the mark on the background push; this guide follows Q11.
+- **Checkpoint, not push, in the background.** `checkpoint` is ported from ACNH-Universal's own checkpoint (`crates/core/src/relay.rs` `SaveRelay::checkpoint`), which keeps the device marked as playing through the background push.
 
 Sources: the bounded final push and its waiting flag, ACNH-Universal PR #424 ([`051faf5`](https://github.com/iannitram/ACNH-Universal/commit/051faf52), [`07d8beb`](https://github.com/iannitram/ACNH-Universal/commit/07d8beb0)); "Saving..." before a restart, [`b6bdd63`](https://github.com/iannitram/ACNH-Universal/commit/b6bdd63887c629f21fa0843857f2240717205d97) (#677/#690); pull before the game and the background push, [`44f39b3`](https://github.com/iannitram/ACNH-Universal/commit/44f39b37), [`dc9fd7b`](https://github.com/iannitram/ACNH-Universal/commit/dc9fd7b1).
 
