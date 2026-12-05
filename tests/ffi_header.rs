@@ -65,3 +65,27 @@ fn every_exported_signature_matches_the_header() {
     }
     assert!(seen >= 12, "found only {seen} exported functions");
 }
+
+/// A host written in C++ or Objective-C must not throw or longjmp out of a callback through the
+/// library's Rust frames (potn-dev#386, ACNH-Universal #682): the header says so beside the
+/// callbacks, and says what to do instead.
+#[test]
+fn the_header_says_callbacks_return_normally() {
+    let header = compact(&std::fs::read_to_string("include/save_relay.h").unwrap());
+    let rule = header
+        .split_once(&compact("CALLBACKS RETURN NORMALLY."))
+        .expect("the callback rule is in the header")
+        .1;
+    let host = rule
+        .find(&compact("typedef struct SaveRelayHost {"))
+        .expect("the rule comes before SaveRelayHost");
+    let rule = &rule[..host];
+    for words in [
+        "C++ exception",
+        "Objective-C exception",
+        "longjmp",
+        "Catch everything",
+    ] {
+        assert!(rule.contains(&compact(words)), "the rule names {words}");
+    }
+}
