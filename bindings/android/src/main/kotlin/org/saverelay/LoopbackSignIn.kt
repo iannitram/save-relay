@@ -132,7 +132,12 @@ class LoopbackSignIn(
             waiting = server
         }
         Thread({ listen(server, state, gen) }, "save-relay sign-in").start()
-        open(url)
+        try {
+            open(url)
+        } catch (t: Throwable) {
+            cancel(gen)
+            throw t
+        }
         return gen
     }
 
@@ -219,14 +224,15 @@ class LoopbackSignIn(
                 }
                 if (err != null) {
                     reply(socket.getOutputStream(), 200, page(words.cancelled))
-                    return queryParam(query, "error_description") ?: err
+                    return queryParam(query, "error_description")?.takeIf { it.isNotEmpty() }
+                        ?: err.ifEmpty { "cancelled" }
                 }
                 // Back to the app before the code is exchanged: a backgrounded app on Android 15+
                 // has no outbound network (docs/android.md).
                 reply(socket.getOutputStream(), 200, returnPage())
                 closeQuietly(socket)
                 if (!waitForNetwork(gen)) return "cancelled"
-                return finish(redirectBase() + target)
+                return finish(redirectBase() + target, gen)
             } catch (ignored: SocketTimeoutException) {
                 // one connection that never sent its request: wait for the next
             } catch (e: SocketException) {
@@ -237,19 +243,28 @@ class LoopbackSignIn(
         }
     }
 
-    private fun finish(redirectUrl: String): String? {
+    private fun finish(redirectUrl: String, gen: Int): String? {
         var error: String? = null
         for (attempt in 1..FINISH_TRIES) {
+            if (synchronized(lock) { generation != gen || cancelled }) return "cancelled"
             val answer = relay.signInFinish(redirectUrl)
             if (answer.contains("\"ok\":true")) return null
             error = errorMessage(answer)
             val code = jsonString(answer, "code")
             if (code != "server_unreachable" && code != "server_error") break
             if (attempt < FINISH_TRIES) {
-                try {
-                    Thread.sleep(FINISH_RETRY_MS)
-                } catch (ignored: InterruptedException) {
-                    break
+                val deadline = System.currentTimeMillis() + FINISH_RETRY_MS
+                synchronized(lock) {
+                    while (generation == gen && !cancelled) {
+                        val remaining = deadline - System.currentTimeMillis()
+                        if (remaining <= 0L) break
+                        try {
+                            lock.wait(remaining)
+                        } catch (ignored: InterruptedException) {
+                            return error
+                        }
+                    }
+                    if (generation != gen || cancelled) return "cancelled"
                 }
             }
         }
