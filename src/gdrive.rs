@@ -381,6 +381,10 @@ impl Drive {
                 200..=299 => Ok(response),
                 status if pass.contains(&status) => Ok(response),
                 404 => Err(Error::NotFound(path.into())),
+                // An upload to a full account: say so, instead of a bare 403.
+                403 if reasons.iter().any(|r| r == "storageQuotaExceeded") => {
+                    Err(Error::AccountFull("Google Drive".into()))
+                }
                 403 => Err(Error::Server(match reasons.first() {
                     Some(reason) => format!("drive: HTTP 403 ({reason})"),
                     None => "drive: HTTP 403".into(),

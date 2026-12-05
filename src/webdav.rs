@@ -280,12 +280,18 @@ fn parent_path(path: &str) -> String {
 /// (on COPY/MOVE it is `Error::Server("exists")`); 404 is `Error::NotFound(path)`; 409 on
 /// PUT/MKCOL/MOVE/COPY is `Error::NotFound(parent)`. 404 on PUT is `Error::NotFound(parent)` too:
 /// Nextcloud answers a PUT under a missing folder with 404, not 409. `parent` is the path without
-/// its last segment, `""` at the top of the files root.
+/// its last segment, `""` at the top of the files root. 507 (Insufficient Storage) on
+/// PUT/MKCOL/COPY/MOVE is `Error::AccountFull`: the account's quota, or the server's disk, is
+/// full.
 /// The password is never logged or put in an error message.
 pub struct WebDav {
     files_url: String,
     auth: String,
     transport: std::sync::Arc<dyn crate::http::Transport>,
+}
+
+fn account_full() -> Error {
+    Error::AccountFull("Nextcloud".into())
 }
 
 impl WebDav {
@@ -380,6 +386,7 @@ impl WebDav {
             })),
             404 => Err(Error::NotFound(from.to_string())),
             401 | 403 => Err(Error::AuthFailed),
+            507 => Err(account_full()),
             status => Err(Error::Server(format!("{} {}: {}", method, from, status))),
         }
     }
@@ -402,6 +409,7 @@ impl WebDav {
                 409 => Err(Error::NotFound(parent_path(path))),
                 412 if method == "PUT" => Err(Error::Changed),
                 401 | 403 => Err(Error::AuthFailed),
+                507 if matches!(method, "PUT" | "MKCOL") => Err(account_full()),
                 _ => Err(Error::Server(format!(
                     "{} {}: {}",
                     method, path, response.status
