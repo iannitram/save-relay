@@ -10,3 +10,9 @@ The full licence text is kept in the header of that function's source file.
 craft-atomic, from craft-libs (https://github.com/iannitram/craft-libs), pinned at
 commit 72ae8f3640bc605f489a5eb46bcc0f4aa9dc649c. Licence: MIT OR Apache-2.0.
 Used by src/local.rs for crash-safe writes of config and state files.
+
+ACNH-Universal (https://github.com/iannitram/ACNH-Universal), MIT licence
+Copyright (c) 2026 ACNHRecomp contributors
+Used in src/dropbox/upload.rs: the Dropbox upload session and content hash,
+ported from crates/core/src/relay/cloud_stream.rs at commit
+398266b50832eeed077a14756e1aa2743080a176.

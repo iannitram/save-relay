@@ -8,6 +8,9 @@
 //!
 //! The request builders and answer parsers are pure; `Dropbox` sends them through a
 //! `http::Transport` with a bearer token from `oauth::TokenSource`.
+//!
+//! Large files for the publisher (#328) go up through an upload session (`upload`):
+//! `Dropbox::upload_large`, with Dropbox's `content_hash` and `Dropbox::matching_file`.
 
 use crate::error::{Error, Result};
 use crate::gamefiles::{
@@ -19,6 +22,12 @@ use crate::remote::{Precondition, Remote, RemoteEntry};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
+
+mod upload;
+pub use upload::{
+    content_hash, ContentHasher, ReadSeek, UploadCursor, Uploaded, HASH_BLOCK, UPLOAD_CHUNK,
+    UPLOAD_CHUNK_MAX,
+};
 
 /// The longest a single retry waits, whatever `Retry-After` says: a buggy or hostile
 /// server cannot stall a sync for hours.
@@ -108,6 +117,9 @@ pub enum Op {
     /// A ranged download (`GameSource::fetch`): 206 is success, and 200 and 416 are handed to
     /// the caller, which judges the range.
     Range,
+    /// An upload session call (`upload_session/start`, `append_v2`, `finish`): a 409 is handed
+    /// to the caller, which reads its offset, lost-session or conflict error.
+    Session,
 }
 
 /// What a backend does with an answer.
@@ -131,6 +143,7 @@ pub enum Outcome {
 /// |---|---|---|---|
 /// | 200 | | any | Ok |
 /// | 206, 416 | | Range | Ok (the caller judges the range) |
+/// | 409 | | Session | Ok (the caller reads the error) |
 /// | 401 | | any | Refresh |
 /// | 429, 500-599 | | any | Retry |
 /// | 409 | `path/conflict/folder` | Mkcol | Ok (already a folder) |
@@ -155,6 +168,7 @@ pub fn classify(op: Op, status: u16, body: &str, path: &str) -> Outcome {
     match status {
         200 => return Outcome::Ok,
         206 | 416 if op == Op::Range => return Outcome::Ok,
+        409 if op == Op::Session => return Outcome::Ok,
         401 => return Outcome::Refresh,
         429 | 500..=599 => return Outcome::Retry,
         409 => {}
