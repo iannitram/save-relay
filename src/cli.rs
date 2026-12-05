@@ -33,7 +33,7 @@
 use crate::api::{
     self, Action, AnswerData, HistoryData, InstallWrapData, InstallWrapSkipReason,
     InstallWrapSkipped, LaunchOptionData, SetupData, Side, SignInPrompt, SteamCloud, SteamGame,
-    SteamGamesData, SteamSaves, SyncReport, WhereData, WhichData, WhichSource,
+    SteamGamesData, SteamSaves, SyncReport, UninstallData, WhereData, WhichData, WhichSource,
 };
 use crate::clients::{self, Client, ClientSet};
 use crate::creds::{self, CredentialStore, Secret};
@@ -224,6 +224,14 @@ pub enum Command {
         remove: bool,
         dry_run: bool,
         no_steam_cloud: bool,
+    },
+    /// #383: `uninstall [--forget] [--yes] [--dry-run]`: take save-relay out of every Steam launch
+    /// option and prune its own `localconfig.vdf` backups; with `forget`, also remove this
+    /// machine's stored sign-in and state folders (asked first unless `yes`).
+    Uninstall {
+        forget: bool,
+        yes: bool,
+        dry_run: bool,
     },
     /// M12: `answer <game> <answer>` (`pending::Answer::parse`).
     Answer {
@@ -656,6 +664,15 @@ pub fn parse(args: &[String]) -> Result<Args> {
                 }
             }
         }
+        "uninstall" => {
+            let flags = split(&args[1..], &[], &["--forget", "--yes", "--dry-run"])?;
+            require(&flags.positionals, 0, &[])?;
+            Command::Uninstall {
+                forget: flags.has("--forget"),
+                yes: flags.has("--yes"),
+                dry_run: flags.has("--dry-run"),
+            }
+        }
         "answer" => {
             let flags = split(&args[1..], &["--slot"], &[])?;
             require(&flags.positionals, 2, &["<game>", "<answer>"])?;
@@ -960,7 +977,7 @@ pub fn connect_before_via(
 
 /// The command's name as it appears in the envelope: "pull" (`Pull` and `PullAnyway`), "push",
 /// "status", "history", "restore", "setup" (both setup forms), "wrap", "which",
-/// "steam-games", "install-wrap", "answer", "where", "picture", "panel", "help", "version".
+/// "steam-games", "install-wrap", "uninstall", "answer", "where", "picture", "panel", "help", "version".
 pub fn command_name(command: &Command) -> &'static str {
     match command {
         Command::Pull { .. } | Command::PullAnyway { .. } => "pull",
@@ -976,6 +993,7 @@ pub fn command_name(command: &Command) -> &'static str {
         Command::SteamGames { .. } => "steam-games",
         Command::LaunchOption { .. } => "launch-option",
         Command::InstallWrap { .. } => "install-wrap",
+        Command::Uninstall { .. } => "uninstall",
         Command::Answer { .. } => "answer",
         Command::Where => "where",
         Command::Picture { .. } => "picture",
@@ -1004,6 +1022,7 @@ Commands:
   steam-games [--no-steam-cloud] [--refresh]
   install-wrap (<appid>... | --all-known) [--remove] [--dry-run]
   install-wrap --no-steam-cloud [--dry-run]
+  uninstall [--forget] [--yes] [--dry-run]
   launch-option <appid> [--remove] [--current=<text>]
   answer  <game> keep-server|keep-local|play-anyway|wait [--slot <n>]
   where
@@ -1317,6 +1336,14 @@ pub fn run_with_net(
     if let Command::Repair { game, yes } = &command {
         return repair_command(game, *yes, json, stdin, stdout, &context);
     }
+    if let Command::Uninstall {
+        forget,
+        yes,
+        dry_run,
+    } = &command
+    {
+        return uninstall_command(*forget, *yes, *dry_run, json, stdin, stdout, &context);
+    }
     if let Command::GameFiles(game_files) = &command {
         return match game_files::execute(game_files, json, stdout, &context) {
             Ok(done) => {
@@ -1529,6 +1556,9 @@ fn execute(command: Command, stdin: &mut dyn Read, cx: &Context) -> Result<Outco
             dry_run,
             no_steam_cloud,
         } => install_wrap(app_ids, all_known, remove, dry_run, no_steam_cloud, cx),
+        Command::Uninstall { .. } => {
+            unreachable!("uninstall runs with confirmation in run_with_net")
+        }
         Command::Answer { game, answer } => answer_command(&game, answer, cx),
         Command::Where => where_command(cx),
         Command::Picture { game, entry, out } => picture_command(&game, &entry, &out, cx),
@@ -2095,7 +2125,9 @@ fn global_status(cx: &Context) -> Result<Outcome> {
 }
 
 /// Remove saved credentials before removing configuration, allowing a failed deletion to be retried.
-fn sign_out(cx: &Context) -> Result<Outcome> {
+/// The credential-store accounts this machine's sign-in may be filed under: the saved config's,
+/// and the pending sign-ins of Google Drive and Dropbox.
+fn sign_in_accounts(cx: &Context) -> Result<BTreeSet<String>> {
     let mut accounts = BTreeSet::new();
     if let Some(config) = cx.store.load_config()? {
         accounts.extend(service::credential_accounts(&config)?);
@@ -2103,7 +2135,11 @@ fn sign_out(cx: &Context) -> Result<Outcome> {
     for service in [Service::Gdrive, Service::Dropbox] {
         accounts.insert(service::pending_account(service));
     }
-    for account in accounts {
+    Ok(accounts)
+}
+
+fn sign_out(cx: &Context) -> Result<Outcome> {
+    for account in sign_in_accounts(cx)? {
         cx.creds.delete(&account)?;
     }
     cx.store.clear_config()?;
@@ -2825,6 +2861,189 @@ fn install_wrap(
     )?;
     data.skipped = skipped;
     Ok(install_wrap_outcome(&data))
+}
+
+/// How to remove the Decky plugin: Decky Loader's own plugin list does it, not this program.
+const DECKY_REMOVAL: &str = "To remove the Decky plugin in Game Mode: press the three-dots (quick access) button, open the Decky plug-in icon, open its settings (the gear), choose Plugins, and uninstall Save Relay there.";
+
+/// `uninstall [--forget] [--yes] [--dry-run]`: Steam must not be running (checked first; Steam
+/// is never closed). Takes save-relay out of every Steam launch option that has it, restoring
+/// the previous option, then prunes its own `localconfig.vdf` backups to the newest few. With
+/// `--forget` (asked first on a terminal; `--yes` skips the question; `--json` without `--yes`
+/// does not forget) it also deletes this machine's stored sign-in and its state folders. Saves
+/// on this machine and on the service are never touched.
+fn uninstall_command(
+    forget: bool,
+    yes: bool,
+    dry_run: bool,
+    json: bool,
+    stdin: &mut dyn Read,
+    stdout: &mut dyn Write,
+    cx: &Context,
+) -> i32 {
+    let result = (|| -> Result<Outcome> {
+        if steam::launch::steam_running(cx.platform, &cx.vars.home)? {
+            return Err(Error::SteamRunning);
+        }
+        let approved = if !forget {
+            false
+        } else if yes || dry_run {
+            true
+        } else if json {
+            false
+        } else {
+            eprint!(
+                "Remove this machine's stored sign-in and save-relay's state folders? Saves on this machine and on the service are not deleted. [y/N] "
+            );
+            let mut answer = String::new();
+            let mut byte = [0u8; 1];
+            while stdin.read(&mut byte)? == 1 && byte[0] != b'\n' {
+                if byte[0].is_ascii() {
+                    answer.push(byte[0] as char);
+                }
+            }
+            answer.trim().eq_ignore_ascii_case("y") || answer.trim().eq_ignore_ascii_case("yes")
+        };
+        let binary = std::env::current_exe()?;
+        let env = |name: &str| std::env::var(name).ok();
+        let steam_side = match steam::find_root(cx.platform, cx.vars, &env) {
+            Ok(root) => Some(steam::launch::uninstall(
+                &root,
+                &binary,
+                dry_run,
+                cx.platform,
+                cx.now,
+            )?),
+            Err(Error::SteamNotFound(_)) => None,
+            Err(error) => return Err(error),
+        };
+        let mut removed = Vec::new();
+        if approved {
+            let mut found = false;
+            for account in sign_in_accounts(cx)? {
+                if cx.creds.get(&account)?.is_some() {
+                    found = true;
+                    if !dry_run {
+                        cx.creds.delete(&account)?;
+                    }
+                }
+            }
+            if found {
+                removed.push(format!(
+                    "the stored sign-in (in the {} credential store)",
+                    cx.creds.kind()
+                ));
+            }
+            for dir in cx.store.forget_state(dry_run)? {
+                removed.push(format!("the state folder {}", dir.display()));
+            }
+        }
+        let mut kept = vec![
+            "your saves, on this machine and on the service (never deleted)".to_string(),
+            "the Save Relay folder on the service (never deleted)".to_string(),
+        ];
+        if !approved {
+            kept.push(
+                "the stored sign-in and this machine's state folders (run uninstall --forget to remove them)"
+                    .to_string(),
+            );
+        }
+        kept.push(format!(
+            "the save-relay program itself, {} (delete that file yourself)",
+            binary.display()
+        ));
+        let (changed, skipped, backups_written, deleted, kept_backups, steam_found, steam_message) =
+            match steam_side {
+                Some(done) => (
+                    done.removed.changed,
+                    done.removed.skipped,
+                    done.removed.backups,
+                    done.backups_deleted,
+                    done.backups_kept,
+                    true,
+                    done.removed.message,
+                ),
+                None => (
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    false,
+                    "no Steam folder found: no launch option to take out".to_string(),
+                ),
+            };
+        let data = UninstallData {
+            dry_run,
+            steam_found,
+            changed,
+            skipped,
+            backups_written,
+            backups_deleted: deleted,
+            backups_kept: kept_backups,
+            forgot: approved && !dry_run,
+            removed,
+            kept,
+            decky: DECKY_REMOVAL.to_string(),
+            message: steam_message,
+        };
+        let text = uninstall_text(&data, forget && !approved);
+        Ok(outcome("uninstall", &data, text, 0))
+    })();
+    match result {
+        Ok(done) => {
+            let _ = writeln!(stdout, "{}", if json { done.json } else { done.text });
+            done.code
+        }
+        Err(error) => print_failure(stdout, json, "uninstall", &error),
+    }
+}
+
+fn uninstall_text(data: &UninstallData, forget_declined: bool) -> String {
+    let (restored, deleted, removed) = if data.dry_run {
+        ("Would restore", "Would delete", "Would remove")
+    } else {
+        ("Restored", "Deleted", "Removed")
+    };
+    let mut text = data.message.clone();
+    for change in &data.changed {
+        text.push_str(&format!(
+            "\n  {restored} {} (Steam user {}): {}",
+            change.app_id,
+            change.user_id,
+            change.after.as_deref().unwrap_or("(no launch option)")
+        ));
+    }
+    for backup in &data.backups_written {
+        text.push_str(&format!("\nbackup: {backup}"));
+    }
+    for backup in &data.backups_deleted {
+        text.push_str(&format!("\n{deleted} old backup: {backup}"));
+    }
+    if !data.backups_kept.is_empty() {
+        text.push_str(&format!(
+            "\nKept the newest {} backup(s) per Steam user.",
+            steam::launch::KEEP_BACKUPS
+        ));
+    }
+    for skipped in &data.skipped {
+        text.push_str(&format!(
+            "\nskipped {}: no localconfig.vdf (sign in to Steam once)",
+            skipped.name
+        ));
+    }
+    if forget_declined {
+        text.push_str("\n--forget: not confirmed, nothing removed (add --yes to confirm).");
+    }
+    for item in &data.removed {
+        text.push_str(&format!("\n{removed}: {item}"));
+    }
+    for item in &data.kept {
+        text.push_str(&format!("\nLeft in place: {item}"));
+    }
+    text.push('\n');
+    text.push_str(&data.decky);
+    text
 }
 
 fn install_wrap_outcome(data: &InstallWrapData) -> Outcome {

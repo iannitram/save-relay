@@ -12,6 +12,10 @@ Download the binary for your system and `SHA256SUMS` from the [releases](https:/
 
 iOS is a Must for 1.0 (my ruling of 2026-11-17, `SPEC.md` M18): the release asset is #288 and the first iPhone round trip is #289. An iOS port pins a tag and does not build save-relay from source: download `save-relay-<version>-aarch64-apple-ios.zip` and `SHA256SUMS` from that tag's release, check the zip against `SHA256SUMS` (`shasum -a 256 -c --ignore-missing SHA256SUMS`), unzip it, link `lib/libsave_relay.a` and add `bindings/ios/SaveRelay.swift` to the app. The zip keeps the repo's layout (`include/save_relay.h`, `bindings/ios/module.modulemap`), so the module map's `../../include/save_relay.h` resolves; point the app's import path at `bindings/ios`. An `rc` tag before `v1.0.0` (`v1.0.0-rc.2` or later) carries it. There is no simulator slice or xcframework. Android is a Must for 1.0 (my ruling of 2026-11-25, `SPEC.md` M20): a release asset (`.so` or `.aar`) is required but no release carries one yet. The C-interface library builds for both are #49 and the bindings on top of them are #254. Thin apps on both also use the library to install their prepared game files (`SPEC.md` M19; #309, #310).
 
+## Remove
+
+With Steam closed, run `save-relay uninstall`. It puts every Steam launch option back to what it was before Save Relay wrapped it (for every Steam user), keeps the newest three of its own `localconfig.vdf` backups per user and deletes older ones, and tells you what it left: your saves (on this machine and on the service, never deleted), the Save Relay folder on the service, and the program file, which you delete yourself. `--dry-run` shows the plan. It refuses while Steam runs. It also says how to remove the Decky plugin in Game Mode (Decky's plugin list does that). To also remove this machine's stored sign-in and its save-relay state folders, add `--forget`; it asks first (`--yes` answers for you). Run `uninstall` before deleting the program.
+
 ## Start here
 
 - `IDEA.md`: the idea, in my words.
