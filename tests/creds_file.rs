@@ -301,3 +301,21 @@ fn migrating_delete_removes_both_copies() {
     assert_eq!(text(&FileStore::new(dir.file()), "me@cloud.test"), None);
     assert!(older.get("me@cloud.test").unwrap().is_none());
 }
+
+#[test]
+fn migrating_delete_on_an_unreadable_file_keeps_the_older_store() {
+    let dir = Scratch::new("delete-corrupt-migrating");
+    let file = dir.file();
+    std::fs::write(&file, "not json: secret-keep-older").unwrap();
+    let older = Shared::default();
+    older
+        .set("me@cloud.test", &secret("keychain-copy"))
+        .unwrap();
+    let store = MigratingStore::new(FileStore::new(&file), older.clone());
+    let err = store.delete("me@cloud.test").unwrap_err();
+    assert!(!err.to_string().contains("secret-keep-older"));
+    assert_eq!(
+        older.get("me@cloud.test").unwrap().unwrap().expose(),
+        "keychain-copy"
+    );
+}

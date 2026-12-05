@@ -77,6 +77,7 @@ impl FileStore {
             _ => Path::new("."),
         };
         create_private_dir(parent)?;
+        tighten_existing(&self.path)?;
         let bytes = serde_json::to_vec(all).map_err(|_| store_error("cannot be written"))?;
         craft_atomic::WriteOptions::default()
             .with_new_file_permissions(craft_atomic::NewFilePermissions::Private)
@@ -84,6 +85,32 @@ impl FileStore {
             .map_err(|_| store_error("cannot be written"))?;
         make_private(&self.path)
     }
+}
+
+/// Strip group, other, execute, and special bits on an existing file before `craft_atomic`
+/// reads its mode, so `craft_atomic` never copies a looser mode onto the staging file carrying
+/// secrets. Owner read/write bits are kept so a read-only file (`0400`) is still refused.
+#[cfg(unix)]
+fn tighten_existing(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            let mode = meta.permissions().mode() & 0o7777;
+            let private = mode & 0o600;
+            if mode != private {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(private))
+                    .map_err(|_| store_error("cannot be made private"))?;
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(store_error("cannot be made private")),
+    }
+}
+
+#[cfg(not(unix))]
+fn tighten_existing(_path: &Path) -> Result<()> {
+    Ok(())
 }
 
 /// `0600` on Unix. `craft_atomic` keeps an existing file's mode, so a file left looser by
@@ -203,8 +230,9 @@ impl<K: CredentialStore> CredentialStore for MigratingStore<K> {
     }
 
     fn delete(&self, account: &str) -> Result<()> {
+        self.file.delete(account)?;
         let _ = self.older.delete(account);
-        self.file.delete(account)
+        Ok(())
     }
 
     fn kind(&self) -> &'static str {
