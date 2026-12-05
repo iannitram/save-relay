@@ -4,6 +4,37 @@ Android apps link `libsave_relay.a` (built with `--no-default-features --feature
 
 This note records platform rules verified on Android 15 (API 35) devices so every host app avoids the same pitfalls.
 
+## When a phone app pulls and pushes
+
+These are the moments an Android app calls save-relay, as ACNH-Universal's Android app ships them (links below), fitted to the owner's rule for phones (ruling Q11 of 2026-11-25: write the open-elsewhere mark at launch; clear it with a successful push when the app pauses or goes to the background; a failed push leaves the mark up as a warning). Nothing here is device-verified in this repo.
+
+| Moment | Call | Notes |
+|---|---|---|
+| Before Play | `pull` on a worker thread, with a "syncing" screen | Start the game only after `ok`, or when save sync is not set up. `conflict`: ask, then `pull` again with `keep-server` or `keep-local`. `held`: show the other device and offer Check again; the C interface has no play-anyway yet (ROADMAP P4). Offline: keep the person on the screen with Retry rather than starting on an old save. A pull writes the mark (Q11). |
+| App goes to the background (`onPause` / `APP_CMD_PAUSE`) | `push` on a worker thread; return at once | A successful push clears the mark (Q11); a failed one leaves it up. The process may be frozen or killed right after, so never block the main thread on it. |
+| Game quits, or the activity is destroyed | `push`, waited for at most about 3 s | The main thread must not hang while Android ends the activity. Write your own "push waiting" flag file before the push starts and remove it when it succeeds; if the wait runs out, leave the flag. |
+| Next start | `push` first when the flag is there, then `pull` | The flag file is what saves the progress of a push that did not finish in time. |
+| A restart or "back to the start screen" inside the app | the bounded push above, after saying "Saving..." on screen | Draw the notice before the push starts: a blank pause of seconds reads as a crash. |
+
+- **One sync at a time.** Run the pull, the background push and the final push through one lock in the app, and let only the first caller run the final push (the others return at once).
+- **The bound is the app's.** The C interface has no bounded push and no waiting flag today: the app runs `push` on its own worker and waits on it. Moving both into the library is not decided.
+- **ACNH's variant.** ACNH-Universal's background push is a checkpoint: it keeps this device marked as playing through the background push and writes the mark back right after (its own Rust over save-relay, `crates/core/src/relay.rs` `SaveRelay::checkpoint`). That differs from Q11, which clears the mark on the background push; this guide follows Q11.
+
+Sources: the bounded final push and its waiting flag, ACNH-Universal PR #424 ([`051faf5`](https://github.com/iannitram/ACNH-Universal/commit/051faf52), [`07d8beb`](https://github.com/iannitram/ACNH-Universal/commit/07d8beb0)); "Saving..." before a restart, [`b6bdd63`](https://github.com/iannitram/ACNH-Universal/commit/b6bdd63887c629f21fa0843857f2240717205d97) (#677/#690); pull before the game and the background push, [`44f39b3`](https://github.com/iannitram/ACNH-Universal/commit/44f39b37), [`dc9fd7b`](https://github.com/iannitram/ACNH-Universal/commit/dc9fd7b1).
+
+### Folders
+
+Keep everything in the app's private files folder (`Context.getFilesDir()`), apart from each other: save-relay's `config` and `data` folders (for example `relay-config/` and `relay-data/`), the game's saves, and the game-file download's `destDir` and `stateDir` (`SaveRelay.gameFilesDownload`: same file system, neither inside the other, neither inside a saves folder). ACNH-Universal puts its prepared game in `game/` and its saves and settings in `root/` ([`0f666bc`](https://github.com/iannitram/ACNH-Universal/commit/0f666bc4), #192). Exclude all of it from cloud backup and device transfer.
+
+### The game-file download in the background
+
+`gameFilesDownload` runs for minutes to hours. ACNH-Universal runs its download ([`2f72295`](https://github.com/iannitram/ACNH-Universal/commit/2f72295c), #230):
+
+- on Android 14 and later (API 34+), as a **user-initiated data transfer job** (`JobInfo.Builder.setUserInitiated(true)`, permission `RUN_USER_INITIATED_JOBS`, a `JobService` whose `onStopJob` cancels and asks to be rescheduled), which is not held to the daily time limit Android 15 puts on `dataSync` foreground services;
+- before that, as a **foreground service** of type `dataSync` with a progress notification and a partial wake lock.
+
+In both, call `gameFilesCancel` when the system stops the work, and `gameFilesDownload` again when it runs again: it continues where it stopped. Starting the download's service before the browser opens for the sign-in also keeps the app's network while the browser is in front (see Browser OAuth below).
+
 ## Browser OAuth (`signInStart` / `signInFinish`) on Android 15+
 
 Dropbox and Google Drive sign-in use PKCE in the system browser, returning to a loopback address (for Dropbox, `http://127.0.0.1:53710/`) served by a `ServerSocket` in the app.
