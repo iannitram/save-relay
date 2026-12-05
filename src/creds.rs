@@ -1,6 +1,7 @@
 //! The app password (Nextcloud) or refresh token (Google Drive, Dropbox), kept in the system's
 //! credential store and nowhere else (SPEC.md M6): never in a file, a log, an error message or
-//! `--json` output. A Nextcloud password is filed under `account`, a refresh token under
+//! `--json` output, unless a game embedding save-relay opts in to `FileStore` (M6, owner ruling
+//! 2026-12-05). A Nextcloud password is filed under `account`, a refresh token under
 //! `service::token_account`, a sign-in waiting for `setup --finish` under
 //! `"pending:<service key>"` (`oauth::Pending`). `KeyringStore` (Secret Service on
 //! Linux, Credential Manager on Windows, Keychain on macOS) is behind the `keyring` feature;

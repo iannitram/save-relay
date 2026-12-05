@@ -5,7 +5,8 @@
 //! every build, and macOS ties a login keychain item to the identity of the program that wrote
 //! it, so `KeyringStore` asks for the login password again after each update. A port in that
 //! position picks `MigratingStore::new(FileStore::new(<its data folder>/<name>), KeyringStore::new())`.
-//! save-relay's own CLI keeps `KeyringStore` (M6).
+//! save-relay's own CLI keeps `KeyringStore`. SPEC.md M6 allows a game to opt in to this file
+//! (owner ruling 2026-12-05).
 //!
 //! Ported from ACNH-Universal (MIT, same owner), issue #431:
 //! https://github.com/iannitram/ACNH-Universal/commit/1a3bbc63d2b67368767b3b48d889effa012a4577
