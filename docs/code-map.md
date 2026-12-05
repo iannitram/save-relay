@@ -213,6 +213,7 @@ The JSON records `LocalStore` writes, and `steam/cloud.json` through the same wr
 | `docs/assets.md` | present | the game-file installer contract (#305). Its status line says the Dropbox, Nextcloud and Drive sources are implemented for the C interface and tested over fakes and local servers; there is no real Dropbox or Drive check, and pause as a state apart from cancel and handle-based sessions are not built | |
 | `docs/android.md` | present | Android sign-in rules; its "verified on Android 15" line has no recorded run | |
 | `docs/3ds.md` | present | 3DS bridge design; nothing implemented (planned, #300, #319) | |
+| `3ds/` | in review (#405) | `save-relay-3ds`, its own crate and workspace: the console app's platform layer (#341): `http::CurlTransport` (save-relay's `Transport` over libcurl and mbedTLS, checks always on), `ctr_fs::SaveArchive` (console only: list, read, write, delete, commit), `skip`; adapted from Cloudpoint (MIT, `NOTICE`); host tests only, never built for the console yet (`3ds/README.md`) | depends on this crate with `--no-default-features` (`http`, `error`) |
 | `docs/PRIVACY.md` | present | the OAuth apps' privacy policy; does not yet cover mobile or game files | |
 | `docs/adr/0001`-`0004` | present | current-is-a-history-entry; storage backends; mark, wrap, cards, panel; Steam games without Steam Cloud | |
 | `docs/audit-2026-11-11.md`, `docs/design/` | present | the audit behind B1-B6 and F79-F87; design-pass material | |
