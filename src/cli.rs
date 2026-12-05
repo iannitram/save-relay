@@ -2900,11 +2900,9 @@ fn os_user_name() -> String {
         .unwrap_or_else(|| "user".to_string())
 }
 
+/// This machine's name for `setup` without `--device` (`platform::machine_name`, #356).
 fn default_device_name() -> String {
-    ["HOSTNAME", "COMPUTERNAME"]
-        .iter()
-        .find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()))
-        .unwrap_or_else(|| "device".to_string())
+    crate::platform::machine_name()
 }
 
 /// The first line of `stdin` without its line ending. Empty is `Error::Usage`.
