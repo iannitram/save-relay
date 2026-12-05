@@ -182,13 +182,158 @@ fn the_game_files_version_is_the_same_everywhere() {
     );
 }
 
+/// Comments removed (outside string literals), so doc lines and `/* */` blocks never satisfy
+/// a wrapper or field check.
+fn without_comments(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    let mut in_string = false;
+    while i < bytes.len() {
+        if in_string {
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            if ch == '\\' && i + 1 < bytes.len() {
+                i += 1;
+                let escaped = text[i..].chars().next().unwrap();
+                out.push(escaped);
+                i += escaped.len_utf8();
+            } else {
+                if ch == '"' {
+                    in_string = false;
+                }
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        if bytes[i..].starts_with(b"'\"'") {
+            out.push_str("'\"'");
+            i += 3;
+        } else if bytes[i] == b'"' {
+            in_string = true;
+            out.push('"');
+            i += 1;
+        } else if bytes[i..].starts_with(b"/*") {
+            let end = text[i + 2..].find("*/").expect("unterminated comment");
+            out.push(' ');
+            i += 2 + end + 2;
+        } else if bytes[i..].starts_with(b"//") {
+            match text[i + 2..].find('\n') {
+                Some(nl) => i += 2 + nl,
+                None => break,
+            }
+        } else {
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn is_ident(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// True when `needle` appears in `haystack` not immediately followed by an identifier character
+/// (so `request->body_len` does not satisfy `request->body`).
+fn contains_ident(haystack: &str, needle: &str) -> bool {
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let after = start + rel + needle.len();
+        if !haystack[after..].chars().next().is_some_and(is_ident) {
+            return true;
+        }
+        start += rel + 1;
+    }
+    false
+}
+
+/// The body of a non-external Kotlin method `fun <name>(...)` in comment-stripped source.
+fn kotlin_method_body<'a>(source: &'a str, name: &str) -> &'a str {
+    let marker = format!("fun {name}(");
+    let mut search = 0;
+    while let Some(rel) = source[search..].find(&marker) {
+        let pos = search + rel;
+        let line_start = source[..pos].rfind('\n').map_or(0, |i| i + 1);
+        let prefix = &source[line_start..pos];
+        if !prefix.contains("external") {
+            let decl_indent = prefix.len() - prefix.trim_start().len();
+            let rest = &source[pos + marker.len()..];
+            let mut offset = 0;
+            for line in rest.split_inclusive('\n') {
+                if offset > 0 {
+                    let trimmed = line.trim_start();
+                    let indent = line.len() - trimmed.len();
+                    let is_member = indent <= decl_indent
+                        && (trimmed.starts_with("fun ")
+                            || trimmed.starts_with("override ")
+                            || trimmed.starts_with("private ")
+                            || trimmed.starts_with("public ")
+                            || trimmed.starts_with("val ")
+                            || trimmed.starts_with("var ")
+                            || trimmed.starts_with("companion ")
+                            || trimmed.starts_with('}'));
+                    if is_member {
+                        return &rest[..offset];
+                    }
+                }
+                offset += line.len();
+            }
+            return rest;
+        }
+        search = pos + marker.len();
+    }
+    panic!("Kotlin lacks {name}");
+}
+
+/// True when `native(` is called in comment-stripped Kotlin source outside `external fun` declarations.
+fn kotlin_calls_native(source: &str, native: &str) -> bool {
+    let call = format!("{native}(");
+    let mut search = 0;
+    while let Some(rel) = source[search..].find(&call) {
+        let pos = search + rel;
+        let line_start = source[..pos].rfind('\n').map_or(0, |i| i + 1);
+        let prefix = &source[line_start..pos];
+        let prev = source[..pos].chars().next_back();
+        if !prefix.contains("external") && !prev.is_some_and(is_ident) {
+            return true;
+        }
+        search = pos + call.len();
+    }
+    false
+}
+
+/// The `{ ... }` body of a Swift method or initializer starting at `marker` (ending in `(`).
+fn swift_body<'a>(source: &'a str, marker: &str) -> &'a str {
+    let start = source
+        .find(marker)
+        .unwrap_or_else(|| panic!("Swift lacks {marker}"));
+    let params = bracketed(&source[start..], marker, '(', ')');
+    let after_params = &source[start + marker.len() + params.len() + 1..];
+    bracketed(after_params, "{", '{', '}')
+}
+
+/// Parameter names from a comma-separated `name: Type` list.
+fn param_names(params: &str) -> Vec<String> {
+    params
+        .split(',')
+        .filter(|p| !p.trim().is_empty())
+        .map(|p| {
+            p.split_once(':')
+                .unwrap_or_else(|| panic!("untyped parameter: {p}"))
+                .0
+                .split_whitespace()
+                .last()
+                .unwrap()
+                .to_string()
+        })
+        .collect()
+}
+
 /// Field names of the header's `typedef struct <name> { ... }`, in order.
 fn header_struct_fields(name: &str) -> Vec<String> {
-    let mut header = read("include/save_relay.h");
-    while let Some(start) = header.find("/*") {
-        let end = start + header[start..].find("*/").expect("unterminated comment") + 2;
-        header.replace_range(start..end, " ");
-    }
+    let header = without_comments(&read("include/save_relay.h"));
     let body = header
         .split(&format!("typedef struct {name} {{"))
         .nth(1)
@@ -203,10 +348,7 @@ fn header_struct_fields(name: &str) -> Vec<String> {
             // `int (*cred_get)(...)` -> cred_get; `size_t body_len` -> body_len
             let name = match field.split_once("(*") {
                 Some((_, rest)) => rest.split(')').next().unwrap(),
-                None => field
-                    .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                    .next()
-                    .unwrap(),
+                None => field.rsplit(|c: char| !is_ident(c)).next().unwrap(),
             };
             name.to_string()
         })
@@ -235,16 +377,27 @@ fn bracketed<'a>(text: &'a str, marker: &str, open: char, close: char) -> &'a st
 
 #[test]
 fn every_exported_function_has_a_native_a_kotlin_wrapper_and_a_swift_wrapper() {
-    let jni = read("bindings/android/src/main/cpp/save_relay_jni.c");
-    let kotlin = read("bindings/android/src/main/kotlin/org/saverelay/SaveRelay.kt");
-    let swift = read("bindings/ios/SaveRelay.swift");
+    let jni = without_comments(&read("bindings/android/src/main/cpp/save_relay_jni.c"));
+    let kotlin = without_comments(&read(
+        "bindings/android/src/main/kotlin/org/saverelay/SaveRelay.kt",
+    ));
+    let swift = without_comments(&read("bindings/ios/SaveRelay.swift"));
     let natives = kotlin_externals(&kotlin);
     let names = header_functions();
     assert!(names.len() >= 17, "{names:?}");
+    let swift_class = swift
+        .split("public final class SaveRelay {")
+        .nth(1)
+        .expect("SaveRelay.swift lacks class SaveRelay");
     for name in names {
         let wrapped = name.strip_prefix("save_relay_").unwrap();
         // The sink function is called inside the http callbacks, not wrapped for apps.
         if wrapped == "http_respond" {
+            assert!(
+                jni.contains("save_relay_http_respond(")
+                    && swift.contains("save_relay_http_respond("),
+                "a shim never calls {name}"
+            );
             continue;
         }
         let native = {
@@ -268,46 +421,61 @@ fn every_exported_function_has_a_native_a_kotlin_wrapper_and_a_swift_wrapper() {
             body.contains(&format!("{name}(")),
             "{jni_name} never calls {name}"
         );
-        // `init` is the constructor, `free` is called by `take`; the rest are public methods.
-        if matches!(wrapped, "init" | "free") {
+        // `init` is the constructor, `free` is called by `take`/`takeString`; the rest are public methods.
+        if wrapped == "init" {
             assert!(
-                kotlin.contains(&format!("{native}(")),
+                kotlin_calls_native(&kotlin, &native),
                 "SaveRelay.kt never calls {native}"
+            );
+            assert!(
+                swift_body(swift_class, "public init(").contains("save_relay_init("),
+                "SaveRelay.swift init never calls save_relay_init"
+            );
+            continue;
+        }
+        if wrapped == "free" {
+            assert!(
+                kotlin_method_body(&kotlin, "take").contains(&format!("{native}(")),
+                "SaveRelay.kt take never calls {native}"
+            );
+            assert!(
+                swift_body(&swift, "private func takeString(").contains("save_relay_free("),
+                "SaveRelay.swift takeString never calls save_relay_free"
             );
             continue;
         }
         let method = camel(wrapped);
-        if wrapped == "game_files_version" {
-            assert!(
-                swift.contains("func nativeGameFilesVersion("),
-                "Swift lacks {method}"
-            );
+        let swift_method = if wrapped == "game_files_version" {
+            "nativeGameFilesVersion"
         } else {
-            assert!(
-                swift.contains(&format!("func {method}(")),
-                "Swift lacks {method} for {name}"
-            );
-        }
+            &method
+        };
+        let kotlin_body = kotlin_method_body(&kotlin, &method);
         assert!(
-            kotlin.contains(&format!("fun {method}(")),
-            "Kotlin lacks {method} for {name}"
+            kotlin_body.contains(&format!("{native}(")),
+            "Kotlin {method} never calls {native} for {name}"
         );
+        let swift_fn_body = swift_body(swift_class, &format!("public func {swift_method}("));
         assert!(
-            kotlin.contains(&format!("{native}(")) && swift.contains(&format!("{name}(")),
-            "a wrapper of {name} does not reach it"
+            swift_fn_body.contains(&format!("{name}(")),
+            "Swift {swift_method} never calls {name}"
         );
     }
-    // `init` has no method of its own: Swift calls it from its initializer.
-    assert!(swift.contains("save_relay_init("));
 }
 
 #[test]
 fn the_wrappers_mirror_the_host_struct_field_for_field() {
     let fields = header_struct_fields("SaveRelayHost");
     assert_eq!(fields.len(), 9, "{fields:?}");
+    let folders: Vec<String> = fields
+        .iter()
+        .filter(|f| matches!(f.as_str(), "home" | "data" | "config" | "documents"))
+        .cloned()
+        .collect();
+    assert_eq!(folders.len(), 4, "{folders:?}");
 
     // Swift builds it with a labelled initializer: same labels, same order.
-    let swift = read("bindings/ios/SaveRelay.swift");
+    let swift = without_comments(&read("bindings/ios/SaveRelay.swift"));
     let labels: Vec<String> = bracketed(&swift, "SaveRelayHost(", '(', ')')
         .split(',')
         .map(|arg| {
@@ -322,9 +490,19 @@ fn the_wrappers_mirror_the_host_struct_field_for_field() {
         labels, fields,
         "SaveRelay.swift fills SaveRelayHost differently"
     );
+    let swift_class = swift
+        .split("public final class SaveRelay {")
+        .nth(1)
+        .unwrap();
+    let swift_init_params = param_names(bracketed(swift_class, "public init(", '(', ')'));
+    assert_eq!(
+        &swift_init_params[..folders.len()],
+        folders.as_slice(),
+        "SaveRelay.swift init folder parameters"
+    );
 
     // The JNI shim builds it with a positional initializer: the n-th value is the n-th field.
-    let jni = read("bindings/android/src/main/cpp/save_relay_jni.c");
+    let jni = without_comments(&read("bindings/android/src/main/cpp/save_relay_jni.c"));
     let values: Vec<String> = bracketed(&jni, "SaveRelayHost native = {", '{', '}')
         .split(',')
         .map(|value| value.split_whitespace().collect::<Vec<_>>().join(""))
@@ -333,6 +511,11 @@ fn the_wrappers_mirror_the_host_struct_field_for_field() {
         values.len(),
         fields.len(),
         "the JNI initializer has {values:?} for fields {fields:?}"
+    );
+    assert_eq!(fields[0], "user_data");
+    assert_eq!(
+        values[0], "fresh",
+        "JNI initializer slot 0 must pass the HostRef user_data"
     );
     for (field, value) in fields.iter().zip(&values).skip(1) {
         // `cred_get` is `host_credential_get` here; the folders are `home_text` and so on.
@@ -343,8 +526,32 @@ fn the_wrappers_mirror_the_host_struct_field_for_field() {
         );
     }
 
-    // The Kotlin interface has one method per callback, named as the JNI shim looks it up.
-    let kotlin = read("bindings/android/src/main/kotlin/org/saverelay/SaveRelayHost.kt");
+    // Kotlin passes the folder fields in the same order to nativeInit and declares one callback
+    // method per host callback, named as the JNI shim looks it up.
+    let kotlin_relay = without_comments(&read(
+        "bindings/android/src/main/kotlin/org/saverelay/SaveRelay.kt",
+    ));
+    let mut expected_kotlin_init = folders.clone();
+    expected_kotlin_init.push("host".into());
+    assert_eq!(
+        param_names(bracketed(&kotlin_relay, "class SaveRelay(", '(', ')')),
+        expected_kotlin_init,
+        "SaveRelay.kt constructor folder parameters"
+    );
+    assert_eq!(
+        param_names(bracketed(
+            &kotlin_relay,
+            "private external fun nativeInit(",
+            '(',
+            ')'
+        )),
+        expected_kotlin_init,
+        "SaveRelay.kt nativeInit folder parameters"
+    );
+
+    let kotlin = without_comments(&read(
+        "bindings/android/src/main/kotlin/org/saverelay/SaveRelayHost.kt",
+    ));
     for field in fields
         .iter()
         .filter(|f| f.starts_with("cred_") || *f == "http")
@@ -365,16 +572,18 @@ fn the_wrappers_mirror_the_host_struct_field_for_field() {
 fn the_wrappers_read_every_http_request_field_and_name_it_the_same() {
     let fields = header_struct_fields("SaveRelayHttpRequest");
     assert_eq!(fields.len(), 6, "{fields:?}");
-    let jni = read("bindings/android/src/main/cpp/save_relay_jni.c");
-    let swift = read("bindings/ios/SaveRelay.swift");
-    let kotlin = read("bindings/android/src/main/kotlin/org/saverelay/SaveRelayHost.kt");
+    let jni = without_comments(&read("bindings/android/src/main/cpp/save_relay_jni.c"));
+    let swift = without_comments(&read("bindings/ios/SaveRelay.swift"));
+    let kotlin = without_comments(&read(
+        "bindings/android/src/main/kotlin/org/saverelay/SaveRelayHost.kt",
+    ));
     for field in &fields {
         assert!(
-            jni.contains(&format!("request->{field}")),
+            contains_ident(&jni, &format!("request->{field}")),
             "the JNI shim never reads {field}"
         );
         assert!(
-            swift.contains(&format!("raw.{field}")),
+            contains_ident(&swift, &format!("raw.{field}")),
             "SaveRelay.swift never reads {field}"
         );
     }
@@ -384,11 +593,7 @@ fn the_wrappers_read_every_http_request_field_and_name_it_the_same() {
         .filter(|f| *f != "body_len")
         .map(|f| camel(f))
         .collect();
-    let kotlin_params: Vec<String> = bracketed(&kotlin, "fun http(", '(', ')')
-        .split(',')
-        .filter(|p| !p.trim().is_empty())
-        .map(|p| p.split_once(':').unwrap().0.trim().to_string())
-        .collect();
+    let kotlin_params = param_names(bracketed(&kotlin, "fun http(", '(', ')'));
     assert_eq!(kotlin_params, public, "SaveRelayHost.http parameters");
     let swift_struct = swift
         .split("public struct SaveRelayRequest {")
@@ -400,7 +605,32 @@ fn the_wrappers_read_every_http_request_field_and_name_it_the_same() {
     let swift_props: Vec<String> = swift_struct
         .lines()
         .filter_map(|line| line.trim().strip_prefix("public let "))
-        .map(|line| line.split(':').next().unwrap().to_string())
+        .map(|line| line.split(':').next().unwrap().trim().to_string())
         .collect();
     assert_eq!(swift_props, public, "SaveRelayRequest properties");
+}
+
+#[test]
+fn parity_matchers_reject_declarations_comments_and_field_prefixes() {
+    // `body_len` must not satisfy a read of `body`.
+    assert!(!contains_ident("request->body_len", "request->body"));
+    assert!(contains_ident("request->body != NULL", "request->body"));
+    assert!(!contains_ident("raw.body_len", "raw.body"));
+    assert!(contains_ident("let p = raw.body", "raw.body"));
+
+    // An `external fun` declaration alone must not count as a call.
+    let kotlin_only_decl = "\
+class SaveRelay {
+    fun pull(a: String?): String = \"\"
+    private external fun nativePull(a: String?): Long
+}
+";
+    assert!(!kotlin_calls_native(kotlin_only_decl, "nativePull"));
+    assert!(!kotlin_method_body(kotlin_only_decl, "pull").contains("nativePull("));
+
+    // Commented-out calls must not count.
+    let swift_commented = without_comments(
+        "public func pull() -> String {\n    // save_relay_pull(nil, nil, nil)\n    return \"\"\n}\n",
+    );
+    assert!(!swift_body(&swift_commented, "public func pull(").contains("save_relay_pull("));
 }

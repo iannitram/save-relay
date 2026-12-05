@@ -1,6 +1,7 @@
 //! `include/save_relay.h` is written by hand: every `#[no_mangle]` function in `src/ffi.rs`
 //! must appear in it, with the same signature, and every `#[repr(C)]` struct must match its
-//! header `typedef struct` field for field (order, names, types, callback signatures).
+//! header `typedef struct` field for field (order, names, types, callback signatures, and—with
+//! `--features ffi`—size, alignment and field offsets).
 
 fn c_type(rust: &str) -> String {
     let rust = rust.trim();
@@ -69,17 +70,53 @@ fn every_exported_signature_matches_the_header() {
     assert!(seen >= 12, "found only {seen} exported functions");
 }
 
-/// Comments removed, so doc lines and `/* */` blocks never reach a parser.
+/// Comments removed (outside string literals), so doc lines and `/* */` blocks never reach a parser.
 fn without_comments(text: &str) -> String {
-    let mut text = text.replace("\r\n", "\n");
-    while let Some(start) = text.find("/*") {
-        let end = start + text[start..].find("*/").expect("unterminated comment") + 2;
-        text.replace_range(start..end, " ");
+    let text = text.replace("\r\n", "\n");
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    let mut in_string = false;
+    while i < bytes.len() {
+        if in_string {
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            if ch == '\\' && i + 1 < bytes.len() {
+                i += 1;
+                let escaped = text[i..].chars().next().unwrap();
+                out.push(escaped);
+                i += escaped.len_utf8();
+            } else {
+                if ch == '"' {
+                    in_string = false;
+                }
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        if bytes[i..].starts_with(b"'\"'") {
+            out.push_str("'\"'");
+            i += 3;
+        } else if bytes[i] == b'"' {
+            in_string = true;
+            out.push('"');
+            i += 1;
+        } else if bytes[i..].starts_with(b"/*") {
+            let end = text[i + 2..].find("*/").expect("unterminated comment");
+            out.push(' ');
+            i += 2 + end + 2;
+        } else if bytes[i..].starts_with(b"//") {
+            match text[i + 2..].find('\n') {
+                Some(nl) => i += 2 + nl,
+                None => break,
+            }
+        } else {
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
     }
-    text.lines()
-        .map(|line| line.split("//").next().unwrap())
-        .collect::<Vec<_>>()
-        .join("\n")
+    out
 }
 
 fn is_ident(c: char) -> bool {
@@ -129,13 +166,19 @@ fn header_structs(header: &str) -> Vec<(String, Vec<(String, String)>)> {
         if !part[name.len()..].starts_with('{') {
             continue;
         }
-        let body = rest.split_once('}').unwrap().0;
+        let (body, after) = rest.split_once('}').unwrap();
+        let alias = after.split_once(';').unwrap().0.trim();
+        let name = name.trim();
+        assert_eq!(
+            alias, name,
+            "typedef struct {name} has mismatched alias {alias}"
+        );
         let fields = body
             .split(';')
             .filter(|field| !field.trim().is_empty())
             .map(c_field)
             .collect();
-        found.push((name.trim().to_string(), fields));
+        found.push((name.to_string(), fields));
     }
     found
 }
@@ -150,6 +193,10 @@ fn rust_callback(source: &str, alias: &str) -> String {
         .split(';')
         .next()
         .unwrap();
+    assert!(
+        text.contains("extern \"C\""),
+        "{alias} is not an extern \"C\" callback: {text}"
+    );
     let (params, result) = text.split_once("fn(").unwrap().1.rsplit_once(')').unwrap();
     let params = params
         .split(',')
@@ -216,4 +263,114 @@ fn every_repr_c_struct_matches_its_header_typedef_field_for_field() {
             "{name}: src/ffi.rs (left) and include/save_relay.h (right) differ in field order, name or type"
         );
     }
+}
+
+#[cfg(feature = "ffi")]
+fn c_field_size_align(ctype: &str) -> (usize, usize) {
+    use std::ffi::{c_char, c_int};
+    use std::mem::{align_of, size_of};
+    if ctype.contains("(*)") || ctype.ends_with('*') {
+        return (size_of::<*const ()>(), align_of::<*const ()>());
+    }
+    match ctype {
+        "size_t" => (size_of::<usize>(), align_of::<usize>()),
+        "int" => (size_of::<c_int>(), align_of::<c_int>()),
+        "uint8_t" => (size_of::<u8>(), align_of::<u8>()),
+        "uint16_t" => (size_of::<u16>(), align_of::<u16>()),
+        "char" => (size_of::<c_char>(), align_of::<c_char>()),
+        other => panic!("unhandled C field type for layout check: {other}"),
+    }
+}
+
+/// Standard C struct layout (field offsets, total size, alignment) computed from the header.
+#[cfg(feature = "ffi")]
+fn c_struct_layout(fields: &[(String, String)]) -> (Vec<(String, usize)>, usize, usize) {
+    let mut offset = 0usize;
+    let mut max_align = 1usize;
+    let mut offsets = Vec::with_capacity(fields.len());
+    for (name, ctype) in fields {
+        let (size, align) = c_field_size_align(ctype);
+        max_align = max_align.max(align);
+        let rem = offset % align;
+        if rem != 0 {
+            offset += align - rem;
+        }
+        offsets.push((name.clone(), offset));
+        offset += size;
+    }
+    let rem = offset % max_align;
+    if rem != 0 {
+        offset += max_align - rem;
+    }
+    (offsets, offset, max_align)
+}
+
+#[cfg(feature = "ffi")]
+#[test]
+fn repr_c_struct_sizes_and_offsets_match_the_header_layout() {
+    use save_relay::ffi::{SaveRelayHost, SaveRelayHttpRequest};
+    use std::mem::{align_of, offset_of, size_of};
+
+    let header = std::fs::read_to_string("include/save_relay.h").unwrap();
+    let structs = header_structs(&header);
+    let find = |target: &str| {
+        structs
+            .iter()
+            .find(|(name, _)| name == target)
+            .map(|(_, fields)| c_struct_layout(fields))
+            .unwrap_or_else(|| panic!("include/save_relay.h has no struct {target}"))
+    };
+
+    let (host_offsets, host_size, host_align) = find("SaveRelayHost");
+    assert_eq!(size_of::<SaveRelayHost>(), host_size, "SaveRelayHost size");
+    assert_eq!(
+        align_of::<SaveRelayHost>(),
+        host_align,
+        "SaveRelayHost alignment"
+    );
+    let rust_host_offsets: Vec<(String, usize)> = vec![
+        ("user_data".into(), offset_of!(SaveRelayHost, user_data)),
+        ("home".into(), offset_of!(SaveRelayHost, home)),
+        ("data".into(), offset_of!(SaveRelayHost, data)),
+        ("config".into(), offset_of!(SaveRelayHost, config)),
+        ("documents".into(), offset_of!(SaveRelayHost, documents)),
+        ("cred_get".into(), offset_of!(SaveRelayHost, cred_get)),
+        ("cred_set".into(), offset_of!(SaveRelayHost, cred_set)),
+        ("cred_delete".into(), offset_of!(SaveRelayHost, cred_delete)),
+        ("http".into(), offset_of!(SaveRelayHost, http)),
+    ];
+    assert_eq!(
+        rust_host_offsets, host_offsets,
+        "SaveRelayHost field offsets"
+    );
+
+    let (req_offsets, req_size, req_align) = find("SaveRelayHttpRequest");
+    assert_eq!(
+        size_of::<SaveRelayHttpRequest>(),
+        req_size,
+        "SaveRelayHttpRequest size"
+    );
+    assert_eq!(
+        align_of::<SaveRelayHttpRequest>(),
+        req_align,
+        "SaveRelayHttpRequest alignment"
+    );
+    let rust_req_offsets: Vec<(String, usize)> = vec![
+        ("method".into(), offset_of!(SaveRelayHttpRequest, method)),
+        ("url".into(), offset_of!(SaveRelayHttpRequest, url)),
+        ("headers".into(), offset_of!(SaveRelayHttpRequest, headers)),
+        ("body".into(), offset_of!(SaveRelayHttpRequest, body)),
+        (
+            "body_len".into(),
+            offset_of!(SaveRelayHttpRequest, body_len),
+        ),
+        (
+            "max_response_bytes".into(),
+            offset_of!(SaveRelayHttpRequest, max_response_bytes),
+        ),
+    ];
+    assert_eq!(
+        rust_req_offsets, req_offsets,
+        "SaveRelayHttpRequest field offsets"
+    );
 }
