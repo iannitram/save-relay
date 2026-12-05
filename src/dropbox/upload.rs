@@ -86,11 +86,12 @@ pub fn content_hash(reader: &mut dyn Read) -> std::io::Result<(u64, String)> {
     let mut hasher = ContentHasher::new();
     let mut buffer = vec![0u8; 1024 * 1024];
     loop {
-        let n = reader.read(&mut buffer)?;
-        if n == 0 {
-            break;
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buffer[..n]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
         }
-        hasher.update(&buffer[..n]);
     }
     Ok((hasher.len(), hasher.finish()))
 }
@@ -127,6 +128,9 @@ enum SessionError {
     /// The commit target is taken (`path/conflict`): a file or folder is there, or the rev
     /// moved on.
     Conflict,
+    /// The commit target is missing (`path/not_found`), e.g. `Precondition::Match` on a
+    /// deleted or absent file.
+    NotFound,
     /// Anything else, by its summary.
     Other(String),
 }
@@ -153,6 +157,7 @@ fn session_error(body: &str) -> SessionError {
         },
         Some("not_found" | "closed" | "not_closed" | "too_large") => SessionError::Lost,
         _ if summary.starts_with("path/conflict") => SessionError::Conflict,
+        _ if summary.starts_with("path/not_found") => SessionError::NotFound,
         _ => SessionError::Other(summary),
     }
 }
@@ -411,9 +416,13 @@ impl Dropbox {
                         }
                         return Err(Error::Server("dropbox: a folder is there".into()));
                     }
-                    SessionError::Other(summary) => {
-                        return Err(Error::Server(format!("dropbox 409: {summary}")))
+                    SessionError::NotFound if matches!(pre, Precondition::Match(_)) => {
+                        return Err(Error::Changed);
                     }
+                    SessionError::NotFound => return Err(Error::NotFound(path.into())),
+                    // Never echo service-controlled text (such as `error_summary`), which may
+                    // contain a token.
+                    SessionError::Other(_) => return Err(Error::Server("dropbox 409".into())),
                 }
             }
             match endpoint {
@@ -447,8 +456,17 @@ impl Dropbox {
                     let got_size = metadata["size"].as_u64();
                     let got_hash = metadata["content_hash"].as_str().unwrap_or_default();
                     if got_size != Some(size) || !got_hash.eq_ignore_ascii_case(&hash) {
+                        let got_hash_label = if got_hash.len() == 64
+                            && got_hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+                        {
+                            got_hash
+                        } else if got_hash.is_empty() {
+                            "missing"
+                        } else {
+                            "invalid"
+                        };
                         return Err(Error::Server(format!(
-                            "dropbox: the uploaded file is {} bytes with content hash {got_hash}, but {size} bytes with {hash} were read",
+                            "dropbox: the uploaded file is {} bytes with content hash {got_hash_label}, but {size} bytes with {hash} were read",
                             got_size.map_or("an unknown number of".into(), |n| n.to_string()),
                         )));
                     }
@@ -504,6 +522,12 @@ mod tests {
                 r#"{"error_summary":"path/conflict/file/..","error":{".tag":"path","path":{".tag":"conflict"}}}"#
             ),
             SessionError::Conflict
+        );
+        assert_eq!(
+            session_error(
+                r#"{"error_summary":"path/not_found/..","error":{".tag":"path","path":{".tag":"not_found"}}}"#
+            ),
+            SessionError::NotFound
         );
         assert_eq!(
             session_error("not json"),

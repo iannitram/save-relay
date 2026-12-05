@@ -7,13 +7,13 @@ use save_relay::clients::Client;
 use save_relay::creds::Secret;
 use save_relay::dropbox::{content_hash, ContentHasher, Dropbox, UploadCursor, HASH_BLOCK};
 use save_relay::fake::{FakeDropbox, REFRESH_TOKEN};
-use save_relay::http::Transport;
+use save_relay::http::{Request, Response, Transport};
 use save_relay::oauth::{TokenSource, DROPBOX};
 use save_relay::remote::{Precondition, Remote};
 use save_relay::Error;
 use sha2::{Digest, Sha256};
 use std::io::{Cursor, Read, Seek, SeekFrom};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 const APPEND: &str = "/2/files/upload_session/append_v2";
 const FINISH: &str = "/2/files/upload_session/finish";
@@ -392,6 +392,20 @@ fn the_commit_keeps_the_put_preconditions() {
 
     let (result, _) = upload(&backend, "g", &bytes, &Precondition::Any, 4, None);
     assert!(matches!(result.unwrap_err(), Error::Server(_)));
+
+    let (result, _) = upload(
+        &backend,
+        "g/missing.bin",
+        &bytes,
+        &Precondition::Match("0".into()),
+        4,
+        None,
+    );
+    assert_eq!(result.unwrap_err(), Error::Changed);
+    assert!(matches!(
+        backend.get("g/missing.bin"),
+        Err(Error::NotFound(_))
+    ));
 }
 
 #[test]
@@ -404,4 +418,48 @@ fn a_bad_chunk_or_path_is_refused_before_any_request() {
     let (result, _) = upload(&backend, "", b"abc", &Precondition::Any, 5, None);
     assert!(matches!(result.unwrap_err(), Error::Server(_)));
     assert!(fake.requests().is_empty());
+}
+
+struct OverrideFinish {
+    fake: Arc<FakeDropbox>,
+    reply: Mutex<Option<Response>>,
+}
+
+impl Transport for OverrideFinish {
+    fn send(&self, request: &Request) -> save_relay::Result<Response> {
+        if request.url.ends_with(FINISH) {
+            if let Some(reply) = self.reply.lock().unwrap().take() {
+                return Ok(reply);
+            }
+        }
+        self.fake.send(request)
+    }
+}
+
+#[test]
+fn session_errors_and_bad_metadata_do_not_echo_tokens() {
+    let fake = Arc::new(FakeDropbox::new());
+    let wire = Arc::new(OverrideFinish {
+        fake: fake.clone(),
+        reply: Mutex::new(None),
+    });
+    let backend = Dropbox::with_sleep(tokens(wire.clone()), wire.clone(), |_| {});
+
+    *wire.reply.lock().unwrap() = Some(Response::new(
+        409,
+        r#"{"error_summary":"fake-access-1","error":{".tag":"other"}}"#,
+    ));
+    let (result, _) = upload(&backend, "g/e1.bin", b"abc", &Precondition::Any, 5, None);
+    let error = result.unwrap_err();
+    assert_eq!(error, Error::Server("dropbox 409".into()));
+    assert!(!error.to_string().contains("fake-access"), "{error}");
+
+    *wire.reply.lock().unwrap() = Some(Response::new(
+        200,
+        r#"{"rev":"000000001","size":3,"content_hash":"fake-access-1"}"#,
+    ));
+    let (result, _) = upload(&backend, "g/e2.bin", b"abc", &Precondition::Any, 5, None);
+    let error = result.unwrap_err();
+    assert!(matches!(error, Error::Server(_)), "{error:?}");
+    assert!(!error.to_string().contains("fake-access"), "{error}");
 }
