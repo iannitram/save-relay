@@ -20,7 +20,7 @@ One Rust crate (`save-relay`: a library and a command-line tool), a C interface 
 | C interface for save sync | `src/ffi.rs`, `include/save_relay.h` | `tests/ffi.rs`, `tests/ffi_header.rs` on desktop hosts; CI `mobile` builds only | rc.2 (iOS arm64 static library zip); no Android asset | none (#289) |
 | Wrappers | `bindings/android/`, `bindings/ios/` | CI `bindings` compiles and type-checks; no run | Swift file and header inside the iOS zip (rc.2) | none |
 | Game files, interim (#324), now compatibility wrappers | `src/game_files.rs`: `save_relay_download_game_files` and `save_relay_game_files_status`, deprecated wrappers over the new engine (`Layout::Inline`); Kotlin and Swift wrap both; no CLI. Owner ruling 2026-11-25: they stay until after 1.0, then are removed | `tests/gamefiles_layouts.rs` (no inline unit test remains) | no | none |
-| Game files, three services (#309, #310) | `src/gamefiles/` (`mod`, `engine`, `manifest`, `fsx`); `save-relay game-files plan\|download\|cleanup` (`src/cli/game_files.rs`); `save_relay_game_files_*` in `src/ffi.rs` and `include/save_relay.h` (interface version 1); Kotlin and Swift calls; `GameSource` for Dropbox, Nextcloud (WebDAV) and Drive, each with bounded range reads | `tests/gamefiles_*.rs`, `tests/cli_game_files.rs`, `tests/ffi_game_files.rs` over fakes and local servers; `tests/gamefiles_nextcloud_live.rs` is ignored and is a Linux `integration` step in CI (new, not yet run there). No real Dropbox or Drive run | no | none |
+| Game files, three services (#309, #310, #371) | `src/gamefiles/` (`mod`, `engine`, `manifest`, `fsx`); `save-relay game-files plan\|download\|cleanup` (`src/cli/game_files.rs`); `save_relay_game_files_*` in `src/ffi.rs` and `include/save_relay.h` (interface version 2 since #371: the `<os>` layout, the `_legacy` calls, `storage_full`); Kotlin and Swift calls; `GameSource` for Dropbox, Nextcloud (WebDAV) and Drive, each with bounded range reads | `tests/gamefiles_*.rs`, `tests/cli_game_files.rs`, `tests/ffi_game_files.rs` over fakes and local servers; `tests/gamefiles_nextcloud_live.rs` is ignored and is a Linux `integration` step in CI (new, not yet run there). No real Dropbox or Drive run | no | none |
 | macOS signing | `scripts/macos-sign.sh`, `release.yml` | never run with a certificate: no Apple secret is set | rc.1 and rc.2 Mac binaries are unsigned | none (#287) |
 
 ## Platforms (R04)
@@ -115,7 +115,7 @@ Edges the picture leaves out for room: `sync` reads `steam` and `platform` for t
 
 **Before #331 (interim, #324; one unit test, not released):** `ffi::save_relay_download_game_files(manifest_json, dest_dir)` -> `game_files::GameFilesManifest::parse` and `validate` -> `service::open_dropbox` -> `GameFileRemote::get_range` per 4 MiB chunk -> part file -> SHA-256 -> `fs::rename` into `dest_dir`. Dropbox only. It replaced existing files, had no symlink or containment guard, accepted a 200 answer to a range request and read an unbounded body (`ROADMAP.md` Known risks K1). All of that is gone: the two #324 functions now run the engine below (`game_files` turns their inline manifest into `Layout::Inline`).
 
-**Now (#331; implemented, tested, not released, not device-verified):** host calls plan, then download (or `save-relay game-files plan` and `download`) -> `service::open_game_source` (`WebDav` for Nextcloud, `Dropbox` or `Drive`, each a `GameSource` with bounded range reads) -> the engine reads `game-files/<app_id>/manifest.json` (at most 4 MiB), validates paths (`caseless`, `unicode-normalization`), plans against `dest_dir` and the checkpoint in `state_dir` -> ranged chunks (default 4 MiB, at most 32 MiB) into part files -> SHA-256 per file -> publication by a no-replace step, never replacing a player file. Every file is reached through `gamefiles::fsx` (handle-relative no-follow opens on Unix; reparse-point refusal and a no-replace move on Windows). A service that ignores `Range` answers `range_unsupported`; a file changed on the server is `remote_changed`. `Layout` is chosen by the host (Standard, an explicit `--legacy-root`, or Inline), never by a manifest. Cancel keeps the checkpoint (it is the pause); one download per process; progress is polled. On the command line Ctrl-C after a durable checkpoint exits 7.
+**Now (#331; implemented, tested, not released, not device-verified):** host calls plan, then download (or `save-relay game-files plan` and `download`) -> `service::open_game_source` (`WebDav` for Nextcloud, `Dropbox` or `Drive`, each a `GameSource` with bounded range reads) -> the engine reads `game-files/<app_id>/<os>/manifest.json` (at most 4 MiB; `<os>` is the host's, `HostOs::current()`; when it is not there, the flat `game-files/<app_id>/manifest.json` of rc.3 is read in place, #371), validates paths (`caseless`, `unicode-normalization`), plans against `dest_dir` and the checkpoint in `state_dir` -> a free-space check before the first byte and before each file (`storage_full`, #371) -> ranged chunks (default 4 MiB, at most 32 MiB) into part files -> SHA-256 per file -> publication by a no-replace step, never replacing a player file. Every file is reached through `gamefiles::fsx` (handle-relative no-follow opens on Unix; reparse-point refusal and a no-replace move on Windows). A service that ignores `Range` answers `range_unsupported`; a file changed on the server is `remote_changed`. `Layout` is chosen by the host (Standard, Flat, a legacy root given as `--legacy-root` or to the `_legacy` C calls, or Inline), never by a manifest. Cancel keeps the checkpoint (it is the pause); one download per process; progress is polled. On the command line Ctrl-C after a durable checkpoint exits 7.
 
 ## Server layout
 
@@ -130,8 +130,13 @@ The same tree on every service, under one folder (`root`, default `save-relay`):
 <root>/<game>/incoming/<stamp>-<device>/...   an upload in progress
 <root>/<game>/rev/<n>                         WebDAV only: the create-once claim on revision n (#149)
 <root>/<game>/set-aside/rev<n>-<entry>        WebDAV only: an entry `repair` moved aside (#159)
-game-files/<app_id>/manifest.json, files...   prepared game files, outside <root> (payload under
-                                              files/); `--legacy-root` or a wrapper `remote_root` names another folder
+game-files/<app_id>/<os>/manifest.json, files/...
+                                              prepared game files, outside <root>; <os> is android, ios,
+                                              linux, macos or windows, the host's. The flat
+                                              game-files/<app_id>/manifest.json, files/... of rc.3 is read
+                                              in place when the <os> folder has no manifest (#371);
+                                              `--legacy-root`, a `_legacy` C call or a wrapper
+                                              `remote_root` names another folder
 ```
 
 `<game>` is the manifest id, or `<id>-slot-<n>` (n 1-10) for a slot. The current saves are the history entry `state.json` names (`docs/adr/0001-current-is-a-history-entry.md`). A push becomes current only when the guarded `state.json` write succeeds; the loser of two racing pushes gets `changed_on_server` (`docs/adr/0002-storage-backends.md`). Google Drive also keeps `.claim-<id>` files beside `state.json` for a day.
@@ -194,11 +199,11 @@ The JSON records `LocalStore` writes, and `steam/cloud.json` through the same wr
 | `src/cli.rs`, `src/main.rs` | present | `parse` (no clap), `Command` (including `GlobalStatus`, `SignOut`), `usage`, `run`, `run_with`, `run_with_net`; `GameArg::load` accepts `<id>-slot-<n>` manifests; `refuse_terminal_password` (#311) | everything |
 | `src/ffi.rs`, `include/save_relay.h` | present (feature `ffi`; `staticlib` and `cdylib`) | the C interface, § C interface | `cli`, `service`, `oauth`, `game_files`, `gamefiles` |
 | `src/game_files.rs` | present | the two #324 C functions as deprecated compatibility wrappers: `GameFilesManifest`, `download_game_files`, `status_game_files`, over `gamefiles::engine` with `Layout::Inline`; checkpoints in `<dest_dir>/.save-relay-game-files/`; removed after 1.0 | `gamefiles` |
-| `src/gamefiles/{mod,engine,manifest,fsx}.rs` | present | the provider-neutral engine: `GameSource` (`read_bounded`, `fetch`, `fetch_matching`), `Layout` (Standard, Legacy, Inline; `Layout::legacy_universal` and `HostOs`), `Plan`, `Progress`, `Report`, `saves_folders`; `manifest` (strict v1, `build_id`, `nx_game_abi`, per-file `exec`, path rules); `engine` (plan, run with `.part` files and checkpoints, cancel, cleanup); `fsx` (handle-relative no-follow file operations, no-replace publication) | `service`, `dropbox`, `webdav`, `gdrive`, `caseless`, `unicode-normalization`, `rustix` (Unix) |
-| `src/cli/game_files.rs` | present | `save-relay game-files plan <app-id> --dest <dir> --state <dir> [--legacy-root <root>]`, `download` (adds `--chunk`, `--retries`) and `cleanup --state <dir>`; envelopes `game-files-plan`, `game-files-download`, `game-files-cleanup` with `error.class`; `EXIT_CANCELLED` (7); refuses a `--dest` or `--state` that holds or sits in a saves folder this machine syncs | `gamefiles`, `service`, `local` |
+| `src/gamefiles/{mod,engine,manifest,fsx}.rs` | present | the provider-neutral engine: `GameSource` (`read_bounded`, `fetch`, `fetch_matching`), `Layout` (Standard, Flat, Legacy, Inline; `Layout::legacy_universal` and `HostOs`), `remote_manifest_path` and `remote_file_path` (the `<os>` layout), `flat_manifest_path` and `flat_file_path`, `Plan`, `Progress`, `Report`, `saves_folders`; `manifest` (strict v1, `build_id`, `nx_game_abi`, per-file `exec`, path rules); `engine` (plan, run with `.part` files and checkpoints, the free-space check, cancel, cleanup; `Options::os`, `Options::free_space`); `fsx` (handle-relative no-follow file operations, no-replace publication, free bytes of a volume) | `service`, `dropbox`, `webdav`, `gdrive`, `caseless`, `unicode-normalization`, `rustix` (Unix) |
+| `src/cli/game_files.rs` | present | `save-relay game-files plan <app-id> --dest <dir> --state <dir> [--legacy-root <root>]`, `download` (adds `--chunk`, `--retries`) and `cleanup --state <dir>`; envelopes `game-files-plan`, `game-files-download`, `game-files-cleanup` with `error.class`; `EXIT_CANCELLED` (7); `storage_full` is exit 1; refuses a `--dest` or `--state` that holds or sits in a saves folder this machine syncs | `gamefiles`, `service`, `local` |
 | `src/lib.rs` | present | the module list | |
-| `bindings/android/` | present | `SaveRelay.kt`, `SaveRelayHost.kt`, `save_relay_jni.c`: init, pull, push, status, setup, signInStart, signInFinish, close, plus gameFilesVersion, gameFilesPlan, gameFilesDownload, gameFilesProgress, gameFilesCancel, gameFilesCleanup, gameFilesStatus, downloadGameFiles (the #324 wrapper) and `GAME_FILES_VERSION` (1). Compiled and type-checked in CI, never run | `include/save_relay.h` |
-| `bindings/ios/` | present | `SaveRelay.swift`, `module.modulemap`: init, pull, push, status, setup, signInStart, signInFinish; `deinit` instead of close, plus nativeGameFilesVersion, gameFilesPlan, gameFilesDownload, gameFilesProgress, gameFilesCancel, gameFilesCleanup, gameFilesStatus, downloadGameFiles (the #324 wrapper) and `SaveRelay.gameFilesVersion` (1). Compiled and type-checked in CI, never run | `include/save_relay.h` |
+| `bindings/android/` | present | `SaveRelay.kt`, `SaveRelayHost.kt`, `save_relay_jni.c`: init, pull, push, status, setup, signInStart, signInFinish, close, plus gameFilesVersion, gameFilesPlan, gameFilesDownload, gameFilesPlanLegacy, gameFilesDownloadLegacy, gameFilesProgress, gameFilesCancel, gameFilesCleanup, gameFilesStatus, downloadGameFiles (the #324 wrapper) and `GAME_FILES_VERSION` (2). Compiled and type-checked in CI, never run | `include/save_relay.h` |
+| `bindings/ios/` | present | `SaveRelay.swift`, `module.modulemap`: init, pull, push, status, setup, signInStart, signInFinish; `deinit` instead of close, plus nativeGameFilesVersion, gameFilesPlan, gameFilesDownload, gameFilesPlanLegacy, gameFilesDownloadLegacy, gameFilesProgress, gameFilesCancel, gameFilesCleanup, gameFilesStatus, downloadGameFiles (the #324 wrapper) and `SaveRelay.gameFilesVersion` (2). Compiled and type-checked in CI, never run | `include/save_relay.h` |
 | `bindings/ios/example/` | present | `RelayCheck.swift` and README: the device-only harness for #289 (Nextcloud); type-checked in CI, never run | `bindings/ios/` |
 | `panel/` | present | React 18, Vite, vitest: `src/api.ts` (envelope types), `src/bridge.ts`, `src/App.tsx`, views, `src/theme.ts`, `tokens.css`, `app.css`, fixtures read by `tests/api_contract.rs`. No slot handling | `src/panel.rs`, `decky/` |
 | `decky/` | present | `plugin.json`, `main.py` (runs `save-relay --json`; stall and ceiling timeouts), `src/` including `launch-options.ts` (the Steam client launch-option calls), `test_main.py` | `panel/` |
@@ -210,7 +215,7 @@ The JSON records `LocalStore` writes, and `steam/cloud.json` through the same wr
 | `docs/wrap.md` | present | wrap, which, install-wrap, Proton, Steam Cloud guidance | |
 | `docs/panel.md` | present | the panel in Game Mode and the browser; the Add games flow | |
 | `docs/services.md` | present | choosing and setting up a service; launcher `status` and `sign-out`; its game-file section is stale | |
-| `docs/assets.md` | present | the game-file installer contract (#305). Its status line says the Dropbox, Nextcloud and Drive sources are implemented for the C interface and tested over fakes and local servers; there is no real Dropbox or Drive check, and pause as a state apart from cancel and handle-based sessions are not built | |
+| `docs/assets.md` | present | the game-file installer contract (#305). Its status line says the Dropbox, Nextcloud and Drive sources are implemented for the C interface and tested over fakes and local servers; there is no real Dropbox or Drive check, and handle-based sessions are not built. It holds the one wording of pause (pause is cancel), the `<os>` layout, the legacy root and the free-space check of #371, locked by `tests/installer_contract_doc.rs` | |
 | `docs/android.md` | present | Android sign-in rules; its "verified on Android 15" line has no recorded run | |
 | `docs/3ds.md` | present | 3DS bridge design; nothing implemented (planned, #300, #319) | |
 | `docs/PRIVACY.md` | present | the OAuth apps' privacy policy; does not yet cover mobile or game files | |
@@ -219,7 +224,7 @@ The JSON records `LocalStore` writes, and `steam/cloud.json` through the same wr
 
 ## C interface
 
-`include/save_relay.h`, implemented in `src/ffi.rs`. Every function that returns `char *` returns one envelope line (§ Envelope) to free with `save_relay_free`. The game-file part has a version call (`save_relay_game_files_version`, 1); there is no version call and no struct-size field for the save-sync part (`ROADMAP.md` P7).
+`include/save_relay.h`, implemented in `src/ffi.rs`. Every function that returns `char *` returns one envelope line (§ Envelope) to free with `save_relay_free`. The game-file part has a version call (`save_relay_game_files_version`, 2 since #371; 1 shipped in rc.3); there is no version call and no struct-size field for the save-sync part (`ROADMAP.md` P7).
 
 | Function | Envelope `command` | Status |
 |---|---|---|
@@ -234,7 +239,8 @@ The JSON records `LocalStore` writes, and `steam/cloud.json` through the same wr
 | `save_relay_free(pointer)` | - | same |
 | `save_relay_download_game_files(manifest_json, dest_dir)` | `game-files` | deprecated compatibility wrapper over the new engine (the #324 signature is kept); implemented, tested (`tests/gamefiles_layouts.rs`), not released |
 | `save_relay_game_files_status(manifest_json, dest_dir)` | `game-files-status` | same; Kotlin and Swift wrap both (`downloadGameFiles`, `gameFilesStatus`) |
-| `save_relay_game_files_plan`, `_download`, `_progress`, `_cancel`, `_cleanup`, and `save_relay_game_files_version()` (returns 1, no envelope) | `game-files-plan`, `game-files-download`, `game-files-progress`, `game-files-cancel`, `game-files-cleanup` | implemented, tested (`tests/ffi_game_files.rs`, `tests/ffi_header.rs`), not released; arguments `app_id`, `dest_dir`, `state_dir`; a versioned contract (within version 1 no signature, command or error code in the header changes). The two #324 functions stay as deprecated wrappers, removed after 1.0 (owner ruling 2026-11-25) |
+| `save_relay_game_files_plan`, `_download`, `_progress`, `_cancel`, `_cleanup`, and `save_relay_game_files_version()` (returns 2, no envelope) | `game-files-plan`, `game-files-download`, `game-files-progress`, `game-files-cancel`, `game-files-cleanup` | implemented, tested (`tests/ffi_game_files.rs`, `tests/ffi_header.rs`); version 1 released in rc.3, version 2 (#371) not released; arguments `app_id`, `dest_dir`, `state_dir`; a versioned contract (within one version no signature, command or error code in the header changes; version 2 only adds). The two #324 functions stay as deprecated wrappers, removed after 1.0 (owner ruling 2026-11-25) |
+| `save_relay_game_files_plan_legacy`, `save_relay_game_files_download_legacy` (#371) | `game-files-plan`, `game-files-download` | implemented, tested (`tests/ffi_game_files.rs`), not released; arguments `app_id`, `dest_dir`, `state_dir`, `legacy_root` (the host's legacy folder, `acnh-universal-game/android`, read in place; never from a manifest); Kotlin and Swift `gameFilesPlanLegacy`, `gameFilesDownloadLegacy`. |
 
 `SaveRelayHost`: `user_data`; folders `home`, `data`, `config`, `documents`; `cred_get`, `cred_set`, `cred_delete`; one `http` callback that receives a `SaveRelayHttpRequest` (method, url, headers, body, `max_response_bytes`) and answers through `save_relay_http_respond`.
 
@@ -306,7 +312,7 @@ Exactly one line on stdout with `--json`, and the return value of every C functi
 | `panel` | `PanelData` | `url`, `port` |
 | `game-files` (C only; the #324 wrapper) | `GameFilesReport` | `game_id`, `total_files`, `downloaded_files`, `skipped_files`, `bytes_downloaded`, `total_bytes`, `complete` |
 | `game-files-status` (C only; the #324 wrapper) | `GameFilesStatus` | `game_id`, `total_files`, `completed_files`, `partial_files`, `bytes_on_disk`, `total_bytes`, `complete` |
-| `game-files-plan` (C and CLI) | `Plan` | `app_id`, `files_total`, `bytes_total`, `files_present`, `bytes_present`, `files_partial`, `bytes_partial`, `files_missing`, `bytes_to_fetch`, `conflicts`, `conflict_count` |
+| `game-files-plan` (C and CLI) | `Plan` | `app_id`, `remote_root` (the folder read: `game-files/<app>/<os>`, the flat `game-files/<app>` or the legacy root), `bytes_free` (the device's, or `null`), `files_total`, `bytes_total`, `files_present`, `bytes_present`, `files_partial`, `bytes_partial`, `files_missing`, `bytes_to_fetch`, `conflicts`, `conflict_count` |
 | `game-files-progress` (C only) | `Progress` | `app_id`, `state` (`ready`, `running`, `cancelled`, `complete`, `error`), `files_done`, `files_total`, `bytes_done`, `bytes_total`, `current` |
 
 `action`: `held` · `noop` · `adopted` · `pulled` · `pushed` · `offline` (pull, unreachable: start the game) · `deferred` (push, unreachable) · `conflict`. A `Card`: `format`, `device`, `time`, `playtime_secs`, `place`, `picture`. `Held`: `device`, `since`. `PendingChoice`: `format`, `game`, `kind`, `server`, `local`, `server_card`, `local_card`, `held`, `time`, `answer`. Field names are locked by `tests/api.rs`, `tests/api_contract.rs` and `tests/cli_run.rs`.
@@ -345,11 +351,11 @@ A `pull` answer:
 | Code | Meaning |
 |---|---|
 | 0 | done, including `offline` and `deferred` |
-| 1 | `io`, `integrity_failed`, `destination_conflict`, `busy` |
+| 1 | `io`, `integrity_failed`, `destination_conflict`, `storage_full`, `busy` |
 | 2 | `usage`, `manifest_invalid`, `game_unknown`, `no_such_entry`, `save_location_unclear`, `steam_not_found`, `steam_running`, `no_pending_choice` |
 | 3 | `conflict`: a choice is needed, nothing changed |
 | 4 | `not_set_up`, `auth_failed`, `credentials`, `reauth_needed`, `sign_in_failed` |
-| 5 | `server_unreachable` (only from commands with no offline answer, such as history, restore, setup and where: `pull` answers `offline`, `push` `deferred`, `status` `reachable: false`, all exit 0), `server_error`, `state_invalid`, `changed_on_server`, `not_found`, `range_unsupported`, `remote_changed`, `not_yet_uploaded` |
+| 5 | `server_unreachable` (only from commands with no offline answer, such as history, restore, setup and where: `pull` answers `offline`, `push` `deferred`, `status` `reachable: false`, all exit 0), `server_error`, `state_invalid`, `changed_on_server`, `not_found`, `range_unsupported`, `remote_changed`, `not_yet_uploaded`, `account_full` |
 | 6 | `held`: another machine has the game open, nothing changed |
 | 7 | `game-files download` only (`EXIT_CANCELLED`): stopped by Ctrl-C after a durable checkpoint; nothing is wrong, run it again to continue |
 
@@ -358,6 +364,8 @@ A `pull` answer:
 On `main` before #331 (19, `Error::code` in `src/error.rs`): `usage` · `manifest_invalid` · `game_unknown` · `not_set_up` · `auth_failed` · `server_unreachable` · `server_error` · `state_invalid` · `changed_on_server` · `no_such_entry` · `not_found` · `credentials` · `reauth_needed` · `sign_in_failed` · `save_location_unclear` · `steam_not_found` · `steam_running` · `no_pending_choice` · `io`. There is no storage-full code and no structured HTTP status (retry decisions parse message prefixes; `Error::class` reads the `Server` message prefix).
 
 Added by #331 (25 in all): `range_unsupported` · `remote_changed` (also a replaced revision, `RemoteRevised`) · `integrity_failed` · `destination_conflict` · `busy` · `not_yet_uploaded`. Classes (`error.class`): `retryable` (unreachable, rate limited, busy, a replaced revision, a retryable server status), `not_yet_uploaded`, `reauth_needed` (not set up, auth failed, reauth needed) and `fatal` (everything else).
+
+Added by #371 (27 in all): `storage_full` (game files: the device has too little free space for what is still to fetch, checked before a file is fetched, or a write hit a full volume; class `fatal` until space is freed) · `account_full` (any upload: the service said the account is full, which is Dropbox `insufficient_space`, a WebDAV 507 or Drive `storageQuotaExceeded`; class `fatal`). A full account a service reports another way is still `server_error`.
 
 ### The launcher's flow
 
@@ -374,21 +382,21 @@ A wrapped game has no launcher: at `conflict` or `held`, `wrap` writes a pending
 
 ## Tests and CI
 
-104 integration test files in `tests/`, plus inline test modules in `src/sync.rs`, `src/transfer.rs`, `src/cli/game_files.rs`, `src/error.rs`, `src/ffi.rs`, `src/clients.rs`, `src/gdrive.rs`, `src/platform.rs`, `src/creds.rs` (only with feature `keyring`) and `src/wrap.rs` (only on Windows).
+106 integration test files in `tests/`, plus inline test modules in `src/sync.rs`, `src/transfer.rs`, `src/cli/game_files.rs`, `src/gamefiles/engine.rs`, `src/gamefiles/fsx.rs`, `src/error.rs`, `src/ffi.rs`, `src/clients.rs`, `src/gdrive.rs`, `src/platform.rs`, `src/creds.rs` (only with feature `keyring`) and `src/wrap.rs` (only on Windows).
 
 | Area | Test files |
 |---|---|
 | Pure core | `glob`, `stamp`, `layout`, `platform`, `manifest`, `manifest_saves_from`, `manifest_drift`, `state`, `plan`, `plan_held`, `retention`, `presence`, `card`, `scan`, `api`, `api_contract` |
 | Storage interface | `remote`, `remote_contract`, `memory_remote_move_into_self`, `transfer`, `http_transport` |
 | WebDAV | `webdav_urls`, `webdav_propfind`, `webdav_read`, `webdav_write`, `webdav_move`, `webdav_http_warning`; `webdav_live` (ignored); `cli_webdav` (CI `integration`) |
-| Dropbox, Drive | `dropbox_requests`, `dropbox_answers`, `dropbox_backend`, `fake_dropbox`, `gdrive_answers`, `gdrive_guard`, `drive_backend`, `fake_drive`; `live_services` (ignored, owner sign-in) |
+| Dropbox, Drive | `dropbox_requests`, `dropbox_answers`, `dropbox_backend`, `fake_dropbox`, `gdrive_answers`, `gdrive_guard`, `drive_backend`, `fake_drive`, `account_full` (a full account on all three, #371); `live_services` (ignored, owner sign-in) |
 | OAuth, credentials | `oauth_pkce`, `oauth_urls`, `oauth_tokens`, `oauth_token_source`, `oauth_flows`, `oauth_platform`, `oauth_stray_request`, `creds`, `service` |
 | Engine | `sync_pull_push`, `sync_history`, `sync_restore_validates`, `sync_mark`, `sync_where`, `sync_cards`, `sync_rev_marker`, `sync_same_second`, `sync_services`, `repair`, `shared_save_layout`, `local`, `pending`, `baton` |
 | CLI | `cli_parse`, `cli_parse_baton`, `cli_parse_service`, `cli_run`, `cli_services`, `cli_game_id`, `cli_password_eq`, `cli_terminal_password`, `cli_finish_transient`, `non_utf8_args` |
 | Steam, wrap | `steam`, `steam_vdf`, `steam_launch`, `steam_cloud`, `steam_cloud_cache`, `steam_games_flow`, `cli_steam_games`, `cli_install_wrap_bulk`, `cli_launch_option`, `ludusavi_translate`, `ludusavi_cache`, `ludusavi_fresh_machine`, `wrap`, `wrap_flow`, `wrap_signal` |
 | Panel | `panel`, `panel_panic`; vitest in `panel/` and `decky/`; `decky/test_main.py` (not in CI) |
 | C interface | `ffi` (needs `--features ffi`), `ffi_header` |
-| Docs (locked) | `docs_wrap_panel`, `manifest_doc`, `services_doc`. None for `docs/assets.md`, `docs/android.md` or the header |
+| Docs (locked) | `docs_wrap_panel`, `manifest_doc`, `services_doc`, `installer_contract_doc` (the pause wording and the #371 items in `SPEC.md`, `docs/assets.md`, the header and the wrappers). None for `docs/android.md` |
 | Game files (#309, #310) | `gamefiles_engine`, `gamefiles_exec`, `gamefiles_fs_safety`, `gamefiles_http`, `gamefiles_layouts`, `gamefiles_manifest`, `gamefiles_providers` (one contract through Dropbox, Nextcloud and Drive), `gamefiles_nextcloud_live` (ignored, real Nextcloud), `cli_game_files`, `ffi_game_files`; helpers in `tests/support_gamefiles/` |
 
 Fixtures: `tests/fixtures/` (`games/`, `saves/`, `sidecar/`, `steam/`, `steam-games/`, `steam-store/`, `ludusavi/`), all made up; `tests/common/` builds the backends. No fixture was captured from a released build.
