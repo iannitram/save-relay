@@ -27,3 +27,36 @@ Dropbox and Google Drive sign-in use PKCE in the system browser, returning to a 
 - **Empty request bodies:** Only call `setDoOutput(true)` and `setFixedLengthStreamingMode(body.size)` when `body.isNotEmpty()`.
 - **No transparent gzip:** If the caller did not set `Accept-Encoding`, set `Accept-Encoding: identity` so response bytes and lengths match what the server sent.
 - **Diagnostics without leaking secrets:** Catch `Throwable` (not only `Exception`) and log the exception class, a sanitized message, HTTP method, and a sanitized URL. Remove the query, fragment, and userinfo; redact sensitive path components and secrets from the message as well, or omit the message/path if they cannot be safely sanitized. Never log headers, bodies, authorization codes, or tokens. Returning `null` without diagnostics reduces every failure to `"the app's network call failed"`.
+
+### A ready host: `HttpUrlConnectionHost`
+
+`bindings/android/src/main/kotlin/org/saverelay/HttpUrlConnectionHost.kt` follows the rules above and the game-file contract of `SaveRelay.gameFilesDownload` (it sends `Range` and `If-Match` as given, returns every header, follows no redirect, and hands back `maxResponseBytes + 1` bytes of an over-long answer so the core refuses it as too large instead of retrying). Ported from ACNH-Universal's host (#347):
+
+```kotlin
+val files = context.filesDir
+val host = HttpUrlConnectionHost(
+    FileCredentialStore(File(files, "save-relay-credentials")),
+    log = { Log.w("save-relay", it) },
+)
+val relay = SaveRelay(files.path, "$files/relay-data", "$files/relay-config", null, host)
+```
+
+- **Methods.** Android's `HttpURLConnection` sends GET, POST, PUT, DELETE, HEAD and PATCH: enough for Dropbox and Google Drive. Nextcloud's WebDAV also needs PROPFIND, MKCOL, MOVE and COPY, so an app that offers Nextcloud writes its host on a client that sends any method (OkHttp, for example); this one answers such a request as a transport failure and says why in `lastFailure`.
+- **Logging.** One line per failure: the exception's class, the method and the server's scheme and host. Never a path, query, header, body or token.
+- **`open(url)`** can be overridden to send over one network (`Network.openConnection`, for a Wi-Fi-only download) or through a proxy.
+
+### Credentials: `FileCredentialStore`
+
+The same file holds `FileCredentialStore`: the refresh token and any app password in one file in the app's private files folder, readable by the app's user only, replaced through a flushed temporary file so a crash never leaves half of it. A file it cannot read is a credential store failure, not "signed out". Keep it out of cloud backup and device transfer, because a refresh token belongs to one device (`android:dataExtractionRules`, Android 12 and later; `android:fullBackupContent` before):
+
+```xml
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="file" path="save-relay-credentials"/>
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="file" path="save-relay-credentials"/>
+    </device-transfer>
+</data-extraction-rules>
+```
+

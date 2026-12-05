@@ -10,3 +10,10 @@ The full licence text is kept in the header of that function's source file.
 craft-atomic, from craft-libs (https://github.com/iannitram/craft-libs), pinned at
 commit 72ae8f3640bc605f489a5eb46bcc0f4aa9dc649c. Licence: MIT OR Apache-2.0.
 Used by src/local.rs for crash-safe writes of config and state files.
+
+ACNH-Universal (https://github.com/iannitram/ACNH-Universal), MIT licence
+Copyright (c) 2026 BelmanteGu (SuperMarioWonderRecomp)
+Copyright (c) 2026 ACNHRecomp contributors
+Used in bindings/android/src/main/kotlin/org/saverelay/HttpUrlConnectionHost.kt:
+the HttpURLConnection host, ported from android/java/io/github/acnhrecomp/Relay.java
+(#347).
