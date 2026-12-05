@@ -23,3 +23,4 @@ peer: sparksquidremain/game-save-cloud-sync | MIT | multi-PC save sync tool
 
 | Here | From (repo and commit) | License | Credit |
 |---|---|---|---|
+| `src/creds/file.rs`, `tests/creds_file.rs` | iannitram/ACNH-Universal 1a3bbc63d2b67368767b3b48d889effa012a4577, c56e4a80e99c6474d41fcd0ef3280f2517f27f7b (`crates/core/src/relay/file_store.rs`, its #431) | MIT (same owner) | ported, credited in the file header (#342) |
