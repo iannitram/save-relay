@@ -16,6 +16,7 @@ One Rust crate (`save-relay`: a library and a command-line tool), a C interface 
 | Panel, Decky, Add games | `src/panel.rs`, `panel/`, `decky/` | `tests/panel*.rs`, vitest suites (CI `frontend`), `tests/steam_games_flow.rs`; `decky/test_main.py` not in CI | rc.2 | none (#72, #73, #212) |
 | Launcher contract: global `status`, `sign-out`, positional `setup` (#302) | `src/cli.rs` | `tests/cli_services.rs` | no | none |
 | Shared saves folders: manifest format 2, `strict_scope` (#303) | `src/manifest.rs`, `src/sync.rs` | `tests/shared_save_layout.rs` | no; rc.2 and older reject format 2 | none |
+| Compatibility rule (#377) | `docs/adr/0007-compatibility-rule.md`; `save_relay_interface_version()` in `src/ffi.rs`, the header and both wrappers | `tests/rc2_tree.rs`, `tests/ffi_interface_version.rs` | no | none |
 | Save slots | `--slot` in `src/cli.rs`; slot-suffixed manifest ids for the C interface (#313) | `tests/cli_run.rs`, `tests/ffi.rs` | `--slot`: rc.1, rc.2. C-interface ids: no | none |
 | C interface for save sync | `src/ffi.rs`, `include/save_relay.h` | `tests/ffi.rs`, `tests/ffi_header.rs` on desktop hosts; CI `mobile` builds only | rc.2 (iOS arm64 static library zip); no Android asset | none (#289) |
 | Wrappers | `bindings/android/`, `bindings/ios/` | CI `bindings` compiles and type-checks; no run | Swift file and header inside the iOS zip (rc.2) | none |
@@ -151,7 +152,7 @@ On each machine, with no password or token in any of them:
 | `<data>/save-relay/steam/cloud.json`, `cloud.lock` | cached Steam Cloud answers |
 | `<data>/save-relay/ffi/<id>.manifest.json` | the manifest a C call passed as text |
 
-The JSON records `LocalStore` writes, and `steam/cloud.json` through the same writer, go through `craft_atomic::atomic_write` (`local::write_json`). Three do not: `ffi/<id>.manifest.json` is a plain `std::fs::write` (`src/ffi.rs`), `waiting/<game>` is a plain write of a process id, and the ludusavi cache uses its own temp-file-and-rename (`src/ludusavi.rs`). The JSON records carry `format: 1` and anything else is refused; the exceptions are `waiting/<game>` (no format field), the cached ludusavi data file (upstream's own file) and the stored manifest text, which is format 1, or 2 with `strict_scope`. There is no written compatibility rule yet (`ROADMAP.md` P7). In a saves folder every name starting `.save-relay-` is reserved: the port's sidecar `.save-relay-meta.json` and download part files.
+The JSON records `LocalStore` writes, and `steam/cloud.json` through the same writer, go through `craft_atomic::atomic_write` (`local::write_json`). Three do not: `ffi/<id>.manifest.json` is a plain `std::fs::write` (`src/ffi.rs`), `waiting/<game>` is a plain write of a process id, and the ludusavi cache uses its own temp-file-and-rename (`src/ludusavi.rs`). The JSON records carry `format: 1` and anything else is refused; the exceptions are `waiting/<game>` (no format field), the cached ludusavi data file (upstream's own file) and the stored manifest text, which is format 1, or 2 with `strict_scope`. The compatibility rule is written: `docs/adr/0007-compatibility-rule.md` (what a 1.x build reads, how a format may change, what an older build does with a newer one), locked by `tests/rc2_tree.rs` over a tree written by rc.2. In a saves folder every name starting `.save-relay-` is reserved: the port's sidecar `.save-relay-meta.json` and download part files.
 
 ## Modules
 
@@ -197,8 +198,8 @@ The JSON records `LocalStore` writes, and `steam/cloud.json` through the same wr
 | `src/gamefiles/{mod,engine,manifest,fsx}.rs` | present | the provider-neutral engine: `GameSource` (`read_bounded`, `fetch`, `fetch_matching`), `Layout` (Standard, Legacy, Inline; `Layout::legacy_universal` and `HostOs`), `Plan`, `Progress`, `Report`, `saves_folders`; `manifest` (strict v1, `build_id`, `nx_game_abi`, per-file `exec`, path rules); `engine` (plan, run with `.part` files and checkpoints, cancel, cleanup); `fsx` (handle-relative no-follow file operations, no-replace publication) | `service`, `dropbox`, `webdav`, `gdrive`, `caseless`, `unicode-normalization`, `rustix` (Unix) |
 | `src/cli/game_files.rs` | present | `save-relay game-files plan <app-id> --dest <dir> --state <dir> [--legacy-root <root>]`, `download` (adds `--chunk`, `--retries`) and `cleanup --state <dir>`; envelopes `game-files-plan`, `game-files-download`, `game-files-cleanup` with `error.class`; `EXIT_CANCELLED` (7); refuses a `--dest` or `--state` that holds or sits in a saves folder this machine syncs | `gamefiles`, `service`, `local` |
 | `src/lib.rs` | present | the module list | |
-| `bindings/android/` | present | `SaveRelay.kt`, `SaveRelayHost.kt`, `save_relay_jni.c`: init, pull, push, status, setup, signInStart, signInFinish, close, plus gameFilesVersion, gameFilesPlan, gameFilesDownload, gameFilesProgress, gameFilesCancel, gameFilesCleanup, gameFilesStatus, downloadGameFiles (the #324 wrapper) and `GAME_FILES_VERSION` (1). Compiled and type-checked in CI, never run | `include/save_relay.h` |
-| `bindings/ios/` | present | `SaveRelay.swift`, `module.modulemap`: init, pull, push, status, setup, signInStart, signInFinish; `deinit` instead of close, plus nativeGameFilesVersion, gameFilesPlan, gameFilesDownload, gameFilesProgress, gameFilesCancel, gameFilesCleanup, gameFilesStatus, downloadGameFiles (the #324 wrapper) and `SaveRelay.gameFilesVersion` (1). Compiled and type-checked in CI, never run | `include/save_relay.h` |
+| `bindings/android/` | present | `SaveRelay.kt`, `SaveRelayHost.kt`, `save_relay_jni.c`: init, pull, push, status, setup, signInStart, signInFinish, close, plus interfaceVersion and `INTERFACE_VERSION` (1), gameFilesVersion, gameFilesPlan, gameFilesDownload, gameFilesProgress, gameFilesCancel, gameFilesCleanup, gameFilesStatus, downloadGameFiles (the #324 wrapper) and `GAME_FILES_VERSION` (1). Compiled and type-checked in CI, never run | `include/save_relay.h` |
+| `bindings/ios/` | present | `SaveRelay.swift`, `module.modulemap`: init, pull, push, status, setup, signInStart, signInFinish; `deinit` instead of close, plus `SaveRelay.interfaceVersion` (1) and static `nativeInterfaceVersion`, nativeGameFilesVersion, gameFilesPlan, gameFilesDownload, gameFilesProgress, gameFilesCancel, gameFilesCleanup, gameFilesStatus, downloadGameFiles (the #324 wrapper) and `SaveRelay.gameFilesVersion` (1). Compiled and type-checked in CI, never run | `include/save_relay.h` |
 | `bindings/ios/example/` | present | `RelayCheck.swift` and README: the device-only harness for #289 (Nextcloud); type-checked in CI, never run | `bindings/ios/` |
 | `panel/` | present | React 18, Vite, vitest: `src/api.ts` (envelope types), `src/bridge.ts`, `src/App.tsx`, views, `src/theme.ts`, `tokens.css`, `app.css`, fixtures read by `tests/api_contract.rs`. No slot handling | `src/panel.rs`, `decky/` |
 | `decky/` | present | `plugin.json`, `main.py` (runs `save-relay --json`; stall and ceiling timeouts), `src/` including `launch-options.ts` (the Steam client launch-option calls), `test_main.py` | `panel/` |
@@ -214,15 +215,16 @@ The JSON records `LocalStore` writes, and `steam/cloud.json` through the same wr
 | `docs/android.md` | present | Android sign-in rules; its "verified on Android 15" line has no recorded run | |
 | `docs/3ds.md` | present | 3DS bridge design; nothing implemented (planned, #300, #319) | |
 | `docs/PRIVACY.md` | present | the OAuth apps' privacy policy; does not yet cover mobile or game files | |
-| `docs/adr/0001`-`0004` | present | current-is-a-history-entry; storage backends; mark, wrap, cards, panel; Steam games without Steam Cloud | |
+| `docs/adr/0001`-`0004`, `0007` | present | current-is-a-history-entry; storage backends; mark, wrap, cards, panel; Steam games without Steam Cloud; the compatibility rule and the C interface version (0005 and 0006 are in review) | |
 | `docs/audit-2026-11-11.md`, `docs/design/` | present | the audit behind B1-B6 and F79-F87; design-pass material | |
 
 ## C interface
 
-`include/save_relay.h`, implemented in `src/ffi.rs`. Every function that returns `char *` returns one envelope line (§ Envelope) to free with `save_relay_free`. The game-file part has a version call (`save_relay_game_files_version`, 1); there is no version call and no struct-size field for the save-sync part (`ROADMAP.md` P7).
+`include/save_relay.h`, implemented in `src/ffi.rs`. Every function that returns `char *` returns one envelope line (§ Envelope) to free with `save_relay_free`. `save_relay_interface_version()` (1, no envelope, works before `save_relay_init`) is the one version for the whole header; the game-file part keeps its own `save_relay_game_files_version` (1). There is no struct-size field (`docs/adr/0007-compatibility-rule.md`). The interface version is not released yet.
 
 | Function | Envelope `command` | Status |
 |---|---|---|
+| `save_relay_interface_version()` (returns 1, no envelope) | none | implemented, tested (`tests/ffi_interface_version.rs`, `tests/ffi_header.rs`), not released; #377 |
 | `save_relay_init(const SaveRelayHost *)` | `init` | implemented, tested (`tests/ffi.rs`), released rc.2 |
 | `save_relay_pull(manifest_json, saves_dir, resolve)` | `pull` | same |
 | `save_relay_push(manifest_json, saves_dir, resolve)` | `push` | same |
@@ -374,7 +376,7 @@ A wrapped game has no launcher: at `conflict` or `held`, `wrap` writes a pending
 
 ## Tests and CI
 
-104 integration test files in `tests/`, plus inline test modules in `src/sync.rs`, `src/transfer.rs`, `src/cli/game_files.rs`, `src/error.rs`, `src/ffi.rs`, `src/clients.rs`, `src/gdrive.rs`, `src/platform.rs`, `src/creds.rs` (only with feature `keyring`) and `src/wrap.rs` (only on Windows).
+106 integration test files in `tests/`, plus inline test modules in `src/sync.rs`, `src/transfer.rs`, `src/cli/game_files.rs`, `src/error.rs`, `src/ffi.rs`, `src/clients.rs`, `src/gdrive.rs`, `src/platform.rs`, `src/creds.rs` (only with feature `keyring`) and `src/wrap.rs` (only on Windows).
 
 | Area | Test files |
 |---|---|
@@ -387,11 +389,12 @@ A wrapped game has no launcher: at `conflict` or `held`, `wrap` writes a pending
 | CLI | `cli_parse`, `cli_parse_baton`, `cli_parse_service`, `cli_run`, `cli_services`, `cli_game_id`, `cli_password_eq`, `cli_terminal_password`, `cli_finish_transient`, `non_utf8_args` |
 | Steam, wrap | `steam`, `steam_vdf`, `steam_launch`, `steam_cloud`, `steam_cloud_cache`, `steam_games_flow`, `cli_steam_games`, `cli_install_wrap_bulk`, `cli_launch_option`, `ludusavi_translate`, `ludusavi_cache`, `ludusavi_fresh_machine`, `wrap`, `wrap_flow`, `wrap_signal` |
 | Panel | `panel`, `panel_panic`; vitest in `panel/` and `decky/`; `decky/test_main.py` (not in CI) |
-| C interface | `ffi` (needs `--features ffi`), `ffi_header` |
+| C interface | `ffi` (needs `--features ffi`), `ffi_header`, `ffi_interface_version` |
+| Compatibility (#377) | `rc2_tree` (a server tree written by rc.2, `tests/fixtures/rc2_tree/`) |
 | Docs (locked) | `docs_wrap_panel`, `manifest_doc`, `services_doc`. None for `docs/assets.md`, `docs/android.md` or the header |
 | Game files (#309, #310) | `gamefiles_engine`, `gamefiles_exec`, `gamefiles_fs_safety`, `gamefiles_http`, `gamefiles_layouts`, `gamefiles_manifest`, `gamefiles_providers` (one contract through Dropbox, Nextcloud and Drive), `gamefiles_nextcloud_live` (ignored, real Nextcloud), `cli_game_files`, `ffi_game_files`; helpers in `tests/support_gamefiles/` |
 
-Fixtures: `tests/fixtures/` (`games/`, `saves/`, `sidecar/`, `steam/`, `steam-games/`, `steam-store/`, `ludusavi/`), all made up; `tests/common/` builds the backends. No fixture was captured from a released build.
+Fixtures: `tests/fixtures/` (`games/`, `saves/`, `sidecar/`, `steam/`, `steam-games/`, `steam-store/`, `ludusavi/`), all made up; `tests/common/` builds the backends. One fixture was written by a released build's own code: `rc2_tree/` (synthetic saves, run at tag `v1.0.0-rc.2`, #377); none was captured from a real player's data.
 
 `check.yml` runs 11 jobs on push, pull request and by hand:
 

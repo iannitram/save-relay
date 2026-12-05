@@ -796,6 +796,11 @@ static GAME_FILES_PROGRESS: Mutex<Option<Progress>> = Mutex::new(None);
 /// Tests: the chunk size the C functions ask for (0 = the default).
 static GAME_FILES_CHUNK: AtomicU64 = AtomicU64::new(0);
 
+/// The version of the whole C interface (`save_relay_interface_version`): save sync and game
+/// files. Raised only for a change a host must notice, that is one that breaks a host built
+/// against the earlier header (`docs/adr/0007-compatibility-rule.md`).
+pub const INTERFACE_VERSION: c_int = 1;
+
 /// The version of the game-files part of the C interface (`save_relay_game_files_version`).
 /// Raised only for a change a host must notice; existing signatures never change within one.
 pub const GAME_FILES_ABI_VERSION: c_int = 1;
@@ -1036,6 +1041,14 @@ pub extern "C" fn save_relay_game_files_cancel() -> *mut c_char {
             &serde_json::json!({ "running": running }),
         ))
     })
+}
+
+/// The version of the whole C interface (`INTERFACE_VERSION`, 1 today): a host built against one
+/// header can check at start-up that the library it loaded speaks the same one. No allocation,
+/// no envelope, callable before `save_relay_init`.
+#[no_mangle]
+pub extern "C" fn save_relay_interface_version() -> c_int {
+    INTERFACE_VERSION
 }
 
 /// The version of the game-files functions (`GAME_FILES_ABI_VERSION`, 1 today): a host built
