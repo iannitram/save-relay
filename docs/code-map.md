@@ -17,7 +17,7 @@ One Rust crate (`save-relay`: a library and a command-line tool), a C interface 
 | Launcher contract: global `status`, `sign-out`, positional `setup` (#302) | `src/cli.rs` | `tests/cli_services.rs` | no | none |
 | Shared saves folders: manifest format 2, `strict_scope` (#303) | `src/manifest.rs`, `src/sync.rs` | `tests/shared_save_layout.rs` | no; rc.2 and older reject format 2 | none |
 | Save slots | `--slot` in `src/cli.rs`; slot-suffixed manifest ids for the C interface (#313) | `tests/cli_run.rs`, `tests/ffi.rs` | `--slot`: rc.1, rc.2. C-interface ids: no | none |
-| C interface for save sync | `src/ffi.rs`, `include/save_relay.h` | `tests/ffi.rs`, `tests/ffi_header.rs` on desktop hosts; CI `mobile` builds only | rc.2 (iOS arm64 static library zip); no Android asset | none (#289) |
+| C interface for save sync | `src/ffi.rs`, `include/save_relay.h` | `tests/ffi.rs`, `tests/ffi_header.rs`, `tests/ffi_bindings.rs` on desktop hosts; CI `mobile` builds only | rc.2 (iOS arm64 static library zip); no Android asset | none (#289) |
 | Wrappers | `bindings/android/`, `bindings/ios/` | CI `bindings` compiles and type-checks; no run | Swift file and header inside the iOS zip (rc.2) | none |
 | Game files, interim (#324), now compatibility wrappers | `src/game_files.rs`: `save_relay_download_game_files` and `save_relay_game_files_status`, deprecated wrappers over the new engine (`Layout::Inline`); Kotlin and Swift wrap both; no CLI. Owner ruling 2026-11-25: they stay until after 1.0, then are removed | `tests/gamefiles_layouts.rs` (no inline unit test remains) | no | none |
 | Game files, three services (#309, #310) | `src/gamefiles/` (`mod`, `engine`, `manifest`, `fsx`); `save-relay game-files plan\|download\|cleanup` (`src/cli/game_files.rs`); `save_relay_game_files_*` in `src/ffi.rs` and `include/save_relay.h` (interface version 1); Kotlin and Swift calls; `GameSource` for Dropbox, Nextcloud (WebDAV) and Drive, each with bounded range reads | `tests/gamefiles_*.rs`, `tests/cli_game_files.rs`, `tests/ffi_game_files.rs` over fakes and local servers; `tests/gamefiles_nextcloud_live.rs` is ignored and is a Linux `integration` step in CI (new, not yet run there). No real Dropbox or Drive run | no | none |
@@ -238,7 +238,7 @@ The JSON records `LocalStore` writes, and `steam/cloud.json` through the same wr
 
 `SaveRelayHost`: `user_data`; folders `home`, `data`, `config`, `documents`; `cred_get`, `cred_set`, `cred_delete`; one `http` callback that receives a `SaveRelayHttpRequest` (method, url, headers, body, `max_response_bytes`) and answers through `save_relay_http_respond`.
 
-What the C interface does not reach today: play-anyway (`--anyway`), history, restore, where, sign-out, global status, `answer`. A slot is chosen by passing a manifest whose id is `<id>-slot-<n>` (#313; implemented, tested by `slot_suffixed_manifests_keep_ffi_slots_separate`, not released). `setup` data reports `credential_store: "host-app"`. Header drift is guarded for every exported signature (`tests/ffi_header.rs`, `every_exported_signature_matches_the_header`: return type, name, argument types and names); not struct layouts, callbacks or wrappers.
+What the C interface does not reach today: play-anyway (`--anyway`), history, restore, where, sign-out, global status, `answer`. A slot is chosen by passing a manifest whose id is `<id>-slot-<n>` (#313; implemented, tested by `slot_suffixed_manifests_keep_ffi_slots_separate`, not released). `setup` data reports `credential_store: "host-app"`. Header drift is guarded for every exported signature (`tests/ffi_header.rs`, `every_exported_signature_matches_the_header`: return type, name, argument types and names) and for both `repr(C)` structs (`every_repr_c_struct_matches_its_header_typedef_field_for_field`: field order, names, types and callback signatures). Wrapper drift is guarded by `tests/ffi_bindings.rs`: every function has a JNI native that calls it, a Kotlin external and method, and a Swift method; the Swift and JNI `SaveRelayHost` initializers, the fields each shim reads from `SaveRelayHttpRequest`, and the Kotlin `SaveRelayHost` callbacks match the header. These read the sources as text, so they run on every OS and in CI `bindings`; they do not check parameter types inside the wrappers (the compilers in `bindings` do) or struct size.
 
 ## API shape
 
@@ -387,7 +387,7 @@ A wrapped game has no launcher: at `conflict` or `held`, `wrap` writes a pending
 | CLI | `cli_parse`, `cli_parse_baton`, `cli_parse_service`, `cli_run`, `cli_services`, `cli_game_id`, `cli_password_eq`, `cli_terminal_password`, `cli_finish_transient`, `non_utf8_args` |
 | Steam, wrap | `steam`, `steam_vdf`, `steam_launch`, `steam_cloud`, `steam_cloud_cache`, `steam_games_flow`, `cli_steam_games`, `cli_install_wrap_bulk`, `cli_launch_option`, `ludusavi_translate`, `ludusavi_cache`, `ludusavi_fresh_machine`, `wrap`, `wrap_flow`, `wrap_signal` |
 | Panel | `panel`, `panel_panic`; vitest in `panel/` and `decky/`; `decky/test_main.py` (not in CI) |
-| C interface | `ffi` (needs `--features ffi`), `ffi_header` |
+| C interface | `ffi` (needs `--features ffi`), `ffi_header` (signatures and struct fields against the header), `ffi_bindings` (header, JNI shim, Kotlin and Swift: functions, host and request struct mirrors, game-files version; also run by CI `bindings`) |
 | Docs (locked) | `docs_wrap_panel`, `manifest_doc`, `services_doc`. None for `docs/assets.md`, `docs/android.md` or the header |
 | Game files (#309, #310) | `gamefiles_engine`, `gamefiles_exec`, `gamefiles_fs_safety`, `gamefiles_http`, `gamefiles_layouts`, `gamefiles_manifest`, `gamefiles_providers` (one contract through Dropbox, Nextcloud and Drive), `gamefiles_nextcloud_live` (ignored, real Nextcloud), `cli_game_files`, `ffi_game_files`; helpers in `tests/support_gamefiles/` |
 
@@ -399,7 +399,7 @@ Fixtures: `tests/fixtures/` (`games/`, `saves/`, `sidecar/`, `steam/`, `steam-ga
 |---|---|---|
 | `rust` | Linux, Windows, macOS | fmt; clippy with default, no and `ffi` features; build; test, also with `--features ffi` |
 | `mobile` | Linux (Android), macOS (iOS) | `cargo build --lib --no-default-features --features ffi` for `aarch64-linux-android` and `aarch64-apple-ios`; build only |
-| `bindings` | Linux, macOS | the same library build, then `kotlinc` and the NDK clang for the JNI shim, or `swiftc` type-check of `SaveRelay.swift` and `bindings/ios/example/` |
+| `bindings` | Linux, macOS | first `cargo test --test ffi_header --test ffi_bindings` (the wrappers read as text), then the same library build, then `kotlinc` and the NDK clang for the JNI shim, or `swiftc` type-check of `SaveRelay.swift` and `bindings/ios/example/` |
 | `frontend` | Linux | panel and decky typecheck, test, build; `cargo clippy` and `cargo test --test panel` with `panel-dist` |
 | `integration` | Linux (Nextcloud container), Windows and macOS (rclone) | `tests/cli_webdav.rs` against a real WebDAV server; Linux also checks Nextcloud's write preconditions |
 

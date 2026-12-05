@@ -100,6 +100,10 @@ jobs:
         with:
           cache-bin: false
           key: bindings-${{ matrix.target }}
+      - name: Check the wrappers against the header (every function, every struct field)
+        # Reads the header, src/ffi.rs, the JNI shim, SaveRelay.kt and SaveRelay.swift as text, so a
+        # missing wrapper or a drifted struct fails here even before a compiler runs.
+        run: cargo test --locked --no-default-features --test ffi_header --test ffi_bindings
       - name: Build the Rust library (Android)
         if: matrix.name == 'android'
         run: |
