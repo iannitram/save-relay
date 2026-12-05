@@ -1,4 +1,5 @@
 import Foundation
+import Security
 import SaveRelayC
 
 public struct SaveRelayRequest {
@@ -43,6 +44,69 @@ public protocol SaveRelayCredentials: AnyObject {
 
 public protocol SaveRelayNetwork: AnyObject {
     func respond(to request: SaveRelayRequest) -> SaveRelayResponse?
+}
+
+/// A ready-made `SaveRelayCredentials` on the iOS Keychain: one generic-password item per account
+/// (a Nextcloud app password, a Dropbox or Google Drive refresh token), filed under `service`.
+/// The Keychain is the only place a secret is kept (SPEC.md M6), and nothing here prints one.
+///
+/// Items are readable after the first unlock since boot and never leave the device
+/// (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`): a push the app starts from the
+/// background, with the phone locked, can still read the password, and a backup restored to
+/// another device signs in again. Before the first unlock after a reboot a read answers nil,
+/// which the library takes as "not signed in".
+///
+/// Ported from ACNH-Universal's iPad player (MIT), `KeychainStore` in
+/// https://github.com/iannitram/ACNH-Universal/blob/main/crates/runtime/src/relay_ios.rs
+/// (commits 51194102, e25ff5a7), which keeps its save-sync and Dropbox tokens the same way.
+public final class SaveRelayKeychain: SaveRelayCredentials {
+    /// The service name save-relay's own stores use (`creds::SERVICE`).
+    public static let defaultService = "save-relay"
+
+    public let service: String
+
+    public init(service: String = SaveRelayKeychain.defaultService) {
+        self.service = service
+    }
+
+    private func query(_ account: String) -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+    }
+
+    public func secret(for account: String) -> Data? {
+        var request = query(account)
+        request[kSecReturnData as String] = true
+        request[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(request as CFDictionary, &result) == errSecSuccess else {
+            return nil
+        }
+        return result as? Data
+    }
+
+    /// Adds the item, or replaces its value; either way it gets this store's accessibility, so
+    /// an item an older build wrote stricter becomes readable from the background too.
+    public func setSecret(_ secret: String, for account: String) -> Bool {
+        let attributes: [String: Any] = [
+            kSecValueData as String: Data(secret.utf8),
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        let updated = SecItemUpdate(query(account) as CFDictionary, attributes as CFDictionary)
+        if updated == errSecSuccess { return true }
+        guard updated == errSecItemNotFound else { return false }
+        let item = query(account).merging(attributes) { _, new in new }
+        return SecItemAdd(item as CFDictionary, nil) == errSecSuccess
+    }
+
+    /// Removing a missing item is a success.
+    public func deleteSecret(for account: String) -> Bool {
+        let status = SecItemDelete(query(account) as CFDictionary)
+        return status == errSecSuccess || status == errSecItemNotFound
+    }
 }
 
 private final class HostBox {
