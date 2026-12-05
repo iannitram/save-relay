@@ -21,3 +21,7 @@ the HttpURLConnection host, ported from android/java/io/github/acnhrecomp/Relay.
 Used in bindings/android/src/main/kotlin/org/saverelay/LoopbackSignIn.kt: the
 loopback sign-in server, its foreground wait and retries, ported from
 android/java/io/github/acnhrecomp/DropboxAuth.java (#346).
+
+Used in src/dropbox/upload.rs: the Dropbox upload session and content hash,
+ported from crates/core/src/relay/cloud_stream.rs at commit
+398266b50832eeed077a14756e1aa2743080a176.
