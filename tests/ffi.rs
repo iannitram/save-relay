@@ -771,3 +771,83 @@ fn the_bounded_final_push_answers_in_time_or_leaves_the_push_waiting() {
     let again = push_bounded(&phone.saves(), 10_000);
     assert_eq!(action(&again), "noop");
 }
+
+/// Review fix (#365): the push-waiting flag is raised before the worker is spawned (so a 1 ms
+/// timeout still leaves it on disk), a concurrent `busy` call never overwrites the staged
+/// manifest, and an invalid `resolve` fails with `usage` without raising the flag.
+#[test]
+fn a_bounded_push_raises_waiting_before_timeout_and_concurrent_calls_do_not_clobber_manifest() {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let memory = Arc::new(MemoryRemote::new());
+    let server = Arc::new(SlowRemote {
+        inner: memory.clone(),
+        slow: std::sync::atomic::AtomicBool::new(true),
+        delay_ms: 400,
+    });
+    let phone = Device::new("phone-bounded-race");
+    assert_eq!(phone.init_remote(server.clone())["ok"], true);
+    assert_eq!(setup("phone")["ok"], true);
+
+    // Invalid `--resolve` is rejected before touching disk or raising push_waiting.
+    let bad_resolve = envelope(unsafe {
+        save_relay_push_bounded(
+            c(MANIFEST).as_ptr(),
+            c(phone.saves().to_str().unwrap()).as_ptr(),
+            c("keep-both").as_ptr(),
+            10_000,
+        )
+    });
+    assert_eq!(bad_resolve["error"]["code"], "usage", "{bad_resolve}");
+    assert!(!push_waiting(&phone.saves()));
+
+    // A 1 ms timeout returns before the worker can finish (or even start) its push, yet the
+    // push-waiting flag is already durably on disk.
+    std::fs::write(phone.saves().join("slot1.sav"), b"chapter one").unwrap();
+    let late = push_bounded(&phone.saves(), 1);
+    assert_eq!(late["error"]["code"], "busy", "{late}");
+    assert!(
+        push_waiting(&phone.saves()),
+        "push_waiting must already be written before a short timeout returns"
+    );
+
+    // A concurrent call with a different manifest for the same game id answers `busy` without
+    // overwriting the staged manifest that the running worker reads.
+    let staged = phone
+        .root
+        .join("data")
+        .join("save-relay")
+        .join("ffi")
+        .join("ffi-game.manifest.json");
+    let modified = r#"{"format":1,"id":"ffi-game","name":"Modified Name","saves":{},"saves_from":"launcher","include":["**/*"]}"#;
+    let concurrent = envelope(unsafe {
+        save_relay_push_bounded(
+            c(modified).as_ptr(),
+            c(phone.saves().to_str().unwrap()).as_ptr(),
+            std::ptr::null(),
+            50,
+        )
+    });
+    assert_eq!(concurrent["error"]["code"], "busy", "{concurrent}");
+    assert_eq!(std::fs::read_to_string(&staged).unwrap(), MANIFEST);
+
+    // Let the running worker finish cleanly before releasing `ONE_AT_A_TIME`.
+    server
+        .slow
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        if !push_waiting(&phone.saves()) {
+            let done = push_bounded(&phone.saves(), 10_000);
+            if done["ok"] == true {
+                assert_eq!(action(&done), "noop");
+                break;
+            }
+            assert_eq!(done["error"]["code"], "busy", "{done}");
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the late push never finished"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}

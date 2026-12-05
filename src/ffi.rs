@@ -441,7 +441,15 @@ pub unsafe fn init_with_net(
 /// Run `cli::run_with_net` with `--json` and return its envelope line. `password` is setup's,
 /// given on the standard input the CLI reads it from, and goes nowhere else.
 fn run_json(command: &str, args: Vec<String>, password: Option<String>) -> Result<String> {
-    let host = host()?;
+    run_json_with_host(command, host()?, args, password)
+}
+
+fn run_json_with_host(
+    command: &str,
+    host: Arc<Host>,
+    args: Vec<String>,
+    password: Option<String>,
+) -> Result<String> {
     let store = LocalStore::new(AppDirs::from_vars(&host.vars));
     let creds = HostCreds(host.clone());
     let transport = transport_for(&host);
@@ -513,7 +521,7 @@ fn stage_manifest(host: &Host, json: &str) -> Result<(String, PathBuf)> {
     std::fs::create_dir_all(&folder)
         .map_err(|e| Error::Io(format!("cannot create {}: {e}", folder.display())))?;
     let path = folder.join(format!("{}.manifest.json", manifest.id));
-    std::fs::write(&path, json)
+    craft_atomic::atomic_write(&path, json.as_bytes())
         .map_err(|e| Error::Io(format!("cannot write {}: {e}", path.display())))?;
     Ok((manifest.id, path))
 }
@@ -609,6 +617,15 @@ pub unsafe extern "C" fn save_relay_checkpoint(
 /// Set while a `save_relay_push_bounded` push runs, so a second one does not queue behind it.
 static FINAL_PUSH: AtomicBool = AtomicBool::new(false);
 
+/// Clears `FINAL_PUSH` whenever a claimed bounded push fails to start, panics or finishes.
+struct FinalPushGuard;
+
+impl Drop for FinalPushGuard {
+    fn drop(&mut self) {
+        FINAL_PUSH.store(false, Ordering::SeqCst);
+    }
+}
+
 /// The final push of an app that is ending (an Android activity being destroyed, an iOS app in
 /// `applicationWillTerminate`): `save_relay_push` on a worker thread, waited for at most
 /// `timeout_ms` (more than 0), so the calling thread never hangs. Done in time: the push's own
@@ -630,22 +647,55 @@ pub unsafe extern "C" fn save_relay_push_bounded(
         if timeout_ms == 0 {
             return Err(Error::Usage("timeout_ms must be more than 0".into()));
         }
+        let host = host()?;
         // Copied to owned strings here: the app frees its pointers when this returns.
-        let args = game_args("push", manifest_json, saves_dir, resolve, true)?;
+        let (manifest_json, saves_dir, resolve) = (
+            text(manifest_json, "manifest_json")?,
+            text(saves_dir, "saves_dir")?,
+            optional_text(resolve, "resolve")?,
+        );
+        let manifest = Manifest::from_json(manifest_json)?;
+        let staged_path = AppDirs::from_vars(&host.vars)
+            .data
+            .join("ffi")
+            .join(format!("{}.manifest.json", manifest.id));
+        let mut args = vec![
+            "push".to_string(),
+            manifest.id.clone(),
+            "--manifest".into(),
+            staged_path.to_string_lossy().into_owned(),
+            "--saves-dir".into(),
+            saves_dir.to_string(),
+        ];
+        if let Some(resolve) = resolve {
+            args.push("--resolve".into());
+            args.push(resolve.to_string());
+        }
+        args.push("--json".into());
+        cli::parse(&args)?;
         if FINAL_PUSH.swap(true, Ordering::SeqCst) {
             return Err(Error::Busy("a final push is already running".into()));
+        }
+        let slot_guard = FinalPushGuard;
+        stage_manifest(&host, manifest_json)?;
+        // Raise push-waiting synchronously before spawning so a short timeout or immediate
+        // process termination never returns without the flag durably on disk.
+        let store = LocalStore::new(AppDirs::from_vars(&host.vars));
+        if store.load_config().ok().flatten().is_some() {
+            let _ = store.mark_push_waiting(&manifest.id, stamp::now());
         }
         let (done, finished) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("save-relay final push".into())
             .spawn(move || {
-                let line = catch_unwind(AssertUnwindSafe(|| run_json("push", args, None)))
-                    .unwrap_or_else(|_| Err(Error::Io("internal error".into())));
-                FINAL_PUSH.store(false, Ordering::SeqCst);
+                let line = catch_unwind(AssertUnwindSafe(|| {
+                    run_json_with_host("push", host, args, None)
+                }))
+                .unwrap_or_else(|_| Err(Error::Io("internal error".into())));
+                drop(slot_guard);
                 let _ = done.send(line);
             });
         if spawned.is_err() {
-            FINAL_PUSH.store(false, Ordering::SeqCst);
             return Err(Error::Io(
                 "the final push could not start its thread".into(),
             ));
