@@ -1458,7 +1458,8 @@ fn write_through_part(out: &Path, bytes: &[u8]) -> Result<()> {
     let result = written
         .map_err(|error| Error::Io(format!("{}: {error}", part.display())))
         .and_then(|()| {
-            fs::rename(&part, out).map_err(|error| Error::Io(format!("{}: {error}", out.display())))
+            transfer::rename_retrying(&part, out)
+                .map_err(|error| Error::Io(format!("{}: {error}", out.display())))
         });
     if result.is_err() {
         let _ = fs::remove_file(&part);

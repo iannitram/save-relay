@@ -516,7 +516,7 @@ fn write_config(path: &Path, config: &Vdf) -> Result<()> {
         file.write_all(vdf::to_text(config).as_bytes())?;
         file.sync_all()?;
     }
-    fs::rename(&temp, path)?;
+    crate::transfer::rename_retrying(&temp, path)?;
     Ok(())
 }
 

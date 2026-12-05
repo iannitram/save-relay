@@ -217,12 +217,27 @@ fn injected_failure() -> bool {
     false
 }
 
-/// `fs::rename`, which a test can make fail (`injected_failure`). Rollback uses `fs::rename`.
+/// `fs::rename`, retried on Windows while another program briefly holds the file (antivirus, the
+/// search indexer, a backup tool: a sharing or lock violation, or access denied) with
+/// `craft_atomic`'s bounded back-off (7 retries, 10 ms doubling to 200 ms). On other OSes it is
+/// one attempt. Every rename of a save file, and of the files save-relay keeps beside them,
+/// goes through here.
+///
+/// Adapted from iannitram/ACNH-Universal (MIT) `crates/core/src/platform.rs` `rename_retrying`,
+/// commit bd88d3908f8fefa0117bd021898f37453c9eebdf, over craft-libs `crates/atomic`
+/// `retry_rename` at the commit `Cargo.toml` pins.
+pub(crate) fn rename_retrying(from: &Path, to: &Path) -> std::io::Result<()> {
+    craft_atomic::retry_rename(craft_atomic::RenameRetry::platform(), || {
+        fs::rename(from, to)
+    })
+}
+
+/// [`rename_retrying`], which a test can make fail (`injected_failure`, never retried).
 fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
     if injected_failure() {
         return Err(std::io::Error::other("injected rename failure"));
     }
-    fs::rename(from, to)
+    rename_retrying(from, to)
 }
 
 /// Where `path` goes while it is set aside: the same folder, under an `ASIDE` name.
@@ -252,7 +267,7 @@ fn rollback(placed: &[PathBuf], staged: &[(PathBuf, PathBuf)], moved: &[(PathBuf
         let _ = fs::remove_file(target);
     }
     for (original, aside) in moved.iter().rev() {
-        let _ = fs::rename(aside, original);
+        let _ = rename_retrying(aside, original);
     }
     for (part, _) in &staged[placed.len()..] {
         let _ = fs::remove_file(part);
