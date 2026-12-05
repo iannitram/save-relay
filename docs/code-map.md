@@ -212,6 +212,7 @@ The JSON records `LocalStore` writes, and `steam/cloud.json` through the same wr
 | `docs/services.md` | present | choosing and setting up a service; launcher `status` and `sign-out`; its game-file section is stale | |
 | `docs/assets.md` | present | the game-file installer contract (#305). Its status line says the Dropbox, Nextcloud and Drive sources are implemented for the C interface and tested over fakes and local servers; there is no real Dropbox or Drive check, and pause as a state apart from cancel and handle-based sessions are not built | |
 | `docs/android.md` | present | Android sign-in rules; its "verified on Android 15" line has no recorded run | |
+| `docs/mac.md` | present | a Mac port linking save-relay: pinned commit and features, folders, code identity and the keychain, one store for every program, the exit push on the close button (#355); no device run recorded | |
 | `docs/3ds.md` | present | 3DS bridge design; nothing implemented (planned, #300, #319) | |
 | `docs/PRIVACY.md` | present | the OAuth apps' privacy policy; does not yet cover mobile or game files | |
 | `docs/adr/0001`-`0004` | present | current-is-a-history-entry; storage backends; mark, wrap, cards, panel; Steam games without Steam Cloud | |
