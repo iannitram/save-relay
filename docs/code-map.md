@@ -197,8 +197,8 @@ The JSON records `LocalStore` writes, and `steam/cloud.json` through the same wr
 | `src/gamefiles/{mod,engine,manifest,fsx}.rs` | present | the provider-neutral engine: `GameSource` (`read_bounded`, `fetch`, `fetch_matching`), `Layout` (Standard, Legacy, Inline; `Layout::legacy_universal` and `HostOs`), `Plan`, `Progress`, `Report`, `saves_folders`; `manifest` (strict v1, `build_id`, `nx_game_abi`, per-file `exec`, path rules); `engine` (plan, run with `.part` files and checkpoints, cancel, cleanup); `fsx` (handle-relative no-follow file operations, no-replace publication) | `service`, `dropbox`, `webdav`, `gdrive`, `caseless`, `unicode-normalization`, `rustix` (Unix) |
 | `src/cli/game_files.rs` | present | `save-relay game-files plan <app-id> --dest <dir> --state <dir> [--legacy-root <root>]`, `download` (adds `--chunk`, `--retries`) and `cleanup --state <dir>`; envelopes `game-files-plan`, `game-files-download`, `game-files-cleanup` with `error.class`; `EXIT_CANCELLED` (7); refuses a `--dest` or `--state` that holds or sits in a saves folder this machine syncs | `gamefiles`, `service`, `local` |
 | `src/lib.rs` | present | the module list | |
-| `bindings/android/` | present | `SaveRelay.kt`, `SaveRelayHost.kt`, `save_relay_jni.c`: init, pull, push, status, setup, signInStart, signInFinish, close, plus gameFilesVersion, gameFilesPlan, gameFilesDownload, gameFilesProgress, gameFilesCancel, gameFilesCleanup, gameFilesStatus, downloadGameFiles (the #324 wrapper) and `GAME_FILES_VERSION` (1). Compiled and type-checked in CI, never run | `include/save_relay.h` |
-| `bindings/ios/` | present | `SaveRelay.swift`, `module.modulemap`: init, pull, push, status, setup, signInStart, signInFinish; `deinit` instead of close, plus nativeGameFilesVersion, gameFilesPlan, gameFilesDownload, gameFilesProgress, gameFilesCancel, gameFilesCleanup, gameFilesStatus, downloadGameFiles (the #324 wrapper) and `SaveRelay.gameFilesVersion` (1). Compiled and type-checked in CI, never run | `include/save_relay.h` |
+| `bindings/android/` | present | `SaveRelay.kt`, `SaveRelayHost.kt`, `save_relay_jni.c`: init, pull, push, checkpoint, status, setup, signInStart, signInFinish, close, plus gameFilesVersion, gameFilesPlan, gameFilesDownload, gameFilesProgress, gameFilesCancel, gameFilesCleanup, gameFilesStatus, downloadGameFiles (the #324 wrapper) and `GAME_FILES_VERSION` (1). Compiled and type-checked in CI, never run | `include/save_relay.h` |
+| `bindings/ios/` | present | `SaveRelay.swift`, `module.modulemap`: init, pull, push, checkpoint, status, setup, signInStart, signInFinish; `deinit` instead of close, plus nativeGameFilesVersion, gameFilesPlan, gameFilesDownload, gameFilesProgress, gameFilesCancel, gameFilesCleanup, gameFilesStatus, downloadGameFiles (the #324 wrapper) and `SaveRelay.gameFilesVersion` (1). Compiled and type-checked in CI, never run | `include/save_relay.h` |
 | `bindings/ios/example/` | present | `RelayCheck.swift` and README: the device-only harness for #289 (Nextcloud); type-checked in CI, never run | `bindings/ios/` |
 | `panel/` | present | React 18, Vite, vitest: `src/api.ts` (envelope types), `src/bridge.ts`, `src/App.tsx`, views, `src/theme.ts`, `tokens.css`, `app.css`, fixtures read by `tests/api_contract.rs`. No slot handling | `src/panel.rs`, `decky/` |
 | `decky/` | present | `plugin.json`, `main.py` (runs `save-relay --json`; stall and ceiling timeouts), `src/` including `launch-options.ts` (the Steam client launch-option calls), `test_main.py` | `panel/` |
@@ -226,7 +226,7 @@ The JSON records `LocalStore` writes, and `steam/cloud.json` through the same wr
 | `save_relay_init(const SaveRelayHost *)` | `init` | implemented, tested (`tests/ffi.rs`), released rc.2 |
 | `save_relay_pull(manifest_json, saves_dir, resolve)` | `pull` | same |
 | `save_relay_push(manifest_json, saves_dir, resolve)` | `push` | same |
-| `save_relay_checkpoint(manifest_json, saves_dir, resolve)` | `push --checkpoint` | not released (#364) |
+| `save_relay_checkpoint(manifest_json, saves_dir, resolve)` | `push` | `push --checkpoint`; implemented, tested (`tests/ffi.rs`), not released (#364) |
 | `save_relay_status(manifest_json, saves_dir)` | `status` | same |
 | `save_relay_setup(server, user, password, device, root)` | `setup` | same |
 | `save_relay_sign_in_start(service, redirect_uri, device, root)` | `setup` | same; Android foreground retry (#306) not released |
@@ -249,7 +249,7 @@ The contract launchers code against (`src/api.rs`). Add fields freely; never ren
 
 ```text
 save-relay pull    <game> [--manifest <file>] [--saves-dir <dir>] [--slot <n>] [--resolve keep-server|keep-local] [--anyway]
-save-relay push    <game> [--manifest <file>] [--saves-dir <dir>] [--slot <n>] [--resolve keep-server|keep-local]
+save-relay push    <game> [--manifest <file>] [--saves-dir <dir>] [--slot <n>] [--resolve keep-server|keep-local] [--checkpoint]
 save-relay status  [<game> [--manifest <file>] [--saves-dir <dir>] [--slot <n>]]
 save-relay sign-out
 save-relay history <game> [--slot <n>]
