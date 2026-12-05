@@ -4,12 +4,18 @@
 //! `service::token_account`, a sign-in waiting for `setup --finish` under
 //! `"pending:<service key>"` (`oauth::Pending`). `KeyringStore` (Secret Service on
 //! Linux, Credential Manager on Windows, Keychain on macOS) is behind the `keyring` feature;
-//! `MemoryStore` is for tests; a mobile build brings its own `CredentialStore`.
+//! `MemoryStore` is for tests; a mobile build brings its own `CredentialStore`. A host whose
+//! builds change code identity on every update (a Mac app signed ad hoc or self-signed) may pick
+//! `FileStore`, one private file, over the keychain, with `MigratingStore` moving an existing
+//! login out of the keychain once (`creds/file.rs`); the CLI itself never does.
 
 use crate::error::{Error, Result};
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Mutex;
+
+mod file;
+pub use file::{FileStore, MigratingStore};
 
 /// The service name every stored password is filed under.
 pub const SERVICE: &str = "save-relay";
