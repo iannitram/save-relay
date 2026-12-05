@@ -61,7 +61,7 @@ fn every_exported_function_is_called_by_the_jni_shim_and_the_swift_wrapper() {
     let jni = read("bindings/android/src/main/cpp/save_relay_jni.c");
     let swift = read("bindings/ios/SaveRelay.swift");
     let names = header_functions();
-    assert!(names.len() >= 17, "{names:?}");
+    assert!(names.len() >= 19, "{names:?}");
     // The sink function is used inside the http callbacks; `free` inside `take`.
     for name in &names {
         let call = format!("{name}(");
@@ -131,6 +131,8 @@ fn each_game_files_function_has_a_native_and_a_wrapper_in_both_languages() {
     for method in [
         "gameFilesPlan",
         "gameFilesDownload",
+        "gameFilesPlanLegacy",
+        "gameFilesDownloadLegacy",
         "gameFilesProgress",
         "gameFilesCancel",
         "gameFilesCleanup",

@@ -202,7 +202,7 @@ private func hostHttp(
 public final class SaveRelay {
     /// The game-file interface version this wrapper was written against
     /// (`save_relay_game_files_version`).
-    public static let gameFilesVersion: Int32 = 1
+    public static let gameFilesVersion: Int32 = 2
 
     public let initialized: String
     /// Whether the native library accepted this instance's host. It refuses (error code "busy")
@@ -374,6 +374,22 @@ public final class SaveRelay {
     // chunk; call `gameFilesDownload` again at the next launch and it continues. The library
     // does not schedule anything: the app decides when to download and when to call again.
     //
+    // Layout: `game-files/<appId>/ios/manifest.json` with the payload under
+    // `game-files/<appId>/ios/files/`; the `ios` part is the library's own, never a manifest's.
+    // Without that manifest the flat folder of 1.0.0-rc.3 (`game-files/<appId>/`) is read in
+    // place. An app whose files sit in a legacy folder of its own uses `gameFilesPlanLegacy`
+    // and `gameFilesDownloadLegacy`.
+    //
+    // Pause is cancel: there is no separate pause call and no "paused" state. A cancel stops
+    // the download after the chunk in flight is durable and keeps the checkpoint, and the next
+    // download call continues from it; only cleanup discards the checkpoint. One download runs at
+    // a time per process; a second answers "busy".
+    //
+    // Free space: a download that needs more bytes than the device has free answers error code
+    // "storage_full" (class "fatal" until space is freed) before the file is fetched; what was
+    // fetched is kept. The plan's `data.bytes_free` and `data.bytes_to_fetch` let the app ask
+    // the player first.
+    //
     // The instance and its credentials/network stay alive while a download runs (a method call
     // keeps `self` alive), and creating another `SaveRelay` during a download is refused.
 
@@ -402,6 +418,46 @@ public final class SaveRelay {
             withOptionalCString(destDir) { destPointer in
                 withOptionalCString(stateDir) { statePointer in
                     takeString(save_relay_game_files_download(appPointer, destPointer, statePointer))
+                }
+            }
+        }
+    }
+
+    /// `gameFilesPlan` for an app whose files sit in a legacy folder (`legacyRoot`, such as
+    /// `acnh-universal-game/ios`): the manifest is `<legacyRoot>/manifest.json` and the payload
+    /// sits beside it. Read in place; nothing on the service is moved. `legacyRoot` is a plain
+    /// relative path from the app's own code, never from a manifest.
+    public func gameFilesPlanLegacy(
+        appId: String?, destDir: String?, stateDir: String?, legacyRoot: String?
+    ) -> String {
+        withOptionalCString(appId) { appPointer in
+            withOptionalCString(destDir) { destPointer in
+                withOptionalCString(stateDir) { statePointer in
+                    withOptionalCString(legacyRoot) { rootPointer in
+                        takeString(
+                            save_relay_game_files_plan_legacy(
+                                appPointer, destPointer, statePointer, rootPointer))
+                    }
+                }
+            }
+        }
+    }
+
+    /// `gameFilesDownload` for an app whose files sit in a legacy folder (see
+    /// `gameFilesPlanLegacy`), with the same rules: it blocks, one download runs at a time, a
+    /// cancel keeps the checkpoint. A partial legacy folder installs the files that are there
+    /// and ends in "not_yet_uploaded"; a later call continues.
+    public func gameFilesDownloadLegacy(
+        appId: String?, destDir: String?, stateDir: String?, legacyRoot: String?
+    ) -> String {
+        withOptionalCString(appId) { appPointer in
+            withOptionalCString(destDir) { destPointer in
+                withOptionalCString(stateDir) { statePointer in
+                    withOptionalCString(legacyRoot) { rootPointer in
+                        takeString(
+                            save_relay_game_files_download_legacy(
+                                appPointer, destPointer, statePointer, rootPointer))
+                    }
                 }
             }
         }
