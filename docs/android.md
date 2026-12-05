@@ -18,7 +18,7 @@ These are the moments an Android app calls save-relay, as ACNH-Universal's Andro
 
 - **One sync at a time.** Run the pull, the background push and the final push through one lock in the app, and let only the first caller run the final push (the others return at once).
 - **The bound is the app's.** The C interface has no bounded push and no waiting flag today: the app runs `push` on its own worker and waits on it. Moving both into the library is not decided.
-- **Checkpoint, not push, in the background.** `checkpoint` is ported from ACNH-Universal's own checkpoint (`crates/core/src/relay.rs` `SaveRelay::checkpoint`), which keeps the device marked as playing through the background push.
+- **Checkpoint, not push, in the background.** The C interface does not have `checkpoint` yet (#364; to be ported from ACNH-Universal's `crates/core/src/relay.rs` `SaveRelay::checkpoint`), which keeps the device marked as playing through the background push.
 
 Sources: the bounded final push and its waiting flag, ACNH-Universal PR #424 ([`051faf5`](https://github.com/iannitram/ACNH-Universal/commit/051faf52), [`07d8beb`](https://github.com/iannitram/ACNH-Universal/commit/07d8beb0)); "Saving..." before a restart, [`b6bdd63`](https://github.com/iannitram/ACNH-Universal/commit/b6bdd63887c629f21fa0843857f2240717205d97) (#677/#690); pull before the game and the background push, [`44f39b3`](https://github.com/iannitram/ACNH-Universal/commit/44f39b37), [`dc9fd7b`](https://github.com/iannitram/ACNH-Universal/commit/dc9fd7b1).
 
