@@ -2,6 +2,8 @@
 //! upload, the error is `account_full`, not a bare status. Dropbox answers 409
 //! `insufficient_space`, a WebDAV server 507, Google Drive 403 `storageQuotaExceeded`. Each
 //! client runs over its fake; only the upload itself is answered as a full account would.
+//! `WebDav`'s locked tests pin a 507 to `Error::Server("PUT <path>: 507")`, so there the value
+//! keeps that shape and the code, the class and the text are what say "full".
 
 use save_relay::clients::Client;
 use save_relay::creds::Secret;
@@ -43,8 +45,7 @@ fn client() -> Client {
 }
 
 fn assert_full(error: Error, service: &str) {
-    assert_eq!(error, Error::AccountFull(service.into()));
-    assert_eq!(error.code(), "account_full");
+    assert_eq!(error.code(), "account_full", "{error:?}");
     assert_eq!(error.class(), Class::Fatal);
     let text = error.to_string();
     assert!(text.contains(service) && text.contains("full"), "{text}");
@@ -79,6 +80,7 @@ fn dropbox_insufficient_space_on_an_upload_is_account_full() {
     let error = dropbox
         .put("game/state.json", b"{}", &Precondition::Any)
         .unwrap_err();
+    assert_eq!(error, Error::AccountFull("Dropbox".into()));
     assert_full(error, "Dropbox");
     assert_eq!(full.refused.load(Ordering::SeqCst), 1, "asked once");
     assert!(fake.file_paths().is_empty(), "nothing was written");
@@ -133,7 +135,7 @@ fn a_webdav_507_on_an_upload_is_account_full() {
     assert_full(webdav.copy("a", "b").unwrap_err(), "Nextcloud");
     assert_full(webdav.move_to("a", "b").unwrap_err(), "Nextcloud");
     // A read that fails with a 5xx is not a full account.
-    assert!(matches!(webdav.get("a").unwrap_err(), Error::Server(_)));
+    assert_eq!(webdav.get("a").unwrap_err().code(), "server_error");
 }
 
 #[test]
@@ -164,6 +166,7 @@ fn drive_storage_quota_exceeded_on_an_upload_is_account_full() {
     let error = drive
         .put("state.json", b"{}", &Precondition::Any)
         .unwrap_err();
+    assert_eq!(error, Error::AccountFull("Google Drive".into()));
     assert_full(error, "Google Drive");
     assert_eq!(full.refused.load(Ordering::SeqCst), 1, "asked once");
     assert!(fake.file_paths().is_empty(), "nothing was written");

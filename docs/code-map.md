@@ -365,7 +365,7 @@ On `main` before #331 (19, `Error::code` in `src/error.rs`): `usage` · `manifes
 
 Added by #331 (25 in all): `range_unsupported` · `remote_changed` (also a replaced revision, `RemoteRevised`) · `integrity_failed` · `destination_conflict` · `busy` · `not_yet_uploaded`. Classes (`error.class`): `retryable` (unreachable, rate limited, busy, a replaced revision, a retryable server status), `not_yet_uploaded`, `reauth_needed` (not set up, auth failed, reauth needed) and `fatal` (everything else).
 
-Added by #371 (27 in all): `storage_full` (game files: the device has too little free space for what is still to fetch, checked before a file is fetched, or a write hit a full volume; class `fatal` until space is freed) · `account_full` (any upload: the service said the account is full, which is Dropbox `insufficient_space`, a WebDAV 507 or Drive `storageQuotaExceeded`; class `fatal`). A full account a service reports another way is still `server_error`.
+Added by #371 (27 in all): `storage_full` (game files: the device has too little free space for what is still to fetch, checked before a file is fetched, or a write hit a full volume; class `fatal` until space is freed) · `account_full` (any upload: the service said the account is full, which is Dropbox `insufficient_space`, a WebDAV 507 or Drive `storageQuotaExceeded`; class `fatal`). A full account a service reports another way is still `server_error`. The WebDAV client's value for a 507 stays `Error::Server("PUT <path>: 507")` (the locked `tests/webdav_write.rs` pins it); `Error::code` and its text read that shape as `account_full` (`error::webdav_full`).
 
 ### The launcher's flow
 
