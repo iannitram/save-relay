@@ -286,6 +286,30 @@ public final class SaveRelay {
         }
     }
 
+    /// A checkpoint push, for when the app goes to the background and the game goes on: the
+    /// saves go up as `push` sends them, but this device keeps its open-elsewhere mark and its
+    /// play session (owner ruling 2026-12-05). Call `push` when the game really quits: only it
+    /// clears the mark. The envelope is `push`'s.
+    public func checkpoint(
+        manifestJson: String?,
+        savesDir: String?,
+        resolve: String? = nil
+    ) -> String {
+        withOptionalCString(manifestJson) { manifestPointer in
+            withOptionalCString(savesDir) { savesPointer in
+                withOptionalCString(resolve) { resolvePointer in
+                    takeString(
+                        save_relay_checkpoint(
+                            manifestPointer,
+                            savesPointer,
+                            resolvePointer
+                        )
+                    )
+                }
+            }
+        }
+    }
+
     public func status(manifestJson: String?, savesDir: String?) -> String {
         withOptionalCString(manifestJson) { manifestPointer in
             withOptionalCString(savesDir) { savesPointer in

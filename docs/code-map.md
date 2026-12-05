@@ -181,7 +181,7 @@ The JSON records `LocalStore` writes, and `steam/cloud.json` through the same wr
 | `src/transfer.rs` | present | `upload_entry`, `stage_entry`, `commit_staged`, cards with entries; follows symlinks on download | `Remote`, `scan`, `card` |
 | `src/creds.rs` | present | `Secret` (prints `***`; not zeroed), `CredentialStore`, `MemoryStore`, `KeyringStore` (feature `keyring`), `EnvPasswordStore` | `cli`, `service`, `ffi` |
 | `src/local.rs` | present | `LocalStore`: `Config`, `LastSynced`, `GameRecord`, `Session`, pending choices, `DriveClaimEvidence`, `clear_config`, `list_games`, `list_pending`, `set_waiting` / `is_waiting` | `platform`, `state`, `manifest` |
-| `src/sync.rs` | present | the engine: `pull`, `push`, `status`, `history`, `restore`, `repair`, `where_open`, `picture`; `carry_left_out`; `check_strict_scope`. No lock between processes | everything above |
+| `src/sync.rs` | present | the engine: `pull`, `push`, `checkpoint` (a push that keeps the mark and the session, #364), `status`, `history`, `restore`, `repair`, `where_open`, `picture`; `carry_left_out`; `check_strict_scope`. No lock between processes | everything above |
 | `src/api.rs` | present | the envelope, the typed `data` shapes, exit codes. Global `status` and `sign-out` data are built in `cli.rs`, not here | `cli`, `ffi`, `panel` |
 | `src/pending.rs` | present | `PendingChoice`, `answer`, `wait_for_answer` (120 s) | `local`, `wrap` |
 | `src/steam.rs` | present | Steam root per OS, libraries, app names, Proton prefix, users, screenshots, `game_id` | `steam::vdf`, `platform` |
@@ -226,6 +226,7 @@ The JSON records `LocalStore` writes, and `steam/cloud.json` through the same wr
 | `save_relay_init(const SaveRelayHost *)` | `init` | implemented, tested (`tests/ffi.rs`), released rc.2 |
 | `save_relay_pull(manifest_json, saves_dir, resolve)` | `pull` | same |
 | `save_relay_push(manifest_json, saves_dir, resolve)` | `push` | same |
+| `save_relay_checkpoint(manifest_json, saves_dir, resolve)` | `push --checkpoint` | not released (#364) |
 | `save_relay_status(manifest_json, saves_dir)` | `status` | same |
 | `save_relay_setup(server, user, password, device, root)` | `setup` | same |
 | `save_relay_sign_in_start(service, redirect_uri, device, root)` | `setup` | same; Android foreground retry (#306) not released |

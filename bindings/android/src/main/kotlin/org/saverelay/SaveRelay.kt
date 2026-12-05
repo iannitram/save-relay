@@ -50,6 +50,15 @@ class SaveRelay(
     fun push(manifestJson: String?, savesDir: String?, resolve: String? = null): String =
         take(nativePush(manifestJson, savesDir, resolve))
 
+    /**
+     * A checkpoint push, for when the app goes to the background and the game goes on: the
+     * saves go up as [push] sends them, but this device keeps its open-elsewhere mark and its
+     * play session (owner ruling 2026-12-05). Call [push] when the game really quits: only it
+     * clears the mark. The envelope is [push]'s.
+     */
+    fun checkpoint(manifestJson: String?, savesDir: String?, resolve: String? = null): String =
+        take(nativeCheckpoint(manifestJson, savesDir, resolve))
+
     fun status(manifestJson: String?, savesDir: String?): String =
         take(nativeStatus(manifestJson, savesDir))
 
@@ -241,6 +250,12 @@ class SaveRelay(
     ): Long
 
     private external fun nativePush(
+        manifestJson: String?,
+        savesDir: String?,
+        resolve: String?,
+    ): Long
+
+    private external fun nativeCheckpoint(
         manifestJson: String?,
         savesDir: String?,
         resolve: String?,
