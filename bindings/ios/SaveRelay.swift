@@ -267,6 +267,10 @@ public final class SaveRelay {
     /// The game-file interface version this wrapper was written against
     /// (`save_relay_game_files_version`).
     public static let gameFilesVersion: Int32 = 1
+    /// The `error.code` of a game-files answer when the service answers but this network blocks
+    /// the host that serves the file bytes (class "fatal"; `error.message` ends with the host
+    /// name). A device that is only offline gets "server_unreachable" (class "retryable").
+    public static let errorDownloadHostBlocked = "download_host_blocked"
 
     public let initialized: String
     /// Whether the native library accepted this instance's host. It refuses (error code "busy")
@@ -434,7 +438,9 @@ public final class SaveRelay {
     // `Accept-Encoding: identity`, and stop reading after `maxResponseBytes + 1` bytes, returning
     // them (a longer answer is refused as too large, not retried). A file that changes on the
     // service mid-download is code "remote_changed" (class "retryable": the next call restarts
-    // that file). A force-quit, a dead battery or a dropped network loses at most one
+    // that file). A blocked download host is code "download_host_blocked"
+    // (`SaveRelay.errorDownloadHostBlocked`, class "fatal"): tell the player to try another
+    // network; a later call on a working network continues. A force-quit, a dead battery or a dropped network loses at most one
     // chunk; call `gameFilesDownload` again at the next launch and it continues. The library
     // does not schedule anything: the app decides when to download and when to call again.
     //
