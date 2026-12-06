@@ -118,6 +118,11 @@ pub struct StatusData {
     /// A choice waiting for an answer on this machine (`wrap`, M12), `null` when none.
     #[serde(default)]
     pub pending: Option<PendingChoice>,
+    /// A push or checkpoint on this machine began and has not yet left the saves in step with
+    /// the server (the process ended mid-push, the network went, a conflict): the next `pull`
+    /// sends them first, or asks (#365).
+    #[serde(default)]
+    pub push_waiting: bool,
 }
 
 /// One row of `history`.
@@ -348,6 +353,35 @@ pub struct InstallWrapData {
     pub message: String,
 }
 
+/// `data` of `uninstall`: what it took out of Steam's launch options, which of its own backups it
+/// pruned, what `--forget` removed from this machine, and what it left alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UninstallData {
+    pub dry_run: bool,
+    /// False when no Steam folder was found: there was no launch option to take out.
+    pub steam_found: bool,
+    /// The launch options restored to what they were before save-relay (or that would be).
+    pub changed: Vec<InstallWrapApp>,
+    /// Steam users without a `localconfig.vdf`.
+    #[serde(default)]
+    pub skipped: Vec<InstallWrapSkipped>,
+    /// The backup files this run wrote before rewriting a `localconfig.vdf` (none with `--dry-run`).
+    pub backups_written: Vec<String>,
+    /// Older save-relay backups deleted (or that would be).
+    pub backups_deleted: Vec<String>,
+    /// The newest save-relay backups, kept.
+    pub backups_kept: Vec<String>,
+    /// True when `--forget` ran: the sign-in and the local state folders are gone.
+    pub forgot: bool,
+    /// What `--forget` removed (or would): the stored sign-in and the state folders.
+    pub removed: Vec<String>,
+    /// What this command left in place, one line each.
+    pub kept: Vec<String>,
+    /// How to remove the Decky plugin in Game Mode.
+    pub decky: String,
+    pub message: String,
+}
+
 /// `data` of `answer`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnswerData {
@@ -447,7 +481,7 @@ pub fn exit_code_for(action: Action) -> i32 {
 /// `steam_not_found`, `steam_running`, `no_pending_choice`;
 /// 4 `not_set_up`, `auth_failed`, `credentials`, `reauth_needed`, `sign_in_failed`;
 /// 5 `server_unreachable`, `server_error`, `state_invalid`, `changed_on_server`, `not_found`,
-/// `range_unsupported`, `remote_changed`, `not_yet_uploaded`;
+/// `range_unsupported`, `remote_changed`, `not_yet_uploaded`, `download_host_blocked`;
 /// 1 anything else (`io`, `integrity_failed`, `destination_conflict`, `busy`).
 pub fn exit_code(error: &Error) -> i32 {
     match error {
@@ -466,11 +500,13 @@ pub fn exit_code(error: &Error) -> i32 {
         | Error::SignInFailed(_) => 4,
         Error::Unreachable(_)
         | Error::Server(_)
+        | Error::TooLarge(_)
         | Error::RateLimited { .. }
         | Error::RangeUnsupported(_)
         | Error::RemoteChanged(_)
         | Error::RemoteRevised(_)
         | Error::NotYetUploaded(_)
+        | Error::DownloadHostBlocked(_)
         | Error::StateInvalid(_)
         | Error::Changed
         | Error::ChangedRepair(_)

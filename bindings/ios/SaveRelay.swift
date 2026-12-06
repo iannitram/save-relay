@@ -1,4 +1,5 @@
 import Foundation
+import Security
 import SaveRelayC
 
 public struct SaveRelayRequest {
@@ -43,6 +44,69 @@ public protocol SaveRelayCredentials: AnyObject {
 
 public protocol SaveRelayNetwork: AnyObject {
     func respond(to request: SaveRelayRequest) -> SaveRelayResponse?
+}
+
+/// A ready-made `SaveRelayCredentials` on the iOS Keychain: one generic-password item per account
+/// (a Nextcloud app password, a Dropbox or Google Drive refresh token), filed under `service`.
+/// The Keychain is the only place a secret is kept (SPEC.md M6), and nothing here prints one.
+///
+/// Items are readable after the first unlock since boot and never leave the device
+/// (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`): a push the app starts from the
+/// background, with the phone locked, can still read the password, and a backup restored to
+/// another device signs in again. Before the first unlock after a reboot a read answers nil,
+/// which the library takes as "not signed in".
+///
+/// Ported from ACNH-Universal's iPad player (MIT), `KeychainStore` in
+/// https://github.com/iannitram/ACNH-Universal/blob/main/crates/runtime/src/relay_ios.rs
+/// (commits 51194102, e25ff5a7), which keeps its save-sync and Dropbox tokens the same way.
+public final class SaveRelayKeychain: SaveRelayCredentials {
+    /// The service name save-relay's own stores use (`creds::SERVICE`).
+    public static let defaultService = "save-relay"
+
+    public let service: String
+
+    public init(service: String = SaveRelayKeychain.defaultService) {
+        self.service = service
+    }
+
+    private func query(_ account: String) -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+    }
+
+    public func secret(for account: String) -> Data? {
+        var request = query(account)
+        request[kSecReturnData as String] = true
+        request[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(request as CFDictionary, &result) == errSecSuccess else {
+            return nil
+        }
+        return result as? Data
+    }
+
+    /// Adds the item, or replaces its value; either way it gets this store's accessibility, so
+    /// an item an older build wrote stricter becomes readable from the background too.
+    public func setSecret(_ secret: String, for account: String) -> Bool {
+        let attributes: [String: Any] = [
+            kSecValueData as String: Data(secret.utf8),
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        let updated = SecItemUpdate(query(account) as CFDictionary, attributes as CFDictionary)
+        if updated == errSecSuccess { return true }
+        guard updated == errSecItemNotFound else { return false }
+        let item = query(account).merging(attributes) { _, new in new }
+        return SecItemAdd(item as CFDictionary, nil) == errSecSuccess
+    }
+
+    /// Removing a missing item is a success.
+    public func deleteSecret(for account: String) -> Bool {
+        let status = SecItemDelete(query(account) as CFDictionary)
+        return status == errSecSuccess || status == errSecItemNotFound
+    }
 }
 
 private final class HostBox {
@@ -200,9 +264,17 @@ private func hostHttp(
 /// `gameFilesCancel` from others; they return at once. One download runs at a time per process.
 /// `include/save_relay.h` is the reference for the contract (game-files version 1).
 public final class SaveRelay {
+    /// The version of the whole C interface (save sync and game files) this wrapper was written
+    /// against (`save_relay_interface_version`).
+    public static let expectedInterfaceVersion: Int32 = 1
+
     /// The game-file interface version this wrapper was written against
     /// (`save_relay_game_files_version`).
     public static let gameFilesVersion: Int32 = 2
+    /// The `error.code` of a game-files answer when the service answers but this network blocks
+    /// the host that serves the file bytes (class "fatal"; `error.message` ends with the host
+    /// name). A device that is only offline gets "server_unreachable" (class "retryable").
+    public static let errorDownloadHostBlocked = "download_host_blocked"
 
     public let initialized: String
     /// Whether the native library accepted this instance's host. It refuses (error code "busy")
@@ -279,6 +351,63 @@ public final class SaveRelay {
                             manifestPointer,
                             savesPointer,
                             resolvePointer
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    /// A checkpoint push, for when the app goes to the background and the game goes on: the
+    /// saves go up as `push` sends them, but this device keeps its open-elsewhere mark and its
+    /// play session (owner ruling 2026-12-05). Call `push` when the game really quits: only it
+    /// clears the mark. The envelope is `push`'s.
+    public func checkpoint(
+        manifestJson: String?,
+        savesDir: String?,
+        resolve: String? = nil
+    ) -> String {
+        withOptionalCString(manifestJson) { manifestPointer in
+            withOptionalCString(savesDir) { savesPointer in
+                withOptionalCString(resolve) { resolvePointer in
+                    takeString(
+                        save_relay_checkpoint(
+                            manifestPointer,
+                            savesPointer,
+                            resolvePointer
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    /// The final push of an app that is ending (`applicationWillTerminate`): `push` on a worker,
+    /// waited for at most `timeoutMs` (more than 0; defaults to 3000 ms), so the caller never
+    /// hangs. Returns a `push` envelope (`ok: true`) with `data.state`:
+    /// - `done`: finished within the bound; `data` also carries the normal `push` report.
+    /// - `late`: still running past the bound; it keeps going while the process lives, and the
+    ///   push-waiting flag (`push_waiting` in `status`) stays raised until it finishes so the next
+    ///   `pull` sends the saves first.
+    /// - `taken`: another final push is already running (a new one is allowed once it finishes).
+    ///
+    /// Inner push failures within the bound and invalid arguments return the normal `push` error
+    /// envelope (`ok: false`).
+    public func pushBounded(
+        manifestJson: String?,
+        savesDir: String?,
+        resolve: String? = nil,
+        timeoutMs: UInt32 = 3000
+    ) -> String {
+        withOptionalCString(manifestJson) { manifestPointer in
+            withOptionalCString(savesDir) { savesPointer in
+                withOptionalCString(resolve) { resolvePointer in
+                    takeString(
+                        save_relay_push_bounded(
+                            manifestPointer,
+                            savesPointer,
+                            resolvePointer,
+                            timeoutMs
                         )
                     )
                 }
@@ -370,7 +499,9 @@ public final class SaveRelay {
     // `Accept-Encoding: identity`, and stop reading after `maxResponseBytes + 1` bytes, returning
     // them (a longer answer is refused as too large, not retried). A file that changes on the
     // service mid-download is code "remote_changed" (class "retryable": the next call restarts
-    // that file). A force-quit, a dead battery or a dropped network loses at most one
+    // that file). A blocked download host is code "download_host_blocked"
+    // (`SaveRelay.errorDownloadHostBlocked`, class "fatal"): tell the player to try another
+    // network; a later call on a working network continues. A force-quit, a dead battery or a dropped network loses at most one
     // chunk; call `gameFilesDownload` again at the next launch and it continues. The library
     // does not schedule anything: the app decides when to download and when to call again.
     //
@@ -392,6 +523,13 @@ public final class SaveRelay {
     //
     // The instance and its credentials/network stay alive while a download runs (a method call
     // keeps `self` alive), and creating another `SaveRelay` during a download is refused.
+
+    /// The version of the whole C interface the loaded native library speaks; compare it with
+    /// `SaveRelay.expectedInterfaceVersion` at start-up and refuse a library that answers something else.
+    /// Static, because the C call needs no `init`: check it before creating a `SaveRelay`.
+    public static func interfaceVersion() -> Int32 {
+        save_relay_interface_version()
+    }
 
     /// The version of the game-file interface the loaded native library speaks; compare it with
     /// `SaveRelay.gameFilesVersion`.

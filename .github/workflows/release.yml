@@ -1,16 +1,61 @@
 name: release
 
 # Release binaries (#24, M8, M15). A `v*` tag builds the binaries, writes SHA256SUMS and attaches
-# them, with the Decky plugin zip, the panel zip and the iOS library zip, to a GitHub release. A workflow_dispatch run
-# does the same builds and uploads the files as run artifacts only: the dry run, and it makes no
-# release. A pull request that changes this file gets the same dry run, so its head is built.
+# them, with the Decky plugin zip, the panel zip, the iOS library zip and the Android .aar, to a
+# GitHub release. A workflow_dispatch run does the same builds and uploads the files as run
+# artifacts only: the dry run, and it makes no release. A pull request that changes this file or a
+# release script gets the same dry run, so its head is built.
+#
+# Gates (#374; ROADMAP P5, risks K2, K3, K14, K17), each a script in scripts/ with its tests in
+# scripts/test-release-gates.sh (run by check.yml):
+# - Secrets reach a job only on a `v*` tag push, and then only in the protected `release`
+#   environment: every secret is read as `github.event_name == 'push' && secrets.X || ''`, and
+#   only the `build`, `ios` and `android` jobs read any. A pull-request or manual run sees none,
+#   and its log says so (release-secret-guard.sh).
+# - A tag, or a dry tag, passes the `gates` job before anything with a secret runs: the tag equals
+#   the version in Cargo.toml, panel/package.json and decky/package.json (release-version-check.sh);
+#   the commit is on `main` with a successful `check` run, and the `release` environment lets only
+#   tags deploy (release-github-check.sh).
+# - The Mac asset is the arm64 CLI only, packed by ditto into save-relay-<version>-aarch64-apple-darwin.zip
+#   so the executable bit and the signature survive; a final (non-rc) version fails unless it is
+#   Developer ID signed with the hardened runtime (release-mac-check.sh). Windows stays unsigned
+#   by decision (Q6). Deployment targets: macOS 11.0, iOS 15.0.
+# - Every asset carries LICENSE and NOTICE (release-assets-check.sh in `publish`); each desktop
+#   asset is downloaded and run with `version` on its own platform (`verify`); the release body is
+#   release-notes.sh: the tag ports pin, and a "put it here, run this" block per platform.
+# A dry tag: Actions, release, Run workflow, with `dry_tag` set (such as v1.0.0). The run applies
+# every tag gate as that tag would, with no secret and no release.
+#
+# Owner settings (repository Settings; not in this file, and an agent cannot make them):
+# 1. Environments, New environment, name `release`:
+#    - Deployment branches and tags: Selected branches and tags; one rule, Ref type Tag, pattern
+#      `v*`; no branch rule. (release-github-check.sh fails a tag until this is so.)
+#    - Required reviewers: the owner (recommended; reported, not required). With one maintainer,
+#      leave "Prevent self-review" off.
+#    - Environment secrets: SAVE_RELAY_GOOGLE_DESKTOP_SECRET and SAVE_RELAY_GOOGLE_DEVICE_SECRET
+#      now; the Apple ones of #287 (MACOS_CERTIFICATE_P12_BASE64, MACOS_CERTIFICATE_PASSWORD,
+#      MACOS_SIGNING_IDENTITY, APPLE_ID, APPLE_TEAM_ID, APPLE_APP_PASSWORD) go here, never in the
+#      repository secrets.
+# 2. Secrets and variables, Actions, Repository secrets: delete the two Google secrets once they
+#    are in the environment. The Actions variables stay as they are: they are not secret.
+# 3. Rules, Rulesets, New tag ruleset, target `v*`: restrict creations, updates and deletions,
+#    with only the owner on the bypass list, so only the owner makes a tag the environment takes.
 
 on:
   push:
     tags: ["v*"]
   pull_request:
-    paths: [".github/workflows/release.yml"]
+    paths:
+      - ".github/workflows/release.yml"
+      - "scripts/release-*.sh"
+      - "scripts/macos-sign.sh"
+      - "scripts/android-aar.sh"
   workflow_dispatch:
+    inputs:
+      dry_tag:
+        description: "Run every tag gate as if this tag (such as v1.0.0) were pushed; no secret, no release"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -22,24 +67,41 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      cargo_version: ${{ steps.version.outputs.cargo_version }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Version
         id: version
         shell: bash
+        env:
+          DRY_TAG: ${{ inputs.dry_tag }}
         run: |
+          set -euo pipefail
           cargo_version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
-          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
-            # A tag names the release, so it must be the version the binary reports (`save-relay version`).
-            version="${GITHUB_REF_NAME#v}"
-            if [ "$version" != "$cargo_version" ]; then
-              echo "::error::tag $GITHUB_REF_NAME does not match the Cargo.toml version $cargo_version"
+          case "$GITHUB_EVENT_NAME" in
+            push) tag="$GITHUB_REF_NAME" ;;
+            workflow_dispatch) tag="$DRY_TAG" ;;
+            *) tag="" ;;
+          esac
+          if [ -n "$tag" ]; then
+            # The tag names the release and its files; the `gates` job checks it against the
+            # three version files. It must be a plain version before it goes into a file name.
+            if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::'$tag' is not a release tag (v<major>.<minor>.<patch>[-<pre>])"
               exit 1
             fi
+            version="${tag#v}"
+            echo "release: $GITHUB_EVENT_NAME run for the tag $tag (version $version)"
           else
             version="${cargo_version}-dev.${GITHUB_SHA::7}"
+            echo "release: $GITHUB_EVENT_NAME run with no tag (version $version)"
           fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          {
+            echo "version=$version"
+            echo "tag=$tag"
+            echo "cargo_version=$cargo_version"
+          } >> "$GITHUB_OUTPUT"
       # the version is package.json's packageManager
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -54,11 +116,43 @@ jobs:
           path: panel/dist
           if-no-files-found: error
 
+  gates:
+    # The tag gates (#374). A run with no tag passes straight through. No secret here: the job's
+    # own token, read-only, asks the GitHub API.
+    needs: prepare
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Tag gates
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          if [ -z "$TAG" ]; then
+            echo "release gates: a $GITHUB_EVENT_NAME run with no tag; the tag gates do not apply"
+            exit 0
+          fi
+          # Both run, so the log names every failing gate.
+          status=0
+          bash scripts/release-version-check.sh "$TAG" || status=1
+          bash scripts/release-github-check.sh "$GITHUB_REPOSITORY" "$GITHUB_SHA" || status=1
+          exit "$status"
+
   build:
     # Linux is x86_64-unknown-linux-musl, a static binary with no glibc to match: GitHub's
     # oldest Ubuntu runner (22.04) is being retired, and a binary built against Ubuntu 24.04's
     # glibc may not start on an older SteamOS. The musl build needs musl-tools for ring's C.
-    needs: prepare
+    # A tag builds only once the gates pass, so no secret is read for a tag that fails them. A
+    # dry run builds even when a dry tag's gates fail, so the Mac signature gate answers too.
+    needs: [prepare, gates]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && (needs.gates.result == 'success' || github.event_name != 'push') }}
+    # The protected environment holds the secrets; only a tag push enters it (see the top).
+    environment: ${{ github.event_name == 'push' && 'release' || '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -80,8 +174,26 @@ jobs:
       TARGET: ${{ matrix.target }}
       EXT: ${{ matrix.ext }}
       CC_x86_64_unknown_linux_musl: musl-gcc
+      # The oldest macOS the Mac binary runs on (Apple silicon's first); checked by
+      # release-mac-check.sh. Read only by Apple targets.
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Secrets this run can see
+        shell: bash
+        env:
+          SAVE_RELAY_GOOGLE_DESKTOP_SECRET: ${{ github.event_name == 'push' && secrets.SAVE_RELAY_GOOGLE_DESKTOP_SECRET || '' }}
+          SAVE_RELAY_GOOGLE_DEVICE_SECRET: ${{ github.event_name == 'push' && secrets.SAVE_RELAY_GOOGLE_DEVICE_SECRET || '' }}
+          MACOS_CERTIFICATE_P12_BASE64: ${{ github.event_name == 'push' && secrets.MACOS_CERTIFICATE_P12_BASE64 || '' }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ github.event_name == 'push' && secrets.MACOS_CERTIFICATE_PASSWORD || '' }}
+          MACOS_SIGNING_IDENTITY: ${{ github.event_name == 'push' && secrets.MACOS_SIGNING_IDENTITY || '' }}
+          APPLE_ID: ${{ github.event_name == 'push' && secrets.APPLE_ID || '' }}
+          APPLE_TEAM_ID: ${{ github.event_name == 'push' && secrets.APPLE_TEAM_ID || '' }}
+          APPLE_APP_PASSWORD: ${{ github.event_name == 'push' && secrets.APPLE_APP_PASSWORD || '' }}
+        run: |
+          bash scripts/release-secret-guard.sh SAVE_RELAY_GOOGLE_DESKTOP_SECRET SAVE_RELAY_GOOGLE_DEVICE_SECRET \
+            MACOS_CERTIFICATE_P12_BASE64 MACOS_CERTIFICATE_PASSWORD MACOS_SIGNING_IDENTITY \
+            APPLE_ID APPLE_TEAM_ID APPLE_APP_PASSWORD
       - name: Install musl tools (Linux)
         if: matrix.target == 'x86_64-unknown-linux-musl'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
@@ -102,15 +214,15 @@ jobs:
           # The app registrations `src/clients.rs` reads (#36). The ids and the Dropbox key are
           # optional overrides of the values pasted there (unset, they reach cargo empty and the
           # pasted values are built in). The Google secrets are public by design too, but they are
-          # only here, as secrets, so GitHub masks them in logs.
+          # only here, as secrets, so GitHub masks them in logs; only a tag push reads them.
           SAVE_RELAY_GOOGLE_DESKTOP_ID: ${{ vars.SAVE_RELAY_GOOGLE_DESKTOP_ID }}
-          SAVE_RELAY_GOOGLE_DESKTOP_SECRET: ${{ secrets.SAVE_RELAY_GOOGLE_DESKTOP_SECRET }}
+          SAVE_RELAY_GOOGLE_DESKTOP_SECRET: ${{ github.event_name == 'push' && secrets.SAVE_RELAY_GOOGLE_DESKTOP_SECRET || '' }}
           SAVE_RELAY_GOOGLE_DEVICE_ID: ${{ vars.SAVE_RELAY_GOOGLE_DEVICE_ID }}
-          SAVE_RELAY_GOOGLE_DEVICE_SECRET: ${{ secrets.SAVE_RELAY_GOOGLE_DEVICE_SECRET }}
+          SAVE_RELAY_GOOGLE_DEVICE_SECRET: ${{ github.event_name == 'push' && secrets.SAVE_RELAY_GOOGLE_DEVICE_SECRET || '' }}
           SAVE_RELAY_DROPBOX_APP_KEY: ${{ vars.SAVE_RELAY_DROPBOX_APP_KEY }}
         run: |
-          # The ids and the Dropbox key are built in; the two Google secrets come only from this
-          # repository's Actions secrets (GitHub's secret scanning refuses them in the code). A tag
+          # The ids and the Dropbox key are built in; the two Google secrets come only from the
+          # `release` environment's secrets (GitHub's secret scanning refuses them in the code). A tag
           # is a release, so it refuses to build without them; a dry run without them builds with
           # Google Drive saying it is not registered. Every value that is set is tested as it will
           # be compiled, and one with whitespace anywhere in it is refused. Nothing is trimmed, so a
@@ -154,30 +266,61 @@ jobs:
       - name: Sign and notarize (macOS)
         # #239 (part of #238): signed with the hardened runtime and notarized when the signing
         # secrets are set; without them (a dry run, or until the Developer ID certificate is in
-        # the repo) the binary stays unsigned and a tag warns. After the smoke test and the strip
-        # (CARGO_PROFILE_RELEASE_STRIP above), because changing the file breaks the signature.
+        # the release environment) the binary keeps the linker's ad-hoc signature, which a final
+        # tag refuses below. After the smoke test and the strip (CARGO_PROFILE_RELEASE_STRIP
+        # above), because changing the file breaks the signature.
         if: matrix.target == 'aarch64-apple-darwin'
         shell: bash
         env:
-          MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
-          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
-          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          MACOS_CERTIFICATE_P12_BASE64: ${{ github.event_name == 'push' && secrets.MACOS_CERTIFICATE_P12_BASE64 || '' }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ github.event_name == 'push' && secrets.MACOS_CERTIFICATE_PASSWORD || '' }}
+          MACOS_SIGNING_IDENTITY: ${{ github.event_name == 'push' && secrets.MACOS_SIGNING_IDENTITY || '' }}
+          APPLE_ID: ${{ github.event_name == 'push' && secrets.APPLE_ID || '' }}
+          APPLE_TEAM_ID: ${{ github.event_name == 'push' && secrets.APPLE_TEAM_ID || '' }}
+          APPLE_APP_PASSWORD: ${{ github.event_name == 'push' && secrets.APPLE_APP_PASSWORD || '' }}
         run: bash scripts/macos-sign.sh "target/$TARGET/release/save-relay"
-      - name: Name the binary
+      - name: Name and pack the binary
         id: name
         shell: bash
         run: |
-          binary="save-relay-${VERSION}-${TARGET}${EXT}"
+          set -euo pipefail
           mkdir -p dist
-          cp "target/$TARGET/release/save-relay$EXT" "dist/$binary"
-          echo "binary=$binary" >> "$GITHUB_OUTPUT"
+          if [ "$TARGET" = "aarch64-apple-darwin" ]; then
+            # The Mac CLI ships in a zip, with LICENSE and NOTICE (K17): ditto keeps the
+            # executable bit, which a bare download loses, and the signature lives inside the
+            # Mach-O, so it survives byte for byte. Only the CLI: no library, no Intel build (Q5).
+            folder="save-relay-${VERSION}-${TARGET}"
+            mkdir -p "stage/$folder"
+            cp "target/$TARGET/release/save-relay" LICENSE NOTICE "stage/$folder/"
+            asset="$folder.zip"
+            ditto -c -k --norsrc --noextattr --noqtn --keepParent "stage/$folder" "dist/$asset"
+            unzip -Z "dist/$asset"
+          else
+            # A bare executable that runs where it is put; src/main.rs builds LICENSE and NOTICE in.
+            asset="save-relay-${VERSION}-${TARGET}${EXT}"
+            cp "target/$TARGET/release/save-relay$EXT" "dist/$asset"
+          fi
+          echo "asset=$asset" >> "$GITHUB_OUTPUT"
+      - name: Check the packed Mac binary (arm64, signature, deployment target)
+        # Unpacks the zip as Finder does and checks what comes out. A final (non-rc) version that
+        # is not Developer ID signed with the hardened runtime fails here (#374, K3).
+        if: matrix.target == 'aarch64-apple-darwin'
+        shell: bash
+        env:
+          ASSET: ${{ steps.name.outputs.asset }}
+        run: |
+          set -euo pipefail
+          check="$RUNNER_TEMP/mac-asset"
+          rm -rf "$check"
+          mkdir -p "$check"
+          ditto -x -k "dist/$ASSET" "$check"
+          bin="$check/${ASSET%.zip}/save-relay"
+          "$bin" version
+          bash scripts/release-mac-check.sh "$bin" "$VERSION"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: ${{ steps.name.outputs.binary }}
-          path: dist/${{ steps.name.outputs.binary }}
+          name: ${{ steps.name.outputs.asset }}
+          path: dist/${{ steps.name.outputs.asset }}
           if-no-files-found: error
 
   decky:
@@ -219,8 +362,12 @@ jobs:
           cp "linux-binary/save-relay-${VERSION}-x86_64-unknown-linux-musl" stage/save-relay/bin/save-relay
           # The artifact may lose the executable bit, and main.py checks it before it runs the binary.
           chmod +x stage/save-relay/bin/save-relay
+          # LICENSE and NOTICE in every asset (K17): in the plugin folder, and beside the panel.
+          cp LICENSE NOTICE stage/save-relay/
           (cd stage && zip -r -X "$out/save-relay-decky-${VERSION}.zip" save-relay)
-          (cd panel/dist && zip -X "$out/save-relay-panel-${VERSION}.zip" index.html app.js app.css)
+          mkdir -p stage/panel
+          cp panel/dist/index.html panel/dist/app.js panel/dist/app.css LICENSE NOTICE stage/panel/
+          (cd stage/panel && zip -X "$out/save-relay-panel-${VERSION}.zip" index.html app.js app.css LICENSE NOTICE)
           unzip -l "$out/save-relay-decky-${VERSION}.zip"
           unzip -l "$out/save-relay-panel-${VERSION}.zip"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -239,13 +386,23 @@ jobs:
     # with the header, the Swift wrapper and the module map in the repo's own layout (the module
     # map's `../../include/save_relay.h` resolves), so an iOS port pins a tag instead of building
     # from source. Needs no panel: the `ffi` build leaves out the embedded front end. The job checks
-    # its own zip before it uploads it.
-    needs: prepare
+    # its own zip before it uploads it. Like `build`, it reads secrets, so a tag waits for the
+    # gates and runs in the protected environment.
+    needs: [prepare, gates]
+    environment: ${{ github.event_name == 'push' && 'release' || '' }}
     runs-on: macos-latest
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
+      # The oldest iOS the library supports; the Swift checks below compile for the same.
+      IPHONEOS_DEPLOYMENT_TARGET: "15.0"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Secrets this run can see
+        shell: bash
+        env:
+          SAVE_RELAY_GOOGLE_DESKTOP_SECRET: ${{ github.event_name == 'push' && secrets.SAVE_RELAY_GOOGLE_DESKTOP_SECRET || '' }}
+          SAVE_RELAY_GOOGLE_DEVICE_SECRET: ${{ github.event_name == 'push' && secrets.SAVE_RELAY_GOOGLE_DEVICE_SECRET || '' }}
+        run: bash scripts/release-secret-guard.sh SAVE_RELAY_GOOGLE_DESKTOP_SECRET SAVE_RELAY_GOOGLE_DEVICE_SECRET
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           targets: aarch64-apple-ios
@@ -256,9 +413,9 @@ jobs:
         shell: bash
         env:
           SAVE_RELAY_GOOGLE_DESKTOP_ID: ${{ vars.SAVE_RELAY_GOOGLE_DESKTOP_ID }}
-          SAVE_RELAY_GOOGLE_DESKTOP_SECRET: ${{ secrets.SAVE_RELAY_GOOGLE_DESKTOP_SECRET }}
+          SAVE_RELAY_GOOGLE_DESKTOP_SECRET: ${{ github.event_name == 'push' && secrets.SAVE_RELAY_GOOGLE_DESKTOP_SECRET || '' }}
           SAVE_RELAY_GOOGLE_DEVICE_ID: ${{ vars.SAVE_RELAY_GOOGLE_DEVICE_ID }}
-          SAVE_RELAY_GOOGLE_DEVICE_SECRET: ${{ secrets.SAVE_RELAY_GOOGLE_DEVICE_SECRET }}
+          SAVE_RELAY_GOOGLE_DEVICE_SECRET: ${{ github.event_name == 'push' && secrets.SAVE_RELAY_GOOGLE_DEVICE_SECRET || '' }}
           SAVE_RELAY_DROPBOX_APP_KEY: ${{ vars.SAVE_RELAY_DROPBOX_APP_KEY }}
         run: |
           # The FFI uses ClientSet::shipped(), so embed the same registrations as the binaries.
@@ -289,8 +446,8 @@ jobs:
           cp target/aarch64-apple-ios/release/libsave_relay.a stage/lib/
           cp include/save_relay.h stage/include/
           cp bindings/ios/SaveRelay.swift bindings/ios/module.modulemap stage/bindings/ios/
-          cp LICENSE stage/
-          (cd stage && zip -r -X "$out/save-relay-${VERSION}-aarch64-apple-ios.zip" lib include bindings LICENSE)
+          cp LICENSE NOTICE stage/
+          (cd stage && zip -r -X "$out/save-relay-${VERSION}-aarch64-apple-ios.zip" lib include bindings LICENSE NOTICE)
           unzip -l "$out/save-relay-${VERSION}-aarch64-apple-ios.zip"
       - name: Check the zip
         shell: bash
@@ -298,7 +455,7 @@ jobs:
           set -euo pipefail
           check="$(mktemp -d)"
           unzip -q "dist/save-relay-${VERSION}-aarch64-apple-ios.zip" -d "$check"
-          for f in lib/libsave_relay.a include/save_relay.h bindings/ios/SaveRelay.swift bindings/ios/module.modulemap LICENSE; do
+          for f in lib/libsave_relay.a include/save_relay.h bindings/ios/SaveRelay.swift bindings/ios/module.modulemap LICENSE NOTICE; do
             test -f "$check/$f" || { echo "::error::the zip lacks $f"; exit 1; }
           done
           info="$(lipo -info "$check/lib/libsave_relay.a")"
@@ -319,19 +476,191 @@ jobs:
           path: dist/save-relay-${{ needs.prepare.outputs.version }}-aarch64-apple-ios.zip
           if-no-files-found: error
 
+  verify:
+    # Each desktop asset as a user gets it (#374, "Plain downloads"): downloaded, unpacked the
+    # plain way, and run with `version` on its own platform. The Linux leg also unpacks the Decky
+    # zip and runs the plugin's binary. Installing that zip through Decky itself is a hand check.
+    needs: [prepare, build, decky]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            suffix: ""
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            suffix: ".exe"
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            suffix: ".zip"
+    runs-on: ${{ matrix.os }}
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      CARGO_VERSION: ${{ needs.prepare.outputs.cargo_version }}
+      TARGET: ${{ matrix.target }}
+      ASSET: save-relay-${{ needs.prepare.outputs.version }}-${{ matrix.target }}${{ matrix.suffix }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: save-relay-${{ needs.prepare.outputs.version }}-${{ matrix.target }}${{ matrix.suffix }}
+          path: download
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        with:
+          name: save-relay-decky-${{ needs.prepare.outputs.version }}
+          path: download
+      - name: Put it here, run this
+        shell: bash
+        working-directory: download
+        run: |
+          set -euo pipefail
+          case "$TARGET" in
+            x86_64-unknown-linux-musl)
+              # A downloaded file has no executable bit; the release notes say chmod +x.
+              chmod +x "$ASSET"
+              reported="$(./"$ASSET" version)"
+              ;;
+            x86_64-pc-windows-msvc)
+              reported="$(./"$ASSET" version)"
+              ;;
+            aarch64-apple-darwin)
+              # Unpacked as Finder does, with no chmod: the executable bit must have survived.
+              ditto -x -k "$ASSET" unpacked
+              bin="unpacked/${ASSET%.zip}/save-relay"
+              reported="$("$bin" version)"
+              codesign -dv --verbose=2 "$bin" 2>&1 || true
+              ;;
+          esac
+          echo "$ASSET: $reported"
+          if [ "$reported" != "save-relay $CARGO_VERSION" ]; then
+            echo "::error::$ASSET reports '$reported', not 'save-relay $CARGO_VERSION'"
+            exit 1
+          fi
+      - name: Unpack the Decky zip and run its binary (Linux)
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        shell: bash
+        working-directory: download
+        run: |
+          set -euo pipefail
+          unzip -q "save-relay-decky-$VERSION.zip" -d decky
+          if [ ! -x decky/save-relay/bin/save-relay ]; then
+            echo "::error::the Decky zip's save-relay/bin/save-relay is not executable"
+            exit 1
+          fi
+          decky/save-relay/bin/save-relay version
+
+  android:
+    # The Android library (#375, M20): `save-relay-<version>-aarch64-linux-android.aar`, the C
+    # interface and the JNI file linked into one libsave_relay.so (arm64-v8a, minSdk 29) with the
+    # Kotlin wrapper's classes.jar, the licences and the sources, so an Android port pins a tag
+    # instead of building from source. `scripts/android-aar.sh` builds it and checks it (entries,
+    # the .so's architecture and JNI exports, a caller compiled against the unpacked classes.jar);
+    # it runs the same way locally. Needs no panel, like the iOS job. Like `build` and `ios`, it
+    # reads secrets, so a tag waits for the gates and runs in the protected environment (#374).
+    needs: [prepare, gates]
+    environment: ${{ github.event_name == 'push' && 'release' || '' }}
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      NDK_VERSION: 27.3.13750724
+      ANDROID_PLATFORM: android-35
+      KOTLIN_VERSION: 2.0.21
+      KOTLIN_SHA256: 0352c0a45bd22f80f6b26e485cd04da8047baa5de54865281fb9f89a4a7bcf2a
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Secrets this run can see
+        shell: bash
+        env:
+          SAVE_RELAY_GOOGLE_DESKTOP_SECRET: ${{ github.event_name == 'push' && secrets.SAVE_RELAY_GOOGLE_DESKTOP_SECRET || '' }}
+          SAVE_RELAY_GOOGLE_DEVICE_SECRET: ${{ github.event_name == 'push' && secrets.SAVE_RELAY_GOOGLE_DEVICE_SECRET || '' }}
+        run: bash scripts/release-secret-guard.sh SAVE_RELAY_GOOGLE_DESKTOP_SECRET SAVE_RELAY_GOOGLE_DEVICE_SECRET
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-bin: false
+          key: release-aarch64-linux-android
+      - name: Pinned NDK, SDK platform and Kotlin compiler
+        shell: bash
+        run: |
+          set -eu
+          # The runner image ships both; sdkmanager fetches the pinned ones if an image drops them.
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          ndk="$ANDROID_HOME/ndk/$NDK_VERSION"
+          jar="$ANDROID_HOME/platforms/$ANDROID_PLATFORM/android.jar"
+          [ -d "$ndk" ] || { yes | "$sdkmanager" --install "ndk;$NDK_VERSION" > /dev/null || true; }
+          [ -f "$jar" ] || { yes | "$sdkmanager" --install "platforms;$ANDROID_PLATFORM" > /dev/null || true; }
+          [ -d "$ndk" ] || { echo "::error::no NDK $NDK_VERSION"; exit 1; }
+          [ -f "$jar" ] || { echo "::error::no $ANDROID_PLATFORM android.jar"; exit 1; }
+          zip="$RUNNER_TEMP/kotlin-compiler-$KOTLIN_VERSION.zip"
+          curl -fsSL -o "$zip" "https://github.com/JetBrains/kotlin/releases/download/v$KOTLIN_VERSION/kotlin-compiler-$KOTLIN_VERSION.zip"
+          echo "$KOTLIN_SHA256  $zip" | sha256sum -c -
+          unzip -q "$zip" -d "$RUNNER_TEMP/kotlin"
+          {
+            echo "ANDROID_NDK_HOME=$ndk"
+            echo "ANDROID_JAR=$jar"
+            echo "KOTLINC=$RUNNER_TEMP/kotlin/kotlinc/bin/kotlinc"
+            # kotlinc 2.0.21 cannot parse the runner's default Java version (as in check.yml).
+            echo "JAVA_HOME=$JAVA_HOME_17_X64"
+          } >> "$GITHUB_ENV"
+      - name: Build the .aar
+        shell: bash
+        env:
+          SAVE_RELAY_GOOGLE_DESKTOP_ID: ${{ vars.SAVE_RELAY_GOOGLE_DESKTOP_ID }}
+          SAVE_RELAY_GOOGLE_DESKTOP_SECRET: ${{ github.event_name == 'push' && secrets.SAVE_RELAY_GOOGLE_DESKTOP_SECRET || '' }}
+          SAVE_RELAY_GOOGLE_DEVICE_ID: ${{ vars.SAVE_RELAY_GOOGLE_DEVICE_ID }}
+          SAVE_RELAY_GOOGLE_DEVICE_SECRET: ${{ github.event_name == 'push' && secrets.SAVE_RELAY_GOOGLE_DEVICE_SECRET || '' }}
+          SAVE_RELAY_DROPBOX_APP_KEY: ${{ vars.SAVE_RELAY_DROPBOX_APP_KEY }}
+        run: |
+          # The FFI uses ClientSet::shipped(), so embed the same registrations as the binaries.
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            for name in SAVE_RELAY_GOOGLE_DESKTOP_SECRET SAVE_RELAY_GOOGLE_DEVICE_SECRET; do
+              if [ -z "${!name:-}" ]; then
+                echo "::error::$name is not set: a release needs the Google app registration (#36)"
+                exit 1
+              fi
+            done
+          fi
+          for name in SAVE_RELAY_GOOGLE_DESKTOP_ID SAVE_RELAY_GOOGLE_DESKTOP_SECRET \
+                      SAVE_RELAY_GOOGLE_DEVICE_ID SAVE_RELAY_GOOGLE_DEVICE_SECRET \
+                      SAVE_RELAY_DROPBOX_APP_KEY; do
+            case "${!name:-}" in
+              *[[:space:]]*)
+                echo "::error::$name has whitespace: an app registration override must be one token (#36)"
+                exit 1 ;;
+            esac
+          done
+          OUT_DIR=dist bash scripts/android-aar.sh build
+      - name: Check the .aar
+        shell: bash
+        run: bash scripts/android-aar.sh check "dist/save-relay-${VERSION}-aarch64-linux-android.aar"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: save-relay-${{ needs.prepare.outputs.version }}-aarch64-linux-android
+          path: dist/save-relay-${{ needs.prepare.outputs.version }}-aarch64-linux-android.aar
+          if-no-files-found: error
+
   publish:
-    # Runs on a dry run too: the SHA256SUMS file is part of what the dry run must produce. Only a
-    # tag attaches the files to a release.
-    needs: [prepare, build, decky, ios]
+    # Runs on a dry run too: the asset check, the SHA256SUMS file and the release notes are part
+    # of what the dry run must produce. Only a tag attaches the files to a release, and only after
+    # the gates passed (a failed gate skips this job).
+    needs: [prepare, gates, build, decky, ios, android, verify]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: save-relay-*
           merge-multiple: true
           path: dist
+      - name: Check the assets (LICENSE and NOTICE in each, the .aar too; the Mac asset)
+        run: bash scripts/release-assets-check.sh dist "$VERSION"
       - name: SHA-256 sums
         working-directory: dist
         run: |
@@ -342,15 +671,27 @@ jobs:
           name: SHA256SUMS
           path: dist/SHA256SUMS
           if-no-files-found: error
+      - name: Release notes
+        # The tag ports pin and a "put it here, run this" block per platform. A run with no tag
+        # writes them for its own version, so the dry run shows them with its own file names.
+        run: |
+          bash scripts/release-notes.sh "v$VERSION" > release-notes.md
+          cat release-notes.md
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-notes
+          path: release-notes.md
+          if-no-files-found: error
       - name: Attach to the GitHub release
         if: github.event_name == 'push'
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         env:
           GITHUB_TOKEN: ${{ github.token }}
         with:
-          # The glob also takes the Decky plugin zip, the panel zip and the iOS library zip (save-relay-decky-*, save-relay-panel-*, save-relay-*-aarch64-apple-ios.zip).
+          # The glob takes the Linux and Windows binaries, the Mac zip, the Decky plugin zip, the panel zip, the iOS library zip and the Android .aar (save-relay-decky-*, save-relay-panel-*, save-relay-*-aarch64-apple-ios.zip, save-relay-*-aarch64-linux-android.aar).
           files: |
             dist/save-relay-*
             dist/SHA256SUMS
+          body_path: release-notes.md
           fail_on_unmatched_files: true
           prerelease: ${{ contains(github.ref_name, '-') }}

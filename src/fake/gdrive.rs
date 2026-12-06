@@ -79,6 +79,19 @@ struct IssuedToken {
     expired: bool,
 }
 
+/// A resumable upload begun by `files.create` or `files.update` with `uploadType=resumable`:
+/// what to do with the bytes once all `total` of them are in.
+#[derive(Debug, Clone)]
+struct Resumable {
+    /// `None` for a create, the file id for an update.
+    target: Option<String>,
+    /// The update's query (`addParents`, ...), kept for the final step.
+    query: BTreeMap<String, String>,
+    metadata: Value,
+    total: u64,
+    received: Vec<u8>,
+}
+
 /// Where the next page of one `files.list` q starts.
 #[derive(Debug, Clone)]
 struct Cursor {
@@ -94,6 +107,9 @@ struct Inner {
     requests: Vec<String>,
     tokens: BTreeMap<String, IssuedToken>,
     cursors: BTreeMap<String, Cursor>,
+    /// Open resumable uploads by `upload_id`.
+    uploads: BTreeMap<String, Resumable>,
+    next_upload: u64,
     next_file: u64,
     next_generated: u64,
     next_token: u64,
@@ -119,6 +135,8 @@ impl Default for Inner {
             requests: Vec::new(),
             tokens: BTreeMap::new(),
             cursors: BTreeMap::new(),
+            uploads: BTreeMap::new(),
+            next_upload: 1,
             next_file: 1,
             next_generated: 1,
             next_token: 1,
@@ -791,6 +809,12 @@ impl Inner {
             .map(str::to_string);
         let multipart =
             content_type.starts_with("multipart/") || upload_type.as_deref() == Some("multipart");
+        if upload_type.as_deref() == Some("resumable") {
+            return match parse_json_body(request) {
+                Ok(metadata) => self.begin_resumable(None, BTreeMap::new(), metadata, request),
+                Err(response) => response,
+            };
+        }
         let (metadata, content) = if multipart {
             match parse_multipart(request) {
                 Ok(parts) => parts,
@@ -802,6 +826,10 @@ impl Inner {
                 Err(response) => return response,
             }
         };
+        self.create_node(metadata, content)
+    }
+
+    fn create_node(&mut self, metadata: Value, content: Vec<u8>) -> Response {
         let id = match metadata.get("id") {
             Some(value) => match value.as_str() {
                 Some(id) if !id.is_empty() => id.to_string(),
@@ -885,7 +913,7 @@ impl Inner {
     }
 
     fn update(&mut self, id: &str, request: &Request) -> Response {
-        let mut node = match self.nodes.get(id) {
+        let node = match self.nodes.get(id) {
             Some(node) => node.clone(),
             None => return not_found(id),
         };
@@ -896,6 +924,14 @@ impl Inner {
         let query = query_fields(&request.url);
         let upload_type = query.get("uploadType").map(String::as_str);
         let multipart = content_type.starts_with("multipart/") || upload_type == Some("multipart");
+        if upload_type == Some("resumable") {
+            return match parse_json_body(request) {
+                Ok(metadata) => {
+                    self.begin_resumable(Some(id.to_string()), query.clone(), metadata, request)
+                }
+                Err(response) => response,
+            };
+        }
         let (metadata, content) = if multipart {
             match parse_multipart(request) {
                 Ok((metadata, content)) => (metadata, Some(content)),
@@ -909,6 +945,18 @@ impl Inner {
                 Err(response) => return response,
             }
         };
+        self.update_node(node, &query, metadata, content)
+    }
+
+    fn update_node(
+        &mut self,
+        mut node: Node,
+        query: &BTreeMap<String, String>,
+        metadata: Value,
+        content: Option<Vec<u8>>,
+    ) -> Response {
+        let id = node.id.clone();
+        let id = id.as_str();
         if let Some(value) = metadata.get("name") {
             match value.as_str() {
                 Some(name) => node.name = name.to_string(),
@@ -970,6 +1018,88 @@ impl Inner {
             200,
             node_json(self.nodes.get(id).expect("just updated")).to_string(),
         )
+    }
+
+    /// Open a resumable upload: 200 with its session URL in `Location`, as Drive answers.
+    fn begin_resumable(
+        &mut self,
+        target: Option<String>,
+        query: BTreeMap<String, String>,
+        metadata: Value,
+        request: &Request,
+    ) -> Response {
+        let total = match request
+            .header_value("X-Upload-Content-Length")
+            .and_then(|value| value.trim().parse::<u64>().ok())
+        {
+            Some(total) => total,
+            None => return bad_request("fake drive: a resumable upload needs its length"),
+        };
+        let upload_id = format!("upload-{}", self.next_upload);
+        self.next_upload += 1;
+        let base = request.url.split('?').next().unwrap_or("");
+        let location = format!("{base}?uploadType=resumable&upload_id={upload_id}");
+        self.uploads.insert(
+            upload_id,
+            Resumable {
+                target,
+                query,
+                metadata,
+                total,
+                received: Vec::new(),
+            },
+        );
+        Response::new(200, "").header("Location", &location)
+    }
+
+    /// One `PUT` to a resumable session: `Content-Range: bytes a-b/total` with the bytes from
+    /// what the session holds on, or `bytes */total` to ask. Not done yet: 308 with
+    /// `Range: bytes=0-<last>` (none while empty). Done: the create's or update's answer.
+    fn resumable_put(&mut self, upload_id: &str, request: &Request) -> Response {
+        let Some(mut upload) = self.uploads.remove(upload_id) else {
+            return not_found(upload_id);
+        };
+        let range = request.header_value("Content-Range").unwrap_or("").trim();
+        let Some(spec) = range.strip_prefix("bytes ") else {
+            self.uploads.insert(upload_id.to_string(), upload);
+            return bad_request("fake drive: a resumable PUT needs Content-Range");
+        };
+        let (span, total) = spec.split_once('/').unwrap_or((spec, ""));
+        if total.parse::<u64>().ok() != Some(upload.total) {
+            self.uploads.insert(upload_id.to_string(), upload);
+            return bad_request("fake drive: the total does not match the upload");
+        }
+        if span != "*" {
+            let start = span
+                .split_once('-')
+                .and_then(|(start, _)| start.parse::<u64>().ok());
+            if start != Some(upload.received.len() as u64)
+                || upload.received.len() as u64 + request.body.len() as u64 > upload.total
+            {
+                self.uploads.insert(upload_id.to_string(), upload);
+                return bad_request("fake drive: a chunk out of place");
+            }
+            upload.received.extend_from_slice(&request.body);
+        }
+        if (upload.received.len() as u64) < upload.total {
+            let mut response = Response::new(308, "");
+            if !upload.received.is_empty() {
+                response =
+                    response.header("Range", &format!("bytes=0-{}", upload.received.len() - 1));
+            }
+            self.uploads.insert(upload_id.to_string(), upload);
+            return response;
+        }
+        match upload.target {
+            None => self.create_node(upload.metadata, upload.received),
+            Some(id) => match self.nodes.get(&id) {
+                Some(node) => {
+                    let node = node.clone();
+                    self.update_node(node, &upload.query, upload.metadata, Some(upload.received))
+                }
+                None => not_found(&id),
+            },
+        }
     }
 
     fn copy(&mut self, source_id: &str, request: &Request) -> Response {
@@ -1133,6 +1263,13 @@ impl Inner {
             None => return not_found("the request"),
         };
         let method = request.method.as_str();
+        if let Some(upload_id) = query_fields(&request.url).get("upload_id") {
+            if method == "PUT" {
+                let upload_id = upload_id.clone();
+                return self.resumable_put(&upload_id, request);
+            }
+            return method_not_allowed();
+        }
         if route == "/files/generateIds" {
             if method == "GET" || method == "POST" {
                 return self.generate_ids(request);
@@ -1177,7 +1314,9 @@ impl Inner {
 /// `files.get` (metadata and `alt=media`), `files.create` (with a client id from
 /// `files.generateIds`: 409 when that id is in use, as Drive does), `files.update` (content,
 /// name, `addParents`/`removeParents`, `appProperties`), `files.copy`, `files.delete`,
-/// `files.generateIds`, `about`, and the Google token endpoint (refresh). Files have ids,
+/// `files.generateIds`, `about`, resumable uploads (`uploadType=resumable` on create or update,
+/// then `PUT`s with `Content-Range` to the session URL; 308 until the last byte), and the
+/// Google token endpoint (refresh). Files have ids,
 /// parents, `version` (grows on every change), `createdTime` from its own clock, and may share
 /// a name, as on Drive. Every answer carries a `Date` header from that clock.
 /// Interior mutability (a `Mutex`).

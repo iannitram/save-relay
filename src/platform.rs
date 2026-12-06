@@ -199,10 +199,131 @@ impl AppDirs {
     }
 }
 
+/// This machine's name, for `setup` when no `--device` is given: `HOSTNAME` or `COMPUTERNAME`,
+/// then the `hostname` command (macOS and most Linux shells do not export `HOSTNAME`), with only
+/// the part before the first dot kept (a Mac's host name is `Name.local`). When both are empty it
+/// is `device-` and six random hex digits, so two such machines never share a name; `setup`
+/// stores the name, so the suffix stays the same.
+///
+/// Ported from ACNH-Universal (MIT, same owner), `crates/core/src/machine.rs`:
+/// https://github.com/iannitram/ACNH-Universal/commit/e76d19556eb4ba8cb2d80aad9a1b8827733a442a
+/// and https://github.com/iannitram/ACNH-Universal/commit/f7990e3e50ac5a092692672445c889d162811f56
+pub fn machine_name() -> String {
+    machine_name_from(
+        ["HOSTNAME", "COMPUTERNAME"]
+            .iter()
+            .find_map(|name| std::env::var(name).ok().filter(|v| !v.trim().is_empty())),
+        || {
+            std::process::Command::new("hostname")
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+                .and_then(|out| String::from_utf8(out.stdout).ok())
+        },
+        random_suffix,
+    )
+}
+
+fn machine_name_from(
+    env: Option<String>,
+    command: impl FnOnce() -> Option<String>,
+    suffix: impl FnOnce() -> String,
+) -> String {
+    let usable = |name: String| Some(short_host_name(&name)).filter(|name| !name.is_empty());
+    env.and_then(usable)
+        .or_else(|| command().and_then(usable))
+        .unwrap_or_else(|| format!("device-{}", suffix()))
+}
+
+/// A host name without its domain: `Name.local` and `name.example.org` give `Name` and `name`.
+fn short_host_name(name: &str) -> String {
+    let name = name.trim();
+    name.split('.').next().unwrap_or(name).trim().to_owned()
+}
+
+/// Six hex digits from the standard library's randomly keyed hasher.
+fn random_suffix() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let value = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
+    format!("{:06x}", value & 0xff_ffff)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{PathVars, Platform};
     use std::path::PathBuf;
+
+    #[test]
+    fn machine_name_takes_the_variable_without_running_the_command() {
+        let name = super::machine_name_from(
+            Some("deck".into()),
+            || panic!("command not needed"),
+            || panic!("no suffix"),
+        );
+        assert_eq!(name, "deck");
+    }
+
+    #[test]
+    fn machine_name_falls_back_to_the_host_name_command() {
+        for env in [None, Some("  ".to_string())] {
+            let name = super::machine_name_from(
+                env,
+                || {
+                    Some(
+                        "macbook
+"
+                        .into(),
+                    )
+                },
+                || panic!("no suffix"),
+            );
+            assert_eq!(name, "macbook");
+        }
+    }
+
+    #[test]
+    fn machine_name_drops_the_domain() {
+        let name = super::machine_name_from(
+            Some(
+                "Studio-Mac.local
+"
+                .into(),
+            ),
+            || None,
+            || panic!("no suffix"),
+        );
+        assert_eq!(name, "Studio-Mac");
+        let name = super::machine_name_from(
+            None,
+            || Some("box.example.org".into()),
+            || panic!("no suffix"),
+        );
+        assert_eq!(name, "box");
+    }
+
+    #[test]
+    fn an_unresolvable_machine_name_gets_a_suffix_so_machines_differ() {
+        let a = super::machine_name_from(None, || None, || "aaaaaa".into());
+        let b = super::machine_name_from(None, || Some(String::new()), || "bbbbbb".into());
+        let c = super::machine_name_from(Some(".local".into()), || None, || "cccccc".into());
+        assert_eq!(a, "device-aaaaaa");
+        assert_eq!(c, "device-cccccc");
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn random_suffixes_are_six_hex_digits_and_vary() {
+        let all: std::collections::HashSet<String> =
+            (0..16).map(|_| super::random_suffix()).collect();
+        assert!(all.len() > 1);
+        assert!(all
+            .iter()
+            .all(|s| s.len() == 6 && s.chars().all(|c| c.is_ascii_hexdigit())));
+    }
 
     #[test]
     fn windows_documents_uses_known_folder_and_falls_back_to_user_profile() {

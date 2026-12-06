@@ -738,6 +738,6 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     temp.push(".tmp");
     let temp = PathBuf::from(temp);
     std::fs::write(&temp, bytes)?;
-    std::fs::rename(&temp, path)?;
+    crate::transfer::rename_retrying(&temp, path)?;
     Ok(())
 }

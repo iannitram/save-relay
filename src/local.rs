@@ -73,6 +73,18 @@ pub struct Session {
     pub started: u64,
 }
 
+/// `push-waiting/<game>.json` (#365): a push or checkpoint began and has not yet left the saves
+/// in step with the server. Written before the push sends a byte, removed by the next sync that
+/// leaves the saves in step, so a push cut short (the process ended, the network went, a
+/// conflict) is known at the next start. Its existence is the flag; `since` is for people.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushWaiting {
+    pub format: u32,
+    pub game: String,
+    /// Seconds since the Unix epoch: when the push that is waiting began.
+    pub since: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalStore {
     dirs: AppDirs,
@@ -129,6 +141,35 @@ impl LocalStore {
 
     pub fn new(dirs: AppDirs) -> LocalStore {
         LocalStore { dirs }
+    }
+
+    /// `uninstall --forget`: remove this machine's state folders (`AppDirs::config` and
+    /// `AppDirs::data`: the config, last-synced records, game records, pending choices, and the
+    /// Steam and ludusavi caches) and return the paths that existed, each once. Nothing else is
+    /// touched: save files live in the games' own folders, never here. With `dry_run` nothing is
+    /// removed and the same paths come back.
+    pub fn forget_state(&self, dry_run: bool) -> Result<Vec<PathBuf>> {
+        let mut folders: Vec<PathBuf> = Vec::new();
+        for dir in [&self.dirs.config, &self.dirs.data] {
+            if !folders.contains(dir) {
+                folders.push(dir.clone());
+            }
+        }
+        let mut removed = Vec::new();
+        for dir in folders {
+            if !dir.is_dir() {
+                continue;
+            }
+            if !dry_run {
+                match fs::remove_dir_all(&dir) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            removed.push(dir);
+        }
+        Ok(removed)
     }
 
     /// `None` when there is no config file yet. Unreadable JSON is `Error::StateInvalid`.
@@ -325,6 +366,43 @@ impl LocalStore {
                 .join(format!("{}.json", session.game)),
             session,
         )
+    }
+
+    fn push_waiting_path(&self, game: &str) -> std::path::PathBuf {
+        self.dirs
+            .data
+            .join("push-waiting")
+            .join(format!("{game}.json"))
+    }
+
+    /// Raises the push-waiting flag of `game` (#365), keeping the `since` of one already raised.
+    pub fn mark_push_waiting(&self, game: &str, now: u64) -> Result<()> {
+        let path = self.push_waiting_path(game);
+        if path.exists() {
+            return Ok(());
+        }
+        write_json(
+            &path,
+            &PushWaiting {
+                format: FORMAT,
+                game: game.to_string(),
+                since: now,
+            },
+        )
+    }
+
+    /// Whether the push-waiting flag of `game` is up. A flag file that does not read still counts.
+    pub fn push_waiting(&self, game: &str) -> bool {
+        self.push_waiting_path(game).exists()
+    }
+
+    /// Lowers the push-waiting flag of `game`; none there is fine.
+    pub fn clear_push_waiting(&self, game: &str) -> Result<()> {
+        match fs::remove_file(self.push_waiting_path(game)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Removes `session/<game>.json`; none there is fine.

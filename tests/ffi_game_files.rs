@@ -312,6 +312,8 @@ struct GateState {
 struct Gate {
     state: Mutex<GateState>,
     changed: Condvar,
+    /// Drop every request to the content host, as a network that blocks it does (#420).
+    block_content: std::sync::atomic::AtomicBool,
 }
 
 impl Gate {
@@ -319,6 +321,7 @@ impl Gate {
         Arc::new(Gate {
             state: Mutex::new(GateState::default()),
             changed: Condvar::new(),
+            block_content: Default::default(),
         })
     }
     fn arm(&self) {
@@ -363,6 +366,11 @@ struct GatedTransport {
 
 impl Transport for GatedTransport {
     fn send(&self, request: &Request) -> save_relay::Result<Response> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let content = request.url.contains("content.dropboxapi.com");
+        if content && self.gate.block_content.load(SeqCst) {
+            return Err(save_relay::Error::Unreachable("dropped".into()));
+        }
         {
             let mut state = self.gate.state.lock().unwrap();
             if state.panic_next {
@@ -508,6 +516,9 @@ impl Rig {
         std::thread::spawn(move || {
             envelope(unsafe { save_relay_game_files_download(a.as_ptr(), d.as_ptr(), s.as_ptr()) })
         })
+    }
+    fn progress(&self) -> Value {
+        envelope(save_relay_game_files_progress())
     }
     fn download(&self, app: &str) -> Value {
         let (d, s) = self.folders(app);
@@ -1127,5 +1138,35 @@ fn a_download_the_device_has_no_room_for_is_storage_full_before_a_file_is_fetche
 
     // The slot is free again, and a game that fits downloads.
     let done = rig.download("ios-three");
+    assert_eq!(done["data"]["state"], "complete", "{done}");
+}
+
+#[test]
+fn a_blocked_content_host_is_download_host_blocked_in_the_envelope() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let rig = rig("ffi-blocked");
+    // The content host is blocked, the API host answers.
+    rig.gate.block_content.store(true, SeqCst);
+    let blocked = rig.download("ios-two");
+    assert_eq!(blocked["ok"], false, "{blocked}");
+    assert_eq!(
+        blocked["error"]["code"], "download_host_blocked",
+        "{blocked}"
+    );
+    assert_eq!(blocked["error"]["class"], "fatal");
+    let message = blocked["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("content.dropboxapi.com") && message.ends_with("content.dropboxapi.com"),
+        "{message}"
+    );
+    assert!(
+        !message.contains("://") && !message.contains('?'),
+        "{message}"
+    );
+    assert_eq!(rig.progress()["data"]["state"], "error");
+
+    // A working network afterwards completes the same download.
+    rig.gate.block_content.store(false, SeqCst);
+    let done = rig.download("ios-two");
     assert_eq!(done["data"]["state"], "complete", "{done}");
 }

@@ -22,10 +22,10 @@ use crate::service::Service;
 use crate::stamp::Clock;
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::io::{BufRead, Write};
-use std::net::TcpListener;
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Refresh an access token this many seconds before it expires.
 pub const REFRESH_MARGIN: u64 = 60;
@@ -594,12 +594,14 @@ pub fn sign_in_browser_timeout(
         // Some platforms (BSD, macOS) hand out accepted sockets in the listener's non-blocking
         // mode, which would make the request read below fail before the browser has sent it.
         let _ = stream.set_nonblocking(false);
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-        let mut reader = std::io::BufReader::new(&mut stream);
-        let mut request_line = String::new();
-        if reader.read_line(&mut request_line).is_err() || request_line.is_empty() {
-            continue;
-        }
+        let request_line = match read_request_head(&mut stream) {
+            RequestHead::Line(line) => line,
+            RequestHead::TooLarge => {
+                reject_oversized_head(&mut stream);
+                continue;
+            }
+            RequestHead::Incomplete => continue,
+        };
 
         let parts: Vec<&str> = request_line.split_whitespace().collect();
         if parts.len() < 2 {
@@ -667,6 +669,107 @@ pub fn sign_in_browser_timeout(
         transport,
         now,
     )
+}
+
+// The request-head read below is adapted from iannitram/ACNH-Universal (MIT)
+// `crates/core/src/relay/loopback.rs` (`read_request_head`, `classify_head`, `head_end`,
+// `reject_oversized_head`), commit 5b6448d4286ae60746b1a179c95ac2026c119566.
+
+/// The most of a request head the loopback listener reads (a browser's is well under this).
+const MAX_REQUEST_HEAD: usize = 8192;
+/// How long one connection may take to send its whole head, in all.
+const HEAD_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// What one read of a client's request head found.
+enum RequestHead {
+    /// A complete head arrived within the cap; here is its request line.
+    Line(String),
+    /// The head filled [`MAX_REQUEST_HEAD`] before its end arrived.
+    TooLarge,
+    /// The client closed or timed out before a complete head arrived.
+    Incomplete,
+}
+
+/// Read the request head up to its blank line under one [`HEAD_READ_TIMEOUT`] in all, so a
+/// client that sends nothing or trickles bytes cannot hold the listener. The headers are read,
+/// not only the request line: on Windows, closing a connection with request bytes still unread
+/// resets it, and the browser shows "connection reset" instead of the page.
+fn read_request_head(stream: &mut TcpStream) -> RequestHead {
+    let deadline = Instant::now() + HEAD_READ_TIMEOUT;
+    let mut data = Vec::new();
+    let mut chunk = [0_u8; 1024];
+    while data.len() < MAX_REQUEST_HEAD && head_end(&data).is_none() {
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if stream
+            .set_read_timeout(Some(left.max(Duration::from_millis(1))))
+            .is_err()
+        {
+            break;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => data.extend_from_slice(&chunk[..n]),
+        }
+    }
+    classify_head(&data)
+}
+
+/// Judge what was read by where the head ends: a complete head within the cap is a `Line`; a
+/// complete head past the cap, or no end once the cap is full, is `TooLarge`; anything else
+/// (including a head with no line end at all) is `Incomplete`.
+fn classify_head(data: &[u8]) -> RequestHead {
+    match head_end(data) {
+        Some(end) if end <= MAX_REQUEST_HEAD => {
+            let Some(line_end) = data.iter().position(|&b| b == b'\n') else {
+                return RequestHead::Incomplete;
+            };
+            // Lossy: a redirect's target is ASCII, so a stray byte cannot make a wrong request
+            // look like one.
+            RequestHead::Line(String::from_utf8_lossy(&data[..line_end]).into_owned())
+        }
+        Some(_) => RequestHead::TooLarge,
+        None if data.len() >= MAX_REQUEST_HEAD => RequestHead::TooLarge,
+        None => RequestHead::Incomplete,
+    }
+}
+
+/// The offset just past the head's first blank line (`\r\n\r\n` or `\n\n`), if it has arrived.
+fn head_end(data: &[u8]) -> Option<usize> {
+    let crlf = data
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| i + 4);
+    let lf = data.windows(2).position(|w| w == b"\n\n").map(|i| i + 2);
+    match (crlf, lf) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Answer an over-cap head with `431`, then close so the client sees a clean end rather than a
+/// reset: shut the write side and read (and drop) what the client still sends, for at most one
+/// [`HEAD_READ_TIMEOUT`].
+fn reject_oversized_head(stream: &mut TcpStream) {
+    let response = b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let _ = stream.write_all(response);
+    let _ = stream.flush();
+    let _ = stream.shutdown(Shutdown::Write);
+    let deadline = Instant::now() + HEAD_READ_TIMEOUT;
+    let mut chunk = [0_u8; 1024];
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        if stream
+            .set_read_timeout(Some(left.max(Duration::from_millis(1))))
+            .is_err()
+        {
+            break;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
 }
 
 /// Exchange an authorization code for tokens: the same request for the loopback and the

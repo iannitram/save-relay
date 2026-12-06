@@ -100,6 +100,11 @@ jobs:
         with:
           cache-bin: false
           key: bindings-${{ matrix.target }}
+      - name: Check the wrappers against the header (every function, every struct field and layout)
+        # Checks src/ffi.rs (including compiled repr(C) struct size, alignment and field offsets),
+        # include/save_relay.h, the JNI shim, SaveRelay.kt and SaveRelay.swift before the platform
+        # compilers run.
+        run: cargo test --locked --no-default-features --features ffi --test ffi_header --test ffi_bindings
       - name: Build the Rust library (Android)
         if: matrix.name == 'android'
         run: |
@@ -153,6 +158,15 @@ jobs:
           sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
           swiftc -target arm64-apple-ios15.0 -sdk "$sdk" -parse-as-library \
             -I bindings/ios -typecheck bindings/ios/SaveRelay.swift bindings/ios/example/RelayCheck.swift
+
+  release-gates:
+    # The release workflow's gate scripts (#374): shellcheck, then their tests, with a stub `gh`
+    # and recorded codesign output, so they need neither GitHub nor a Mac.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: shellcheck scripts/*.sh
+      - run: bash scripts/test-release-gates.sh
 
   frontend:
     # The panel (shared views and the desktop page) and the Decky plugin, as one pnpm

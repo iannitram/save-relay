@@ -11,7 +11,7 @@ use save_relay::platform::AppDirs;
 use save_relay::presence::Mark;
 use save_relay::remote::{MemoryRemote, Precondition, Remote};
 use save_relay::stamp;
-use save_relay::sync::{pull, push, status, Game, Resolve, Session};
+use save_relay::sync::{checkpoint, pull, push, status, Game, Resolve, Session};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -130,6 +130,10 @@ impl Machine {
 
     fn push(&self, remote: &MemoryRemote, now: u64) -> SyncReport {
         push(&self.session(remote, now), &self.game, &self.store, None).unwrap()
+    }
+
+    fn checkpoint(&self, remote: &MemoryRemote, now: u64) -> SyncReport {
+        checkpoint(&self.session(remote, now), &self.game, &self.store, None).unwrap()
     }
 }
 
@@ -543,4 +547,240 @@ fn an_unreachable_mark_read_on_a_reachable_server_is_an_error_not_no_mark() {
             "{status:?}"
         );
     }
+}
+
+// Owner ruling 2026-12-05 (#364): "Keep the lock until quit". A checkpoint (the app went to the
+// background, the game goes on) uploads but keeps the mark and the play session; only a push
+// (the quit) clears them.
+
+#[test]
+fn a_checkpoint_uploads_but_keeps_the_mark_and_the_session_until_the_quit() {
+    let w = World::new();
+    let amd = w.machine(AMD);
+    let tablet = w.machine(TABLET);
+    amd.save("one");
+    amd.push(&w.remote, NOW);
+    amd.pull(&w.remote, NOW + 60, None, false);
+    let launched = mark(&w.remote);
+    assert_eq!(launched, Some(mark_for(AMD, NOW + 60, Some(1))));
+    let session = amd.store.load_session(GAME).unwrap();
+    assert!(session.is_some());
+
+    amd.save("two");
+    let data = amd.checkpoint(&w.remote, NOW + 120);
+    assert_eq!(data.sync.action, Action::Pushed);
+    assert_eq!(data.sync.revision, Some(2));
+    assert_eq!(
+        mark(&w.remote),
+        launched,
+        "the mark stays as the launch wrote it"
+    );
+    assert_eq!(amd.store.load_session(GAME).unwrap(), session);
+
+    // Another machine still sees the game open on the handheld.
+    let data = tablet.pull(&w.remote, NOW + 180, None, false);
+    assert_eq!(data.sync.action, Action::Held);
+    assert_eq!(tablet.saves(), None);
+
+    // A checkpoint with nothing new is a no-op that keeps them too.
+    let data = amd.checkpoint(&w.remote, NOW + 240);
+    assert_eq!(data.sync.action, Action::Noop);
+    assert_eq!(mark(&w.remote), launched);
+
+    // The quit clears both.
+    let data = amd.push(&w.remote, NOW + 300);
+    assert_eq!(data.sync.action, Action::Noop);
+    assert_eq!(mark(&w.remote), None);
+    assert_eq!(amd.store.load_session(GAME).unwrap(), None);
+    let data = tablet.pull(&w.remote, NOW + 360, None, false);
+    assert_eq!(data.sync.action, Action::Pulled);
+    assert_eq!(tablet.saves(), Some(b"two".to_vec()));
+}
+
+#[test]
+fn a_checkpoint_writes_its_mark_back_when_none_is_there() {
+    let w = World::new();
+    let amd = w.machine(AMD);
+    amd.save("one");
+    amd.push(&w.remote, NOW);
+    amd.pull(&w.remote, NOW + 60, None, false);
+    w.remote.delete(&layout().playing_path(GAME)).unwrap();
+
+    amd.save("two");
+    let data = amd.checkpoint(&w.remote, NOW + 120);
+    assert_eq!(data.sync.action, Action::Pushed);
+    assert_eq!(mark(&w.remote), Some(mark_for(AMD, NOW + 120, Some(2))));
+}
+
+#[test]
+fn a_checkpoint_leaves_another_machines_mark() {
+    let w = World::new();
+    let amd = w.machine(AMD);
+    let tablet = w.machine(TABLET);
+    amd.save("one");
+    amd.push(&w.remote, NOW);
+    amd.pull(&w.remote, NOW + 60, None, false);
+    // The tablet plays past the handheld's mark.
+    tablet.pull(&w.remote, NOW + 120, None, true);
+    let theirs = mark(&w.remote);
+    assert_eq!(theirs.as_ref().map(|m| m.device.as_str()), Some(TABLET));
+
+    amd.save("two");
+    let data = amd.checkpoint(&w.remote, NOW + 180);
+    assert_eq!(data.sync.action, Action::Pushed);
+    assert_eq!(mark(&w.remote), theirs);
+}
+
+#[test]
+fn a_deferred_checkpoint_changes_nothing() {
+    let w = World::new();
+    let amd = w.machine(AMD);
+    amd.save("one");
+    amd.push(&w.remote, NOW);
+    amd.pull(&w.remote, NOW + 60, None, false);
+    let launched = mark(&w.remote);
+    let session = amd.store.load_session(GAME).unwrap();
+    let before = snapshot(&w.remote);
+
+    amd.save("two");
+    w.remote.set_reachable(false);
+    let data = amd.checkpoint(&w.remote, NOW + 120);
+    w.remote.set_reachable(true);
+    assert_eq!(data.sync.action, Action::Deferred);
+    assert_eq!(snapshot(&w.remote), before);
+    assert_eq!(mark(&w.remote), launched);
+    assert_eq!(amd.store.load_session(GAME).unwrap(), session);
+}
+
+// #365: every push and checkpoint raises the push-waiting flag before it sends anything; only a
+// sync that leaves the saves in step lowers it. `status` reports it.
+
+fn waiting(m: &Machine, remote: &MemoryRemote, now: u64) -> bool {
+    status(&m.session(remote, now), &m.game, &m.store)
+        .unwrap()
+        .push_waiting
+}
+
+#[test]
+fn a_push_that_goes_leaves_no_push_waiting_flag() {
+    let w = World::new();
+    let amd = w.machine(AMD);
+    amd.save("one");
+    assert_eq!(amd.push(&w.remote, NOW).sync.action, Action::Pushed);
+    assert!(!amd.store.push_waiting(GAME));
+    assert!(!waiting(&amd, &w.remote, NOW + 1));
+    amd.save("two");
+    assert_eq!(
+        amd.checkpoint(&w.remote, NOW + 60).sync.action,
+        Action::Pushed
+    );
+    assert!(!amd.store.push_waiting(GAME));
+}
+
+#[test]
+fn a_deferred_push_raises_the_flag_and_the_next_start_sends_the_saves_and_lowers_it() {
+    let w = World::new();
+    let amd = w.machine(AMD);
+    amd.save("one");
+    amd.push(&w.remote, NOW);
+    amd.pull(&w.remote, NOW + 60, None, false);
+
+    amd.save("two");
+    w.remote.set_reachable(false);
+    assert_eq!(amd.push(&w.remote, NOW + 120).sync.action, Action::Deferred);
+    w.remote.set_reachable(true);
+    assert!(amd.store.push_waiting(GAME));
+    assert!(waiting(&amd, &w.remote, NOW + 150));
+
+    let data = amd.pull(&w.remote, NOW + 180, None, false);
+    assert_eq!(data.sync.action, Action::Pushed);
+    assert!(!amd.store.push_waiting(GAME));
+}
+
+#[test]
+fn a_conflicting_push_keeps_the_flag_until_it_is_settled() {
+    let w = World::new();
+    let amd = w.machine(AMD);
+    let tablet = w.machine(TABLET);
+    tablet.save("tablet");
+    tablet.push(&w.remote, NOW);
+    amd.save("amd");
+    assert_eq!(amd.push(&w.remote, NOW + 60).sync.action, Action::Conflict);
+    assert!(amd.store.push_waiting(GAME));
+
+    let data = push(
+        &amd.session(&w.remote, NOW + 120),
+        &amd.game,
+        &amd.store,
+        Some(Resolve::KeepLocal),
+    )
+    .unwrap();
+    assert_eq!(data.sync.action, Action::Pushed);
+    assert!(!amd.store.push_waiting(GAME));
+}
+
+#[test]
+fn the_flag_keeps_its_first_since_and_clearing_twice_is_fine() {
+    let w = World::new();
+    let amd = w.machine(AMD);
+    amd.store.mark_push_waiting(GAME, NOW).unwrap();
+    assert!(amd.store.push_waiting(GAME));
+    // Raising it again keeps the first `since`.
+    amd.store.mark_push_waiting(GAME, NOW + 60).unwrap();
+    let text = fs::read_to_string(
+        w.root
+            .join(AMD)
+            .join("data")
+            .join("push-waiting")
+            .join(format!("{GAME}.json")),
+    )
+    .unwrap();
+    assert!(text.contains(&NOW.to_string()), "{text}");
+    amd.store.clear_push_waiting(GAME).unwrap();
+    amd.store.clear_push_waiting(GAME).unwrap();
+    assert!(!amd.store.push_waiting(GAME));
+}
+
+#[test]
+fn a_conflicting_checkpoint_changes_nothing() {
+    let w = World::new();
+    let amd = w.machine(AMD);
+    let tablet = w.machine(TABLET);
+    amd.save("one");
+    amd.push(&w.remote, NOW);
+    amd.pull(&w.remote, NOW + 60, None, false);
+    let launched = mark(&w.remote);
+    let session = amd.store.load_session(GAME).unwrap();
+
+    // Another machine plays past the mark and pushes rev 2 (clearing its own mark).
+    tablet.pull(&w.remote, NOW + 120, None, true);
+    tablet.save("tablet");
+    tablet.push(&w.remote, NOW + 180);
+    assert_eq!(mark(&w.remote), None);
+
+    // Local saves also changed: an unresolved checkpoint changes nothing and writes no mark back.
+    amd.save("amd");
+    let before = snapshot(&w.remote);
+    let data = amd.checkpoint(&w.remote, NOW + 240);
+    assert_eq!(data.sync.action, Action::Conflict);
+    assert_eq!(snapshot(&w.remote), before);
+    assert_eq!(mark(&w.remote), None);
+    assert_eq!(amd.store.load_session(GAME).unwrap(), session);
+    assert_eq!(amd.saves(), Some(b"amd".to_vec()));
+
+    // With this device's mark present, an unresolved checkpoint leaves it untouched too.
+    w.remote
+        .put(
+            &layout().playing_path(GAME),
+            launched.as_ref().unwrap().to_json().as_bytes(),
+            &Precondition::Any,
+        )
+        .unwrap();
+    let before = snapshot(&w.remote);
+    let data = amd.checkpoint(&w.remote, NOW + 300);
+    assert_eq!(data.sync.action, Action::Conflict);
+    assert_eq!(snapshot(&w.remote), before);
+    assert_eq!(mark(&w.remote), launched);
+    assert_eq!(amd.store.load_session(GAME).unwrap(), session);
+    assert_eq!(amd.saves(), Some(b"amd".to_vec()));
 }
