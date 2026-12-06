@@ -22,7 +22,7 @@ A later step starts only when the earlier ones pass. Steps 1 to 4 need no device
 `tests/support/threeds_fixtures.rs`, included by the tests that use it (`#[path = "support/threeds_fixtures.rs"] mod threeds_fixtures;`). Std only, no new dependency.
 
 - **`Rng`** (SplitMix64): the same seed gives the same bytes on every machine. `bytes(len)` never starts a file like a 3DS or Switch format (the magics of the check below, at 0, 0x10 and 0x100).
-- **`invented_title(&mut Rng)`**: high `00040000`, a unique id from `0xE00000` to `0xEFFFFF`, variation `00`. Retail titles use unique ids up to `0xF7FFF` and homebrew `0xF8000` to `0xFFFFF` (3dbrew's title list, not checked against a database here), so no real title is in that range, and the no-game-data check accepts only that range (and its allowlist) in text files.
+- **`invented_title(&mut Rng)`**: high `00040000`, a unique id from `0xE00000` to `0xEFFFFF`, variation `00`. Retail titles use unique ids up to `0xF7FFF` and homebrew `0xF8000` to `0xFFFFF` (3dbrew's title list, not checked against a database here), so no real title is in that range, and the no-game-data check accepts only that range in text files, with no exceptions for single ids.
 - **`TitleSave`** (`title`, a made-up `name`, `files: ArchiveFile -> bytes`): one title's save by archive, what every layout holds.
   - `generate(seed)`: `main` plus up to three more save files of 0 to 4 KiB, names in printable ASCII with spaces and punctuation, some in folders; the default extdata on even seeds. `generate_with(seed, Extdata::None | Default | Ids(..))` picks the extdata.
   - `played(seed)`: a later play's copy (`main` rewritten, sometimes a file added).
@@ -103,16 +103,13 @@ It fails on:
 - **Extensions:** `.3ds`, `.cci`, `.cia`, `.cxi`, `.cfa`, `.app`, `.tmd`, `.tik`, `.cetk`, `.3dsx`, `.smdh`, `.firm`, `.ncch`, `.nsp`, `.nsz`, `.xci`, `.xcz`, `.nca`, `.ncz`, `.nro`, `.nso`, `.keys`.
 - **Magic bytes,** in binary files (a NUL in the first 8 KiB, or not UTF-8): `SMDH`, `3DSX`, `FIRM`, `PFS0`, `NSO0` at 0; `NRO0` at 0x10; `NCSD`, `NCCH`, `DISA`, `DIFF` (encrypted console saves and extdata) and `HEAD` (XCI) at 0x100; a CIA header (header size 0x2020, certificate chain 0xA00).
 - **Size:** any file over 1 MiB; a binary over 64 KiB outside the allowed folders; a binary over 4 KiB under `tests/`.
-- **Title ids** in text files, of applications, demos, updates and DLC (high `00040000`, `00040002`, `0004000e`, `0004008c`), spelled as 16 hex digits, as an emulator folder pair (`00040000/<low>`) or as a Rust literal (`0004_0000_xxxx_xxxx`), unless the unique id is in the invented range or the id or file is allowlisted.
+- **Title ids** in text files, of applications, demos, updates and DLC (high `00040000`, `00040002`, `0004000e`, `0004008c`), spelled as 16 hex digits, as an emulator folder pair (`00040000/<low>`) or as a Rust literal (`0004_0000_xxxx_xxxx`), unless the unique id is in the invented range (`0xE00000` to `0xEFFFFF`) or the file is allowlisted. There is no exception for a single id: every id made up for a test or a doc, #393's included, is drawn from the invented range (PM ruling on #428). The one test that needs a unique id of 0 builds it from its parts.
 
 The allowlists, each with why (in the script):
 
 | Allowed | Why |
 |---|---|
 | `docs/design/`, `panel/src/fonts/`: binaries over 64 KiB | design mock-ups (PNG) and the panel's bundled fonts. The name, extension and magic rules still apply |
-| title id low half `000abc00` | invented for #393's contract tests and `docs/3ds-layouts.md` |
-| title id low half `00123400` | invented for #393's tests (the other title) |
-| title id low half `000000ff` | invented for #393's tests: a unique id of 0, with no extdata |
 | any title id in `3ds/src/skip.rs` | the console app's list of titles never synced, from Cloudpoint (MIT, #405): ids and reasons, no game data |
 
-Add to an allowlist only with a reason, and never for an id or file taken from a console, a dump or a title database. Planted samples in `tests/no_game_data.rs` are built at run time, so the test's own text passes.
+Both allowlists stay by PM ruling on #428. Add to one only with a reason, and never for a file taken from a console, a dump or a title database. Planted samples in `tests/no_game_data.rs` are built at run time, so the test's own text passes.

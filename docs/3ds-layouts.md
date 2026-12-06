@@ -10,7 +10,7 @@ save-relay's one contract for 3DS saves (#393). The console app (#341, `3ds/`), 
 
 Rulings of 2026-12-05 by the owner and the PM, recorded on #341, #393, Azahar-Universal #4, #6, #22 and #23.
 
-1. **One relay game per title.** The game id is `3ds-<title id>`, the title id as 16 lowercase hex digits (`3ds-00040000000abc00`). Only application titles (high half `00040000`) have one. Update (`0004000e`) and DLC (`0004008c`) title ids are refused: they carry no save. Any other high half is refused too, demos (`00040002`) included: they are after 1.0 (PM ruling 2026-12-05), because a demo's save rarely carries over to the full game and a demo has its own title id.
+1. **One relay game per title.** The game id is `3ds-<title id>`, the title id as 16 lowercase hex digits (`3ds-00040000e00abc00`). Only application titles (high half `00040000`) have one. Update (`0004000e`) and DLC (`0004008c`) title ids are refused: they carry no save. Any other high half is refused too, demos (`00040002`) included: they are after 1.0 (PM ruling 2026-12-05), because a demo's save rarely carries over to the full game and a demo has its own title id.
 2. **Two kinds of file in the save set:**
    - `savedata/<path>`: the files of the title's save data archive. On Azahar they live in `sdmc/Nintendo 3DS/<32 zeros>/<32 zeros>/title/00040000/<title id low>/data/00000001/`.
    - `extdata/<extdata id, 8 lowercase hex>/<path>`: the files of the title's extdata archive. On Azahar they are the files of `user/` in the title's extdata folder.
@@ -65,7 +65,7 @@ The console holds each save inside an encrypted, signed archive (DISA for save d
 | Shared or NAND extdata | never opened | refused | from source |
 | Secure value, cartridge saves | out of v1 (owner ruling 2026-11-25, #330) | none | |
 
-**A console snapshot** is Checkpoint-style: one folder per archive per backup, holding that archive's files at their archive paths, with no metadata. A save backup folder's `a/b.bin` is `savedata/a/b.bin`; an extdata backup folder's `c.dat` for extdata id `00000abc` is `extdata/00000abc/c.dat`. A Checkpoint backup taken by hand maps the same way (shown on one title for save data).
+**A console snapshot** is Checkpoint-style: one folder per archive per backup, holding that archive's files at their archive paths, with no metadata. A save backup folder's `a/b.bin` is `savedata/a/b.bin`; an extdata backup folder's `c.dat` for extdata id `00e00abc` is `extdata/00e00abc/c.dat`. A Checkpoint backup taken by hand maps the same way (shown on one title for save data).
 
 ### Azahar on Android (Azahar-Universal, the 1.0 emulator)
 

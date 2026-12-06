@@ -93,21 +93,6 @@ pub const INVENTED_UNIQUE_FIRST: u32 = 0x00E0_0000;
 /// The last unique id of the invented range.
 pub const INVENTED_UNIQUE_LAST: u32 = 0x00EF_FFFF;
 
-/// Title id low halves outside the invented range that may appear in a text file, each with
-/// why. Add one only for an id that was made up, never one read from a console, a dump or a
-/// title database.
-pub const ALLOWED_TITLE_LOWS: &[(u32, &str)] = &[
-    (
-        0x000a_bc00,
-        "invented for #393's contract tests and docs/3ds-layouts.md",
-    ),
-    (0x0012_3400, "invented for #393's tests: the other title"),
-    (
-        0x0000_00ff,
-        "invented for #393's tests: a unique id of 0, which has no extdata",
-    ),
-];
-
 /// Files where any title id may appear, each with why. A title id is a number, not game data;
 /// this rule only keeps real-looking ids out of fixtures and examples by accident.
 pub const ALLOWED_TITLE_FILES: &[(&str, &str)] = &[(
@@ -197,7 +182,7 @@ pub fn check_file(root: &Path, rel: &str) -> Vec<Finding> {
     ) {
         for (line, id) in title_ids(text) {
             fail(format!(
-                "line {line}: title id {id} is not an invented one (unique id {:#x}..={:#x}, or allowlisted in scripts/no_game_data.rs)",
+                "line {line}: title id {id} is not an invented one (unique id {:#x}..={:#x}, the only range a made-up id may use)",
                 INVENTED_UNIQUE_FIRST, INVENTED_UNIQUE_LAST
             ));
         }
@@ -212,9 +197,9 @@ fn read_all(path: &Path) -> std::io::Result<Vec<u8>> {
 }
 
 /// Title ids of the application family (high half `00040000` applications, `00040002` demos, `0004000e` updates,
-/// DLC) in `text` that are neither invented nor allowlisted, with their 1-based line. Three
-/// spellings: 16 hex digits (`00040000000abc00`), an emulator folder pair (`00040000/000abc00`)
-/// and a Rust literal (`0004_0000_000a_bc00`). Either case.
+/// DLC) in `text` that are not invented, with their 1-based line. Three
+/// spellings: 16 hex digits (`00040000e00abc00`), an emulator folder pair (`00040000/e00abc00`)
+/// and a Rust literal (`0004_0000_e00a_bc00`). Either case.
 pub fn title_ids(text: &str) -> Vec<(usize, String)> {
     let b = text.as_bytes();
     let hex = |i: usize, n: usize| -> Option<u32> {
@@ -266,11 +251,11 @@ pub fn title_ids(text: &str) -> Vec<(usize, String)> {
     out
 }
 
-/// True for a low half in the invented range or on [`ALLOWED_TITLE_LOWS`].
+/// True for a low half in the invented range. There is no other exception for an id: an id
+/// invented for a test or a doc is drawn from this range (PM ruling on #428).
 pub fn title_allowed(low: u32) -> bool {
     let unique = low >> 8;
     (INVENTED_UNIQUE_FIRST..=INVENTED_UNIQUE_LAST).contains(&unique)
-        || ALLOWED_TITLE_LOWS.iter().any(|(l, _)| *l == low)
 }
 
 /// The files git tracks under `root` (the index, so a staged file counts), `/`-separated.

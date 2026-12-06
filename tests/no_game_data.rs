@@ -141,7 +141,7 @@ fn ordinary_files_and_invented_ids_pass() {
     );
     write(
         &dir.join("docs/ids.md"),
-        b"3ds-00040000000abc00, 00040000e1234500, title/00040000/e0000100/data, 0x0004_0000_e012_3400",
+        b"3ds-00040000e00abc00, 00040000e1234500, title/00040000/e0000100/data, 0x0004_0000_e012_3400",
     );
     // A sha256 that happens to contain 0004 is not a title id.
     write(
@@ -163,12 +163,16 @@ fn title_id_spellings_and_families() {
     // System titles (00040010, 00040030, ...) are not checked; nor is a longer hex run.
     assert!(title_ids(&format!("00040010{NOT_INVENTED}")).is_empty());
     assert!(title_ids(&format!("{APP}f000 0000")).is_empty());
-    assert!(title_ids("a00040000000abc00").is_empty());
+    assert!(title_ids("a00040000e00abc00").is_empty());
     assert_eq!(
         title_ids(&format!("line one\n{APP}/{NOT_INVENTED}/data")),
         [(2, format!("{APP}{NOT_INVENTED}"))]
     );
-    // Invented (unique id 0xE00000 to 0xEFFFFF) and allowlisted ids pass.
-    assert!(title_ids("00040000e0000000 00040000efffff00 00040000000abc00").is_empty());
+    // Invented ids (unique id 0xE00000 to 0xEFFFFF) pass; nothing else does, not even the ids
+    // #393 first invented outside that range (PM ruling on #428: no exceptions).
+    assert!(title_ids("00040000e0000000 00040000efffff00 00040000e00abc00").is_empty());
+    for low in ["000abc00", "00123400", "000000ff", "dfffff00"] {
+        assert_eq!(title_ids(&format!("{APP}{low}")).len(), 1, "{low}");
+    }
     assert_eq!(title_ids(&format!("{APP}{NOT_INVENTED}")).len(), 1);
 }
