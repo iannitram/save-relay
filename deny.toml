@@ -1,0 +1,13 @@
+# cargo-deny configuration. CI runs `cargo deny check advisories` (check.yml, job `audit`); the
+# licence, ban and source checks are not configured.
+
+[advisories]
+# Accepted for now. Each entry needs its reason, and goes when the reason does.
+ignore = [
+    # quick-xml 0.32 parses PROPFIND answers (src/webdav.rs, `NsReader`). Both are denial of
+    # service by a hostile WebDAV server, on an answer whose size src/webdav.rs already bounds
+    # (K5, tests/bounded_reads.rs). The fixed versions change the reader API, so the upgrade is a
+    # change to the WebDAV parser with its own tests, not a lock-file update.
+    { id = "RUSTSEC-2026-0194", reason = "quick-xml 0.32: quadratic duplicate-attribute check; bounded PROPFIND answers; needs the quick-xml upgrade" },
+    { id = "RUSTSEC-2026-0195", reason = "quick-xml 0.32: NsReader namespace allocation; bounded PROPFIND answers; needs the quick-xml upgrade" },
+]
