@@ -49,7 +49,7 @@ M17 and M18 moved here from the Shoulds on 2026-11-17 (owner ruling 2026-11-17, 
 
 ## Won'ts
 
-- Syncing while the game runs; only pull at launch and push at exit (the open-elsewhere mark of M11 is written at launch and cleared at exit, nothing in between).
+- Syncing while the game runs; only pull at launch and push at exit (the open-elsewhere mark of M11 is written at launch and cleared at exit, nothing in between). The one exception is a phone app's checkpoint push when it goes to the background, which uploads and keeps the mark (Q11, owner ruling 2026-12-05).
 - Capturing the screen myself: a card's picture comes from the port or from Steam's own screenshots, or there is none.
 - A guessed saves folder: a wrapped game with no clear entry is refused (M13).
 - Any storage other than my Nextcloud (WebDAV), Google Drive and Dropbox; Steam Cloud.
@@ -98,7 +98,7 @@ One small library and command-line tool that every port's launcher calls: pull b
   - Q7: the two #324 C functions (`save_relay_download_game_files`, `save_relay_game_files_status`) stay as deprecated wrappers on the new engine and are removed after 1.0.
   - Q8: before the installer's C interface freezes, add an entry point that verifies and publishes a file the iOS app downloaded itself (background `URLSession`).
   - Q10: `game-files/<app>/<os>/` is the standard layout. ACNH's existing `acnh-universal-game/android` is read in place as a legacy layout, with no migration.
-  - Q11: phones write the open-elsewhere mark (M11) at launch, and clear it with a successful push when the app pauses or goes to the background. A failed push leaves the mark up as a warning.
+  - Q11: phones write the open-elsewhere mark (M11) at launch and keep it until the game quits. When the app pauses or goes to the background it sends a checkpoint push (`save_relay_checkpoint`, `push --checkpoint`), which uploads the saves but leaves the mark and the play session in place; only the push of a real quit clears the mark. A failed push leaves the mark up as a warning. Changed by owner ruling 2026-12-05 ("Keep the lock until quit (Recommended)", relayed by the Project Manager, #364); the ruling of 2026-11-25 had the background push clear the mark.
 - Rulings 2026-11-01 (question tool): the Baton, `wrap` and save cards with a Game Mode panel, all in 1.0; the open-elsewhere mark "Never blocks, always asks (Recommended)"; the card picture "Port writes it, wrap grabs Steam's (Recommended)".
 - The open-elsewhere mark is a small `playing.json` beside `state.json` (device, time, revision read), written at `pull` and removed at `push`; the plan table gains a row for it before Pull.
 - `wrap` reuses the engine unchanged: it is `pull`, a child process, then `push`. The ludusavi-manifest data is MIT, downloaded and cached, never bundled as code.

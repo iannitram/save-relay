@@ -236,6 +236,10 @@ fn push(dir: &Path, resolve: Option<&str>) -> Value {
     call(save_relay_push, dir, resolve)
 }
 
+fn checkpoint(dir: &Path, resolve: Option<&str>) -> Value {
+    call(save_relay_checkpoint, dir, resolve)
+}
+
 fn action(envelope: &Value) -> &str {
     assert_eq!(envelope["ok"], true, "{envelope}");
     envelope["data"]["action"].as_str().unwrap()
@@ -604,4 +608,35 @@ fn slot_suffixed_manifests_keep_ffi_slots_separate() {
             format!("progress {slot}")
         );
     }
+}
+
+/// Owner ruling 2026-12-05 (#364): the checkpoint of an app going to the background uploads but
+/// keeps the open-elsewhere mark; the push of the real quit clears it.
+#[test]
+fn a_checkpoint_keeps_the_mark_and_the_push_clears_it() {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Arc::new(MemoryRemote::new());
+    let phone = Device::new("phone-checkpoint");
+    let playing = save_relay::layout::Layout::new("save-relay")
+        .unwrap()
+        .playing_path("ffi-game");
+
+    assert_eq!(phone.init(Some(server.clone()))["ok"], true);
+    assert_eq!(setup("phone")["ok"], true);
+    std::fs::write(phone.saves().join("slot1.sav"), b"chapter one").unwrap();
+    assert_eq!(action(&pull(&phone.saves(), None)), "pushed");
+    let mark = server.read(&playing);
+    assert!(mark.is_some(), "the launch writes the mark");
+
+    std::fs::write(phone.saves().join("slot1.sav"), b"chapter two").unwrap();
+    let saved = checkpoint(&phone.saves(), None);
+    assert_eq!(saved["command"], "push");
+    assert_eq!(action(&saved), "pushed");
+    assert_eq!(server.read(&playing), mark, "the checkpoint keeps the mark");
+
+    assert_eq!(action(&push(&phone.saves(), None)), "noop");
+    assert_eq!(server.read(&playing), None, "the quit clears it");
+
+    let bad = checkpoint(&phone.saves(), Some("keep-both"));
+    assert_eq!(bad["ok"], false, "{bad}");
 }

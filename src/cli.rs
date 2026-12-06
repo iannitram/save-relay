@@ -4,6 +4,7 @@
 //! ```text
 //! save-relay pull    <game> [--manifest <file>] [--saves-dir <dir>] [--slot <n>] [--resolve keep-server|keep-local] [--json]
 //! save-relay push    <game> [--manifest <file>] [--saves-dir <dir>] [--slot <n>] [--resolve keep-server|keep-local] [--json]
+//! save-relay push    <game> --checkpoint [...]   (the game goes on: keep the open-elsewhere mark)
 //! save-relay status  <game> [--manifest <file>] [--saves-dir <dir>] [--slot <n>] [--slot <n>] [--json]
 //! save-relay history <game> [--slot <n>] [--json]
 //! save-relay restore <game> <entry> [--manifest <file>] [--saves-dir <dir>] [--slot <n>] [--slot <n>] [--json]
@@ -158,6 +159,12 @@ pub enum Command {
         resolve: Option<Resolve>,
     },
     Push {
+        game: GameArg,
+        resolve: Option<Resolve>,
+    },
+    /// `push --checkpoint` (owner ruling 2026-12-05): a sibling of `Push`, so its struct literals
+    /// stay valid. The saves go up; the mark and the play session stay (`sync::checkpoint`).
+    Checkpoint {
         game: GameArg,
         resolve: Option<Resolve>,
     },
@@ -378,12 +385,15 @@ pub fn parse(args: &[String]) -> Result<Args> {
             let flags = split(
                 &args[1..],
                 &["--manifest", "--saves-dir", "--resolve", "--slot"],
-                &[],
+                &["--checkpoint"],
             )?;
             require(&flags.positionals, 1, &["<game>"])?;
-            Command::Push {
-                game: game_arg(flags.positionals[0], &flags)?,
-                resolve: resolve(&flags)?,
+            let game = game_arg(flags.positionals[0], &flags)?;
+            let resolve = resolve(&flags)?;
+            if flags.has("--checkpoint") {
+                Command::Checkpoint { game, resolve }
+            } else {
+                Command::Push { game, resolve }
             }
         }
         "status" => {
@@ -912,6 +922,7 @@ pub fn needs_server(command: &Command) -> bool {
         Command::Pull { .. }
             | Command::PullAnyway { .. }
             | Command::Push { .. }
+            | Command::Checkpoint { .. }
             | Command::Status { .. }
             | Command::History { .. }
             | Command::Repair { .. }
@@ -964,7 +975,7 @@ pub fn connect_before_via(
 pub fn command_name(command: &Command) -> &'static str {
     match command {
         Command::Pull { .. } | Command::PullAnyway { .. } => "pull",
-        Command::Push { .. } => "push",
+        Command::Push { .. } | Command::Checkpoint { .. } => "push",
         Command::Status { .. } | Command::GlobalStatus => "status",
         Command::SignOut => "sign-out",
         Command::History { .. } => "history",
@@ -992,7 +1003,7 @@ pub fn usage() -> &'static str {
 
 Commands:
   pull    <game> [--manifest <file>] [--saves-dir <dir>] [--slot <n>] [--resolve keep-server|keep-local]
-  push    <game> [--manifest <file>] [--saves-dir <dir>] [--slot <n>] [--resolve keep-server|keep-local]
+  push    <game> [--manifest <file>] [--saves-dir <dir>] [--slot <n>] [--resolve keep-server|keep-local] [--checkpoint]
   status  [<game> [--manifest <file>] [--saves-dir <dir>] [--slot <n>]]
   sign-out
   history <game> [--slot <n>]
@@ -1504,6 +1515,9 @@ fn execute(command: Command, stdin: &mut dyn Read, cx: &Context) -> Result<Outco
         Command::Pull { game, resolve } => sync_command("pull", &game, resolve, false, cx),
         Command::PullAnyway { game, resolve } => sync_command("pull", &game, resolve, true, cx),
         Command::Push { game, resolve } => sync_command("push", &game, resolve, false, cx),
+        Command::Checkpoint { game, resolve } => {
+            sync_command("checkpoint", &game, resolve, false, cx)
+        }
         Command::Status { game } => status(&game, cx),
         Command::GlobalStatus => global_status(cx),
         Command::SignOut => sign_out(cx),
@@ -1852,12 +1866,18 @@ fn sync_command(
     let game = load_game(arg, cx)?;
     let report = with_remote(&config, cx, |remote| {
         let s = session(&config, remote, cx)?;
-        if command == "pull" {
-            sync::pull(&s, &game, cx.store, resolve, anyway)
-        } else {
-            sync::push(&s, &game, cx.store, resolve)
+        match command {
+            "pull" => sync::pull(&s, &game, cx.store, resolve, anyway),
+            "checkpoint" => sync::checkpoint(&s, &game, cx.store, resolve),
+            _ => sync::push(&s, &game, cx.store, resolve),
         }
     })?;
+    // A checkpoint is `push --checkpoint`: its text and envelope are the push's.
+    let command = if command == "checkpoint" {
+        "push"
+    } else {
+        command
+    };
     let text = sync_text(command, &arg.id, &report);
     let code = api::exit_code_for(report.sync.action);
     Ok(outcome(command, &report, text, code))
