@@ -311,9 +311,16 @@ public final class SaveRelay {
     }
 
     /// The final push of an app that is ending (`applicationWillTerminate`): `push` on a worker,
-    /// waited for at most `timeoutMs`, so the main thread never hangs. Done in time: `push`'s
-    /// envelope. Not done: error code `busy`; the push-waiting flag (`push_waiting` in `status`)
-    /// makes the next `pull` send the saves first.
+    /// waited for at most `timeoutMs` (more than 0; defaults to 3000 ms), so the caller never
+    /// hangs. Returns a `push` envelope (`ok: true`) with `data.state`:
+    /// - `done`: finished within the bound; `data` also carries the normal `push` report.
+    /// - `late`: still running past the bound; it keeps going while the process lives, and the
+    ///   push-waiting flag (`push_waiting` in `status`) stays raised until it finishes so the next
+    ///   `pull` sends the saves first.
+    /// - `taken`: another final push is already running (a new one is allowed once it finishes).
+    ///
+    /// Inner push failures within the bound and invalid arguments return the normal `push` error
+    /// envelope (`ok: false`).
     public func pushBounded(
         manifestJson: String?,
         savesDir: String?,

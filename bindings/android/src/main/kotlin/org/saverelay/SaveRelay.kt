@@ -61,10 +61,16 @@ class SaveRelay(
 
     /**
      * The final push of an activity that is being destroyed: [push] on a worker, waited for at
-     * most [timeoutMs] (about 3000 on Android), so the main thread never hangs. Done in time:
-     * [push]'s envelope. Not done: error code `busy`; the push goes on while the process lives,
-     * and its push-waiting flag (`push_waiting` in [status]) makes the next [pull] send the saves
-     * first. A second call while one runs answers `busy` at once.
+     * most [timeoutMs] (more than 0; defaults to [FINAL_PUSH_TIMEOUT_MS], 3000 ms), so the caller
+     * never hangs. Returns a `push` envelope (`ok: true`) with `data.state`:
+     * - `done`: finished within the bound; `data` also carries the normal [push] report.
+     * - `late`: still running past the bound; it keeps going while the process lives, and the
+     *   push-waiting flag (`push_waiting` in [status]) stays raised until it finishes so the next
+     *   [pull] sends the saves first.
+     * - `taken`: another final push is already running (a new one is allowed once it finishes).
+     *
+     * Inner push failures within the bound and invalid arguments return the normal `push` error
+     * envelope (`ok: false`). See `docs/android.md`.
      */
     fun pushBounded(
         manifestJson: String?,

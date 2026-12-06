@@ -210,14 +210,69 @@ impl Device {
     }
 }
 
-/// A `MemoryRemote` whose writes wait `delay_ms` each while `slow` is set.
-struct SlowRemote {
+/// A `MemoryRemote` whose `put` blocks on a condvar while armed (until `release()` is called)
+/// and can optionally fail with `AuthFailed`, for deterministic bounded-push tests.
+struct BlockingRemote {
     inner: Arc<MemoryRemote>,
-    slow: std::sync::atomic::AtomicBool,
-    delay_ms: u64,
+    gate: Mutex<Gate>,
+    changed: std::sync::Condvar,
+    fail_put: std::sync::atomic::AtomicBool,
 }
 
-impl save_relay::remote::Remote for SlowRemote {
+#[derive(Default)]
+struct Gate {
+    armed: bool,
+    blocked: bool,
+    released: bool,
+}
+
+impl BlockingRemote {
+    fn new(inner: Arc<MemoryRemote>) -> Self {
+        Self {
+            inner,
+            gate: Mutex::new(Gate::default()),
+            changed: std::sync::Condvar::new(),
+            fail_put: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn arm(&self) {
+        let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        gate.armed = true;
+        gate.blocked = false;
+        gate.released = false;
+        self.changed.notify_all();
+    }
+
+    fn wait_until_blocked(&self) {
+        let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !gate.blocked {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!remaining.is_zero(), "worker never reached remote put");
+            let (next, _) = self.changed.wait_timeout(gate, remaining).unwrap();
+            gate = next;
+        }
+    }
+
+    fn release(&self) {
+        let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        gate.armed = false;
+        gate.released = true;
+        self.changed.notify_all();
+    }
+}
+
+/// Ensures a blocked worker thread is always released even if a test assertion panics.
+struct ReleaseOnDrop(Arc<BlockingRemote>);
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+impl save_relay::remote::Remote for BlockingRemote {
     fn list(&self, dir: &str) -> save_relay::error::Result<Vec<save_relay::remote::RemoteEntry>> {
         self.inner.list(dir)
     }
@@ -230,8 +285,18 @@ impl save_relay::remote::Remote for SlowRemote {
         bytes: &[u8],
         pre: &save_relay::remote::Precondition,
     ) -> save_relay::error::Result<String> {
-        if self.slow.load(std::sync::atomic::Ordering::SeqCst) {
-            std::thread::sleep(std::time::Duration::from_millis(self.delay_ms));
+        {
+            let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+            if gate.armed && !gate.released {
+                gate.blocked = true;
+                self.changed.notify_all();
+                while gate.armed && !gate.released {
+                    gate = self.changed.wait(gate).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        }
+        if self.fail_put.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(save_relay::Error::AuthFailed);
         }
         self.inner.put(path, bytes, pre)
     }
@@ -722,17 +787,38 @@ fn push_waiting(dir: &Path) -> bool {
     status["data"]["push_waiting"].as_bool().unwrap()
 }
 
-/// #365: the bounded final push answers with the push's envelope in time, says `busy` when it
-/// is not done in time (the flag then tells the next start), and does not run two at once.
+/// Wait until the late bounded-push worker has both lowered `push_waiting` and released
+/// `FINAL_PUSH`, then return the follow-up `done` envelope.
+fn wait_for_final_push_to_finish(dir: &Path) -> Value {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        if !push_waiting(dir) {
+            let reply = push_bounded(dir, 10_000);
+            if reply["ok"] == true && reply["data"]["state"] == "done" {
+                return reply;
+            }
+            assert_eq!(
+                reply["data"]["state"], "taken",
+                "expected done or taken while waiting for FINAL_PUSH release: {reply}"
+            );
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the late push never finished"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// #365: the bounded final push answers `done` (with the push's report) in time, `late` when it
+/// is not done in time (leaving `push_waiting` up until it finishes), and `taken` when another
+/// final push already owns `FINAL_PUSH`.
 #[test]
 fn the_bounded_final_push_answers_in_time_or_leaves_the_push_waiting() {
     let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let memory = Arc::new(MemoryRemote::new());
-    let server = Arc::new(SlowRemote {
-        inner: memory.clone(),
-        slow: std::sync::atomic::AtomicBool::new(false),
-        delay_ms: 400,
-    });
+    let server = Arc::new(BlockingRemote::new(memory.clone()));
+    let _release = ReleaseOnDrop(server.clone());
     let phone = Device::new("phone-bounded");
     assert_eq!(phone.init_remote(server.clone())["ok"], true);
     assert_eq!(setup("phone")["ok"], true);
@@ -741,49 +827,44 @@ fn the_bounded_final_push_answers_in_time_or_leaves_the_push_waiting() {
 
     std::fs::write(phone.saves().join("slot1.sav"), b"chapter one").unwrap();
     let done = push_bounded(&phone.saves(), 10_000);
+    assert_eq!(done["ok"], true, "{done}");
     assert_eq!(done["command"], "push");
+    assert_eq!(done["data"]["state"], "done", "{done}");
     assert_eq!(action(&done), "pushed");
     assert!(!push_waiting(&phone.saves()));
 
-    // Each write now takes 400 ms: a 50 ms bound runs out.
-    server.slow.store(true, std::sync::atomic::Ordering::SeqCst);
+    // Upload blocks until released: a 25 ms bound deterministically runs out.
+    server.arm();
     std::fs::write(phone.saves().join("slot1.sav"), b"chapter two").unwrap();
-    let late = push_bounded(&phone.saves(), 50);
-    assert_eq!(late["ok"], false, "{late}");
+    let late = push_bounded(&phone.saves(), 25);
+    assert_eq!(late["ok"], true, "{late}");
     assert_eq!(late["command"], "push");
-    assert_eq!(late["error"]["code"], "busy");
+    assert_eq!(late["data"]["state"], "late", "{late}");
     assert!(push_waiting(&phone.saves()), "the flag is up while it runs");
-    let second = push_bounded(&phone.saves(), 50);
-    assert_eq!(second["error"]["code"], "busy", "{second}");
+    server.wait_until_blocked();
+    let second = push_bounded(&phone.saves(), 10_000);
+    assert_eq!(second["ok"], true, "{second}");
+    assert_eq!(second["command"], "push");
+    assert_eq!(second["data"]["state"], "taken", "{second}");
 
-    // The late push goes on and finishes; then the flag is down.
-    server
-        .slow
-        .store(false, std::sync::atomic::Ordering::SeqCst);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while push_waiting(&phone.saves()) {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the late push never finished"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    let again = push_bounded(&phone.saves(), 10_000);
+    // The late push goes on and finishes; wait for both push_waiting and FINAL_PUSH to clear.
+    server.release();
+    let again = wait_for_final_push_to_finish(&phone.saves());
+    assert_eq!(again["data"]["state"], "done", "{again}");
     assert_eq!(action(&again), "noop");
+    assert!(!push_waiting(&phone.saves()));
 }
 
 /// Review fix (#365): the push-waiting flag is raised before the worker is spawned (so a 1 ms
-/// timeout still leaves it on disk), a concurrent `busy` call never overwrites the staged
+/// timeout still leaves it on disk), a concurrent `taken` call never overwrites the staged
 /// manifest, and an invalid `resolve` fails with `usage` without raising the flag.
 #[test]
 fn a_bounded_push_raises_waiting_before_timeout_and_concurrent_calls_do_not_clobber_manifest() {
     let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let memory = Arc::new(MemoryRemote::new());
-    let server = Arc::new(SlowRemote {
-        inner: memory.clone(),
-        slow: std::sync::atomic::AtomicBool::new(true),
-        delay_ms: 400,
-    });
+    let server = Arc::new(BlockingRemote::new(memory.clone()));
+    let _release = ReleaseOnDrop(server.clone());
+    server.arm();
     let phone = Device::new("phone-bounded-race");
     assert_eq!(phone.init_remote(server.clone())["ok"], true);
     assert_eq!(setup("phone")["ok"], true);
@@ -804,13 +885,14 @@ fn a_bounded_push_raises_waiting_before_timeout_and_concurrent_calls_do_not_clob
     // push-waiting flag is already durably on disk.
     std::fs::write(phone.saves().join("slot1.sav"), b"chapter one").unwrap();
     let late = push_bounded(&phone.saves(), 1);
-    assert_eq!(late["error"]["code"], "busy", "{late}");
+    assert_eq!(late["ok"], true, "{late}");
+    assert_eq!(late["data"]["state"], "late", "{late}");
     assert!(
         push_waiting(&phone.saves()),
         "push_waiting must already be written before a short timeout returns"
     );
 
-    // A concurrent call with a different manifest for the same game id answers `busy` without
+    // A concurrent call with a different manifest for the same game id answers `taken` without
     // overwriting the staged manifest that the running worker reads.
     let staged = phone
         .root
@@ -827,27 +909,125 @@ fn a_bounded_push_raises_waiting_before_timeout_and_concurrent_calls_do_not_clob
             50,
         )
     });
-    assert_eq!(concurrent["error"]["code"], "busy", "{concurrent}");
+    assert_eq!(concurrent["ok"], true, "{concurrent}");
+    assert_eq!(concurrent["data"]["state"], "taken", "{concurrent}");
     assert_eq!(std::fs::read_to_string(&staged).unwrap(), MANIFEST);
 
     // Let the running worker finish cleanly before releasing `ONE_AT_A_TIME`.
-    server
-        .slow
-        .store(false, std::sync::atomic::Ordering::SeqCst);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    loop {
-        if !push_waiting(&phone.saves()) {
-            let done = push_bounded(&phone.saves(), 10_000);
-            if done["ok"] == true {
-                assert_eq!(action(&done), "noop");
-                break;
-            }
-            assert_eq!(done["error"]["code"], "busy", "{done}");
-        }
+    server.release();
+    let done = wait_for_final_push_to_finish(&phone.saves());
+    assert_eq!(done["data"]["state"], "done", "{done}");
+    assert_eq!(action(&done), "noop");
+}
+
+/// #365 ruling: deterministic coverage of `done` (full SyncReport + state), `late` (upload
+/// blocked until released), `taken` (immediate answer while FINAL_PUSH is held), and inner push
+/// failures within the bound keeping the normal `push` error envelope (without `error.class`).
+#[test]
+fn bounded_push_reports_done_late_taken_and_inner_push_errors() {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let memory = Arc::new(MemoryRemote::new());
+    let server = Arc::new(BlockingRemote::new(memory.clone()));
+    let _release = ReleaseOnDrop(server.clone());
+
+    // Inner push failure before setup keeps the normal push error envelope (no error.class) and
+    // releases FINAL_PUSH.
+    let unconfigured = Device::new("phone-bounded-unconfigured");
+    assert_eq!(unconfigured.init_remote(server.clone())["ok"], true);
+    let not_set_up = push_bounded(&unconfigured.saves(), 10_000);
+    assert_eq!(not_set_up["ok"], false, "{not_set_up}");
+    assert_eq!(not_set_up["command"], "push");
+    assert_eq!(not_set_up["error"]["code"], "not_set_up");
+    assert!(
+        not_set_up["error"].get("class").is_none(),
+        "push errors must not emit error.class: {not_set_up}"
+    );
+
+    // Configured device: `done` carries every SyncReport field plus `state: "done"`.
+    let phone = Device::new("phone-bounded-states");
+    assert_eq!(phone.init_remote(server.clone())["ok"], true);
+    assert_eq!(setup("phone")["ok"], true);
+    std::fs::write(phone.saves().join("slot1.sav"), b"first").unwrap();
+    let done = push_bounded(&phone.saves(), 10_000);
+    assert_eq!(done["ok"], true, "{done}");
+    assert_eq!(done["command"], "push");
+    assert_eq!(done["data"]["state"], "done");
+    assert_eq!(done["data"]["game"], "ffi-game");
+    assert_eq!(done["data"]["action"], "pushed");
+    assert_eq!(done["data"]["revision"], 1);
+    assert_eq!(done["data"]["counts"]["uploaded"], 1);
+    assert!(done["data"]["message"].is_string());
+    for field in [
+        "server",
+        "local",
+        "backup",
+        "held",
+        "server_card",
+        "local_card",
+    ] {
         assert!(
-            std::time::Instant::now() < deadline,
-            "the late push never finished"
+            done["data"].as_object().unwrap().contains_key(field),
+            "SyncReport field {field} missing from bounded push done data: {done}"
         );
-        std::thread::sleep(std::time::Duration::from_millis(25));
     }
+
+    // Inner push failure from the remote within the bound keeps the normal push error envelope
+    // and releases FINAL_PUSH so a later push can run.
+    server
+        .fail_put
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    std::fs::write(phone.saves().join("slot1.sav"), b"auth-fail").unwrap();
+    let failed = push_bounded(&phone.saves(), 10_000);
+    assert_eq!(failed["ok"], false, "{failed}");
+    assert_eq!(failed["command"], "push");
+    assert_eq!(failed["error"]["code"], "auth_failed");
+    assert!(
+        failed["error"].get("class").is_none(),
+        "push errors must not emit error.class: {failed}"
+    );
+    assert!(
+        push_waiting(&phone.saves()),
+        "push_waiting remains up after a failed push"
+    );
+    server
+        .fail_put
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+
+    // Deterministic `late` and `taken`: block upload in put(), wait until the worker is blocked,
+    // verify `taken` answers immediately, then release and confirm the upload finishes on the
+    // server and unlocks a subsequent final push.
+    server.arm();
+    std::fs::write(phone.saves().join("slot1.sav"), b"second").unwrap();
+    let late = push_bounded(&phone.saves(), 25);
+    assert_eq!(late["ok"], true, "{late}");
+    assert_eq!(late["command"], "push");
+    assert_eq!(late["data"]["state"], "late");
+    assert!(push_waiting(&phone.saves()));
+
+    server.wait_until_blocked();
+    let taken_start = std::time::Instant::now();
+    let taken = push_bounded(&phone.saves(), 10_000);
+    assert!(
+        taken_start.elapsed() < std::time::Duration::from_secs(2),
+        "taken must return immediately without waiting for timeout_ms"
+    );
+    assert_eq!(taken["ok"], true, "{taken}");
+    assert_eq!(taken["command"], "push");
+    assert_eq!(taken["data"]["state"], "taken");
+
+    server.release();
+    let after = wait_for_final_push_to_finish(&phone.saves());
+    assert_eq!(after["data"]["state"], "done");
+    assert_eq!(action(&after), "noop");
+    assert!(!push_waiting(&phone.saves()));
+
+    // Confirm the backgrounded `late` push actually uploaded `"second"` to the server.
+    let reader = Device::new("tablet-bounded-states");
+    assert_eq!(reader.init(Some(memory))["ok"], true);
+    assert_eq!(setup("tablet")["ok"], true);
+    assert_eq!(action(&pull(&reader.saves(), None)), "pulled");
+    assert_eq!(
+        std::fs::read(reader.saves().join("slot1.sav")).unwrap(),
+        b"second"
+    );
 }

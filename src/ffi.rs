@@ -626,13 +626,36 @@ impl Drop for FinalPushGuard {
     }
 }
 
+/// Adds `"state":"done"` to a `push` success envelope's `data` object while leaving error
+/// envelopes (`ok: false`) unchanged.
+fn with_done_state(line: String) -> Result<String> {
+    let mut envelope: serde_json::Value =
+        serde_json::from_str(&line).map_err(|_| Error::Io("push returned invalid JSON".into()))?;
+    if envelope.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
+        let data = envelope
+            .get_mut("data")
+            .and_then(serde_json::Value::as_object_mut)
+            .ok_or_else(|| Error::Io("push envelope data is not an object".into()))?;
+        data.insert("state".into(), serde_json::Value::String("done".into()));
+        return serde_json::to_string(&envelope)
+            .map_err(|_| Error::Io("cannot serialize push envelope".into()));
+    }
+    Ok(line)
+}
+
 /// The final push of an app that is ending (an Android activity being destroyed, an iOS app in
 /// `applicationWillTerminate`): `save_relay_push` on a worker thread, waited for at most
-/// `timeout_ms` (more than 0), so the calling thread never hangs. Done in time: the push's own
-/// envelope. Not done in time: error code `busy` (class `retryable`); the push goes on while the
-/// process lives, and its push-waiting flag (raised before it sent anything) tells the next start
-/// (`status`'s `push_waiting`), whose `pull` sends the saves first. A second call while one runs
-/// answers `busy` at once. Ported from ACNH-Universal's `FinalPush::run_bounded` (#365).
+/// `timeout_ms` (more than 0), so the calling thread never hangs. Returns a `push` envelope
+/// (`ok: true`) with `data.state`:
+/// - `done`: the push finished within the bound; `data` also carries the normal `SyncReport`.
+/// - `late`: still running past the bound; it goes on while the process lives, and its
+///   push-waiting flag (raised before spawning) stays up until it finishes, so the next start
+///   (`status`'s `push_waiting`) sees it and its `pull` sends the saves first.
+/// - `taken`: another final push already owns `FINAL_PUSH` (a new one is allowed once it
+///   finishes).
+///
+/// Inner push failures within the bound and invalid arguments return the normal `push` error
+/// envelope (`ok: false`). Ported from ACNH-Universal's `FinalPush::run_bounded` (#365).
 ///
 /// # Safety
 /// As `save_relay_pull`.
@@ -674,7 +697,13 @@ pub unsafe extern "C" fn save_relay_push_bounded(
         args.push("--json".into());
         cli::parse(&args)?;
         if FINAL_PUSH.swap(true, Ordering::SeqCst) {
-            return Err(Error::Busy("a final push is already running".into()));
+            return Ok(api::success(
+                "push",
+                &serde_json::json!({
+                    "state": "taken",
+                    "message": "a final push is already running",
+                }),
+            ));
         }
         let slot_guard = FinalPushGuard;
         stage_manifest(&host, manifest_json)?;
@@ -701,13 +730,20 @@ pub unsafe extern "C" fn save_relay_push_bounded(
             ));
         }
         match finished.recv_timeout(std::time::Duration::from_millis(timeout_ms.into())) {
-            Ok(line) => line,
+            Ok(Ok(line)) => with_done_state(line),
+            Ok(Err(error)) => Err(error),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 Err(Error::Io("internal error".into()))
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(Error::Busy(format!(
-                "the push did not finish within {timeout_ms} ms; it goes on while the app runs, and the saves stay marked waiting for the next start"
-            ))),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(api::success(
+                "push",
+                &serde_json::json!({
+                    "state": "late",
+                    "message": format!(
+                        "the push did not finish within {timeout_ms} ms; it goes on while the app runs, and the saves stay marked waiting for the next start"
+                    ),
+                }),
+            )),
         }
     })
 }

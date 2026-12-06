@@ -211,7 +211,7 @@ The JSON records `LocalStore` writes, and `steam/cloud.json` through the same wr
 | `docs/panel.md` | present | the panel in Game Mode and the browser; the Add games flow | |
 | `docs/services.md` | present | choosing and setting up a service; launcher `status` and `sign-out`; its game-file section is stale | |
 | `docs/assets.md` | present | the game-file installer contract (#305). Its status line says the Dropbox, Nextcloud and Drive sources are implemented for the C interface and tested over fakes and local servers; there is no real Dropbox or Drive check, and pause as a state apart from cancel and handle-based sessions are not built | |
-| `docs/android.md` | present | Android sign-in rules; its "verified on Android 15" line has no recorded run | |
+| `docs/android.md` | present | Android sign-in, HTTP callback and `pushBounded` rules; its "verified on Android 15" line has no recorded run | |
 | `docs/3ds.md` | present | 3DS bridge design; nothing implemented (planned, #300, #319) | |
 | `docs/PRIVACY.md` | present | the OAuth apps' privacy policy; does not yet cover mobile or game files | |
 | `docs/adr/0001`-`0004` | present | current-is-a-history-entry; storage backends; mark, wrap, cards, panel; Steam games without Steam Cloud | |
@@ -227,7 +227,7 @@ The JSON records `LocalStore` writes, and `steam/cloud.json` through the same wr
 | `save_relay_pull(manifest_json, saves_dir, resolve)` | `pull` | same |
 | `save_relay_push(manifest_json, saves_dir, resolve)` | `push` | same |
 | `save_relay_checkpoint(manifest_json, saves_dir, resolve)` | `push --checkpoint` | not released (#364) |
-| `save_relay_push_bounded(manifest_json, saves_dir, resolve, timeout_ms)` | `push` on a worker, waited for at most `timeout_ms`; late or a second call is `busy` | not released (#365) |
+| `save_relay_push_bounded(manifest_json, saves_dir, resolve, timeout_ms)` | `push` on a worker, waited for at most `timeout_ms`; `data.state` is `done` (with `SyncReport`), `late` or `taken` | not released (#365) |
 | `save_relay_status(manifest_json, saves_dir)` | `status` | same |
 | `save_relay_setup(server, user, password, device, root)` | `setup` | same |
 | `save_relay_sign_in_start(service, redirect_uri, device, root)` | `setup` | same; Android foreground retry (#306) not released |
