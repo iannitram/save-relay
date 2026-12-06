@@ -287,6 +287,8 @@ pub struct WebDav {
     files_url: String,
     auth: Zeroizing<String>,
     transport: std::sync::Arc<dyn crate::http::Transport>,
+    /// `Remote::put_file` streams a file larger than this (`Transport::send_streaming`).
+    stream_threshold: u64,
 }
 
 impl WebDav {
@@ -312,7 +314,15 @@ impl WebDav {
             files_url: files_url.to_string(),
             auth,
             transport,
+            stream_threshold: crate::remote::STREAM_THRESHOLD,
         }
+    }
+
+    /// `Remote::put_file` streams a file over `threshold` bytes in one PUT instead of holding
+    /// it in memory; tests pass a few bytes.
+    pub fn with_stream_threshold(mut self, threshold: u64) -> WebDav {
+        self.stream_threshold = threshold;
+        self
     }
 
     fn basic_auth(bytes: &[u8]) -> Zeroizing<String> {
@@ -357,6 +367,39 @@ impl WebDav {
         format!("{}{}", self.files_url, encoded)
     }
 
+    /// The request for `method` on `path`: Basic auth, then `headers`.
+    fn build(&self, method: &str, path: &str, headers: &[(&str, String)]) -> crate::http::Request {
+        let url = self.url(path);
+        let mut request = crate::http::Request::new(method, &url);
+        request = request.header("Authorization", &self.auth);
+        for (name, value) in headers {
+            request = request.header(name, value);
+        }
+        request
+    }
+
+    /// Send with `max` as the answer's bound (`http::MAX_ANSWER_BYTES` when `None`); an answer
+    /// past it is `Error::TooLarge` (K5).
+    fn request_bounded(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, String)],
+        body: Vec<u8>,
+        max: Option<usize>,
+    ) -> Result<crate::http::Response> {
+        let mut request = self.build(method, path, headers);
+        if !body.is_empty() {
+            request = request.body(body);
+        }
+        let max = max.unwrap_or(crate::http::MAX_ANSWER_BYTES);
+        self.transport
+            .send(&request.max_response_bytes(max))
+            .map_err(|error| {
+                crate::http::too_large(error, &format!("the answer to {method} {path}"), max as u64)
+            })
+    }
+
     fn request(
         &self,
         method: &str,
@@ -364,16 +407,7 @@ impl WebDav {
         headers: &[(&str, String)],
         body: Vec<u8>,
     ) -> Result<crate::http::Response> {
-        let url = self.url(path);
-        let mut request = crate::http::Request::new(method, &url);
-        request = request.header("Authorization", &self.auth);
-        for (name, value) in headers {
-            request = request.header(name, value);
-        }
-        if !body.is_empty() {
-            request = request.body(body);
-        }
-        self.transport.send(&request)
+        self.request_bounded(method, path, headers, body, None)
     }
 
     /// COPY or MOVE `from` to `to` with `Overwrite: F`. Only the answers that differ from the
@@ -407,6 +441,16 @@ impl WebDav {
         ok: &[u16],
     ) -> Result<crate::http::Response> {
         let response = self.request(method, path, headers, body)?;
+        Self::judge(method, path, response, ok)
+    }
+
+    /// `response` when its status is in `ok`, else the error `send` documents.
+    fn judge(
+        method: &str,
+        path: &str,
+        response: crate::http::Response,
+        ok: &[u16],
+    ) -> Result<crate::http::Response> {
         if ok.contains(&response.status) {
             Ok(response)
         } else {
@@ -444,7 +488,9 @@ impl crate::remote::Remote for WebDav {
     }
 
     fn get(&self, path: &str) -> Result<(Vec<u8>, String)> {
-        let response = self.send("GET", path, &[], vec![], &[200])?;
+        let response =
+            self.request_bounded("GET", path, &[], vec![], Some(crate::remote::MAX_GET_BYTES))?;
+        let response = Self::judge("GET", path, response, &[200])?;
         let etag = response
             .header_value("ETag")
             .ok_or_else(|| Error::Server(format!("GET {}: no ETag", path)))?
@@ -452,25 +498,62 @@ impl crate::remote::Remote for WebDav {
         Ok((response.body, etag))
     }
 
+    fn get_to(&self, path: &str, out: &mut dyn std::io::Write, max: u64) -> Result<String> {
+        let request = self
+            .build("GET", path, &[])
+            .max_response_bytes(crate::http::ERROR_BODY_BYTES);
+        let response = self
+            .transport
+            .send_to(&request, out, max)
+            .map_err(|error| crate::http::too_large(error, path, max))?;
+        let response = Self::judge("GET", path, response, &[200])?;
+        Ok(response
+            .header_value("ETag")
+            .ok_or_else(|| Error::Server(format!("GET {}: no ETag", path)))?
+            .to_string())
+    }
+
     fn put(&self, path: &str, bytes: &[u8], pre: &crate::remote::Precondition) -> Result<String> {
-        let headers: Vec<(&str, String)> = match pre {
-            crate::remote::Precondition::Any => vec![],
-            crate::remote::Precondition::Match(etag) => vec![("If-Match", etag.clone())],
-            crate::remote::Precondition::Absent => vec![("If-None-Match", "*".to_string())],
-        };
-        let response = self.send("PUT", path, &headers, bytes.to_vec(), &[200, 201, 204])?;
-        if let Some(etag) = response.header_value("ETag") {
-            return Ok(etag.to_string());
+        let response = self.send(
+            "PUT",
+            path,
+            &Self::put_headers(pre),
+            bytes.to_vec(),
+            &[200, 201, 204],
+        )?;
+        self.put_etag(path, response)
+    }
+
+    fn put_file(
+        &self,
+        path: &str,
+        source: &mut dyn crate::remote::ReadSeek,
+        len: u64,
+        pre: &crate::remote::Precondition,
+    ) -> Result<String> {
+        if len <= self.stream_threshold {
+            let bytes = crate::remote::read_whole(source, len)?;
+            return self.put(path, &bytes, pre);
         }
-        // Some WebDAV servers omit ETag from a successful PUT response. Read the properties
-        // back from the containing collection to obtain the canonical ETag.
-        let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
-        let name = path.rsplit('/').next().unwrap_or(path);
-        self.list(parent)?
-            .into_iter()
-            .find(|entry| !entry.is_dir && entry.name == name)
-            .and_then(|entry| entry.etag)
-            .ok_or_else(|| Error::Server(format!("PUT {path}: no ETag after PROPFIND")))
+        source.seek(std::io::SeekFrom::Start(0))?;
+        let request = self
+            .build("PUT", path, &Self::put_headers(pre))
+            .max_response_bytes(crate::http::MAX_ANSWER_BYTES);
+        let response = self
+            .transport
+            .send_streaming(&request, source, len)
+            .map_err(|error| match error {
+                // Preserve a request-body refusal (e.g. a non-streaming transport past 256 MiB)
+                // instead of rewriting it as an oversized response.
+                Error::TooLarge(_) => error,
+                other => crate::http::too_large(
+                    other,
+                    &format!("the answer to PUT {path}"),
+                    crate::http::MAX_ANSWER_BYTES as u64,
+                ),
+            })?;
+        let response = Self::judge("PUT", path, response, &[200, 201, 204])?;
+        self.put_etag(path, response)
     }
     fn mkcol(&self, dir: &str) -> Result<()> {
         self.send("MKCOL", dir, &[], vec![], &[201, 405])?;
@@ -491,6 +574,32 @@ impl crate::remote::Remote for WebDav {
     /// there `If-Match` alone already refuses a stale push; the claim is an extra guard.
     fn needs_rev_marker(&self) -> bool {
         true
+    }
+}
+
+impl WebDav {
+    fn put_headers(pre: &crate::remote::Precondition) -> Vec<(&'static str, String)> {
+        match pre {
+            crate::remote::Precondition::Any => vec![],
+            crate::remote::Precondition::Match(etag) => vec![("If-Match", etag.clone())],
+            crate::remote::Precondition::Absent => vec![("If-None-Match", "*".to_string())],
+        }
+    }
+
+    /// The etag of a PUT that succeeded: its `ETag` header, else read back from the folder.
+    fn put_etag(&self, path: &str, response: crate::http::Response) -> Result<String> {
+        if let Some(etag) = response.header_value("ETag") {
+            return Ok(etag.to_string());
+        }
+        // Some WebDAV servers omit ETag from a successful PUT response. Read the properties
+        // back from the containing collection to obtain the canonical ETag.
+        let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+        let name = path.rsplit('/').next().unwrap_or(path);
+        crate::remote::Remote::list(self, parent)?
+            .into_iter()
+            .find(|entry| !entry.is_dir && entry.name == name)
+            .and_then(|entry| entry.etag)
+            .ok_or_else(|| Error::Server(format!("PUT {path}: no ETag after PROPFIND")))
     }
 }
 

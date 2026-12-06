@@ -118,6 +118,11 @@ pub struct StatusData {
     /// A choice waiting for an answer on this machine (`wrap`, M12), `null` when none.
     #[serde(default)]
     pub pending: Option<PendingChoice>,
+    /// A push or checkpoint on this machine began and has not yet left the saves in step with
+    /// the server (the process ended mid-push, the network went, a conflict): the next `pull`
+    /// sends them first, or asks (#365).
+    #[serde(default)]
+    pub push_waiting: bool,
 }
 
 /// One row of `history`.
@@ -477,7 +482,7 @@ pub fn exit_code_for(action: Action) -> i32 {
 /// 4 `not_set_up`, `auth_failed`, `credentials`, `reauth_needed`, `sign_in_failed`,
 /// `token_not_stored`;
 /// 5 `server_unreachable`, `server_error`, `state_invalid`, `changed_on_server`, `not_found`,
-/// `range_unsupported`, `remote_changed`, `not_yet_uploaded`;
+/// `range_unsupported`, `remote_changed`, `not_yet_uploaded`, `download_host_blocked`;
 /// 1 anything else (`io`, `integrity_failed`, `destination_conflict`, `busy`).
 pub fn exit_code(error: &Error) -> i32 {
     match error {
@@ -497,11 +502,13 @@ pub fn exit_code(error: &Error) -> i32 {
         | Error::TokenNotStored(_) => 4,
         Error::Unreachable(_)
         | Error::Server(_)
+        | Error::TooLarge(_)
         | Error::RateLimited { .. }
         | Error::RangeUnsupported(_)
         | Error::RemoteChanged(_)
         | Error::RemoteRevised(_)
         | Error::NotYetUploaded(_)
+        | Error::DownloadHostBlocked(_)
         | Error::StateInvalid(_)
         | Error::Changed
         | Error::ChangedRepair(_)

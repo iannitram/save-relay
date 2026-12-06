@@ -425,6 +425,7 @@ fn push_pull_status_history_restore_envelopes() {
             "message",
             "held",
             "pending",
+            "push_waiting",
         ])
     );
     assert_eq!(data["service"], "nextcloud");

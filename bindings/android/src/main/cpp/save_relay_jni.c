@@ -60,7 +60,12 @@ static JNIEnv *get_env(int *attached) {
   }
   jint status = (*g_vm)->GetEnv(g_vm, (void **)&env, JNI_VERSION_1_6);
   if (status == JNI_EDETACHED) {
+    /* The NDK's jni.h takes JNIEnv ** here; the desktop JDK's takes void ** (#414). */
+#ifdef __ANDROID__
+    if ((*g_vm)->AttachCurrentThread(g_vm, &env, NULL) != JNI_OK) {
+#else
     if ((*g_vm)->AttachCurrentThread(g_vm, (void **)&env, NULL) != JNI_OK) {
+#endif
       return NULL;
     }
     *attached = 1;
@@ -442,6 +447,22 @@ JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeCheckpoint(
   return (jlong)(intptr_t)line;
 }
 
+JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativePushBounded(
+    JNIEnv *env, jobject thiz, jstring manifest, jstring saves,
+    jstring resolve, jint timeout_ms) {
+  (void)thiz;
+  const char *manifest_text = ENTER_STRING(manifest);
+  const char *saves_text = ENTER_STRING(saves);
+  const char *resolve_text = ENTER_STRING(resolve);
+  char *line = save_relay_push_bounded(
+      manifest_text, saves_text, resolve_text,
+      timeout_ms < 0 ? 0u : (uint32_t)timeout_ms);
+  LEAVE_STRING(manifest, manifest_text);
+  LEAVE_STRING(saves, saves_text);
+  LEAVE_STRING(resolve, resolve_text);
+  return (jlong)(intptr_t)line;
+}
+
 JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeStatus(
     JNIEnv *env, jobject thiz, jstring manifest, jstring saves) {
   (void)thiz;
@@ -545,6 +566,13 @@ JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeGameFilesCleanup(
   char *line = save_relay_game_files_cleanup(state_text);
   LEAVE_STRING(state, state_text);
   return (jlong)(intptr_t)line;
+}
+
+JNIEXPORT jint JNICALL Java_org_saverelay_SaveRelay_nativeInterfaceVersion(
+    JNIEnv *env, jclass clazz) {
+  (void)env;
+  (void)clazz;
+  return (jint)save_relay_interface_version();
 }
 
 JNIEXPORT jint JNICALL Java_org_saverelay_SaveRelay_nativeGameFilesVersion(

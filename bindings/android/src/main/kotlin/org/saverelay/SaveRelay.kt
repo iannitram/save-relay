@@ -59,6 +59,26 @@ class SaveRelay(
     fun checkpoint(manifestJson: String?, savesDir: String?, resolve: String? = null): String =
         take(nativeCheckpoint(manifestJson, savesDir, resolve))
 
+    /**
+     * The final push of an activity that is being destroyed: [push] on a worker, waited for at
+     * most [timeoutMs] (more than 0; defaults to [FINAL_PUSH_TIMEOUT_MS], 3000 ms), so the caller
+     * never hangs. Returns a `push` envelope (`ok: true`) with `data.state`:
+     * - `done`: finished within the bound; `data` also carries the normal [push] report.
+     * - `late`: still running past the bound; it keeps going while the process lives, and the
+     *   push-waiting flag (`push_waiting` in [status]) stays raised until it finishes so the next
+     *   [pull] sends the saves first.
+     * - `taken`: another final push is already running (a new one is allowed once it finishes).
+     *
+     * Inner push failures within the bound and invalid arguments return the normal `push` error
+     * envelope (`ok: false`). See `docs/android.md`.
+     */
+    fun pushBounded(
+        manifestJson: String?,
+        savesDir: String?,
+        resolve: String? = null,
+        timeoutMs: Int = FINAL_PUSH_TIMEOUT_MS,
+    ): String = take(nativePushBounded(manifestJson, savesDir, resolve, timeoutMs))
+
     fun status(manifestJson: String?, savesDir: String?): String =
         take(nativeStatus(manifestJson, savesDir))
 
@@ -125,7 +145,9 @@ class SaveRelay(
      * (a bodiless POST otherwise gets a form type and a 400 from Dropbox), and stop reading after
      * `maxResponseBytes + 1` bytes, returning them (a longer answer is refused as too large, not
      * retried). A file that changes on the service mid-download is code `remote_changed`
-     * (class `retryable`: the next call restarts that file).
+     * (class `retryable`: the next call restarts that file). A blocked download host is code
+     * [ERROR_DOWNLOAD_HOST_BLOCKED] (class `fatal`): tell the player to try another network; a
+     * later call on a working network continues.
      *
      * [close] while this runs cancels it and releases the host only after it has returned.
      */
@@ -261,6 +283,13 @@ class SaveRelay(
         resolve: String?,
     ): Long
 
+    private external fun nativePushBounded(
+        manifestJson: String?,
+        savesDir: String?,
+        resolve: String?,
+        timeoutMs: Int,
+    ): Long
+
     private external fun nativeStatus(manifestJson: String?, savesDir: String?): Long
 
     private external fun nativeSetup(
@@ -305,8 +334,32 @@ class SaveRelay(
     private external fun nativeGameFilesStatus(manifestJson: String?, destDir: String?): Long
 
     companion object {
+        /** The whole-interface version this wrapper was written against (`save_relay_interface_version`). */
+        const val INTERFACE_VERSION = 1
+
         /** The game-file interface version this wrapper was written against (`save_relay_game_files_version`). */
         const val GAME_FILES_VERSION = 1
+
+        /** The wait [pushBounded] uses by default: what a destroyed activity can spare. */
+        const val FINAL_PUSH_TIMEOUT_MS = 3000
+
+        /**
+         * The version of the whole C interface (save sync and game files) the loaded native library
+         * speaks; compare it with [INTERFACE_VERSION] at start-up, before creating a [SaveRelay],
+         * and refuse a library that answers something else.
+         */
+        @JvmStatic
+        fun interfaceVersion(): Int = nativeInterfaceVersion()
+
+        @JvmStatic
+        private external fun nativeInterfaceVersion(): Int
+
+        /**
+         * The `error.code` of a game-files answer when the service answers but this network blocks
+         * the host that serves the file bytes (class `fatal`; `error.message` ends with the host
+         * name). A device that is only offline gets `server_unreachable` (class `retryable`).
+         */
+        const val ERROR_DOWNLOAD_HOST_BLOCKED = "download_host_blocked"
 
         /** How often [close] repeats its cancel while it waits for a download to return. */
         private const val CANCEL_REPEAT_MS = 200L

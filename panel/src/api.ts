@@ -85,6 +85,8 @@ export interface StatusData {
   message: string;
   held: Held | null;
   pending: PendingChoice | null;
+  /** A push on this machine has not yet left the saves in step (#365). */
+  push_waiting?: boolean;
 }
 
 export interface HistoryEntry {

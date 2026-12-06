@@ -287,7 +287,15 @@ pub struct Dropbox {
     tokens: TokenSource,
     transport: Arc<dyn Transport>,
     sleep: Box<dyn Fn(Duration)>,
+    /// `Remote::put_file` sends a file larger than this through an upload session.
+    stream_threshold: u64,
+    /// The bytes per upload session request of `Remote::put_file`.
+    upload_chunk: usize,
 }
+
+/// The chunk of a save-sync upload session (`Remote::put_file`): two hash blocks, so memory
+/// stays small while Dropbox's advice (a multiple of `HASH_BLOCK`) holds.
+pub const SYNC_UPLOAD_CHUNK: usize = 2 * HASH_BLOCK;
 
 impl Dropbox {
     pub fn new(tokens: TokenSource, transport: Arc<dyn Transport>) -> Dropbox {
@@ -304,7 +312,17 @@ impl Dropbox {
             tokens,
             transport,
             sleep: Box::new(sleep),
+            stream_threshold: crate::remote::STREAM_THRESHOLD,
+            upload_chunk: SYNC_UPLOAD_CHUNK,
         }
+    }
+
+    /// `Remote::put_file` sends a file over `threshold` bytes through an upload session in
+    /// `chunk`-byte requests (clamped to 1 to `UPLOAD_CHUNK_MAX`); tests pass a few bytes.
+    pub fn with_streaming(mut self, threshold: u64, chunk: usize) -> Dropbox {
+        self.stream_threshold = threshold;
+        self.upload_chunk = chunk.clamp(1, UPLOAD_CHUNK_MAX);
+        self
     }
 
     fn send(&self, request: Request, op: Op, path: &str) -> Result<Response> {
@@ -321,14 +339,38 @@ impl Dropbox {
         path: &str,
         max_retries: u32,
     ) -> Result<Response> {
+        self.exchange(request, op, path, max_retries, None)
+    }
+
+    /// `send_with`; with a `sink`, a success answer's body is streamed into it (at most its
+    /// `u64` bytes) through `Transport::send_to`. A request with no bound of its own gets
+    /// `http::MAX_ANSWER_BYTES` (K5); an answer past its bound is `Error::TooLarge`.
+    fn exchange(
+        &self,
+        request: Request,
+        op: Op,
+        path: &str,
+        max_retries: u32,
+        mut sink: Option<(&mut dyn std::io::Write, u64)>,
+    ) -> Result<Response> {
+        let request = crate::http::bounded(request);
+        let limit = request.max_response_bytes.unwrap_or(0) as u64;
         let mut refreshed = false;
         let mut retries = 0;
         loop {
             let token = self.tokens.bearer()?;
+            // `bearer` pre-sizes the header and the `Request` wipes it when dropped (K8).
             let outgoing = request.clone().bearer(token.expose());
             drop(token);
-            let response = self.transport.send(&outgoing)?;
+            let sent = match sink.as_mut() {
+                Some((out, max)) => self.transport.send_to(&outgoing, &mut **out, *max),
+                None => self.transport.send(&outgoing),
+            };
             drop(outgoing);
+            let response = sent.map_err(|error| {
+                let limit = sink.as_ref().map_or(limit, |(_, max)| *max);
+                crate::http::too_large(error, &format!("the dropbox answer for {path}"), limit)
+            })?;
             // The body is read for an error summary only on an error status: a successful range
             // answer is up to 32 MiB of payload, never copied into a String.
             let outcome = if matches!(response.status, 200 | 206) {
@@ -446,6 +488,28 @@ impl GameSource for Dropbox {
         "dropbox"
     }
 
+    fn content_host(&self) -> Option<&'static str> {
+        Some("content.dropboxapi.com")
+    }
+
+    /// `users/get_current_account` on the API host, once, with no retry or wait. Any HTTP
+    /// answer counts (a 5xx or 429 means the host is up); a dropped connection or a sign-in
+    /// problem found before any request does not.
+    fn api_reachable(&self) -> bool {
+        let answer = self.send_with(
+            Request::new("POST", &format!("{API}/users/get_current_account"))
+                .header("Content-Type", "application/json")
+                .body(Value::Null.to_string().into_bytes()),
+            Op::Get,
+            "",
+            0,
+        );
+        matches!(
+            answer,
+            Ok(_) | Err(Error::Server(_)) | Err(Error::RateLimited { .. })
+        )
+    }
+
     fn read_bounded(&self, path: &str, max: usize) -> Result<Vec<u8>> {
         checked(path)?;
         let response = self.send_with(
@@ -538,15 +602,59 @@ impl Remote for Dropbox {
     fn get(&self, path: &str) -> Result<(Vec<u8>, String)> {
         checked(path)?;
         let response = self.send(
-            Request::new("POST", &format!("{CONTENT}/files/download")).header(
-                "Dropbox-API-Arg",
-                &header_json(&json!({"path": api_path(path)})),
-            ),
+            Request::new("POST", &format!("{CONTENT}/files/download"))
+                .header(
+                    "Dropbox-API-Arg",
+                    &header_json(&json!({"path": api_path(path)})),
+                )
+                .max_response_bytes(crate::remote::MAX_GET_BYTES),
             Op::Get,
             path,
         )?;
         let rev = parse_rev(response.header_value("Dropbox-API-Result").unwrap_or(""))?;
         Ok((response.body, rev))
+    }
+    fn get_to(&self, path: &str, out: &mut dyn std::io::Write, max: u64) -> Result<String> {
+        checked(path)?;
+        let response = self.exchange(
+            Request::new("POST", &format!("{CONTENT}/files/download"))
+                .header(
+                    "Dropbox-API-Arg",
+                    &header_json(&json!({"path": api_path(path)})),
+                )
+                .max_response_bytes(crate::http::ERROR_BODY_BYTES),
+            Op::Get,
+            path,
+            3,
+            Some((out, max)),
+        )?;
+        parse_rev(response.header_value("Dropbox-API-Result").unwrap_or(""))
+    }
+    fn put_file(
+        &self,
+        path: &str,
+        source: &mut dyn ReadSeek,
+        len: u64,
+        pre: &Precondition,
+    ) -> Result<String> {
+        if len <= self.stream_threshold {
+            let bytes = crate::remote::read_whole(source, len)?;
+            return self.put(path, &bytes, pre);
+        }
+        checked(path)?;
+        if path.is_empty() {
+            return Err(Error::Server("cannot write the files root".into()));
+        }
+        // Dropbox makes missing parents on its own; the `Remote` contract wants NotFound.
+        self.parent(path)?;
+        let uploaded =
+            self.upload_large(path, source, pre, self.upload_chunk, None, &mut |_| {})?;
+        if uploaded.size != len {
+            return Err(Error::Io(format!(
+                "{path} changed size while it was uploaded"
+            )));
+        }
+        Ok(uploaded.rev)
     }
     fn put(&self, path: &str, bytes: &[u8], pre: &Precondition) -> Result<String> {
         checked(path)?;

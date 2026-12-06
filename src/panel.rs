@@ -18,8 +18,11 @@
 //! - `GET /picture/<game>/<entry>` (or `.../<game>/<entry>/<file>`, which the front end sends):
 //!   a save card's picture, as `image/jpeg` or `image/png` by its magic bytes.
 //!
-//! A random token is injected into the initial page (the opened URL contains no secret) and must
-//! come with every later request (`X-Save-Relay-Token` header or `token` query for GET).
+//! A random token is injected into the initial page (the opened URL contains no secret). That
+//! page is served only to a top-level navigation (`Sec-Fetch-Dest`/`-Site`, see `route`), never
+//! to a frame or a cross-site request, and every answer says `X-Frame-Options: DENY` and
+//! `frame-ancestors 'none'`. The token must come with every later request (`X-Save-Relay-Token`
+//! header or `token` query for GET).
 //! So other pages in the browser cannot call it; a missing or wrong token is 403. The browser
 //! opens like `oauth::open_browser`. Each connection is handled on its own thread.
 
@@ -226,7 +229,18 @@ pub fn route(request: &Request, token: &str) -> Route {
         && query_value(request, "token").is_none()
         && header(request, TOKEN_HEADER).is_none()
     {
-        return Route::Asset("index.html");
+        // The page carries the token, so only the user's own top-level navigation may get it:
+        // not a frame, an embed or a request another site started. A page cannot forge the
+        // `Sec-Fetch-*` headers; a client that sends none (curl, an old browser) is not a
+        // cross-site page, and `frame-ancestors` / `X-Frame-Options` still stop it being framed.
+        let own_navigation = header(request, "Sec-Fetch-Site")
+            .is_none_or(|site| matches!(site, "none" | "same-origin"))
+            && header(request, "Sec-Fetch-Dest").is_none_or(|dest| dest == "document");
+        return if own_navigation {
+            Route::Asset("index.html")
+        } else {
+            Route::Forbidden
+        };
     }
     let given = header(request, TOKEN_HEADER).or_else(|| {
         (request.method == "GET")
@@ -366,7 +380,9 @@ pub fn api_args(command: &str, body: &[u8]) -> Result<Vec<String>> {
 }
 
 /// One HTTP/1.1 answer: status line, `Content-Type`, `Content-Length`,
-/// `Cache-Control: no-store`, `Connection: close`, then the body.
+/// `Cache-Control: no-store`, the anti-framing headers (`X-Frame-Options: DENY` and
+/// `Content-Security-Policy: frame-ancestors 'none'`, on every answer), `X-Content-Type-Options:
+/// nosniff`, `Referrer-Policy: no-referrer`, `Connection: close`, then the body.
 pub fn response(status: u16, content_type: &str, body: &[u8]) -> Vec<u8> {
     let reason = match status {
         200 => "OK",
@@ -377,7 +393,7 @@ pub fn response(status: u16, content_type: &str, body: &[u8]) -> Vec<u8> {
         _ => "Error",
     };
     let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let mut out = head.into_bytes();

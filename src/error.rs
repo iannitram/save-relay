@@ -19,6 +19,11 @@ pub enum Error {
     Unreachable(String),
     /// The server answered, but not as its API should (unexpected status or body).
     Server(String),
+    /// An answer (or a file to send whole) is longer than the bound save-relay sets for it
+    /// (K5): a backend read past its size limit, or a body too large to hold in memory. The
+    /// string names what and the limit, never a response body. Code `server_error`, class
+    /// `fatal`: running again meets the same size.
+    TooLarge(String),
     /// The service is busy (HTTP 429, or any 5xx that names a wait): retry later. Carries the
     /// seconds its `Retry-After` header asked for, when it sent one, so a caller that waits
     /// can wait at least that long. Code `server_error`, class `retryable`.
@@ -92,6 +97,11 @@ pub enum Error {
     /// Game files: the manifest or a file it lists is not on the service (yet). The owner may
     /// still be uploading it.
     NotYetUploaded(String),
+    /// Game files: the service's content host failed three requests in a row while the same
+    /// service's API host answered, so the network blocks that one host (a school or work
+    /// Wi-Fi). Carries the host name only, never a URL. Class `fatal`: retrying on this network
+    /// fails the same way; the player needs another network.
+    DownloadHostBlocked(String),
 }
 
 /// What a caller should do about a failure (the `class` of a game-files error):
@@ -127,7 +137,7 @@ impl Error {
             Error::NotSetUp => "not_set_up",
             Error::AuthFailed => "auth_failed",
             Error::Unreachable(_) => "server_unreachable",
-            Error::Server(_) | Error::RateLimited { .. } => "server_error",
+            Error::Server(_) | Error::RateLimited { .. } | Error::TooLarge(_) => "server_error",
             Error::StateInvalid(_) => "state_invalid",
             Error::Changed | Error::ChangedRepair(_) | Error::MissingDriveClaim { .. } => {
                 "changed_on_server"
@@ -150,6 +160,7 @@ impl Error {
             Error::DestinationConflict(_) => "destination_conflict",
             Error::Busy(_) => "busy",
             Error::NotYetUploaded(_) => "not_yet_uploaded",
+            Error::DownloadHostBlocked(_) => "download_host_blocked",
         }
     }
 
@@ -212,6 +223,7 @@ impl fmt::Display for Error {
             Error::Server(m) | Error::RateLimited { message: m, .. } => {
                 write!(f, "server error: {m}")
             }
+            Error::TooLarge(m) => write!(f, "too large: {m}"),
             Error::StateInvalid(m) => write!(f, "state file: {m}"),
             Error::ChangedRepair(message) => write!(f, "{message}"),
             Error::MissingDriveClaim { path, .. } => write!(
@@ -255,6 +267,10 @@ impl fmt::Display for Error {
             Error::DestinationConflict(m) => write!(f, "{m}"),
             Error::Busy(m) => write!(f, "{m}"),
             Error::NotYetUploaded(m) => write!(f, "not on the server yet: {m}"),
+            Error::DownloadHostBlocked(host) => write!(
+                f,
+                "this network blocks the download host, though the service itself answers (try another network): {host}"
+            ),
         }
     }
 }
