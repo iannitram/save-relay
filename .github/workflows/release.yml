@@ -1,16 +1,17 @@
 name: release
 
 # Release binaries (#24, M8, M15). A `v*` tag builds the binaries, writes SHA256SUMS and attaches
-# them, with the Decky plugin zip, the panel zip and the iOS library zip, to a GitHub release. A workflow_dispatch run
-# does the same builds and uploads the files as run artifacts only: the dry run, and it makes no
-# release. A pull request that changes this file or a release script gets the same dry run, so its head is built.
+# them, with the Decky plugin zip, the panel zip, the iOS library zip and the Android .aar, to a
+# GitHub release. A workflow_dispatch run does the same builds and uploads the files as run
+# artifacts only: the dry run, and it makes no release. A pull request that changes this file or a
+# release script gets the same dry run, so its head is built.
 #
 # Gates (#374; ROADMAP P5, risks K2, K3, K14, K17), each a script in scripts/ with its tests in
 # scripts/test-release-gates.sh (run by check.yml):
 # - Secrets reach a job only on a `v*` tag push, and then only in the protected `release`
 #   environment: every secret is read as `github.event_name == 'push' && secrets.X || ''`, and
-#   only the `build` and `ios` jobs read any. A pull-request or manual run sees none, and its log
-#   says so (release-secret-guard.sh).
+#   only the `build`, `ios` and `android` jobs read any. A pull-request or manual run sees none,
+#   and its log says so (release-secret-guard.sh).
 # - A tag, or a dry tag, passes the `gates` job before anything with a secret runs: the tag equals
 #   the version in Cargo.toml, panel/package.json and decky/package.json (release-version-check.sh);
 #   the commit is on `main` with a successful `check` run, and the `release` environment lets only
@@ -48,6 +49,7 @@ on:
       - ".github/workflows/release.yml"
       - "scripts/release-*.sh"
       - "scripts/macos-sign.sh"
+      - "scripts/android-aar.sh"
   workflow_dispatch:
     inputs:
       dry_tag:
@@ -548,11 +550,103 @@ jobs:
           fi
           decky/save-relay/bin/save-relay version
 
+  android:
+    # The Android library (#375, M20): `save-relay-<version>-aarch64-linux-android.aar`, the C
+    # interface and the JNI file linked into one libsave_relay.so (arm64-v8a, minSdk 29) with the
+    # Kotlin wrapper's classes.jar, the licences and the sources, so an Android port pins a tag
+    # instead of building from source. `scripts/android-aar.sh` builds it and checks it (entries,
+    # the .so's architecture and JNI exports, a caller compiled against the unpacked classes.jar);
+    # it runs the same way locally. Needs no panel, like the iOS job. Like `build` and `ios`, it
+    # reads secrets, so a tag waits for the gates and runs in the protected environment (#374).
+    needs: [prepare, gates]
+    environment: ${{ github.event_name == 'push' && 'release' || '' }}
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      NDK_VERSION: 27.3.13750724
+      ANDROID_PLATFORM: android-35
+      KOTLIN_VERSION: 2.0.21
+      KOTLIN_SHA256: 0352c0a45bd22f80f6b26e485cd04da8047baa5de54865281fb9f89a4a7bcf2a
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Secrets this run can see
+        shell: bash
+        env:
+          SAVE_RELAY_GOOGLE_DESKTOP_SECRET: ${{ github.event_name == 'push' && secrets.SAVE_RELAY_GOOGLE_DESKTOP_SECRET || '' }}
+          SAVE_RELAY_GOOGLE_DEVICE_SECRET: ${{ github.event_name == 'push' && secrets.SAVE_RELAY_GOOGLE_DEVICE_SECRET || '' }}
+        run: bash scripts/release-secret-guard.sh SAVE_RELAY_GOOGLE_DESKTOP_SECRET SAVE_RELAY_GOOGLE_DEVICE_SECRET
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-bin: false
+          key: release-aarch64-linux-android
+      - name: Pinned NDK, SDK platform and Kotlin compiler
+        shell: bash
+        run: |
+          set -eu
+          # The runner image ships both; sdkmanager fetches the pinned ones if an image drops them.
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          ndk="$ANDROID_HOME/ndk/$NDK_VERSION"
+          jar="$ANDROID_HOME/platforms/$ANDROID_PLATFORM/android.jar"
+          [ -d "$ndk" ] || { yes | "$sdkmanager" --install "ndk;$NDK_VERSION" > /dev/null || true; }
+          [ -f "$jar" ] || { yes | "$sdkmanager" --install "platforms;$ANDROID_PLATFORM" > /dev/null || true; }
+          [ -d "$ndk" ] || { echo "::error::no NDK $NDK_VERSION"; exit 1; }
+          [ -f "$jar" ] || { echo "::error::no $ANDROID_PLATFORM android.jar"; exit 1; }
+          zip="$RUNNER_TEMP/kotlin-compiler-$KOTLIN_VERSION.zip"
+          curl -fsSL -o "$zip" "https://github.com/JetBrains/kotlin/releases/download/v$KOTLIN_VERSION/kotlin-compiler-$KOTLIN_VERSION.zip"
+          echo "$KOTLIN_SHA256  $zip" | sha256sum -c -
+          unzip -q "$zip" -d "$RUNNER_TEMP/kotlin"
+          {
+            echo "ANDROID_NDK_HOME=$ndk"
+            echo "ANDROID_JAR=$jar"
+            echo "KOTLINC=$RUNNER_TEMP/kotlin/kotlinc/bin/kotlinc"
+            # kotlinc 2.0.21 cannot parse the runner's default Java version (as in check.yml).
+            echo "JAVA_HOME=$JAVA_HOME_17_X64"
+          } >> "$GITHUB_ENV"
+      - name: Build the .aar
+        shell: bash
+        env:
+          SAVE_RELAY_GOOGLE_DESKTOP_ID: ${{ vars.SAVE_RELAY_GOOGLE_DESKTOP_ID }}
+          SAVE_RELAY_GOOGLE_DESKTOP_SECRET: ${{ github.event_name == 'push' && secrets.SAVE_RELAY_GOOGLE_DESKTOP_SECRET || '' }}
+          SAVE_RELAY_GOOGLE_DEVICE_ID: ${{ vars.SAVE_RELAY_GOOGLE_DEVICE_ID }}
+          SAVE_RELAY_GOOGLE_DEVICE_SECRET: ${{ github.event_name == 'push' && secrets.SAVE_RELAY_GOOGLE_DEVICE_SECRET || '' }}
+          SAVE_RELAY_DROPBOX_APP_KEY: ${{ vars.SAVE_RELAY_DROPBOX_APP_KEY }}
+        run: |
+          # The FFI uses ClientSet::shipped(), so embed the same registrations as the binaries.
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            for name in SAVE_RELAY_GOOGLE_DESKTOP_SECRET SAVE_RELAY_GOOGLE_DEVICE_SECRET; do
+              if [ -z "${!name:-}" ]; then
+                echo "::error::$name is not set: a release needs the Google app registration (#36)"
+                exit 1
+              fi
+            done
+          fi
+          for name in SAVE_RELAY_GOOGLE_DESKTOP_ID SAVE_RELAY_GOOGLE_DESKTOP_SECRET \
+                      SAVE_RELAY_GOOGLE_DEVICE_ID SAVE_RELAY_GOOGLE_DEVICE_SECRET \
+                      SAVE_RELAY_DROPBOX_APP_KEY; do
+            case "${!name:-}" in
+              *[[:space:]]*)
+                echo "::error::$name has whitespace: an app registration override must be one token (#36)"
+                exit 1 ;;
+            esac
+          done
+          OUT_DIR=dist bash scripts/android-aar.sh build
+      - name: Check the .aar
+        shell: bash
+        run: bash scripts/android-aar.sh check "dist/save-relay-${VERSION}-aarch64-linux-android.aar"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: save-relay-${{ needs.prepare.outputs.version }}-aarch64-linux-android
+          path: dist/save-relay-${{ needs.prepare.outputs.version }}-aarch64-linux-android.aar
+          if-no-files-found: error
+
   publish:
     # Runs on a dry run too: the asset check, the SHA256SUMS file and the release notes are part
     # of what the dry run must produce. Only a tag attaches the files to a release, and only after
     # the gates passed (a failed gate skips this job).
-    needs: [prepare, gates, build, decky, ios, verify]
+    needs: [prepare, gates, build, decky, ios, android, verify]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -565,7 +659,7 @@ jobs:
           pattern: save-relay-*
           merge-multiple: true
           path: dist
-      - name: Check the assets (LICENSE and NOTICE in each; the Mac asset)
+      - name: Check the assets (LICENSE and NOTICE in each, the .aar too; the Mac asset)
         run: bash scripts/release-assets-check.sh dist "$VERSION"
       - name: SHA-256 sums
         working-directory: dist
@@ -594,7 +688,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         with:
-          # The glob takes the Linux and Windows binaries, the Mac zip, the Decky plugin zip, the panel zip and the iOS library zip.
+          # The glob takes the Linux and Windows binaries, the Mac zip, the Decky plugin zip, the panel zip, the iOS library zip and the Android .aar (save-relay-decky-*, save-relay-panel-*, save-relay-*-aarch64-apple-ios.zip, save-relay-*-aarch64-linux-android.aar).
           files: |
             dist/save-relay-*
             dist/SHA256SUMS

@@ -194,6 +194,12 @@ make_dist() {
   cp "$repo/LICENSE" "$repo/NOTICE" "$stage/ios/"
   (cd "$stage/ios" && zip -q -r -X "$dist/save-relay-$v-aarch64-apple-ios.zip" lib include LICENSE NOTICE)
 
+  mkdir -p "$stage/aar/jni/arm64-v8a"
+  echo '<manifest/>' >"$stage/aar/AndroidManifest.xml"
+  cp "$work/elf" "$stage/aar/jni/arm64-v8a/libsave_relay.so"
+  cp "$repo/LICENSE" "$repo/NOTICE" "$stage/aar/"
+  (cd "$stage/aar" && zip -q -r -X "$dist/save-relay-$v-aarch64-linux-android.aar" AndroidManifest.xml jni LICENSE NOTICE)
+
   mkdir -p "$stage/decky/save-relay/bin"
   cp "$work/elf" "$stage/decky/save-relay/bin/save-relay"
   chmod +x "$stage/decky/save-relay/bin/save-relay"
@@ -275,11 +281,16 @@ rezip "$dist/save-relay-decky-$v.zip" chmod -x save-relay/bin/save-relay
 expect 1 "save-relay/bin/save-relay lost its executable bit" "assets: a Decky binary without the executable bit fails" assets "$dist"
 
 dist="$work/dist-android"; make_dist "$dist"
-mkdir -p "$work/aar"; cp "$repo/LICENSE" "$repo/NOTICE" "$work/aar/"; echo '<manifest/>' >"$work/aar/AndroidManifest.xml"
-(cd "$work/aar" && zip -q -X "$dist/save-relay-$v-android.aar" AndroidManifest.xml LICENSE NOTICE)
-expect 0 "save-relay-$v-android.aar checked" "assets: an Android .aar with LICENSE and NOTICE passes (#375)" assets "$dist"
-rezip "$dist/save-relay-$v-android.aar" rm LICENSE
-expect 1 "save-relay-$v-android.aar has no LICENSE" "assets: an Android .aar without LICENSE fails" assets "$dist"
+expect 0 "save-relay-$v-aarch64-linux-android.aar checked" "assets: the Android .aar with LICENSE and NOTICE passes (#375)" assets "$dist"
+rezip "$dist/save-relay-$v-aarch64-linux-android.aar" rm LICENSE
+expect 1 "save-relay-$v-aarch64-linux-android.aar has no LICENSE" "assets: an Android .aar without LICENSE fails" assets "$dist"
+
+dist="$work/dist-android-notice"; make_dist "$dist"
+rezip "$dist/save-relay-$v-aarch64-linux-android.aar" rm NOTICE
+expect 1 "save-relay-$v-aarch64-linux-android.aar has no NOTICE" "assets: an Android .aar without NOTICE fails" assets "$dist"
+
+dist="$work/dist-android-missing"; make_dist "$dist"; rm "$dist/save-relay-$v-aarch64-linux-android.aar"
+expect 1 "missing asset save-relay-$v-aarch64-linux-android.aar" "assets: a release without the Android .aar fails" assets "$dist"
 
 # --- release-secret-guard.sh ----------------------------------------------------------------
 
@@ -308,7 +319,7 @@ expect 2 "is not a variable name" "secrets: a bad name is a usage error" \
 notes="$(bash "$here/release-notes.sh" v2.3.4)"
 for needle in "pin **\`v2.3.4\`**" 'save-relay-2.3.4-x86_64-pc-windows-msvc.exe' 'save-relay-2.3.4-aarch64-apple-darwin.zip' \
   'save-relay-2.3.4-x86_64-unknown-linux-musl' 'save-relay-decky-2.3.4.zip' 'Install Plugin from ZIP File' \
-  'save-relay.exe version' './save-relay version' 'chmod +x save-relay'; do
+  'save-relay.exe version' './save-relay version' 'chmod +x save-relay' 'save-relay-2.3.4-aarch64-linux-android.aar'; do
   expect 0 "$needle" "notes: hold $needle" printf '%s\n' "$notes"
 done
 expect 2 "not a release tag" "notes: a malformed tag is refused" bash "$here/release-notes.sh" 'main'

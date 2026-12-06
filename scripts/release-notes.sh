@@ -40,5 +40,7 @@ Check each download against \`SHA256SUMS\` first. Nothing here installs: each fi
 
 **iOS game ports:** link \`lib/libsave_relay.a\` from \`save-relay-$v-aarch64-apple-ios.zip\` and add \`bindings/ios/SaveRelay.swift\` (see the README).
 
-Every asset carries \`LICENSE\` and \`NOTICE\`: inside each zip, and built into the two bare binaries.
+**Android game ports:** add \`save-relay-$v-aarch64-linux-android.aar\` to the app (arm64-v8a, API level 29 or later) with \`kotlin-stdlib\` (see \`docs/android.md\`).
+
+Every asset carries \`LICENSE\` and \`NOTICE\`: inside each zip and the .aar, and built into the two bare binaries.
 EOF

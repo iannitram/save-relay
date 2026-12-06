@@ -1,0 +1,14 @@
+# Console builds (armv6k-nintendo-3ds) with devkitPro installed at /opt/devkitpro.
+# From dwalker109/cloudpoint (MIT), `.cargo/config.toml` at commit
+# 51a71d61b107fa92ed014f0b05f8a7c006f7f851. Host builds ignore all of this.
+
+[target.armv6k-nintendo-3ds]
+linker = "/opt/devkitpro/devkitARM/bin/arm-none-eabi-gcc"
+
+[env]
+PKG_CONFIG_armv6k_nintendo_3ds = "/opt/devkitpro/portlibs/3ds/bin/arm-none-eabi-pkg-config"
+PKG_CONFIG_PATH_armv6k_nintendo_3ds = "/opt/devkitpro/portlibs/3ds/lib/pkgconfig"
+PKG_CONFIG_ALLOW_CROSS_armv6k_nintendo_3ds = "1"
+CC_armv6k_nintendo_3ds = "/opt/devkitpro/devkitARM/bin/arm-none-eabi-gcc"
+AR_armv6k_nintendo_3ds = "/opt/devkitpro/devkitARM/bin/arm-none-eabi-ar"
+Z_PREFIX_armv6k_nintendo_3ds = "/opt/devkitpro/portlibs/3ds"

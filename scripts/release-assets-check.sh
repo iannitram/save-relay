@@ -5,12 +5,11 @@
 # Usage: scripts/release-assets-check.sh <dist-dir> <version> [repo-root]
 #
 # <dist-dir> holds the assets the release attaches (SHA256SUMS may be there too). Checks:
-#   - the six assets are all there: the Linux musl binary, the Windows .exe, the Mac zip, the
-#     iOS library zip, the Decky plugin zip and the panel zip;
+#   - the seven assets are all there: the Linux musl binary, the Windows .exe, the Mac zip, the
+#     iOS library zip, the Android .aar (#375), the Decky plugin zip and the panel zip;
 #   - the two bare binaries (Linux, Windows) hold every non-empty line of LICENSE and NOTICE
 #     (src/main.rs embeds them) and start with the ELF or PE magic;
-#   - every zip (and .aar, for the Android asset of #375) holds LICENSE and NOTICE at its root or
-#     in its one top folder;
+#   - every zip and the .aar hold LICENSE and NOTICE at the root or in the one top folder;
 #   - the Decky zip's save-relay/bin/save-relay keeps its executable bit;
 #   - the Mac asset is save-relay-<version>-aarch64-apple-darwin.zip and nothing else for macOS
 #     (no library, no Intel or universal build: Q5); it holds exactly save-relay, LICENSE and
@@ -37,6 +36,7 @@ linux="save-relay-$version-x86_64-unknown-linux-musl"
 windows="save-relay-$version-x86_64-pc-windows-msvc.exe"
 mac="save-relay-$version-aarch64-apple-darwin.zip"
 ios="save-relay-$version-aarch64-apple-ios.zip"
+android="save-relay-$version-aarch64-linux-android.aar"
 decky="save-relay-decky-$version.zip"
 panel="save-relay-panel-$version.zip"
 
@@ -89,7 +89,7 @@ executable() {
   [ "${1:3:1}" = "x" ] || [ "${1:3:1}" = "s" ]
 }
 
-for required in "$linux" "$windows" "$mac" "$ios" "$decky" "$panel"; do
+for required in "$linux" "$windows" "$mac" "$ios" "$android" "$decky" "$panel"; do
   [ -f "$dist/$required" ] || fail "missing asset $required"
 done
 
