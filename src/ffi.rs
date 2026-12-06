@@ -552,6 +552,11 @@ fn game_args(
         saves_dir.to_string(),
     ];
     if let Some(resolve) = resolve.filter(|_| with_resolve) {
+        if !matches!(resolve, "keep-server" | "keep-local") {
+            return Err(Error::Usage(format!(
+                "unknown --resolve '{resolve}': use keep-server or keep-local"
+            )));
+        }
         args.push("--resolve".into());
         args.push(resolve.to_string());
     }
@@ -820,6 +825,11 @@ pub unsafe extern "C" fn save_relay_restore(
 ) -> *mut c_char {
     guard("restore", || {
         let entry = text(entry, "entry")?;
+        // A history entry never starts with '-'; reject flag-shaped values before `cli::parse`
+        // can read them as flags (such as `--manifest`, `--slot`, `--json` or `--password`).
+        if entry.starts_with('-') {
+            return Err(Error::Usage("invalid <entry>".into()));
+        }
         let mut args = game_args("restore", manifest_json, saves_dir, std::ptr::null(), false)?;
         // `restore <game> <entry> ...`.
         args.insert(2, entry.to_string());

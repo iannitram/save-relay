@@ -1512,3 +1512,50 @@ fn the_new_calls_refuse_null_arguments_with_their_own_command() {
     assert_eq!(signed_out["ok"], true, "{signed_out}");
     assert_eq!(signed_out["command"], "sign-out");
 }
+
+#[test]
+fn the_new_calls_refuse_flag_shaped_arguments_as_usage() {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (phone, remote) = world("flag-input-373");
+    assert_eq!(phone.init(Some(remote))["ok"], true);
+    let dir = c(phone.saves().to_str().unwrap());
+
+    for entry in [
+        "--manifest",
+        "--saves-dir",
+        "--slot",
+        "--json",
+        "--password",
+        "-x",
+    ] {
+        let result = envelope(unsafe {
+            save_relay_restore(c(MANIFEST).as_ptr(), dir.as_ptr(), c(entry).as_ptr())
+        });
+        assert_eq!(result["ok"], false, "{entry}: {result}");
+        assert_eq!(result["command"], "restore", "{entry}: {result}");
+        assert_eq!(result["error"]["code"], "usage", "{entry}: {result}");
+    }
+
+    for resolve in ["--json", "--password"] {
+        let result = envelope(unsafe {
+            save_relay_pull_anyway(c(MANIFEST).as_ptr(), dir.as_ptr(), c(resolve).as_ptr())
+        });
+        assert_eq!(result["ok"], false, "{resolve}: {result}");
+        assert_eq!(result["command"], "pull", "{resolve}: {result}");
+        assert_eq!(result["error"]["code"], "usage", "{resolve}: {result}");
+        assert!(
+            result["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(resolve),
+            "{resolve}: {result}"
+        );
+    }
+
+    for game in ["--json", "--slot", "-h"] {
+        let result = envelope(unsafe { save_relay_history(c(game).as_ptr()) });
+        assert_eq!(result["ok"], false, "{game}: {result}");
+        assert_eq!(result["command"], "history", "{game}: {result}");
+        assert_eq!(result["error"]["code"], "usage", "{game}: {result}");
+    }
+}
