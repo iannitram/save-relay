@@ -91,6 +91,11 @@ pub enum Error {
     /// Game files: the manifest or a file it lists is not on the service (yet). The owner may
     /// still be uploading it.
     NotYetUploaded(String),
+    /// Game files: the service's content host failed three requests in a row while the same
+    /// service's API host answered, so the network blocks that one host (a school or work
+    /// Wi-Fi). Carries the host name only, never a URL. Class `fatal`: retrying on this network
+    /// fails the same way; the player needs another network.
+    DownloadHostBlocked(String),
 }
 
 /// What a caller should do about a failure (the `class` of a game-files error):
@@ -148,6 +153,7 @@ impl Error {
             Error::DestinationConflict(_) => "destination_conflict",
             Error::Busy(_) => "busy",
             Error::NotYetUploaded(_) => "not_yet_uploaded",
+            Error::DownloadHostBlocked(_) => "download_host_blocked",
         }
     }
 
@@ -250,6 +256,10 @@ impl fmt::Display for Error {
             Error::DestinationConflict(m) => write!(f, "{m}"),
             Error::Busy(m) => write!(f, "{m}"),
             Error::NotYetUploaded(m) => write!(f, "not on the server yet: {m}"),
+            Error::DownloadHostBlocked(host) => write!(
+                f,
+                "this network blocks the download host, though the service itself answers (try another network): {host}"
+            ),
         }
     }
 }

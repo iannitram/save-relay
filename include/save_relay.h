@@ -202,10 +202,16 @@ char *save_relay_sign_in_finish(const char *redirect_url);
  * in the service folder yet), "reauth_needed" (sign in again) or "fatal" (do not retry
  * unchanged). error.code is stable within a version: "busy", "not_set_up", "usage",
  * "not_yet_uploaded", "range_unsupported", "remote_changed", "integrity_failed",
- * "destination_conflict", "manifest_invalid", "io" and the usual network and sign-in codes.
+ * "destination_conflict", "download_host_blocked", "manifest_invalid", "io" and the usual network and sign-in codes.
  * "remote_changed" is one code with two classes, so decide by class: a file that changed on the
  * service mid-download is "retryable" (the next call restarts that file); a total size that
  * differs from the manifest is "fatal".
+ * "download_host_blocked" (class "fatal") means the service answers but this network blocks the
+ * host that serves the file bytes (Dropbox: content.dropboxapi.com): the content host failed
+ * three requests in a row while the service's API host answered. error.message ends with that
+ * host name and holds no URL or token. Show "this network blocks the download server; try
+ * mobile data or another Wi-Fi"; calling again on a working network continues from the
+ * checkpoint. A device that is simply offline stays "server_unreachable" (class "retryable").
  *
  * DURABILITY. A killed process, a dead battery or a dropped network is designed to lose at most
  * one chunk: every chunk is fsynced before its checkpoint. That is tested with a local server and

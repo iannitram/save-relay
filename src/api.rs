@@ -481,7 +481,7 @@ pub fn exit_code_for(action: Action) -> i32 {
 /// `steam_not_found`, `steam_running`, `no_pending_choice`;
 /// 4 `not_set_up`, `auth_failed`, `credentials`, `reauth_needed`, `sign_in_failed`;
 /// 5 `server_unreachable`, `server_error`, `state_invalid`, `changed_on_server`, `not_found`,
-/// `range_unsupported`, `remote_changed`, `not_yet_uploaded`;
+/// `range_unsupported`, `remote_changed`, `not_yet_uploaded`, `download_host_blocked`;
 /// 1 anything else (`io`, `integrity_failed`, `destination_conflict`, `busy`).
 pub fn exit_code(error: &Error) -> i32 {
     match error {
@@ -506,6 +506,7 @@ pub fn exit_code(error: &Error) -> i32 {
         | Error::RemoteChanged(_)
         | Error::RemoteRevised(_)
         | Error::NotYetUploaded(_)
+        | Error::DownloadHostBlocked(_)
         | Error::StateInvalid(_)
         | Error::Changed
         | Error::ChangedRepair(_)

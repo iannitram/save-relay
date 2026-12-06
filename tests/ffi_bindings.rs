@@ -182,6 +182,20 @@ fn the_game_files_version_is_the_same_everywhere() {
     );
 }
 
+/// The game-files error code a host must tell apart from being offline (#420) is the same
+/// string in the engine, the header and both wrappers.
+#[test]
+fn the_blocked_download_host_code_is_mirrored_in_the_header_and_both_wrappers() {
+    let code = save_relay::Error::DownloadHostBlocked("example.test".into()).code();
+    assert_eq!(code, "download_host_blocked");
+    let quoted = format!("\"{code}\"");
+    assert!(read("include/save_relay.h").contains(&quoted));
+    let swift = read("bindings/ios/SaveRelay.swift");
+    assert!(swift.contains(&format!("errorDownloadHostBlocked = {quoted}")));
+    let kotlin = read("bindings/android/src/main/kotlin/org/saverelay/SaveRelay.kt");
+    assert!(kotlin.contains(&format!("ERROR_DOWNLOAD_HOST_BLOCKED = {quoted}")));
+}
+
 /// Comments removed (outside string literals), so doc lines and `/* */` blocks never satisfy
 /// a wrapper or field check.
 fn without_comments(text: &str) -> String {

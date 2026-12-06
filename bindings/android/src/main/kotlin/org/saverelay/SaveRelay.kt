@@ -145,7 +145,9 @@ class SaveRelay(
      * (a bodiless POST otherwise gets a form type and a 400 from Dropbox), and stop reading after
      * `maxResponseBytes + 1` bytes, returning them (a longer answer is refused as too large, not
      * retried). A file that changes on the service mid-download is code `remote_changed`
-     * (class `retryable`: the next call restarts that file).
+     * (class `retryable`: the next call restarts that file). A blocked download host is code
+     * [ERROR_DOWNLOAD_HOST_BLOCKED] (class `fatal`): tell the player to try another network; a
+     * later call on a working network continues.
      *
      * [close] while this runs cancels it and releases the host only after it has returned.
      */
@@ -340,6 +342,7 @@ class SaveRelay(
 
         /** The wait [pushBounded] uses by default: what a destroyed activity can spare. */
         const val FINAL_PUSH_TIMEOUT_MS = 3000
+
         /**
          * The version of the whole C interface (save sync and game files) the loaded native library
          * speaks; compare it with [INTERFACE_VERSION] at start-up, before creating a [SaveRelay],
@@ -350,6 +353,13 @@ class SaveRelay(
 
         @JvmStatic
         private external fun nativeInterfaceVersion(): Int
+
+        /**
+         * The `error.code` of a game-files answer when the service answers but this network blocks
+         * the host that serves the file bytes (class `fatal`; `error.message` ends with the host
+         * name). A device that is only offline gets `server_unreachable` (class `retryable`).
+         */
+        const val ERROR_DOWNLOAD_HOST_BLOCKED = "download_host_blocked"
 
         /** How often [close] repeats its cancel while it waits for a download to return. */
         private const val CANCEL_REPEAT_MS = 200L
