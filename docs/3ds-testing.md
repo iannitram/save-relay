@@ -51,7 +51,7 @@ The same tree is written under each user folder the layouts doc lists (`azahar-e
 | A trip through the engine | `a_console_save_reaches_the_emulator_through_the_engine_and_comes_back` | console backup → staged → `push` → `pull` on the tablet → emulator tree → played → `push` → `pull` on the console → a new backup equal to the played save; no metadata, `icon` or `boss/` file ever reaches the service |
 | Mis-mapped staging | `the_engine_uploads_nothing_from_a_mis_mapped_or_stray_staged_set` | an emulator tree staged as is is out of scope (nothing uploaded); an upper-case extdata key is refused |
 | First sync | `a_first_sync_prefers_the_service_copy_and_keeps_the_local_one` | no record on the tablet: `Conflict`, then `Resolve::KeepServer`; the service's copy lands and the tablet's own save is a history entry |
-| Two changed copies, clocks | `two_changed_copies_newest_wins_and_the_loser_is_kept_whatever_the_clocks_say` | newest wins by each device's own time; a tie goes to the service's copy (proposed); a clock a day fast or slow picks the "newer" side wrongly, and the loser is still kept whole |
+| Two changed copies, clocks | `two_changed_copies_newest_wins_and_the_loser_is_kept_whatever_the_clocks_say` | newest wins by each device's own time; a tie goes to the service's copy (`threeds::tie`, PM ruling); a clock a day fast or slow picks the "newer" side wrongly, and the loser is still kept whole |
 | Interruption | `an_interrupted_pull_leaves_no_partial_save_and_the_next_one_completes` | the connection is cut after every possible number of reads: each cut leaves the staged save as it was; the next pull completes |
 | Corrupted data | `corrupted_data_on_the_service_is_refused_and_nothing_is_replaced` | a file changed on the service fails its hash; nothing local is replaced |
 | No game data | `tests/no_game_data.rs` | the tracked tree and the generator's output pass the check; planted names, formats, sizes and title ids fail |
@@ -60,7 +60,7 @@ The same tree is written under each user folder the layouts doc lists (`azahar-e
 
 - **The real clients.** The pull rules above are checked against a reference model. The fork's Kotlin code (Azahar-Universal #22, #23) and the console app's FS code (#341, `3ds/`) each need their own tests on the same shapes.
 - **Emulator running.** Whether a title is running (`azahar_running`) is the fork's concern: it syncs at title start and stop (ADR 0006). Tested in the fork.
-- **The newest-wins choice is client code.** The engine reports a `Conflict` with both sides' times; each client picks `KeepLocal` or `KeepServer`. The tests code the rule as the clients should (`newest_wins`); no library function holds it yet. A tie going to the service's copy (so the local one is kept as a backup, as on a first sync) is proposed here and waits for a ruling.
+- **Calling the conflict rule is client code.** The engine reports a `Conflict` with both sides' times; each client calls `threeds::tie::resolve_conflict` (first sync and ties to the service's copy, else newest wins; PM ruling on #428) and passes the answer back. The host tests call it the same way; its own cases are in `tests/threeds_tie.rs`. Whether the fork and the console app call it is checked in their repos.
 - **The console's FS and commit**, the secure value and cartridge saves (out of v1, #330), and the bridge fallback (#319).
 - **A real console snapshot's file shapes.** One title was mapped Checkpoint ↔ Azahar by hand on a device (#341). The generator's shapes follow that and the doc; other titles may differ.
 

@@ -15,6 +15,7 @@ use save_relay::platform::AppDirs;
 use save_relay::remote::{MemoryRemote, Precondition, Remote, RemoteEntry};
 use save_relay::sync::{history, pull, push, Game, Resolve, Session};
 use save_relay::threeds::layout::{self, Archive, ArchiveFile, SAVE_METADATA};
+use save_relay::threeds::tie::resolve_conflict;
 use save_relay::transfer::read_record;
 use std::cell::Cell;
 use std::fs;
@@ -471,12 +472,15 @@ fn a_first_sync_prefers_the_service_copy_and_keeps_the_local_one() {
         TitleSave::read_set(&tablet.staging, save.title, &save.name).unwrap(),
         local
     );
-    // The first-sync rule: the service's copy, even though the local one is newer.
+    // The first-sync rule (`threeds::tie`): the service's copy, even though the local one is
+    // newer.
+    let resolve = resolve_conflict(&first.sync);
+    assert_eq!(resolve, Some(Resolve::KeepServer));
     let settled = pull(
         &session(&remote, &tablet, T0 + 600),
         &game(&save, &tablet),
         &tablet.store,
-        Some(Resolve::KeepServer),
+        resolve,
         false,
     )
     .unwrap();
@@ -496,16 +500,6 @@ fn a_first_sync_prefers_the_service_copy_and_keeps_the_local_one() {
 
 fn main() -> ArchiveFile {
     ArchiveFile::new(Archive::SaveData, "main").unwrap()
-}
-
-/// The 3DS rule as a client applies it (#300, Q9): the newer side wins by its own clock; a tie
-/// goes to the service's copy, so the local one is kept as a backup.
-fn newest_wins(local: &str, server: &str) -> Resolve {
-    if local > server {
-        Resolve::KeepLocal
-    } else {
-        Resolve::KeepServer
-    }
 }
 
 #[test]
@@ -562,8 +556,7 @@ fn two_changed_copies_newest_wins_and_the_loser_is_kept_whatever_the_clocks_say(
         )
         .unwrap();
         assert_eq!(report.sync.action, Action::Conflict, "case {n}");
-        let (local, server) = (report.sync.local.unwrap(), report.sync.server.unwrap());
-        let resolve = newest_wins(&local.time, &server.time);
+        let resolve = resolve_conflict(&report.sync).expect("both sides have a time");
         let settled = push(
             &session(&remote, &tablet, now),
             &game(&save, &tablet),

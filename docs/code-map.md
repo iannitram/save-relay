@@ -182,6 +182,7 @@ The JSON records `LocalStore` writes, and `steam/cloud.json` through the same wr
 | `src/transfer.rs` | present | `upload_entry`, `stage_entry`, `commit_staged`, cards with entries; follows symlinks on download | `Remote`, `scan`, `card` |
 | `src/creds.rs` | present | `Secret` (prints `***`; not zeroed), `CredentialStore`, `MemoryStore`, `KeyringStore` (feature `keyring`), `EnvPasswordStore`; `FileStore` (one private `0600` login file) and `MigratingStore` (a one-time move out of an older store) in `creds/file.rs`, for a host whose builds change code identity (#342); the CLI never picks them | `cli`, `service`, `ffi` |
 | `src/local.rs` | present | `LocalStore`: `Config`, `LastSynced`, `GameRecord`, `Session`, pending choices, `DriveClaimEvidence`, `clear_config`, `list_games`, `list_pending`, `set_waiting` / `is_waiting` | `platform`, `state`, `manifest` |
+| `src/threeds/tie.rs` | present (#394) | the 3DS conflict rule, pure: `Winner`, `newest_wins(local, service)` (a tie goes to the service), `resolve_conflict(&SyncData)` (first sync to the service, else newest wins); every 3DS client calls it | `api`, `stamp`, `sync::Resolve` |
 | `src/threeds.rs`, `src/threeds/layout.rs` | present (#393) | the 3DS save-set contract, pure: `TitleId` (application titles only; `3ds-<16 hex>` game ids), `ExtdataId` (own ids only, never shared), `ArchiveFile` with save-set and emulator paths, `from_set_path`, `from_emulator_path`, `manifest`, `check_manifest`, `check_set`; in words `docs/3ds-layouts.md` | `manifest`, `scan`, `card`; read by `manifest::validate` and `sync` |
 | `src/sync.rs` | present | the engine: `pull`, `push`, `checkpoint` (a push that keeps the mark and the session, #364), `status`, `history`, `restore`, `repair`, `where_open`, `picture`; `carry_left_out`; `check_strict_scope` (with `threeds::layout::check_set` for a 3DS game, remote and local). No lock between processes | everything above |
 | `src/api.rs` | present | the envelope, the typed `data` shapes, exit codes. Global `status` and `sign-out` data are built in `cli.rs`, not here | `cli`, `ffi`, `panel` |
@@ -385,7 +386,7 @@ A wrapped game has no launcher: at `conflict` or `held`, `wrap` writes a pending
 
 ## Tests and CI
 
-111 integration test files in `tests/`, plus inline test modules in `src/sync.rs`, `src/transfer.rs`, `src/cli/game_files.rs`, `src/error.rs`, `src/ffi.rs`, `src/clients.rs`, `src/gdrive.rs`, `src/platform.rs`, `src/creds.rs` (only with feature `keyring`) and `src/wrap.rs` (only on Windows).
+112 integration test files in `tests/`, plus inline test modules in `src/sync.rs`, `src/transfer.rs`, `src/cli/game_files.rs`, `src/error.rs`, `src/ffi.rs`, `src/clients.rs`, `src/gdrive.rs`, `src/platform.rs`, `src/creds.rs` (only with feature `keyring`) and `src/wrap.rs` (only on Windows).
 
 | Area | Test files |
 |---|---|
@@ -401,7 +402,7 @@ A wrapped game has no launcher: at `conflict` or `held`, `wrap` writes a pending
 | C interface | `ffi` (needs `--features ffi`), `ffi_header` (signatures, struct fields, and with `--features ffi` struct sizes, alignments and offsets against the header), `ffi_bindings` (header, JNI shim, Kotlin and Swift: functions, wrapper calls, host and request struct mirrors, game-files version; also run by CI `bindings`) |
 | Docs (locked) | `docs_wrap_panel`, `manifest_doc`, `services_doc`. None for `docs/assets.md`, `docs/android.md` or the header |
 | Game files (#309, #310) | `gamefiles_engine`, `gamefiles_exec`, `gamefiles_fs_safety`, `gamefiles_http`, `gamefiles_layouts`, `gamefiles_manifest`, `gamefiles_providers` (one contract through Dropbox, Nextcloud and Drive), `gamefiles_nextcloud_live` (ignored, real Nextcloud), `cli_game_files`, `ffi_game_files`; helpers in `tests/support_gamefiles/` |
-| 3DS (#393, #394) | `threeds_layout` (the contract), `threeds_fixtures` (generator round trips, pull rules, trips through the engine: first sync, newest wins, interruption, corruption), `no_game_data` (the check on the tree, the generator's output and planted files); the generator in `tests/support/threeds_fixtures.rs`; plan in `docs/3ds-testing.md` |
+| 3DS (#393, #394) | `threeds_layout` (the contract), `threeds_tie` (the conflict rule), `threeds_fixtures` (generator round trips, pull rules, trips through the engine: first sync, newest wins, interruption, corruption), `no_game_data` (the check on the tree, the generator's output and planted files); the generator in `tests/support/threeds_fixtures.rs`; plan in `docs/3ds-testing.md` |
 
 Fixtures: `tests/fixtures/` (`games/`, `saves/`, `sidecar/`, `steam/`, `steam-games/`, `steam-store/`, `ludusavi/`), all made up; `tests/common/` builds the backends. No fixture was captured from a released build.
 
