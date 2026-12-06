@@ -1466,7 +1466,7 @@ fn guess_command(args: &[String]) -> String {
     {
         return game_files::guess_name(args);
     }
-    const NAMES: [&str; 19] = [
+    const NAMES: [&str; 20] = [
         "pull",
         "push",
         "status",
@@ -1479,6 +1479,7 @@ fn guess_command(args: &[String]) -> String {
         "which",
         "steam-games",
         "install-wrap",
+        "uninstall",
         "launch-option",
         "answer",
         "where",

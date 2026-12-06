@@ -205,9 +205,9 @@ pub fn steam_running(platform: Platform, home: &Path) -> Result<bool> {
 /// `localconfig.vdf` and every app in `app_ids`, apply `wrapped` (or `unwrapped` with
 /// `remove`); unless `dry_run`, write a backup (once per file per run) and then the file via a
 /// temp file and rename. Returns what changed, apps already in the wanted state left out.
-/// `binary` must be named `save-relay` or `save-relay.exe` (`Error::Usage` otherwise). A wrap
-/// refuses (`Error::Io`) when there is no Steam user; a user without `localconfig.vdf` is reported
-/// in `skipped`. A real run with a Steam user holds
+/// When wrapping (`!remove`), `binary` must be named `save-relay` or `save-relay.exe`
+/// (`Error::Usage` otherwise). A wrap refuses (`Error::Io`) when there is no Steam user; a user
+/// without `localconfig.vdf` is reported in `skipped`. A real run with a Steam user holds
 /// `<root>/userdata/.save-relay-install-wrap.lock` until it ends (`Error::Io` when it is already
 /// there).
 pub fn install(
@@ -220,7 +220,7 @@ pub fn install(
     now: u64,
 ) -> Result<InstallWrapData> {
     let program_path = binary.display().to_string();
-    if !is_program_name(&program_path) {
+    if !remove && !is_program_name(&program_path) {
         return Err(Error::Usage(format!(
             "install-wrap needs the program named save-relay or save-relay.exe, not {program_path}: rename it, then run install-wrap again"
         )));
@@ -411,7 +411,11 @@ pub fn prune_backups(
         };
         let mut names = Vec::new();
         for entry in entries {
-            let name = entry?.file_name().to_string_lossy().into_owned();
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
             if is_backup_name(&name, &file_name_of(&path)) {
                 names.push(name);
             }

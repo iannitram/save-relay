@@ -283,7 +283,13 @@ fn leaves_saves_and_this_machines_state_alone_without_forget() {
     let saves = machine.root.join("home/Documents/Game/slot1.sav");
     let state = machine.root.join("xdg-data/save-relay/last/demo.json");
     let config = machine.root.join("xdg-config/save-relay/config.json");
-    for file in [&saves, &state, &config] {
+    let mac_state = machine
+        .root
+        .join("home/Library/Application Support/save-relay/last/demo.json");
+    let mac_config = machine
+        .root
+        .join("home/Library/Application Support/save-relay/config.json");
+    for file in [&saves, &state, &config, &mac_state, &mac_config] {
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(file, "keep me").unwrap();
     }
@@ -292,7 +298,7 @@ fn leaves_saves_and_this_machines_state_alone_without_forget() {
     let data = json_of(&output)["data"].clone();
     assert_eq!(data["forgot"], false);
     assert!(data["removed"].as_array().unwrap().is_empty());
-    for file in [&saves, &state, &config] {
+    for file in [&saves, &state, &config, &mac_state, &mac_config] {
         assert_eq!(fs::read_to_string(file).unwrap(), "keep me");
     }
 }
@@ -605,4 +611,40 @@ fn uninstall_takes_no_positional_argument() {
     let (code, out) = machine.run(&["uninstall", "everything", "--json"], "");
     assert_ne!(code, 0);
     assert!(out.contains("usage"), "{out}");
+    let envelope: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(envelope["command"], "uninstall");
+}
+
+#[test]
+fn uninstall_works_from_a_renamed_binary_and_leaves_tokens_alone_without_forget() {
+    let steam_machine = Machine::new();
+    let config = steam_machine.config_dir("123");
+    for day in 0..4 {
+        fs::write(config.join(old_backup(day)), "old").unwrap();
+    }
+    // A directory whose name looks like a backup is skipped rather than failing prune.
+    let dir_lookalike = config.join(old_backup(10));
+    fs::create_dir_all(&dir_lookalike).unwrap();
+
+    let done = launch::uninstall(
+        &steam_machine.steam,
+        Path::new("/downloads/save-relay-1.0.0-x86_64-unknown-linux-musl"),
+        false,
+        Platform::Linux,
+        T0,
+    )
+    .unwrap();
+    assert_eq!(done.removed.changed.len(), 6);
+    assert_eq!(steam_machine.option("123", 100), None);
+    assert_eq!(
+        steam_machine.option("123", 200).as_deref(),
+        Some("gamemoderun %command% -fps")
+    );
+    assert!(dir_lookalike.is_dir());
+
+    // Without --forget, stored credentials and state survive.
+    let machine = forgettable(&FAMILIES[2]);
+    let (code, out) = machine.run(&["uninstall", "--json"], "");
+    assert_eq!(code, 0, "{out}");
+    assert!(machine.signed_in() && machine.state_exists());
 }
