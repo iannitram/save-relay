@@ -65,7 +65,16 @@ typedef struct SaveRelayHost {
   /* Write the secret for `account` into `buf` (at most `cap` bytes) and its length into `*len`.
    * Return 0 when found, 1 when there is none, anything else for a failure. */
   int (*cred_get)(void *user_data, const char *account, uint8_t *buf, size_t cap, size_t *len);
-  /* Store (or replace) `secret` under `account`. Return 0 on success. */
+  /* Store (or replace) `secret` under `account`. Return 0 on success. Copy the secret: its bytes
+   * are wiped as soon as this returns.
+   *
+   * ROTATED TOKENS. Not only setup calls this: Google Drive and Dropbox may answer a token
+   * refresh, in the middle of pull, push, status or a game-file call, with a new refresh token
+   * that replaces the old one. The library hands it to cred_set at once, before using the access
+   * token that came with it. A nonzero return stops that call with error code
+   * "token_not_stored" (class "fatal"; the CLI's exit group 4) and a message that never holds
+   * the token: make the store writable and call again; if the service has withdrawn the old
+   * token, the next call answers "reauth_needed" and the person signs in again. */
   int (*cred_set)(void *user_data, const char *account, const char *secret);
   /* Remove `account`; a missing one is success. Return 0 on success. */
   int (*cred_delete)(void *user_data, const char *account);
@@ -202,7 +211,9 @@ char *save_relay_sign_in_finish(const char *redirect_url);
  * in the service folder yet), "reauth_needed" (sign in again) or "fatal" (do not retry
  * unchanged). error.code is stable within a version: "busy", "not_set_up", "usage",
  * "not_yet_uploaded", "range_unsupported", "remote_changed", "integrity_failed",
- * "destination_conflict", "download_host_blocked", "manifest_invalid", "io" and the usual network and sign-in codes.
+ * "destination_conflict", "download_host_blocked", "manifest_invalid", "io" and the usual
+ * network and sign-in codes, among them "token_not_stored" (cred_set refused a rotated refresh
+ * token, class "fatal").
  * "remote_changed" is one code with two classes, so decide by class: a file that changed on the
  * service mid-download is "retryable" (the next call restarts that file); a total size that
  * differs from the manifest is "fatal".

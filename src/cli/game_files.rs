@@ -14,7 +14,7 @@ use crate::gamefiles::engine::{self, Options};
 use crate::gamefiles::{self, manifest, Layout, Progress, State, DEFAULT_CHUNK, MAX_CHUNK};
 use crate::local::LocalStore;
 use crate::platform::AppDirs;
-use crate::service::{self, Service};
+use crate::service;
 use serde::Serialize;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -535,7 +535,8 @@ fn options(
     }
 }
 
-/// Run `work` with the game source of the configured service, then keep a rotated refresh token.
+/// Run `work` with the game source of the configured service; a rotated refresh token is stored
+/// the moment it is issued (`service::storing_rotation`).
 fn with_source<T>(
     cx: &Context,
     work: impl FnOnce(&dyn crate::gamefiles::GameSource) -> Result<T>,
@@ -548,17 +549,9 @@ fn with_source<T>(
         cx.net.clock,
         &cx.net.clients,
     )?;
-    let result = work(opened.source.as_ref());
-    let stored = match opened.tokens.as_ref().and_then(|tokens| tokens.rotated()) {
-        Some(rotated) => {
-            service::token_account(Service::from_server(&config.server)?, &config.user)
-                .and_then(|account| cx.creds.set(&account, &rotated))
-        }
-        None => Ok(()),
-    };
-    let value = result?;
-    stored?;
-    Ok(value)
+    service::storing_rotation(opened.tokens.as_ref(), &config, cx.creds, || {
+        work(opened.source.as_ref())
+    })
 }
 
 /// Run one `game-files` command. Text mode prints progress lines to `stdout` while a download

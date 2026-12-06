@@ -35,6 +35,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use zeroize::Zeroizing;
 
 /// The largest secret `cred_get` may hand back (a refresh token is a few hundred bytes).
 const MAX_SECRET: usize = 16 * 1024;
@@ -162,7 +163,8 @@ struct HostCreds(Arc<Host>);
 impl CredentialStore for HostCreds {
     fn get(&self, account: &str) -> Result<Option<Secret>> {
         let account = c_string(account, "account")?;
-        let mut buffer = vec![0u8; MAX_SECRET];
+        // The app's secret lands here: wiped when this returns (K8).
+        let mut buffer = Zeroizing::new(vec![0u8; MAX_SECRET]);
         let mut length = 0usize;
         // SAFETY: the app's callback gets a buffer of the capacity it is told.
         let status = unsafe {
@@ -174,33 +176,45 @@ impl CredentialStore for HostCreds {
                 &mut length,
             )
         };
-        let result = match status {
-            0 if length <= buffer.len() => String::from_utf8(buffer[..length].to_vec())
-                .map(|value| Some(Secret::new(value)))
-                .map_err(|_| Error::Credentials("the credential store gave non-UTF-8".into())),
+        match status {
+            0 if length <= buffer.len() => match std::str::from_utf8(&buffer[..length]) {
+                Ok(value) => Ok(Some(Secret::new(value))),
+                Err(_) => Err(Error::Credentials(
+                    "the credential store gave non-UTF-8".into(),
+                )),
+            },
             0 => Err(Error::Credentials("the stored secret is too large".into())),
             1 => Ok(None),
             _ => Err(Error::Credentials("the credential store failed".into())),
-        };
-        buffer.fill(0);
-        result
+        }
     }
 
     fn set(&self, account: &str, secret: &Secret) -> Result<()> {
         let account = c_string(account, "account")?;
-        let value = c_string(secret.expose(), "secret")?;
+        let raw = secret.expose();
+        if raw.contains('\0') {
+            return Err(Error::Usage("secret contains a NUL byte".into()));
+        }
+        // The NUL-terminated copy the app reads: pre-sized so it never reallocates, and wiped as
+        // soon as the callback returns or on unwind (K8).
+        let mut value = Zeroizing::new(String::with_capacity(raw.len() + 1));
+        value.push_str(raw);
+        value.push('\0');
         // SAFETY: both pointers are NUL-terminated and live through the call.
         let status = unsafe {
             (self.0.cred_set)(
                 self.0.user_data as *mut c_void,
                 account.as_ptr(),
-                value.as_ptr(),
+                value.as_ptr().cast::<c_char>(),
             )
         };
+        drop(value);
         if status == 0 {
             Ok(())
         } else {
-            Err(Error::Credentials("the credential store failed".into()))
+            Err(Error::Credentials(
+                "the app's cred_set callback failed".into(),
+            ))
         }
     }
 
@@ -228,23 +242,46 @@ fn too_large() -> Error {
     Error::Unreachable("the answer is larger than allowed".into())
 }
 
+/// Join `headers` as `Name: value\n` lines with a trailing NUL for `SaveRelayHttpRequest`.
+/// Pre-sized to the exact byte length so pushing never reallocates an unwiped copy of an
+/// `Authorization` header, and wrapped in `Zeroizing` so it is wiped on drop (K8).
+fn format_header_lines(headers: &[(String, String)]) -> Zeroizing<String> {
+    let total: usize = headers
+        .iter()
+        .map(|(name, value)| name.len() + value.len() + 3)
+        .sum::<usize>()
+        + 1;
+    let mut lines = Zeroizing::new(String::with_capacity(total));
+    for (name, value) in headers {
+        lines.push_str(name);
+        lines.push_str(": ");
+        lines.push_str(value);
+        lines.push('\n');
+    }
+    lines.push('\0');
+    debug_assert_eq!(lines.len(), total);
+    lines
+}
+
 impl Transport for HostTransport {
     fn send(&self, request: &Request) -> Result<Response> {
         let bad = |what: &str| Error::Unreachable(format!("request {what} is not sendable"));
         let method = c_string(&request.method, "method").map_err(|_| bad("method"))?;
         let url = c_string(&request.url, "url").map_err(|_| bad("url"))?;
-        let mut lines = String::new();
-        for (name, value) in &request.headers {
-            lines.push_str(name);
-            lines.push_str(": ");
-            lines.push_str(value);
-            lines.push('\n');
+        if request
+            .headers
+            .iter()
+            .any(|(name, value)| name.contains('\0') || value.contains('\0'))
+        {
+            return Err(bad("headers"));
         }
-        let headers = c_string(&lines, "headers").map_err(|_| bad("headers"))?;
+        // Headers may carry Authorization: pre-sized so pushing never reallocates an unwiped
+        // prefix, NUL-terminated in place, and wiped once the callback returns (K8).
+        let lines = format_header_lines(&request.headers);
         let native = SaveRelayHttpRequest {
             method: method.as_ptr(),
             url: url.as_ptr(),
-            headers: headers.as_ptr(),
+            headers: lines.as_ptr().cast::<c_char>(),
             body: request.body.as_ptr(),
             body_len: request.body.len(),
             max_response_bytes: request.max_response_bytes.unwrap_or(0),
@@ -256,6 +293,7 @@ impl Transport for HostTransport {
         };
         // SAFETY: every pointer in `native` lives through the call.
         let status = unsafe { (self.0.http)(self.0.user_data as *mut c_void, &native, &mut sink) };
+        drop(lines);
         // An answer past the bound is the same error the Rust transport gives, whatever the
         // callback returned: game files read it as `range_unsupported` (a whole file for a
         // range) or `manifest_invalid`, never as a dropped connection to retry.
@@ -317,7 +355,10 @@ pub unsafe extern "C" fn save_relay_http_respond(
                 }
             }
         }
-        sink.response = Some(response);
+        // An app that answers twice: the first answer may carry tokens, so it is wiped (K8).
+        if let Some(mut earlier) = sink.response.replace(response) {
+            zeroize::Zeroize::zeroize(&mut earlier.body);
+        }
         0
     }))
     .unwrap_or(1)
@@ -441,6 +482,8 @@ pub unsafe fn init_with_net(
 /// Run `cli::run_with_net` with `--json` and return its envelope line. `password` is setup's,
 /// given on the standard input the CLI reads it from, and goes nowhere else.
 fn run_json(command: &str, args: Vec<String>, password: Option<String>) -> Result<String> {
+    // Every copy of the password is wiped when this returns, the `host()` failure included (K8).
+    let password = password.map(Zeroizing::new);
     run_json_with_host(command, host()?, args, password)
 }
 
@@ -448,7 +491,7 @@ fn run_json_with_host(
     command: &str,
     host: Arc<Host>,
     args: Vec<String>,
-    password: Option<String>,
+    password: Option<Zeroizing<String>>,
 ) -> Result<String> {
     let store = LocalStore::new(AppDirs::from_vars(&host.vars));
     let creds = HostCreds(host.clone());
@@ -468,7 +511,12 @@ fn run_json_with_host(
                 ..
             }),
         ) => {
-            let secret = Secret::new(password.clone().unwrap_or_default());
+            let secret = Secret::new(
+                password
+                    .as_ref()
+                    .map(|p| p.as_str().to_owned())
+                    .unwrap_or_default(),
+            );
             owned = connect(server, user, secret)?;
             &*owned
         }
@@ -493,7 +541,13 @@ fn run_json_with_host(
         game_mode: false,
         clock: crate::stamp::now,
     };
-    let mut stdin = std::io::Cursor::new(password.map(|p| format!("{p}\n")).unwrap_or_default());
+    // One exact allocation: `format!` would grow it and free smaller copies unwiped (K8).
+    let mut stdin = std::io::Cursor::new(
+        password
+            .as_ref()
+            .map(|p| crate::creds::line(p))
+            .unwrap_or_default(),
+    );
     let mut out = Vec::new();
     cli::run_with_net(
         &args,
@@ -1066,8 +1120,10 @@ fn claim_download(app_id: Option<&str>) -> Result<(Arc<Host>, RunGuard, Arc<Atom
     ))
 }
 
-/// Run `work` with the game-file source of the configured service, then keep a rotated
-/// refresh token. Every service has a source (`service::open_game_source`).
+/// Run `work` with the game-file source of the configured service. A refresh token the service
+/// rotates goes to the app's `cred_set` the moment it is issued (`service::storing_rotation`);
+/// a `cred_set` that fails ends the call with `token_not_stored`. Every service has a source
+/// (`service::open_game_source`).
 fn with_game_source<T>(
     host: &Arc<Host>,
     work: impl FnOnce(&dyn GameSource) -> Result<T>,
@@ -1082,15 +1138,9 @@ fn with_game_source<T>(
         stamp::now,
         &host.clients,
     )?;
-    let result = work(opened.source.as_ref());
-    if let Some(new_refresh) = opened.tokens.as_ref().and_then(|tokens| tokens.rotated()) {
-        let service = Service::from_server(&config.server)?;
-        let _ = creds.set(
-            &crate::service::token_account(service, &config.user)?,
-            &new_refresh,
-        );
-    }
-    result
+    service::storing_rotation(opened.tokens.as_ref(), &config, &creds, || {
+        work(opened.source.as_ref())
+    })
 }
 
 /// What a game-file download would do: reads the app's manifest from the service and compares
@@ -1432,5 +1482,28 @@ mod range_sink_tests {
                 .unwrap_err();
             assert_eq!(error.code(), "manifest_invalid", "{returns}: {error:?}");
         }
+    }
+
+    #[test]
+    fn host_transport_header_lines_are_pre_sized_and_nul_terminated() {
+        let empty = format_header_lines(&[]);
+        assert_eq!(empty.as_str(), "\0");
+        assert_eq!(empty.capacity(), empty.len());
+
+        let token = format!("Bearer {}", "a".repeat(200));
+        let headers = vec![
+            ("Authorization".to_string(), token.clone()),
+            ("Content-Type".to_string(), "application/json".to_string()),
+        ];
+        let lines = format_header_lines(&headers);
+        assert_eq!(
+            lines.capacity(),
+            lines.len(),
+            "header lines buffer must be pre-sized without reallocation"
+        );
+        assert_eq!(
+            lines.as_str(),
+            format!("Authorization: {token}\nContent-Type: application/json\n\0")
+        );
     }
 }

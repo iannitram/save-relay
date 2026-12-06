@@ -23,6 +23,8 @@ struct App {
     set_calls: Vec<String>,
     requests: Vec<(String, String, String)>,
     http_status: Option<u16>,
+    /// `cred_set` fails (a locked keychain, a full store) while this is set.
+    refuse_sets: bool,
 }
 
 unsafe fn app<'a>(user_data: *mut c_void) -> std::sync::MutexGuard<'a, App> {
@@ -55,6 +57,9 @@ unsafe extern "C" fn cred_set(
     secret: *const c_char,
 ) -> c_int {
     let mut state = app(ud);
+    if state.refuse_sets {
+        return 2;
+    }
     let account = CStr::from_ptr(account).to_str().unwrap().to_string();
     state.set_calls.push(account.clone());
     state.secrets.insert(
@@ -735,6 +740,126 @@ fn slot_suffixed_manifests_keep_ffi_slots_separate() {
             format!("progress {slot}")
         );
     }
+}
+
+/// What a rotating service's refresh tokens start with; the `n`th one it hands out ends `-<n>`.
+const ROTATED: &str = "fake-rotated-refresh-token";
+
+/// `FakeDropbox`, except that every token refresh also rotates the refresh token, as a service
+/// may, and a rotated token is accepted in place of `REFRESH_TOKEN`.
+struct Rotating {
+    fake: Arc<FakeDropbox>,
+    issued: std::sync::atomic::AtomicUsize,
+}
+
+impl save_relay::http::Transport for Rotating {
+    fn send(
+        &self,
+        request: &save_relay::http::Request,
+    ) -> save_relay::Result<save_relay::http::Response> {
+        let form = String::from_utf8_lossy(&request.body).into_owned();
+        let refresh =
+            request.url.ends_with("/oauth2/token") && form.contains("grant_type=refresh_token");
+        if !refresh {
+            return self.fake.send(request);
+        }
+        // The fake knows only REFRESH_TOKEN: hand it that for any token this service rotated.
+        let mut accepted = request.clone();
+        accepted.body = form
+            .split('&')
+            .map(|pair| match pair.split_once('=') {
+                Some(("refresh_token", value)) if value.starts_with(ROTATED) => {
+                    format!("refresh_token={REFRESH_TOKEN}")
+                }
+                _ => pair.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("&")
+            .into_bytes();
+        let response = self.fake.send(&accepted)?;
+        if response.status != 200 {
+            return Ok(response);
+        }
+        let n = self
+            .issued
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        let mut answer: Value = serde_json::from_slice(&response.body).unwrap();
+        answer["refresh_token"] = Value::from(format!("{ROTATED}-{n}"));
+        Ok(save_relay::http::Response::new(200, answer.to_string()))
+    }
+}
+
+/// K8: a refresh token the service rotates goes to the app's `cred_set` when it is issued, and a
+/// `cred_set` that fails reaches the app as error code `token_not_stored` (exit group 4, class
+/// `fatal`) in the envelope, for sync and game files alike, with the token in neither.
+#[test]
+fn a_rotated_token_the_app_cannot_store_is_reported_as_token_not_stored() {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let fake = Arc::new(FakeDropbox::new());
+    let device = Device::new("rotation");
+    let rotating = Arc::new(Rotating {
+        fake: fake.clone(),
+        issued: std::sync::atomic::AtomicUsize::new(0),
+    });
+    assert_eq!(
+        device.init_with(Some(Arc::new(MemoryRemote::new())), Some(rotating.clone()))["ok"],
+        true
+    );
+    let started = start_dropbox_sign_in();
+    let state = state_of(started["data"]["url"].as_str().unwrap());
+    let redirect = format!("saverelay://oauth?code={SIGN_IN_CODE}&state={state}");
+    let finished = envelope(unsafe { save_relay_sign_in_finish(c(&redirect).as_ptr()) });
+    assert_eq!(finished["ok"], true, "{finished}");
+    let account = "dropbox:fake@example.com";
+    let held = |device: &Device| device.state.lock().unwrap().secrets.get(account).cloned();
+    let issued = || rotating.issued.load(std::sync::atomic::Ordering::SeqCst);
+    // The sign-in's own refresh may already have rotated it; that newest token is stored.
+    let signed_in = held(&device).expect("the sign-in stored a refresh token");
+    let latest = |n: usize| {
+        if n == 0 {
+            REFRESH_TOKEN.to_string()
+        } else {
+            format!("{ROTATED}-{n}")
+        }
+    };
+    assert_eq!(signed_in, latest(issued()));
+
+    // The app's store fails: the pull refreshes, the service rotates, and the call stops.
+    device.state.lock().unwrap().refuse_sets = true;
+    let before = issued();
+    let refused = pull(&device.saves(), None);
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(refused["error"]["code"], "token_not_stored", "{refused}");
+    assert!(issued() > before, "the service rotated the token");
+    assert!(!refused.to_string().contains(ROTATED), "{refused}");
+    assert_eq!(held(&device), Some(signed_in.clone()));
+
+    // The game-file calls used to drop this failure silently.
+    let dir = device.root.join("game-files");
+    let (dest, state_dir) = (dir.join("dest"), dir.join("state"));
+    let before = issued();
+    let plan = envelope(unsafe {
+        save_relay_game_files_plan(
+            c("rotation-app").as_ptr(),
+            c(dest.to_str().unwrap()).as_ptr(),
+            c(state_dir.to_str().unwrap()).as_ptr(),
+        )
+    });
+    assert_eq!(plan["ok"], false, "{plan}");
+    assert_eq!(plan["error"]["code"], "token_not_stored", "{plan}");
+    assert_eq!(plan["error"]["class"], "fatal", "{plan}");
+    assert!(issued() > before, "the service rotated the token");
+    assert!(!plan.to_string().contains(ROTATED), "{plan}");
+    assert_eq!(held(&device), Some(signed_in.clone()));
+
+    // The store works again: the next call stores the rotated token as soon as it is issued.
+    device.state.lock().unwrap().refuse_sets = false;
+    let pulled = pull(&device.saves(), None);
+    assert_eq!(pulled["ok"], true, "{pulled}");
+    assert_eq!(held(&device), Some(latest(issued())));
+    assert_ne!(held(&device), Some(signed_in));
+    assert!(!pulled.to_string().contains(ROTATED), "{pulled}");
 }
 
 /// Owner ruling 2026-12-05 (#364): the checkpoint of an app going to the background uploads but

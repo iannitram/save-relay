@@ -9,6 +9,7 @@ use crate::remote::RemoteEntry;
 use quick_xml::events::Event;
 use quick_xml::name::ResolveResult;
 use quick_xml::reader::NsReader;
+use zeroize::Zeroizing;
 
 /// The WebDAV files URL for `user` on the Nextcloud at `server`, ending in `/`:
 /// `files_url("https://cloud.example.org/", "me")` ->
@@ -284,7 +285,7 @@ fn parent_path(path: &str) -> String {
 /// The password is never logged or put in an error message.
 pub struct WebDav {
     files_url: String,
-    auth: String,
+    auth: Zeroizing<String>,
     transport: std::sync::Arc<dyn crate::http::Transport>,
     /// `Remote::put_file` streams a file larger than this (`Transport::send_streaming`).
     stream_threshold: u64,
@@ -299,10 +300,19 @@ impl WebDav {
         password: crate::creds::Secret,
         transport: std::sync::Arc<dyn crate::http::Transport>,
     ) -> WebDav {
+        // Pre-size both the `user:password` bytes and the `"Basic <b64>"` header value inside
+        // `Zeroizing` so neither reallocates an unwiped copy and both are wiped on drop (K8).
+        let mut credentials =
+            Zeroizing::new(Vec::with_capacity(user.len() + 1 + password.expose().len()));
+        credentials.extend_from_slice(user.as_bytes());
+        credentials.push(b':');
+        credentials.extend_from_slice(password.expose().as_bytes());
+        let auth = Self::basic_auth(&credentials);
+        drop(credentials);
+        drop(password);
         WebDav {
             files_url: files_url.to_string(),
-            auth: "Basic ".to_string()
-                + &Self::b64(format!("{}:{}", user, password.expose()).as_bytes()),
+            auth,
             transport,
             stream_threshold: crate::remote::STREAM_THRESHOLD,
         }
@@ -315,16 +325,19 @@ impl WebDav {
         self
     }
 
-    fn b64(bytes: &[u8]) -> String {
+    fn basic_auth(bytes: &[u8]) -> Zeroizing<String> {
+        const PREFIX: &str = "Basic ";
         const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut result = String::new();
+        let encoded_len = bytes.len().div_ceil(3) * 4;
+        let mut result = Zeroizing::new(String::with_capacity(PREFIX.len() + encoded_len));
+        result.push_str(PREFIX);
         let mut i = 0;
 
         while i < bytes.len() {
             let mut bits = 0u32;
             let mut bit_count = 0;
 
-            // Take up to 3 bytes (224 bits) and shift them into the bits variable
+            // Take up to 3 bytes (24 bits) and shift them into the bits variable
             for j in 0..3 {
                 if i + j < bytes.len() {
                     bits |= (bytes[i + j] as u32) << (16 - j * 8);
@@ -345,6 +358,7 @@ impl WebDav {
             i += 3;
         }
 
+        debug_assert_eq!(result.len(), PREFIX.len() + encoded_len);
         result
     }
 
@@ -689,5 +703,48 @@ impl crate::gamefiles::GameSource for WebDav {
             identity: strong_etag(response.header_value("ETag")),
             body: response.body,
         })
+    }
+}
+
+#[cfg(test)]
+mod wipe_tests {
+    use super::*;
+
+    struct NoopTransport;
+    impl crate::http::Transport for NoopTransport {
+        fn send(&self, _: &crate::http::Request) -> Result<crate::http::Response> {
+            unreachable!("wipe test does not send requests")
+        }
+    }
+
+    fn assert_wipes_on_drop<T: zeroize::ZeroizeOnDrop>(_: &T) {}
+
+    #[test]
+    fn webdav_auth_is_zeroizing_and_pre_sized() {
+        let transport: std::sync::Arc<dyn crate::http::Transport> =
+            std::sync::Arc::new(NoopTransport);
+        for (user, password, want) in [
+            ("alex", "s3cret", "Basic YWxleDpzM2NyZXQ="),
+            ("u", "p", "Basic dTpw"),
+            (
+                "alice",
+                "long-app-password-for-nextcloud-12345",
+                "Basic YWxpY2U6bG9uZy1hcHAtcGFzc3dvcmQtZm9yLW5leHRjbG91ZC0xMjM0NQ==",
+            ),
+        ] {
+            let dav = WebDav::new(
+                "https://cloud.test/remote.php/dav/files/alex/",
+                user,
+                crate::creds::Secret::new(password),
+                transport.clone(),
+            );
+            assert_wipes_on_drop(&dav.auth);
+            assert_eq!(dav.auth.as_str(), want);
+            assert_eq!(
+                dav.auth.capacity(),
+                dav.auth.len(),
+                "Basic auth header must be pre-sized without reallocation"
+            );
+        }
     }
 }

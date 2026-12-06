@@ -43,7 +43,9 @@ getrandom = "0.2"
 craft-atomic = { git = "https://github.com/iannitram/craft-libs", rev = "72ae8f3640bc605f489a5eb46bcc0f4aa9dc649c" }
 quick-xml = "0.32"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# `raw_value`: a secret's JSON string is read from the input itself (`creds::json_str`), never
+# through serde_json's scratch buffer, which it frees unwiped (K8). A feature, no new crate.
+serde_json = { version = "1", features = ["raw_value"] }
 # The ludusavi data reader (`ludusavi::parse`): pure Rust, MIT OR Apache-2.0 (docs/adr/0003).
 serde-saphyr = "2.0"
 sha2 = "0.10"
@@ -54,6 +56,9 @@ unicode-normalization = "0.1"
 # pure-Rust zbus Secret Service on Linux (no libdbus; keyring 3's sync backend needs it).
 keyring = { version = "4.2", optional = true }
 ureq = { version = "2.12", optional = true, default-features = false, features = ["tls"] }
+# Wipes passwords and tokens from memory when they are dropped (`creds::Secret`, K8): pure Rust,
+# MIT OR Apache-2.0, no platform code; already in the tree under rustls and keyring.
+zeroize = "1"
 
 # Handle-relative, no-follow file operations for the game-file engine (src/gamefiles/fsx.rs).
 [target.'cfg(unix)'.dependencies]

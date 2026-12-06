@@ -359,13 +359,14 @@ impl Drive {
             {
                 return Err(too_slow());
             }
-            let outgoing = request
-                .clone()
-                .header("Authorization", &format!("Bearer {}", token.expose()));
+            // `bearer` pre-sizes the header and the `Request` wipes it when dropped (K8).
+            let outgoing = request.clone().bearer(token.expose());
+            drop(token);
             let sent = match sink.as_mut() {
                 Some((out, max)) => self.transport.send_to(&outgoing, &mut **out, *max),
                 None => self.transport.send(&outgoing),
             };
+            drop(outgoing);
             let response = sent.map_err(|error| {
                 let limit = sink.as_ref().map_or(limit, |(_, max)| *max);
                 crate::http::too_large(error, &format!("the drive answer for {path}"), limit)
