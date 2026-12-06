@@ -237,6 +237,12 @@ The JSON records `LocalStore` writes, and `steam/cloud.json` through the same wr
 | `save_relay_push_bounded(manifest_json, saves_dir, resolve, timeout_ms)` | `push` on a worker, waited for at most `timeout_ms`; `data.state` is `done` (with `SyncReport`), `late` or `taken` | not released (#365) |
 | `save_relay_status(manifest_json, saves_dir)` | `status` | same |
 | `save_relay_setup(server, user, password, device, root)` | `setup` | same |
+| `save_relay_pull_anyway(manifest_json, saves_dir, resolve)` | `pull` | `pull --anyway`; implemented, tested (`tests/ffi.rs`), not released (#373) |
+| `save_relay_history(game)` | `history` | same |
+| `save_relay_restore(manifest_json, saves_dir, entry)` | `restore` | same |
+| `save_relay_where_open()` | `where` | same (`where` is a Swift keyword, hence the name) |
+| `save_relay_sign_out()` | `sign-out` | same; credentials go through `cred_delete` |
+| `save_relay_account_status()` | `status` | global `status` (no game); same |
 | `save_relay_sign_in_start(service, redirect_uri, device, root)` | `setup` | same; Android foreground retry (#306) not released |
 | `save_relay_sign_in_finish(redirect_url)` | `setup` | same |
 | `save_relay_http_respond(sink, status, headers, body, body_len)` | returns `int` | same |
@@ -247,7 +253,7 @@ The JSON records `LocalStore` writes, and `steam/cloud.json` through the same wr
 
 `SaveRelayHost`: `user_data`; folders `home`, `data`, `config`, `documents`; `cred_get`, `cred_set`, `cred_delete`; one `http` callback that receives a `SaveRelayHttpRequest` (method, url, headers, body, `max_response_bytes`) and answers through `save_relay_http_respond`.
 
-What the C interface does not reach today: play-anyway (`--anyway`), history, restore, where, sign-out, global status, `answer`. A slot is chosen by passing a manifest whose id is `<id>-slot-<n>` (#313; implemented, tested by `slot_suffixed_manifests_keep_ffi_slots_separate`, not released). `setup` data reports `credential_store: "host-app"`. Header drift is guarded for every exported signature (`tests/ffi_header.rs`, `every_exported_signature_matches_the_header`: return type, name, argument types and names) and for both `repr(C)` structs (`every_repr_c_struct_matches_its_header_typedef_field_for_field`: field order, names, types and callback signatures; plus `repr_c_struct_sizes_and_offsets_match_the_header_layout` under `--features ffi`: size, alignment and field offsets). Wrapper drift is guarded by `tests/ffi_bindings.rs`: every function has a JNI native that calls it, a Kotlin external and method that calls it, and a Swift method that calls it; the Swift, Kotlin and JNI `SaveRelayHost` initializers, the fields each shim reads from `SaveRelayHttpRequest`, and the Kotlin `SaveRelayHost` callbacks match the header. These run on every OS and in CI `bindings`; wrapper parameter types are left to the compilers in `bindings`.
+What the C interface does not reach today: `answer`, `repair`, `picture` and the Steam and `wrap` commands of the desktop. Each #373 call answers byte for byte what the CLI answers with `--json` for the same state (`tests/ffi.rs`, `each_new_call_answers_the_clis_json_envelope`). A slot is chosen by passing a manifest whose id is `<id>-slot-<n>` (#313; implemented, tested by `slot_suffixed_manifests_keep_ffi_slots_separate`, not released). `setup` data reports `credential_store: "host-app"`. Header drift is guarded for every exported signature (`tests/ffi_header.rs`, `every_exported_signature_matches_the_header`: return type, name, argument types and names) and for both `repr(C)` structs (`every_repr_c_struct_matches_its_header_typedef_field_for_field`: field order, names, types and callback signatures; plus `repr_c_struct_sizes_and_offsets_match_the_header_layout` under `--features ffi`: size, alignment and field offsets). Wrapper drift is guarded by `tests/ffi_bindings.rs`: every function has a JNI native that calls it, a Kotlin external and method that calls it, and a Swift method that calls it; the Swift, Kotlin and JNI `SaveRelayHost` initializers, the fields each shim reads from `SaveRelayHttpRequest`, and the Kotlin `SaveRelayHost` callbacks match the header. These run on every OS and in CI `bindings`; wrapper parameter types are left to the compilers in `bindings`.
 
 ## API shape
 

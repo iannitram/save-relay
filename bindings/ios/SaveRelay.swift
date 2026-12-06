@@ -423,6 +423,65 @@ public final class SaveRelay {
         }
     }
 
+    /// Play anyway: `pull --anyway`, after `pull` answered `held` (another device has the game
+    /// open; `data.held` names it). The saves come down past that device's open-elsewhere mark
+    /// and this device writes its own. The envelope is `pull`'s.
+    public func pullAnyway(
+        manifestJson: String?,
+        savesDir: String?,
+        resolve: String? = nil
+    ) -> String {
+        withOptionalCString(manifestJson) { manifestPointer in
+            withOptionalCString(savesDir) { savesPointer in
+                withOptionalCString(resolve) { resolvePointer in
+                    takeString(
+                        save_relay_pull_anyway(
+                            manifestPointer,
+                            savesPointer,
+                            resolvePointer
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    /// The server's history of `game` (a manifest id), newest first: the `history` envelope.
+    public func history(game: String?) -> String {
+        withOptionalCString(game) { gamePointer in
+            takeString(save_relay_history(gamePointer))
+        }
+    }
+
+    /// Bring back the history entry `entry` into `savesDir` as the newest revision: the `restore`
+    /// envelope. Unsynced local changes are kept first as an entry (`data.backup`).
+    public func restore(manifestJson: String?, savesDir: String?, entry: String?) -> String {
+        withOptionalCString(manifestJson) { manifestPointer in
+            withOptionalCString(savesDir) { savesPointer in
+                withOptionalCString(entry) { entryPointer in
+                    takeString(save_relay_restore(manifestPointer, savesPointer, entryPointer))
+                }
+            }
+        }
+    }
+
+    /// Every game this device remembers, who has it open and the server's side: `where`.
+    public func whereOpen() -> String {
+        takeString(save_relay_where_open())
+    }
+
+    /// Sign this device out (`sign-out`): every credential of the setup goes through the
+    /// credential store's `deleteSecret`, then the setup is forgotten. Saves stay.
+    public func signOut() -> String {
+        takeString(save_relay_sign_out())
+    }
+
+    /// Whether this device is set up, for which service and account (`status` with no game:
+    /// `data.configured`, `data.service`, `data.account`). Reads no credential and no network.
+    public func accountStatus() -> String {
+        takeString(save_relay_account_status())
+    }
+
     public func setup(
         server: String?,
         user: String?,
