@@ -1328,6 +1328,7 @@ impl Run<'_> {
                     Err(conflict(&entry.path, "a different file appeared meanwhile"))
                 }
             }
+            Err(e) if fsx::is_full(&e) => Err(disk_full("cannot move", &entry.path)),
             Err(e) => Err(Error::Io(format!(
                 "cannot move {} into place without replacing anything: {e}",
                 entry.path

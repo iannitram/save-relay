@@ -106,6 +106,42 @@ fn dropbox_insufficient_space_on_an_upload_is_account_full() {
     ));
 }
 
+#[test]
+fn dropbox_insufficient_space_on_a_streamed_upload_is_account_full() {
+    let fake = Arc::new(FakeDropbox::new());
+    let full = Arc::new(FullAccount {
+        inner: fake.clone(),
+        is_upload: |request| request.url.contains("/files/upload_session/finish"),
+        answer: || {
+            Response::new(
+                409,
+                r#"{"error_summary":"path/insufficient_space/..","error":{".tag":"path","path":{".tag":"insufficient_space"}}}"#,
+            )
+        },
+        refused: AtomicU32::new(0),
+    });
+    let tokens = TokenSource::new(
+        &DROPBOX,
+        client(),
+        Secret::new(REFRESH_TOKEN),
+        full.clone(),
+        || 1000,
+    );
+    let dropbox = Dropbox::with_sleep(tokens, full.clone(), |_| {
+        panic!("a full account is not retried")
+    })
+    .with_streaming(4, 4);
+    dropbox.mkcol("game").unwrap();
+    let mut body = std::io::Cursor::new(b"0123456789".to_vec());
+    let error = dropbox
+        .put_file("game/big.sav", &mut body, 10, &Precondition::Any)
+        .unwrap_err();
+    assert_eq!(error, Error::AccountFull("Dropbox".into()));
+    assert_full(error, "Dropbox");
+    assert_eq!(full.refused.load(Ordering::SeqCst), 1, "asked once");
+    assert!(fake.file_paths().is_empty(), "nothing was written");
+}
+
 struct Scripted(fn(&Request) -> Response);
 
 impl Transport for Scripted {
