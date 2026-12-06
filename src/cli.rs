@@ -1175,12 +1175,12 @@ fn run_with_paths(
     ) {
         install_interrupt();
     }
-    let connected: Result<(Box<dyn Remote>, Option<String>)> = match &parsed {
+    let connected: Result<(Box<dyn Remote>, Option<Secret>)> = match &parsed {
         Ok(Args {
             command: Command::Setup { server, user, .. },
             ..
         }) => read_first_line(stdin).and_then(|line| {
-            let remote = connect(server, user, Secret::new(line.clone()))?;
+            let remote = connect(server, user, line.clone())?;
             Ok((remote, Some(line)))
         }),
         Ok(Args {
@@ -1206,9 +1206,8 @@ fn run_with_paths(
         // `setup` read its password above; `run_with_net` reads it again from this one line.
         Some(line) => {
             // Both copies of the password are wiped when the command ends (K8).
-            let line = zeroize::Zeroizing::new(line);
             let mut again =
-                std::io::Cursor::new(zeroize::Zeroizing::new(format!("{}\n", line.as_str())));
+                std::io::Cursor::new(zeroize::Zeroizing::new(format!("{}\n", line.expose())));
             run_with_net(
                 args, &mut again, stdout, &*remote, &*creds, &store, &vars, now, &net,
             )
@@ -2146,7 +2145,7 @@ fn setup(
     cx.remote.list("")?;
     remote::ensure_dir(cx.remote, layout.root())?;
     forget_other_sign_in(cx.store, cx.creds, server, user)?;
-    cx.creds.set(&account, &Secret::new(password))?;
+    cx.creds.set(&account, &password)?;
     let config = Config {
         format: local::FORMAT,
         server: server.to_string(),
@@ -2258,7 +2257,7 @@ fn setup_service(
                 provider,
                 client,
                 &pending,
-                typed.as_deref(),
+                typed.as_ref().map(Secret::expose),
                 transport,
                 clock,
             );
@@ -2897,12 +2896,12 @@ fn default_device_name() -> String {
 }
 
 /// The first line of `stdin` without its line ending. Empty is `Error::Usage`.
-fn read_first_line(stdin: &mut dyn Read) -> Result<String> {
-    let line = read_line(stdin).map_err(|error| match error {
+fn read_first_line(stdin: &mut dyn Read) -> Result<Secret> {
+    let line = Secret::new(read_line(stdin).map_err(|error| match error {
         Error::Usage(_) => Error::Usage("the app password on standard input is not text".into()),
         other => other,
-    })?;
-    if line.is_empty() {
+    })?);
+    if line.expose().is_empty() {
         return Err(Error::Usage(
             "the app password must be the first line of standard input".into(),
         ));
@@ -2911,9 +2910,9 @@ fn read_first_line(stdin: &mut dyn Read) -> Result<String> {
 }
 
 /// The sign-in code of Dropbox's `setup --finish`: the first line of `stdin`. Empty is `Error::Usage`.
-fn read_code(stdin: &mut dyn Read) -> Result<String> {
-    let line = read_line(stdin)?;
-    if line.is_empty() {
+fn read_code(stdin: &mut dyn Read) -> Result<Secret> {
+    let line = Secret::new(read_line(stdin)?);
+    if line.expose().is_empty() {
         return Err(Error::Usage(
             "the code must be the first line of standard input".into(),
         ));

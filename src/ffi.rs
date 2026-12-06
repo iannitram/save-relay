@@ -240,7 +240,8 @@ impl Transport for HostTransport {
         let bad = |what: &str| Error::Unreachable(format!("request {what} is not sendable"));
         let method = c_string(&request.method, "method").map_err(|_| bad("method"))?;
         let url = c_string(&request.url, "url").map_err(|_| bad("url"))?;
-        let mut lines = String::new();
+        // Headers may carry Authorization: wiped once the callback returns (K8).
+        let mut lines = Zeroizing::new(String::new());
         for (name, value) in &request.headers {
             lines.push_str(name);
             lines.push_str(": ");
@@ -263,6 +264,7 @@ impl Transport for HostTransport {
         };
         // SAFETY: every pointer in `native` lives through the call.
         let status = unsafe { (self.0.http)(self.0.user_data as *mut c_void, &native, &mut sink) };
+        headers.into_bytes_with_nul().zeroize();
         // An answer past the bound is the same error the Rust transport gives, whatever the
         // callback returned: game files read it as `range_unsupported` (a whole file for a
         // range) or `manifest_invalid`, never as a dropped connection to retry.

@@ -639,3 +639,141 @@ fn secrets_are_marked_wipe_on_drop() {
     fn wipes_on_drop<T: zeroize::ZeroizeOnDrop>() {}
     wipes_on_drop::<Secret>();
 }
+
+/// A panic inside `CredentialStore::set` during a rotation must clear the borrowed store pointer,
+/// leave `TokenSource` unpoisoned, and keep the rotated refresh token recoverable via `rotated()`.
+#[test]
+fn a_panicking_store_clears_its_scope_without_poisoning_or_losing_the_rotated_token() {
+    struct PanickingStore;
+    impl CredentialStore for PanickingStore {
+        fn get(&self, _: &str) -> save_relay::Result<Option<Secret>> {
+            Ok(None)
+        }
+        fn set(&self, _: &str, _: &Secret) -> save_relay::Result<()> {
+            panic!("store exploded");
+        }
+        fn delete(&self, _: &str) -> save_relay::Result<()> {
+            Ok(())
+        }
+        fn kind(&self) -> &'static str {
+            "panicking"
+        }
+    }
+
+    set_clock(1000);
+    let transport = Arc::new(MockTransport::new());
+    transport.queue_json(
+        200,
+        r#"{"access_token":"acc-1","expires_in":3600,"refresh_token":"rotated-before-panic"}"#,
+    );
+    let source = TokenSource::new(
+        &DROPBOX,
+        Client {
+            id: "db-app",
+            secret: None,
+        },
+        Secret::new("original-refresh"),
+        transport.clone(),
+        test_clock,
+    );
+
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let store = PanickingStore;
+        source.storing_rotation_in(&store, "dropbox:me", || {
+            let _ = source.bearer();
+        });
+    }));
+    assert!(caught.is_err(), "the store panic propagates");
+
+    // The borrowed `PanickingStore` has been dropped; `TokenSource` is unpoisoned and holds the
+    // unstored rotated token, and a subsequent call outside the scope never dereferences it.
+    assert_eq!(
+        source.rotated().map(|s| s.expose().to_string()).as_deref(),
+        Some("rotated-before-panic")
+    );
+    assert_eq!(source.bearer().unwrap().expose(), "acc-1");
+}
+
+/// Re-entering `TokenSource` from `CredentialStore::set` must not deadlock, and nested
+/// `storing_rotation_in` scopes must restore the outer store on both return and panic.
+#[test]
+fn reentrant_store_and_nested_scopes_do_not_deadlock_and_restore_outer_store() {
+    struct ReentrantStore {
+        source: TokenSource,
+        inner: FlakyStore,
+    }
+    impl CredentialStore for ReentrantStore {
+        fn get(&self, account: &str) -> save_relay::Result<Option<Secret>> {
+            self.inner.get(account)
+        }
+        fn set(&self, account: &str, secret: &Secret) -> save_relay::Result<()> {
+            // Re-enter `TokenSource` (invalidate + nested scope) while storing a rotation.
+            self.source.invalidate();
+            let nested = FlakyStore::default();
+            self.source.storing_rotation_in(&nested, "nested:acc", || {
+                // Nothing rotates here; just verifies nested scope + restore do not deadlock.
+            });
+            self.inner.set(account, secret)
+        }
+        fn delete(&self, account: &str) -> save_relay::Result<()> {
+            self.inner.delete(account)
+        }
+        fn kind(&self) -> &'static str {
+            "reentrant"
+        }
+    }
+
+    set_clock(1000);
+    let transport = Arc::new(MockTransport::new());
+    transport.queue_json(
+        200,
+        r#"{"access_token":"acc-1","expires_in":3600,"refresh_token":"rotated-1"}"#,
+    );
+    transport.queue_json(
+        200,
+        r#"{"access_token":"acc-2","expires_in":3600,"refresh_token":"rotated-2"}"#,
+    );
+    let source = TokenSource::new(
+        &DROPBOX,
+        Client {
+            id: "db-app",
+            secret: None,
+        },
+        Secret::new("original-refresh"),
+        transport.clone(),
+        test_clock,
+    );
+    let outer = ReentrantStore {
+        source: source.clone(),
+        inner: FlakyStore::default(),
+    };
+
+    source.storing_rotation_in(&outer, "dropbox:outer", || {
+        // First refresh triggers `ReentrantStore::set`, which calls `invalidate()` and opens a
+        // nested scope, then stores `rotated-1`.
+        assert_eq!(source.bearer().unwrap().expose(), "acc-1");
+        assert_eq!(
+            stored(&outer.inner, "dropbox:outer").as_deref(),
+            Some("rotated-1")
+        );
+
+        // An inner scope that panics must restore `outer` before unwinding.
+        let inner = FlakyStore::default();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            source.storing_rotation_in(&inner, "dropbox:inner", || {
+                panic!("inner scope failed");
+            });
+        }));
+        assert!(caught.is_err());
+
+        // `invalidate()` cleared the cache, so this refreshes again and must store into `outer`,
+        // not the unwound `inner`.
+        assert_eq!(source.bearer().unwrap().expose(), "acc-2");
+        assert_eq!(
+            stored(&outer.inner, "dropbox:outer").as_deref(),
+            Some("rotated-2")
+        );
+        assert_eq!(inner.writes.load(Ordering::SeqCst), 0);
+    });
+    assert_eq!(source.rotated(), None);
+}

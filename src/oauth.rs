@@ -282,12 +282,19 @@ fn post_token_form(
     url: &str,
     pairs: &[(&str, &str)],
 ) -> Result<(u16, Zeroizing<String>)> {
-    let mut request = Request::new("POST", url)
-        .header("Content-Type", "application/x-www-form-urlencoded")
-        .body(form_encode(pairs).into_bytes());
-    let sent = transport.send(&request);
-    request.body.zeroize();
-    let mut response = sent?;
+    struct WipeRequest(Request);
+    impl Drop for WipeRequest {
+        fn drop(&mut self) {
+            self.0.body.zeroize();
+        }
+    }
+    let request = WipeRequest(
+        Request::new("POST", url)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(form_encode(pairs).into_bytes()),
+    );
+    let mut response = transport.send(&request.0)?;
+    drop(request);
     let text = Zeroizing::new(response.text());
     response.body.zeroize();
     Ok((response.status, text))
@@ -308,13 +315,27 @@ pub fn parse_token_response(service: Service, status: u16, body: &str, now: u64)
     if (500..=599).contains(&status) {
         return Err(server_error());
     }
-    let answer: serde_json::Value = serde_json::from_str(body).map_err(|_| server_error())?;
-    match answer.get("error").and_then(serde_json::Value::as_str) {
+    struct WipeJson(serde_json::Value);
+    impl Drop for WipeJson {
+        fn drop(&mut self) {
+            if let Some(map) = self.0.as_object_mut() {
+                for key in ["access_token", "refresh_token", "id_token"] {
+                    if let Some(serde_json::Value::String(s)) = map.get_mut(key) {
+                        s.zeroize();
+                    }
+                }
+            }
+        }
+    }
+
+    let mut answer = WipeJson(serde_json::from_str(body).map_err(|_| server_error())?);
+    match answer.0.get("error").and_then(serde_json::Value::as_str) {
         Some("invalid_grant") => {
             return Err(crate::Error::ReauthNeeded(service_label(service).into()));
         }
         Some(error) => {
             let message = match answer
+                .0
                 .get("error_description")
                 .and_then(serde_json::Value::as_str)
             {
@@ -326,23 +347,29 @@ pub fn parse_token_response(service: Service, status: u16, body: &str, now: u64)
         None => {}
     }
     if status == 200 {
-        if let Some(access) = answer
-            .get("access_token")
-            .and_then(serde_json::Value::as_str)
-        {
-            let expires_in = answer
-                .get("expires_in")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(3600);
-            let refresh = answer
-                .get("refresh_token")
-                .and_then(serde_json::Value::as_str)
-                .map(Secret::new);
-            return Ok(Tokens {
-                access: Secret::new(access),
-                expires_at: now.saturating_add(expires_in),
-                refresh,
-            });
+        if let Some(map) = answer.0.as_object_mut() {
+            if matches!(map.get("access_token"), Some(serde_json::Value::String(_))) {
+                let expires_in = map
+                    .get("expires_in")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(3600);
+                let access = match map.remove("access_token") {
+                    Some(serde_json::Value::String(s)) => Secret::new(s),
+                    _ => unreachable!(),
+                };
+                let refresh = match map.get("refresh_token") {
+                    Some(serde_json::Value::String(_)) => match map.remove("refresh_token") {
+                        Some(serde_json::Value::String(s)) => Some(Secret::new(s)),
+                        _ => unreachable!(),
+                    },
+                    _ => None,
+                };
+                return Ok(Tokens {
+                    access,
+                    expires_at: now.saturating_add(expires_in),
+                    refresh,
+                });
+            }
         }
     }
     Err(server_error())
@@ -401,6 +428,7 @@ struct State {
 /// `storing_rotation_in`, which puts the previous value back before it returns or unwinds, so it
 /// is never read after the borrow ends. The raw pointer also makes `State`, and so
 /// `TokenSource`, neither `Send` nor `Sync`: no other thread can reach it while it is set.
+#[derive(Clone)]
 struct RotationStore {
     store: *const (dyn CredentialStore + 'static),
     account: String,
@@ -455,30 +483,54 @@ impl TokenSource {
         }
     }
 
+    /// Store any pending rotated refresh token in the active scope's store without holding
+    /// `self.state`'s lock, so a re-entrant store callback cannot deadlock and a panic in the
+    /// store cannot poison `TokenSource`.
+    fn flush_rotated(&self) -> Result<()> {
+        loop {
+            let pending = {
+                let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                match (&state.store, &state.rotated) {
+                    (Some(store), Some(rotated)) => Some((store.clone(), rotated.clone())),
+                    _ => None,
+                }
+            };
+            let Some((store, rotated)) = pending else {
+                return Ok(());
+            };
+            store.keep(&rotated)?;
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.rotated.as_ref() == Some(&rotated) {
+                state.rotated = None;
+            }
+        }
+    }
+
     /// A valid access token: the cached one, or a new one from the token endpoint when none is
     /// cached or `needs_refresh`. `invalid_grant` is `Error::ReauthNeeded`. Inside
     /// `storing_rotation_in`, a rotated refresh token is stored first; a store that refuses it is
     /// `Error::TokenNotStored`, now and on every later call until the store takes it.
     pub fn bearer(&self) -> Result<Secret> {
-        let mut state = self.state.lock().expect("token source lock poisoned");
         // A rotation an earlier call could not store is stored before anything uses its tokens.
-        if let (Some(store), Some(rotated)) = (&state.store, &state.rotated) {
-            store.keep(rotated)?;
-            state.rotated = None;
-        }
+        self.flush_rotated()?;
+
         let now = (self.clock)();
-        if let Some(ref tokens) = state.cached {
-            if !needs_refresh(tokens.expires_at, now) {
-                return Ok(tokens.access.clone());
+        let refresh = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref tokens) = state.cached {
+                if !needs_refresh(tokens.expires_at, now) {
+                    return Ok(tokens.access.clone());
+                }
             }
-        }
+            state.refresh.clone()
+        };
 
         let mut pairs: Vec<(&str, &str)> = Vec::new();
         pairs.push(("client_id", self.client.id));
         if self.provider.service == Service::Gdrive {
             pairs.push(("client_secret", self.client.secret.unwrap_or("")));
         }
-        pairs.push(("refresh_token", state.refresh.expose()));
+        pairs.push(("refresh_token", refresh.expose()));
         pairs.push(("grant_type", "refresh_token"));
 
         let (status, text) = post_token_form(&*self.transport, self.provider.token_url, &pairs)?;
@@ -486,21 +538,21 @@ impl TokenSource {
 
         let access = tokens.access.clone();
         let issued = tokens.refresh.clone();
-        state.cached = Some(tokens);
-        if let Some(new_refresh) = issued {
-            state.refresh = new_refresh.clone();
-            state.rotated = Some(new_refresh);
-            if let (Some(store), Some(rotated)) = (&state.store, &state.rotated) {
-                store.keep(rotated)?;
-                state.rotated = None;
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.cached = Some(tokens);
+            if let Some(new_refresh) = issued {
+                state.refresh = new_refresh.clone();
+                state.rotated = Some(new_refresh);
             }
         }
+        self.flush_rotated()?;
         Ok(access)
     }
 
     /// Forget the cached access token (a backend calls this after a 401, then retries once).
     pub fn invalidate(&self) {
-        let mut state = self.state.lock().expect("token source lock poisoned");
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.cached = None;
     }
 
@@ -508,7 +560,7 @@ impl TokenSource {
     /// caller must store in place of the old one; `None` when it did not rotate, or when
     /// `storing_rotation_in` already stored it. Taken once.
     pub fn rotated(&self) -> Option<Secret> {
-        let mut state = self.state.lock().expect("token source lock poisoned");
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.rotated.take()
     }
 
@@ -535,6 +587,7 @@ impl TokenSource {
             }
         }
 
+        let account = account.to_string();
         let borrowed: *const (dyn CredentialStore + '_) = store;
         // SAFETY: only the lifetime is erased. `Restore` takes the pointer out of the state
         // before this function returns or unwinds, while `store` is still borrowed, and the
@@ -542,10 +595,10 @@ impl TokenSource {
         let erased: *const (dyn CredentialStore + 'static) =
             unsafe { std::mem::transmute(borrowed) };
         let previous = {
-            let mut state = self.state.lock().expect("token source lock poisoned");
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.store.replace(RotationStore {
                 store: erased,
-                account: account.to_string(),
+                account,
             })
         };
         let _restore = Restore {
@@ -674,11 +727,12 @@ pub fn sign_in_browser_timeout(
         crate::error::Error::SignInFailed(format!("could not set nonblocking socket: {e}"))
     })?;
 
-    let rand = random_bytes()?;
-    let verifier = verifier_from_bytes(&rand);
+    let mut rand = random_bytes()?;
+    let verifier = Secret::new(verifier_from_bytes(&rand));
+    rand.zeroize();
     let state_bytes = random_bytes()?;
     let state = base64url(&state_bytes);
-    let ch = challenge(&verifier);
+    let ch = challenge(verifier.expose());
     let auth_url = authorize_url(provider, client.id, &redirect_uri, &ch, &state);
 
     open(&auth_url)?;
@@ -773,12 +827,13 @@ pub fn sign_in_browser_timeout(
         break code;
     };
 
+    let code = Zeroizing::new(code);
     exchange_code(
         provider,
         client,
         &code,
         &redirect_uri,
-        &verifier,
+        verifier.expose(),
         transport,
         now,
     )
@@ -946,13 +1001,15 @@ pub fn start_platform_sign_in(
             "the app's sign-in redirect URI is empty".into(),
         ));
     }
-    let verifier = verifier_from_bytes(&random_bytes()?);
+    let mut rand = random_bytes()?;
+    let verifier = Secret::new(verifier_from_bytes(&rand));
+    rand.zeroize();
     let state = base64url(&random_bytes()?);
     let url = authorize_url(
         provider,
         client.id,
         redirect_uri,
-        &challenge(&verifier),
+        &challenge(verifier.expose()),
         &state,
     );
     Ok(PlatformSignIn {
@@ -960,7 +1017,7 @@ pub fn start_platform_sign_in(
         url,
         redirect_uri: redirect_uri.to_string(),
         state,
-        verifier: Secret::new(verifier),
+        verifier,
         expires_at: now.saturating_add(SIGN_IN_TIMEOUT),
     })
 }
@@ -987,7 +1044,7 @@ pub fn finish_platform_sign_in(
             "the sign-in expired: start it again".into(),
         ));
     }
-    let code = parse_redirect(redirect, &sign_in.state)?;
+    let code = Zeroizing::new(parse_redirect(redirect, &sign_in.state)?);
     exchange_code(
         provider,
         client,
@@ -1010,11 +1067,12 @@ pub fn start_code(
 ) -> Result<Pending> {
     match provider.service {
         Service::Dropbox => {
-            let rand = random_bytes()?;
-            let verifier = verifier_from_bytes(&rand);
+            let mut rand = random_bytes()?;
+            let verifier = Secret::new(verifier_from_bytes(&rand));
+            rand.zeroize();
             let state_bytes = random_bytes()?;
             let state = base64url(&state_bytes);
-            let ch = challenge(&verifier);
+            let ch = challenge(verifier.expose());
             let url = authorize_url(provider, client.id, "", &ch, &state);
             Ok(Pending {
                 service: Service::Dropbox,
@@ -1022,33 +1080,47 @@ pub fn start_code(
                 user_code: None,
                 expires_at: now.saturating_add(SIGN_IN_TIMEOUT),
                 interval: 0,
-                secret: Secret::new(verifier),
+                secret: verifier,
             })
         }
         Service::Gdrive => {
             let device_url = provider.device_url.ok_or_else(|| {
                 crate::error::Error::Usage("Google provider missing device_url".into())
             })?;
-            let body = form_encode(&[("client_id", client.id), ("scope", provider.scope)]);
-            let req = Request::new("POST", device_url)
-                .header("Content-Type", "application/x-www-form-urlencoded")
-                .body(body.into_bytes());
-            let resp = transport.send(&req)?;
-            let status = resp.status;
-            let text = resp.text();
+            let (status, text) = post_token_form(
+                transport,
+                device_url,
+                &[("client_id", client.id), ("scope", provider.scope)],
+            )?;
             if (500..=599).contains(&status) {
                 return Err(crate::error::Error::Server(format!(
                     "device endpoint: {status}"
                 )));
             }
-            let val: serde_json::Value = serde_json::from_str(&text)
-                .map_err(|_| crate::error::Error::Server(format!("device endpoint: {status}")))?;
+            struct WipeDeviceJson(serde_json::Value);
+            impl Drop for WipeDeviceJson {
+                fn drop(&mut self) {
+                    if let Some(serde_json::Value::String(s)) = self
+                        .0
+                        .as_object_mut()
+                        .and_then(|map| map.get_mut("device_code"))
+                    {
+                        s.zeroize();
+                    }
+                }
+            }
+            let mut val =
+                WipeDeviceJson(serde_json::from_str(&text).map_err(|_| {
+                    crate::error::Error::Server(format!("device endpoint: {status}"))
+                })?);
             if status != 200 {
                 let err = val
+                    .0
                     .get("error")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("unknown error");
                 let msg = match val
+                    .0
                     .get("error_description")
                     .and_then(serde_json::Value::as_str)
                 {
@@ -1057,40 +1129,51 @@ pub fn start_code(
                 };
                 return Err(crate::error::Error::SignInFailed(msg));
             }
-            let device_code = val
-                .get("device_code")
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| {
-                    crate::error::Error::Server("device endpoint: missing device_code".into())
-                })?;
-            let user_code = val
+            let map = val
+                .0
+                .as_object_mut()
+                .ok_or_else(|| crate::error::Error::Server(format!("device endpoint: {status}")))?;
+            let device_code = match map.get("device_code") {
+                Some(serde_json::Value::String(_)) => match map.remove("device_code") {
+                    Some(serde_json::Value::String(s)) => Secret::new(s),
+                    _ => unreachable!(),
+                },
+                _ => {
+                    return Err(crate::error::Error::Server(
+                        "device endpoint: missing device_code".into(),
+                    ));
+                }
+            };
+            let user_code = map
                 .get("user_code")
                 .and_then(serde_json::Value::as_str)
                 .ok_or_else(|| {
                     crate::error::Error::Server("device endpoint: missing user_code".into())
-                })?;
-            let url = val
+                })?
+                .to_string();
+            let url = map
                 .get("verification_url")
-                .or_else(|| val.get("verification_uri"))
+                .or_else(|| map.get("verification_uri"))
                 .and_then(serde_json::Value::as_str)
                 .ok_or_else(|| {
                     crate::error::Error::Server("device endpoint: missing verification_url".into())
-                })?;
-            let expires_in = val
+                })?
+                .to_string();
+            let expires_in = map
                 .get("expires_in")
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or(1800);
-            let interval = val
+            let interval = map
                 .get("interval")
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or(5);
             Ok(Pending {
                 service: Service::Gdrive,
-                url: url.to_string(),
-                user_code: Some(user_code.to_string()),
+                url,
+                user_code: Some(user_code),
                 expires_at: now.saturating_add(expires_in),
                 interval,
-                secret: Secret::new(device_code),
+                secret: device_code,
             })
         }
         Service::Nextcloud => Err(crate::error::Error::Usage(
