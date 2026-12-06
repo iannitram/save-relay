@@ -8,6 +8,7 @@
 use crate::error::{Error, Result};
 use crate::local::DriveClaimEvidence;
 use std::collections::BTreeMap;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::{Mutex, MutexGuard};
 
 /// One child of a listed folder.
@@ -40,6 +41,35 @@ pub trait Remote {
     /// Write a file and return its new etag. A precondition that fails is `Error::Changed`;
     /// a missing parent folder is `Error::NotFound(parent)`.
     fn put(&self, path: &str, bytes: &[u8], pre: &Precondition) -> Result<String>;
+    /// `get` into `out` instead of memory, refusing more than `max` bytes
+    /// (`Error::TooLarge`; what was written so far is the caller's to discard). Returns the
+    /// etag. The default reads the file with `get` and copies it; the three services stream
+    /// it (K5), so a save of any size passes through a fixed buffer.
+    fn get_to(&self, path: &str, out: &mut dyn Write, max: u64) -> Result<String> {
+        let (bytes, etag) = self.get(path)?;
+        if bytes.len() as u64 > max {
+            return Err(Error::TooLarge(format!(
+                "{path} is over the {max}-byte limit"
+            )));
+        }
+        out.write_all(&bytes)?;
+        Ok(etag)
+    }
+    /// `put` of the `len` bytes `source` holds from its start, with the same contract. The
+    /// default reads them into memory (at most `MAX_IN_MEMORY_PUT`, else `Error::TooLarge`) and
+    /// calls `put`; the three services send a file over their stream threshold without holding
+    /// it whole (K5): Dropbox an upload session, Google Drive a resumable upload, WebDAV a
+    /// streamed PUT. `source` may be read more than once (seeking back) by a chunked upload.
+    fn put_file(
+        &self,
+        path: &str,
+        source: &mut dyn ReadSeek,
+        len: u64,
+        pre: &Precondition,
+    ) -> Result<String> {
+        let bytes = read_whole(source, len)?;
+        self.put(path, &bytes, pre)
+    }
     /// Create one folder. Already a folder: `Ok`. Missing parent: `Error::NotFound(parent)`.
     /// A file is there: `Error::Server`.
     fn mkcol(&self, dir: &str) -> Result<()>;
@@ -68,6 +98,43 @@ pub trait Remote {
     ) -> Result<Option<String>> {
         Ok(None)
     }
+}
+
+/// What `Remote::put_file` reads from: a file, or a `Cursor` in tests.
+pub trait ReadSeek: Read + Seek {}
+impl<T: Read + Seek> ReadSeek for T {}
+
+/// The most bytes `Remote::put_file` holds in memory to send whole (its default, and a
+/// service's path for a file at or under its stream threshold).
+pub const MAX_IN_MEMORY_PUT: u64 = crate::http::MAX_REQUEST_BODY as u64;
+
+/// The most bytes `Remote::get` returns. It holds a whole file in memory, so it is for the
+/// small files save-relay writes itself (`state.json`, `playing.json`, a file list, a card, a
+/// picture); a save file is read with `get_to` (K5).
+pub const MAX_GET_BYTES: usize = 64 * 1024 * 1024;
+
+/// A file larger than this goes up streamed or in chunks (`Remote::put_file`); one at or under
+/// it is sent whole, as `put` sends it. Each service can be given another (its tests use a
+/// few bytes).
+pub const STREAM_THRESHOLD: u64 = 8 * 1024 * 1024;
+
+/// The `len` bytes of `source` from its start, in memory: over `MAX_IN_MEMORY_PUT` is
+/// `Error::TooLarge`, fewer bytes than `len` is `Error::Io`.
+pub(crate) fn read_whole(source: &mut dyn ReadSeek, len: u64) -> Result<Vec<u8>> {
+    if len > MAX_IN_MEMORY_PUT {
+        return Err(Error::TooLarge(format!(
+            "a {len}-byte file is over the {MAX_IN_MEMORY_PUT}-byte limit for an upload held in memory"
+        )));
+    }
+    source.seek(SeekFrom::Start(0))?;
+    let mut bytes = Vec::with_capacity(len as usize);
+    source.take(len).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != len {
+        return Err(Error::Io(
+            "the file got shorter while it was uploaded".into(),
+        ));
+    }
+    Ok(bytes)
 }
 
 /// `mkcol` `dir` and every missing folder above it, top down.

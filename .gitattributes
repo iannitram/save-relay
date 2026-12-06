@@ -1,0 +1,2 @@
+# The rc.2 server tree is locked byte for byte (tests/rc2_tree.rs): never normalize its line endings.
+tests/fixtures/rc2_tree/** -text

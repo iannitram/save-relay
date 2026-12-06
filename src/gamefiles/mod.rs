@@ -286,6 +286,19 @@ pub trait GameSource {
         let _ = expected;
         self.fetch(path, start, len)
     }
+    /// The host name (no scheme, path or query) that serves file content when it is a different
+    /// host from the service's API, such as `content.dropboxapi.com`. `None` when one host does
+    /// both (Nextcloud, Drive): a block on it cannot be told from being offline.
+    fn content_host(&self) -> Option<&'static str> {
+        None
+    }
+    /// One cheap authenticated metadata request to the service's API host, with no retry and no
+    /// wait: `true` when that host answered with any HTTP status except an auth refusal, `false`
+    /// when it did not answer. The engine calls it only after the content host failed three
+    /// times in a row, and only when `content_host` is `Some`.
+    fn api_reachable(&self) -> bool {
+        false
+    }
 }
 
 /// Room for a service error body on a range request, so a short range does not turn a 401,
@@ -320,10 +333,10 @@ pub(crate) fn over_bound(error: Error, path: &str) -> Error {
             "the answer for {path} is longer than the range asked for"
         ))
     };
-    match &error {
-        Error::Server(message) if message.contains("exceeds the") => longer(),
-        Error::Unreachable(message) if message.contains("larger than allowed") => longer(),
-        _ => error,
+    if crate::http::is_over_limit(&error) {
+        longer()
+    } else {
+        error
     }
 }
 

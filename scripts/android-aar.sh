@@ -159,13 +159,13 @@ check() {
   symbols="$("$bin/llvm-readelf" --dyn-syms -W "$dir/$so" | awk '$5 == "GLOBAL" && $7 != "UND" { print $8 }')"
   echo "$symbols" | grep -qx JNI_OnLoad || die "the .so does not export JNI_OnLoad"
   local fun missing=0 count=0
-  for fun in $(sed -n 's/.*external fun \([A-Za-z0-9_]*\)(.*/\1/p' "$dir/sources/kotlin/org/saverelay/SaveRelay.kt"); do
+  while IFS= read -r fun; do
     count=$((count + 1))
     if ! echo "$symbols" | grep -qx "Java_org_saverelay_SaveRelay_${fun}"; then
       echo "missing: Java_org_saverelay_SaveRelay_${fun}" >&2
       missing=1
     fi
-  done
+  done < <(sed -n 's/.*external fun \([A-Za-z0-9_]*\)(.*/\1/p' "$dir/sources/kotlin/org/saverelay/SaveRelay.kt")
   [ "$count" -gt 0 ] || die "found no external fun in SaveRelay.kt"
   [ "$missing" -eq 0 ] || die "the .so lacks JNI entries for SaveRelay.kt"
   echo "exports JNI_OnLoad and all $count Java_org_saverelay_SaveRelay_* entries"
