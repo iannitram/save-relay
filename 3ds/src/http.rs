@@ -25,7 +25,21 @@ use save_relay::http::{Request, Response, Transport, MAX_REQUEST_BODY};
 use save_relay::{Error, Result};
 use std::ffi::{CStr, CString};
 use std::ptr;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
+
+static CURL_INIT: OnceLock<CURLcode> = OnceLock::new();
+
+fn init_libcurl() -> Result<()> {
+    let code = *CURL_INIT.get_or_init(|| unsafe { curl_global_init(CURL_GLOBAL_DEFAULT) });
+    if code == CURLE_OK {
+        Ok(())
+    } else {
+        Err(Error::Unreachable(format!(
+            "libcurl could not start: {}",
+            strerror(code)
+        )))
+    }
+}
 
 /// Where the console looks for its CA bundle, first match wins. The romfs copy ships with the
 /// app (Mozilla's bundle, as curl publishes it); the SD-card path is devkitPro's default.
@@ -85,6 +99,7 @@ impl CurlTransport {
     /// A transport that trusts the CA certificates in `ca_file` (PEM), or libcurl's default
     /// store when `None`. Certificate and host-name checks are on either way.
     pub fn with_ca_file(user_agent: &str, ca_file: Option<&str>) -> Result<CurlTransport> {
+        init_libcurl()?;
         let raw = unsafe { curl_easy_init() };
         if raw.is_null() {
             return Err(Error::Unreachable("libcurl could not start".to_string()));
@@ -97,6 +112,14 @@ impl CurlTransport {
         }
         set_long(&handle, CURLOPT_SSL_VERIFYPEER, 1)?;
         set_long(&handle, CURLOPT_SSL_VERIFYHOST, 2)?;
+        set_long(
+            &handle,
+            CURLOPT_SSLVERSION,
+            CURL_SSLVERSION_TLSv1_2 as c_long,
+        )?;
+        let allowed_protocols = (CURLPROTO_HTTP | CURLPROTO_HTTPS) as c_long;
+        set_long(&handle, CURLOPT_PROTOCOLS, allowed_protocols)?;
+        set_long(&handle, CURLOPT_REDIR_PROTOCOLS, allowed_protocols)?;
         let ua = cstring(user_agent)?;
         set_ptr(&handle, CURLOPT_USERAGENT, ua.as_ptr() as *const c_void)?;
         set_long(&handle, CURLOPT_CONNECTTIMEOUT, CONNECT_TIMEOUT_SECS)?;
@@ -127,12 +150,23 @@ impl Transport for CurlTransport {
                 "request body exceeds the {MAX_REQUEST_BODY}-byte limit"
             )));
         }
+        validate_url(&request.url)?;
+        if request.method.is_empty()
+            || request
+                .method
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b == 0)
+        {
+            return Err(Error::Server("invalid HTTP method".to_string()));
+        }
         let host = host_of(&request.url).to_string();
         let h = self
             .handle
             .lock()
             .map_err(|_| Error::Unreachable(format!("{host}: the transport is broken")))?;
         reset_request(&h)?;
+        // Clears per-request pointers even if an error returns early before `perform`.
+        let guard = ResetGuard::new(&h);
 
         let url = cstring(&request.url)?;
         set_ptr(&h, CURLOPT_URL, url.as_ptr() as *const c_void)?;
@@ -145,6 +179,7 @@ impl Transport for CurlTransport {
         };
         let mut headers = Slist::new();
         for (name, value) in &request.headers {
+            validate_header(name, value)?;
             headers.append(&format!("{name}: {value}"))?;
         }
         match method.as_str() {
@@ -203,7 +238,7 @@ impl Transport for CurlTransport {
         let code = unsafe { curl_easy_perform(h.0) };
         // The pointers to `sink`, `read`, `headers` and the strings are only valid for this
         // call: clear them before the handle can be used again.
-        reset_request(&h)?;
+        guard.finish()?;
         if sink.exceeded {
             let limit = sink.limit.unwrap_or(0);
             return Err(Error::Server(format!(
@@ -214,13 +249,76 @@ impl Transport for CurlTransport {
             return Err(Error::Unreachable(format!("{host}: {}", strerror(code))));
         }
         let mut status: c_long = 0;
-        unsafe { curl_easy_getinfo(h.0, CURLINFO_RESPONSE_CODE, &mut status) };
+        let info_code = unsafe { curl_easy_getinfo(h.0, CURLINFO_RESPONSE_CODE, &mut status) };
+        if info_code != CURLE_OK {
+            return Err(Error::Unreachable(format!(
+                "{host}: {}",
+                strerror(info_code)
+            )));
+        }
+        let status = u16::try_from(status)
+            .map_err(|_| Error::Server(format!("invalid HTTP status code: {status}")))?;
         Ok(Response {
-            status: status as u16,
+            status,
             headers: response_headers,
             body: sink.body,
         })
     }
+}
+
+struct ResetGuard<'a> {
+    handle: &'a Handle,
+    armed: bool,
+}
+
+impl<'a> ResetGuard<'a> {
+    fn new(handle: &'a Handle) -> Self {
+        Self {
+            handle,
+            armed: true,
+        }
+    }
+
+    fn finish(mut self) -> Result<()> {
+        self.armed = false;
+        reset_request(self.handle)
+    }
+}
+
+impl Drop for ResetGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = reset_request(self.handle);
+        }
+    }
+}
+
+fn validate_url(url: &str) -> Result<()> {
+    let ok_scheme = url
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+        || url
+            .get(..8)
+            .is_some_and(|s| s.eq_ignore_ascii_case("https://"));
+    if !ok_scheme {
+        return Err(Error::Server(
+            "unsupported URL scheme: only http and https are allowed".to_string(),
+        ));
+    }
+    if url.contains(['\r', '\n', '\0']) {
+        return Err(Error::Server("invalid character in URL".to_string()));
+    }
+    Ok(())
+}
+
+fn validate_header(name: &str, value: &str) -> Result<()> {
+    if name.is_empty()
+        || name.contains(['\r', '\n', ':', '\0'])
+        || value.contains(['\r', '\n', '\0'])
+    {
+        return Err(Error::Server("invalid HTTP header".to_string()));
+    }
+    Ok(())
 }
 
 fn reset_request(h: &Handle) -> Result<()> {
@@ -230,6 +328,7 @@ fn reset_request(h: &Handle) -> Result<()> {
     set_long(h, CURLOPT_POST, 0)?;
     set_ptr(h, CURLOPT_URL, ptr::null())?;
     set_ptr(h, CURLOPT_CUSTOMREQUEST, ptr::null())?;
+    set_ptr(h, CURLOPT_READFUNCTION, ptr::null())?;
     set_ptr(h, CURLOPT_READDATA, ptr::null())?;
     set_ptr(h, CURLOPT_HTTPHEADER, ptr::null())?;
     set_ptr(h, CURLOPT_WRITEDATA, ptr::null())?;
@@ -328,7 +427,15 @@ mod callbacks {
         nmemb: size_t,
         data: *mut c_void,
     ) -> size_t {
-        let total = size * nmemb;
+        let Some(total) = size.checked_mul(nmemb) else {
+            return 0;
+        };
+        if total == 0 {
+            return 0;
+        }
+        if ptr.is_null() || data.is_null() {
+            return 0;
+        }
         let sink = unsafe { &mut *(data as *mut Sink) };
         if let Some(limit) = sink.limit {
             if sink.body.len().saturating_add(total) > limit {
@@ -347,7 +454,15 @@ mod callbacks {
         nmemb: size_t,
         data: *mut c_void,
     ) -> size_t {
-        let total = size * nmemb;
+        let Some(total) = size.checked_mul(nmemb) else {
+            return 0;
+        };
+        if total == 0 {
+            return 0;
+        }
+        if ptr.is_null() || data.is_null() {
+            return 0;
+        }
         let buf = unsafe { std::slice::from_raw_parts(ptr as *const u8, total) };
         let headers = unsafe { &mut *(data as *mut Vec<(String, String)>) };
         if let Ok(line) = std::str::from_utf8(buf) {
@@ -374,8 +489,17 @@ mod callbacks {
         nmemb: size_t,
         data: *mut c_void,
     ) -> size_t {
+        let Some(cap) = size.checked_mul(nmemb) else {
+            return CURL_READFUNC_ABORT;
+        };
+        if cap == 0 {
+            return 0;
+        }
+        if ptr.is_null() || data.is_null() {
+            return CURL_READFUNC_ABORT;
+        }
         let state = unsafe { &mut *(data as *mut ReadState<'_>) };
-        let buf = unsafe { std::slice::from_raw_parts_mut(ptr as *mut u8, size * nmemb) };
+        let buf = unsafe { std::slice::from_raw_parts_mut(ptr as *mut u8, cap) };
         let remaining = &state.data[state.offset..];
         let n = remaining.len().min(buf.len());
         buf[..n].copy_from_slice(&remaining[..n]);
@@ -571,5 +695,96 @@ mod tests {
         assert!(seen.head[0].starts_with("GET /b "));
         assert_eq!(seen.header("X-Id"), None);
         assert!(seen.body.is_empty());
+    }
+
+    #[test]
+    fn non_http_url_schemes_are_refused() {
+        let t = transport();
+        for bad in ["file:///etc/passwd", "ftp://example.com/a", "gopher://x/"] {
+            let err = t.send(&Request::new("GET", bad)).unwrap_err();
+            assert!(matches!(err, Error::Server(_)), "{bad}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn crlf_in_headers_is_refused_without_leaking_values() {
+        let t = transport();
+        let err = t
+            .send(
+                &Request::new("GET", "http://127.0.0.1:1/x")
+                    .header("Authorization", "Bearer secret-val\r\nX-Injected: 1"),
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::Server(_)), "{err:?}");
+        assert!(!format!("{err}").contains("secret-val"));
+
+        let err = t
+            .send(&Request::new("GET", "http://127.0.0.1:1/x").header("Bad\r\nName", "1"))
+            .unwrap_err();
+        assert!(matches!(err, Error::Server(_)), "{err:?}");
+    }
+
+    #[test]
+    fn handle_stays_clean_after_early_header_error() {
+        let t = transport();
+        let err = t
+            .send(&Request::new("GET", "http://127.0.0.1:1/bad").header("X-Bad", "a\r\nb"))
+            .unwrap_err();
+        assert!(matches!(err, Error::Server(_)));
+
+        let (url, seen) = serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec());
+        let r = t.send(&Request::new("GET", &format!("{url}/ok"))).unwrap();
+        assert_eq!(r.status, 200);
+        assert_eq!(r.body, b"ok");
+        assert_eq!(seen.recv().unwrap().header("X-Bad"), None);
+    }
+
+    #[test]
+    fn callbacks_handle_zero_length_null_and_overflow_safely() {
+        let mut sink = callbacks::Sink {
+            body: Vec::new(),
+            limit: Some(16),
+            exceeded: false,
+        };
+        let sink_ptr = &mut sink as *mut callbacks::Sink as *mut c_void;
+        assert_eq!(callbacks::write_cb(ptr::null_mut(), 1, 0, sink_ptr), 0);
+        assert_eq!(
+            callbacks::write_cb(ptr::null_mut(), usize::MAX, 2, sink_ptr),
+            0
+        );
+        assert!(sink.body.is_empty());
+
+        let mut headers: Vec<(String, String)> = Vec::new();
+        let hdr_ptr = &mut headers as *mut Vec<(String, String)> as *mut c_void;
+        assert_eq!(callbacks::header_cb(ptr::null_mut(), 1, 0, hdr_ptr), 0);
+        assert_eq!(
+            callbacks::header_cb(ptr::null_mut(), usize::MAX, 2, hdr_ptr),
+            0
+        );
+        assert!(headers.is_empty());
+
+        let mut state = callbacks::ReadState {
+            data: b"abc",
+            offset: 0,
+        };
+        let state_ptr = &mut state as *mut callbacks::ReadState<'_> as *mut c_void;
+        assert_eq!(callbacks::read_cb(ptr::null_mut(), 1, 0, state_ptr), 0);
+        assert_eq!(
+            callbacks::read_cb(ptr::null_mut(), usize::MAX, 2, state_ptr),
+            CURL_READFUNC_ABORT
+        );
+        assert_eq!(
+            callbacks::read_cb(ptr::null_mut(), 1, 4, state_ptr),
+            CURL_READFUNC_ABORT
+        );
+        assert_eq!(state.offset, 0);
+    }
+
+    #[test]
+    fn concurrent_transport_creation_is_safe() {
+        let handles: Vec<_> = (0..4).map(|_| thread::spawn(transport)).collect();
+        for h in handles {
+            h.join().unwrap();
+        }
     }
 }

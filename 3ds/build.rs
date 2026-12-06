@@ -6,6 +6,7 @@
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=DEVKITPRO");
     let target = std::env::var("TARGET").unwrap_or_default();
     if target == "armv6k-nintendo-3ds" {
         let devkitpro = std::env::var("DEVKITPRO").expect("DEVKITPRO not set");

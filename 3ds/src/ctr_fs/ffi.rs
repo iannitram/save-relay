@@ -17,7 +17,7 @@ use ctru_sys::{
     FSUSER_OpenDirectory, FSUSER_OpenFile, FS_Archive, FS_DirectoryEntry, FS_Path, Handle,
     ARCHIVE_ACTION_COMMIT_SAVE_DATA, R_FAILED, SECURESAVE_ACTION_DELETE, SECUREVALUE_SLOT_SD,
 };
-use std::io::{Error, Result};
+use std::io::{Error, ErrorKind, Result};
 
 fn failed(what: String, res: i32) -> Error {
     Error::other(format!("{what} [{res:#010X}]"))
@@ -112,23 +112,37 @@ pub(super) fn delete_file(archive: FS_Archive, path: FS_Path) -> Result<()> {
     Ok(())
 }
 
-/// Reads exactly `buf.len()` bytes at `offset`. Cloudpoint's note: the FS service sometimes
-/// reports failure with a full `bytes_read`; that read is good. Anything shorter is an error.
+/// Reads exactly `buf.len()` bytes at `offset`. A failed or short read is always an error.
 pub(super) fn read_file(handle: Handle, offset: u64, buf: &mut [u8]) -> Result<()> {
-    let want = buf.len() as u32;
-    let mut got: u32 = 0;
-    let res = unsafe { FSFILE_Read(handle, &mut got, offset, buf.as_mut_ptr() as *mut _, want) };
-    if got == want {
+    if buf.is_empty() {
         return Ok(());
     }
-    Err(failed(
-        format!("short read at offset {offset} ({got} of {want} bytes)"),
-        res,
-    ))
+    let want = u32::try_from(buf.len())
+        .map_err(|_| Error::new(ErrorKind::InvalidInput, "read chunk exceeds u32::MAX"))?;
+    let mut got: u32 = 0;
+    let res = unsafe { FSFILE_Read(handle, &mut got, offset, buf.as_mut_ptr() as *mut _, want) };
+    if R_FAILED(res) {
+        return Err(failed(
+            format!("could not read a file at offset {offset} ({got} of {want} bytes)"),
+            res,
+        ));
+    }
+    if got != want {
+        return Err(failed(
+            format!("short read at offset {offset} ({got} of {want} bytes)"),
+            res,
+        ));
+    }
+    Ok(())
 }
 
 /// Writes all of `buf` at `offset` with `flags` (e.g. `FS_WRITE_FLUSH`).
 pub(super) fn write_file(handle: Handle, offset: u64, buf: &[u8], flags: u32) -> Result<()> {
+    if buf.is_empty() {
+        return Ok(());
+    }
+    let want = u32::try_from(buf.len())
+        .map_err(|_| Error::new(ErrorKind::InvalidInput, "write chunk exceeds u32::MAX"))?;
     let mut written: u32 = 0;
     let res = unsafe {
         FSFILE_Write(
@@ -136,16 +150,16 @@ pub(super) fn write_file(handle: Handle, offset: u64, buf: &[u8], flags: u32) ->
             &mut written,
             offset,
             buf.as_ptr() as *const _,
-            buf.len() as u32,
+            want,
             flags,
         )
     };
     if R_FAILED(res) {
         return Err(failed("could not write a file".to_string(), res));
     }
-    if written != buf.len() as u32 {
+    if written != want {
         return Err(failed(
-            format!("short write ({written} of {} bytes)", buf.len()),
+            format!("short write ({written} of {want} bytes)"),
             res,
         ));
     }

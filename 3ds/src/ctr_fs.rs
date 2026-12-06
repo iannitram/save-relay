@@ -14,6 +14,9 @@
 
 mod ffi;
 
+use crate::ctr_path::{
+    extdata_low_id, join_dir_entry, parent_dirs, relative_to_inner, validate_inner,
+};
 use ctru_sys::{
     fsMakePath, FS_Archive, FS_Path, Handle, ARCHIVE_EXTDATA, ARCHIVE_USER_SAVEDATA,
     FS_ATTRIBUTE_DIRECTORY, FS_OPEN_READ, FS_OPEN_WRITE, FS_WRITE_FLUSH, MEDIATYPE_SD, PATH_ASCII,
@@ -57,7 +60,7 @@ impl SaveArchive {
                 ARCHIVE_USER_SAVEDATA as u32,
             ),
             ArchiveKind::ExtData { extdata_id } => (
-                [MEDIATYPE_SD as u32, extdata_id as u32, 0],
+                [MEDIATYPE_SD as u32, extdata_low_id(extdata_id)?, 0],
                 ARCHIVE_EXTDATA as u32,
             ),
         };
@@ -84,10 +87,11 @@ impl SaveArchive {
 
     fn walk(&self, dir: &str, out: &mut Vec<ArchiveFile>) -> Result<()> {
         let path = InnerPath::new(dir)?;
-        let handle = ffi::open_directory(self.handle, path.fs_path())?;
-        let entries = ffi::read_directory(handle);
-        ffi::close_directory(handle)?;
-        for entry in entries? {
+        let entries = {
+            let handle = Dir::open(self.handle, &path)?;
+            ffi::read_directory(handle.0)?
+        };
+        for entry in entries {
             let len = entry
                 .name
                 .iter()
@@ -95,10 +99,9 @@ impl SaveArchive {
                 .unwrap_or(entry.name.len());
             let name = String::from_utf16(&entry.name[..len])
                 .map_err(|_| Error::new(ErrorKind::InvalidData, "a file name is not UTF-16"))?;
-            check_segment(&name)?;
-            let full = format!("{dir}{name}");
+            let full = join_dir_entry(dir, &name)?;
             if entry.attributes & FS_ATTRIBUTE_DIRECTORY != 0 {
-                self.walk(&format!("{full}/"), out)?;
+                self.walk(&full, out)?;
             } else {
                 out.push(ArchiveFile {
                     path: full[1..].to_string(),
@@ -129,6 +132,10 @@ impl SaveArchive {
     }
 
     /// Writes `data` as the whole file at `rel`, creating it and its folders when missing.
+    ///
+    /// Note: for [`ArchiveKind::ExtData`], files cannot be resized in place and extdata has no
+    /// transactional commit, so changing a file's size deletes and recreates it. Callers should
+    /// back up important extdata before overwriting.
     pub fn write_file(&self, rel: &str, data: &[u8]) -> Result<()> {
         let path = InnerPath::relative(rel)?;
         let len = data.len() as u64;
@@ -153,21 +160,32 @@ impl SaveArchive {
             }
             Err(_) => {
                 // Missing: create each parent folder, then the file at its size.
-                let inner = path.as_str();
-                for (i, c) in inner.char_indices().skip(1) {
-                    if c == '/' {
-                        let dir = InnerPath::new(&inner[..=i])?;
-                        match ffi::open_directory(self.handle, dir.fs_path()) {
-                            Ok(h) => ffi::close_directory(h)?,
-                            Err(_) => ffi::create_directory(self.handle, dir.fs_path())?,
-                        }
+                for parent in parent_dirs(path.as_str()) {
+                    let dir = InnerPath::new(parent)?;
+                    if Dir::open(self.handle, &dir).is_err() {
+                        ffi::create_directory(self.handle, dir.fs_path())?;
                     }
                 }
                 ffi::create_file(self.handle, path.fs_path(), len)?;
             }
         }
+        if data.is_empty() {
+            return Ok(());
+        }
         let file = File::open(self.handle, &path, FS_OPEN_WRITE as u32)?;
-        ffi::write_file(file.0, 0, data, FS_WRITE_FLUSH as u32)
+        const STEP: usize = 256 * 1024;
+        let mut offset = 0;
+        while offset < data.len() {
+            let n = STEP.min(data.len() - offset);
+            ffi::write_file(
+                file.0,
+                offset as u64,
+                &data[offset..offset + n],
+                FS_WRITE_FLUSH as u32,
+            )?;
+            offset += n;
+        }
+        Ok(())
     }
 
     pub fn delete_file(&self, rel: &str) -> Result<()> {
@@ -194,6 +212,23 @@ impl Drop for SaveArchive {
     }
 }
 
+/// An open directory handle, closed on drop.
+struct Dir(Handle);
+
+impl Dir {
+    fn open(archive: FS_Archive, path: &InnerPath) -> Result<Dir> {
+        Ok(Dir(ffi::open_directory(archive, path.fs_path())?))
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        if let Err(e) = ffi::close_directory(self.0) {
+            log::warn!("closing a save directory: {e}");
+        }
+    }
+}
+
 /// An open file handle, closed on drop.
 struct File(Handle);
 
@@ -216,12 +251,7 @@ struct InnerPath(CString);
 
 impl InnerPath {
     fn new(inner: &str) -> Result<InnerPath> {
-        if !inner.is_ascii() {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                "save paths must be ASCII",
-            ));
-        }
+        validate_inner(inner)?;
         CString::new(inner)
             .map(InnerPath)
             .map_err(|_| Error::new(ErrorKind::InvalidInput, "a NUL in a save path"))
@@ -229,8 +259,7 @@ impl InnerPath {
 
     /// A save-relay relative path (`a/b.bin`), checked: no empty, `.` or `..` part.
     fn relative(rel: &str) -> Result<InnerPath> {
-        rel.split('/').try_for_each(check_segment)?;
-        InnerPath::new(&format!("/{rel}"))
+        InnerPath::new(&relative_to_inner(rel)?)
     }
 
     fn as_str(&self) -> &str {
@@ -240,14 +269,4 @@ impl InnerPath {
     fn fs_path(&self) -> FS_Path {
         unsafe { fsMakePath(PATH_ASCII, self.0.as_ptr() as *const _) }
     }
-}
-
-fn check_segment(s: &str) -> Result<()> {
-    if s.is_empty() || s == "." || s == ".." || s.contains(['/', '\\', '\0']) {
-        return Err(Error::new(
-            ErrorKind::InvalidInput,
-            format!("unsafe save path part: {s:?}"),
-        ));
-    }
-    Ok(())
 }
