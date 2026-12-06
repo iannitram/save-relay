@@ -442,6 +442,22 @@ JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeCheckpoint(
   return (jlong)(intptr_t)line;
 }
 
+JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativePushBounded(
+    JNIEnv *env, jobject thiz, jstring manifest, jstring saves,
+    jstring resolve, jint timeout_ms) {
+  (void)thiz;
+  const char *manifest_text = ENTER_STRING(manifest);
+  const char *saves_text = ENTER_STRING(saves);
+  const char *resolve_text = ENTER_STRING(resolve);
+  char *line = save_relay_push_bounded(
+      manifest_text, saves_text, resolve_text,
+      timeout_ms < 0 ? 0u : (uint32_t)timeout_ms);
+  LEAVE_STRING(manifest, manifest_text);
+  LEAVE_STRING(saves, saves_text);
+  LEAVE_STRING(resolve, resolve_text);
+  return (jlong)(intptr_t)line;
+}
+
 JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeStatus(
     JNIEnv *env, jobject thiz, jstring manifest, jstring saves) {
   (void)thiz;

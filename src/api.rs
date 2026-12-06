@@ -118,6 +118,11 @@ pub struct StatusData {
     /// A choice waiting for an answer on this machine (`wrap`, M12), `null` when none.
     #[serde(default)]
     pub pending: Option<PendingChoice>,
+    /// A push or checkpoint on this machine began and has not yet left the saves in step with
+    /// the server (the process ended mid-push, the network went, a conflict): the next `pull`
+    /// sends them first, or asks (#365).
+    #[serde(default)]
+    pub push_waiting: bool,
 }
 
 /// One row of `history`.

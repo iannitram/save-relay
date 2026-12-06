@@ -89,6 +89,21 @@ char *save_relay_status(const char *manifest_json, const char *saves_dir);
  * quit, clears the mark. Arguments and envelope as save_relay_push (command "push"). */
 char *save_relay_checkpoint(const char *manifest_json, const char *saves_dir, const char *resolve);
 
+/* The final push of an app that is ending (an Android activity being destroyed, an iOS app in
+ * applicationWillTerminate): save_relay_push on a worker thread, waited for at most `timeout_ms`
+ * (more than 0; about 3000 on Android), so the calling thread never hangs. Returns a `push`
+ * envelope (`ok: true`) with `data.state`:
+ *   - "done": the push finished within the bound; `data` also carries the normal `push` report.
+ *   - "late": still running past the bound; it keeps going while the process lives, and the
+ *     push-waiting flag stays raised until it finishes.
+ *   - "taken": another final push is already running (a new one is allowed once it finishes).
+ * Inner push failures within the bound and invalid arguments return the normal `push` error
+ * envelope (`ok: false`, no `error.class`). Every push and checkpoint raises a push-waiting flag
+ * before it sends anything and lowers it once the saves are in step, so a push cut short shows as
+ * `push_waiting` in save_relay_status and the next save_relay_pull sends the saves first. */
+char *save_relay_push_bounded(const char *manifest_json, const char *saves_dir,
+                              const char *resolve, uint32_t timeout_ms);
+
 /* Nextcloud setup, once per machine. The password goes to `cred_set` only. `device` and `root`
  * may be NULL. */
 char *save_relay_setup(const char *server, const char *user, const char *password,

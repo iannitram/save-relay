@@ -160,3 +160,18 @@ The same file holds `FileCredentialStore`: the refresh token and any app passwor
 </data-extraction-rules>
 ```
 
+## Bounded final push (`pushBounded`) and `push_waiting`
+
+Use `checkpoint` when the app goes to the background while the game keeps running (it uploads saves without clearing the open-elsewhere mark). Use `pushBounded(manifestJson, savesDir, resolve, timeoutMs)` when the Activity is being destroyed (`onDestroy`) or the app is exiting: it runs `push` on a worker thread and waits at most `timeoutMs` (must be `> 0`; defaults to `SaveRelay.FINAL_PUSH_TIMEOUT_MS`, 3000 ms) so shutdown never hangs.
+
+`pushBounded` returns a `push` envelope (`ok: true`) whose `data.state` distinguishes the three outcomes:
+
+- **`done`:** the push finished within `timeoutMs`. `data` also carries the normal `push` `SyncReport` fields (`action`, `revision`, `counts`, `message`, etc.).
+- **`late`:** the push is still running past `timeoutMs`. The worker keeps going while the process lives, and the `push_waiting` flag stays raised until the saves are in step.
+- **`taken`:** another final push is already running in this process. Once the running final push finishes, another `pushBounded` call is accepted.
+
+Inner push failures within `timeoutMs` and invalid arguments (such as `timeoutMs <= 0`) return the normal `push` error envelope (`ok: false`, `error.code`, `error.message`).
+
+### `push_waiting` flag
+
+Before `pushBounded` spawns its worker (and before `push` or `checkpoint` sends any request), the library writes a durable `push-waiting/<game>.json` marker in the app's data folder; it clears the marker once a sync leaves the saves in step with the server. `status` reports it as `data.push_waiting`. If the OS kills the process after `late` or mid-push, the next launch sees `push_waiting: true` in `status` and its `pull` uploads the local saves first. Keep the application-level `SaveRelay` singleton alive across shutdown rather than calling `close()` while a `late` push may still be running.
