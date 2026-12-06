@@ -85,11 +85,11 @@ impl<W: Write> Write for HashingWriter<W> {
     }
 }
 
-/// A reader over a save file that hashes (SHA-256) its bytes in file order as they are first
-/// read, so an upload can check that what it sent is the file that was scanned without
-/// reading it twice or holding it (K5). A chunked upload may seek back and read bytes again
-/// (they are not hashed twice); a seek to the start begins a new pass and a new hash; a read
-/// that skips bytes leaves the hash incomplete.
+/// A reader over a save file that hashes (SHA-256) its bytes in file order as they are read, so
+/// an upload can check that what it sent is the file that was scanned without reading it twice
+/// or holding it (K5). A seek to the start begins a new pass and a new hash; any non-sequential
+/// read (skipping bytes or re-reading an earlier non-zero offset whose bytes on disk could have
+/// changed) leaves the hash incomplete.
 pub(crate) struct HashingReader<R: Read + Seek> {
     inner: R,
     hasher: Sha256,
@@ -97,7 +97,7 @@ pub(crate) struct HashingReader<R: Read + Seek> {
     pos: u64,
     /// Bytes `0..hashed` are in `hasher`.
     hashed: u64,
-    /// A read began past `hashed`: some bytes were never hashed.
+    /// A read began away from `hashed`: some bytes were skipped or re-read without re-hashing.
     gap: bool,
 }
 
@@ -112,7 +112,8 @@ impl<R: Read + Seek> HashingReader<R> {
         }
     }
 
-    /// The hash of bytes `0..len`, lowercase hex, when exactly those were read with no gap.
+    /// The hash of bytes `0..len`, lowercase hex, when exactly those were read in order with no
+    /// gap or mid-file rewind.
     pub(crate) fn finish(self, len: u64) -> Option<String> {
         (!self.gap && self.hashed == len).then(|| hex(self.hasher.finalize()))
     }
@@ -122,12 +123,13 @@ impl<R: Read + Seek> Read for HashingReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.inner.read(buf)?;
         let end = self.pos + n as u64;
-        if self.pos > self.hashed && n > 0 {
-            self.gap = true;
-        } else if end > self.hashed {
-            let skip = (self.hashed - self.pos) as usize;
-            self.hasher.update(&buf[skip..n]);
-            self.hashed = end;
+        if n > 0 {
+            if self.pos != self.hashed {
+                self.gap = true;
+            } else {
+                self.hasher.update(&buf[..n]);
+                self.hashed = end;
+            }
         }
         self.pos = end;
         Ok(n)
@@ -255,4 +257,39 @@ fn path_string(path: &Path) -> String {
         .map(|component| component.as_os_str().to_string_lossy())
         .collect::<Vec<_>>()
         .join("/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn hashing_reader_accepts_sequential_and_restart_and_refuses_mid_file_rewind() {
+        let data = b"abcdefghij";
+        let mut reader = HashingReader::new(Cursor::new(data.to_vec()));
+        let mut buf = [0u8; 4];
+        reader.read_exact(&mut buf).unwrap();
+        // Restarting from 0 begins a fresh pass.
+        reader.seek(SeekFrom::Start(0)).unwrap();
+        let mut all = Vec::new();
+        reader.read_to_end(&mut all).unwrap();
+        assert_eq!(reader.finish(data.len() as u64), Some(hash_bytes(data)));
+
+        // Seeking backward to a non-zero offset and re-reading invalidates the hash.
+        let mut reader = HashingReader::new(Cursor::new(data.to_vec()));
+        let mut buf = [0u8; 6];
+        reader.read_exact(&mut buf).unwrap();
+        reader.seek(SeekFrom::Start(3)).unwrap();
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).unwrap();
+        assert_eq!(reader.finish(data.len() as u64), None);
+
+        // Skipping forward past hashed bytes invalidates the hash.
+        let mut reader = HashingReader::new(Cursor::new(data.to_vec()));
+        reader.seek(SeekFrom::Start(4)).unwrap();
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).unwrap();
+        assert_eq!(reader.finish(data.len() as u64), None);
+    }
 }

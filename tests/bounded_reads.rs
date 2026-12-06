@@ -527,12 +527,169 @@ impl Transport for Plain {
     }
 }
 
-/// A reader that must never be read.
+/// A reader that must never be read (supports `Seek` so `Remote::put_file` can test it too).
 struct Untouched;
 
 impl Read for Untouched {
     fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
         panic!("read")
+    }
+}
+
+impl std::io::Seek for Untouched {
+    fn seek(&mut self, _: std::io::SeekFrom) -> std::io::Result<u64> {
+        Ok(0)
+    }
+}
+
+#[test]
+fn webdav_put_file_on_non_streaming_transport_preserves_request_body_too_large() {
+    let plain = Arc::new(Plain::default());
+    let dav = WebDav::new(
+        "https://cloud.test/remote.php/dav/files/me/",
+        "me",
+        Secret::new("app-password"),
+        plain.clone(),
+    )
+    .with_stream_threshold(THRESHOLD);
+    let err = dav
+        .put_file(
+            "save-relay/g/big.sav",
+            &mut Untouched,
+            MAX_REQUEST_BODY as u64 + 1,
+            &Precondition::Any,
+        )
+        .unwrap_err();
+    match err {
+        Error::TooLarge(message) => {
+            assert!(
+                message.contains("request body") && message.contains(&MAX_REQUEST_BODY.to_string()),
+                "unexpected message: {message}"
+            );
+        }
+        other => panic!("expected TooLarge, got {other:?}"),
+    }
+    assert!(plain.sent.lock().unwrap().is_empty());
+}
+
+#[test]
+fn drive_resumable_upload_resumes_partial_chunk_without_rereading_modified_bytes() {
+    struct PartialDrive {
+        inner: Arc<FakeDrive>,
+        cut_once: Mutex<Option<PathBuf>>,
+    }
+    impl Transport for PartialDrive {
+        fn send(&self, request: &Request) -> Result<Response> {
+            if request.method == "PUT" && request.url.contains("upload_id=") {
+                if let Some(path) = self.cut_once.lock().unwrap().take() {
+                    // Simulate Drive committing only half of the first chunk, while the game
+                    // rewrites the unacknowledged second half on disk before the next PUT.
+                    let mut shorter = request.clone();
+                    shorter.body.truncate(CHUNK / 2);
+                    let response = self.inner.send(&shorter)?;
+                    let mut modified = fs::read(&path).unwrap();
+                    for byte in &mut modified[CHUNK / 2..CHUNK] {
+                        *byte ^= 0xFF;
+                    }
+                    fs::write(&path, modified).unwrap();
+                    return Ok(response);
+                }
+            }
+            self.inner.send(request)
+        }
+    }
+
+    let (src, set) = saves("drive-partial");
+    let fake = Arc::new(FakeDrive::new());
+    let transport: Arc<dyn Transport> = Arc::new(PartialDrive {
+        inner: fake.clone(),
+        cut_once: Mutex::new(Some(src.join("big.sav"))),
+    });
+    let tokens = TokenSource::new(
+        &GOOGLE,
+        GOOGLE_DESKTOP,
+        Secret::new(REFRESH_TOKEN),
+        transport.clone(),
+        clock,
+    );
+    let backend = Drive::new(tokens, transport, clock)
+        .with_wait(Arc::new(|_| panic!("unexpected retry")))
+        .with_streaming(THRESHOLD, CHUNK);
+
+    upload_entry(&backend, &layout(), GAME, ENTRY, &src, &set).unwrap();
+    let dest = temp("drive-partial-out");
+    download_entry(
+        &backend,
+        &layout(),
+        GAME,
+        ENTRY,
+        &set,
+        &dest,
+        &SaveSet::default(),
+    )
+    .unwrap();
+    // The uploaded bytes must be the original scanned bytes, never the mid-upload mutation.
+    assert_eq!(fs::read(dest.join("big.sav")).unwrap(), data(BIG, 0));
+}
+
+#[test]
+fn drive_resumable_upload_rejects_bad_308_ranges() {
+    struct BadRangeDrive {
+        inner: Arc<FakeDrive>,
+        puts: Mutex<usize>,
+        reply_range: String,
+        on_put: usize,
+    }
+    impl Transport for BadRangeDrive {
+        fn send(&self, request: &Request) -> Result<Response> {
+            if request.method == "PUT" && request.url.contains("upload_id=") {
+                let mut puts = self.puts.lock().unwrap();
+                *puts += 1;
+                if *puts == self.on_put {
+                    return Ok(Response::new(308, "").header("Range", &self.reply_range));
+                }
+            }
+            self.inner.send(request)
+        }
+    }
+
+    let bytes = data(3 * CHUNK, 7);
+    for (on_put, reply_range) in [
+        // Claims bytes beyond what was sent (skipping unsent bytes).
+        (1, format!("bytes=0-{}", 2 * CHUNK - 1)),
+        // Moves backwards below the previously confirmed offset.
+        (2, "bytes=0-0".to_string()),
+    ] {
+        let fake = Arc::new(FakeDrive::new());
+        let transport: Arc<dyn Transport> = Arc::new(BadRangeDrive {
+            inner: fake,
+            puts: Mutex::new(0),
+            reply_range,
+            on_put,
+        });
+        let tokens = TokenSource::new(
+            &GOOGLE,
+            GOOGLE_DESKTOP,
+            Secret::new(REFRESH_TOKEN),
+            transport.clone(),
+            clock,
+        );
+        let backend = Drive::new(tokens, transport, clock)
+            .with_wait(Arc::new(|_| panic!("unexpected retry")))
+            .with_streaming(THRESHOLD, CHUNK);
+        backend.mkcol("dir").unwrap();
+        let err = backend
+            .put_file(
+                "dir/f.bin",
+                &mut Cursor::new(bytes.clone()),
+                bytes.len() as u64,
+                &Precondition::Any,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Server(ref msg) if msg.contains("bad upload range")),
+            "expected bad upload range for put #{on_put}, got {err:?}"
+        );
     }
 }
 
@@ -691,5 +848,28 @@ mod ureq_transport {
             (404, "not here".to_string())
         );
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn send_streaming_reports_a_shrunk_file_as_io_not_unreachable() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            while matches!(stream.read(&mut buf), Ok(n) if n > 0) {}
+        });
+        let err = UreqTransport::new()
+            .send_streaming(
+                &Request::new("PUT", &format!("http://{address}/f")),
+                &mut &b"short"[..],
+                1024 * 1024,
+            )
+            .unwrap_err();
+        server.join().unwrap();
+        assert!(
+            matches!(err, Error::Io(ref msg) if msg.contains("got shorter")),
+            "expected Io(\"..got shorter..\"), got {err:?}"
+        );
     }
 }

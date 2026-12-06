@@ -528,12 +528,15 @@ impl crate::remote::Remote for WebDav {
         let response = self
             .transport
             .send_streaming(&request, source, len)
-            .map_err(|error| {
-                crate::http::too_large(
-                    error,
+            .map_err(|error| match error {
+                // Preserve a request-body refusal (e.g. a non-streaming transport past 256 MiB)
+                // instead of rewriting it as an oversized response.
+                Error::TooLarge(_) => error,
+                other => crate::http::too_large(
+                    other,
                     &format!("the answer to PUT {path}"),
                     crate::http::MAX_ANSWER_BYTES as u64,
-                )
+                ),
             })?;
         let response = Self::judge("PUT", path, response, &[200, 201, 204])?;
         self.put_etag(path, response)

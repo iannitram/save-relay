@@ -297,11 +297,11 @@ impl Drive {
     }
 
     /// `Remote::put_file` sends a file over `threshold` bytes as a resumable upload in
-    /// `chunk`-byte requests (at least 1). Drive itself wants a multiple of
-    /// `RESUMABLE_GRANULE`; tests pass a few bytes to the fake.
+    /// `chunk`-byte requests (clamped to 1 to `http::MAX_REQUEST_BODY`). Drive itself wants a
+    /// multiple of `RESUMABLE_GRANULE`; tests pass a few bytes to the fake.
     pub fn with_streaming(mut self, threshold: u64, chunk: usize) -> Drive {
         self.stream_threshold = threshold;
-        self.upload_chunk = chunk.max(1);
+        self.upload_chunk = chunk.clamp(1, crate::http::MAX_REQUEST_BODY);
         self
     }
 
@@ -591,22 +591,38 @@ impl Drive {
         )?;
         let session = opened
             .header_value("Location")
+            .map(str::trim)
             .filter(|url| url.starts_with(&format!("{UPLOAD}/")))
             .ok_or_else(|| Error::Server("drive: no upload session in the answer".into()))?
             .to_string();
         let mut offset = 0u64;
         let mut stalls = 0;
+        // Keep the current chunk across retries/partial acks so `source` is read once in order
+        // and never sought backward (keeping `HashingReader`'s bytes identical to what is sent).
+        let mut chunk = Vec::new();
+        let mut chunk_start = 0u64;
         loop {
             let take = (len - offset).min(self.upload_chunk as u64) as usize;
-            let mut chunk = vec![0u8; take];
-            source.seek(std::io::SeekFrom::Start(offset))?;
-            source.read_exact(&mut chunk).map_err(|error| {
-                if error.kind() == std::io::ErrorKind::UnexpectedEof {
-                    Error::Io("the file got shorter while it was uploaded".into())
-                } else {
-                    error.into()
-                }
-            })?;
+            if offset >= chunk_start && offset <= chunk_start + chunk.len() as u64 {
+                chunk.drain(..(offset - chunk_start) as usize);
+                chunk_start = offset;
+            } else {
+                chunk.clear();
+                chunk_start = offset;
+            }
+            if chunk.len() < take {
+                let have = chunk.len();
+                let read_at = chunk_start + have as u64;
+                chunk.resize(take, 0);
+                source.seek(std::io::SeekFrom::Start(read_at))?;
+                source.read_exact(&mut chunk[have..]).map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::UnexpectedEof {
+                        Error::Io("the file got shorter while it was uploaded".into())
+                    } else {
+                        error.into()
+                    }
+                })?;
+            }
             let range = if take == 0 {
                 format!("bytes */{len}")
             } else {
@@ -615,15 +631,23 @@ impl Drive {
             let response = self.send_inner(
                 Request::new("PUT", &session)
                     .header("Content-Range", &range)
-                    .body(chunk),
+                    .body(chunk.clone()),
                 name,
                 None,
                 &[308],
                 SYNC_RETRIES,
             )?;
             if response.status != 308 {
-                return Ok((parse_file(&response.text())?, server_secs(&response)));
+                let written = parse_file(&response.text())?;
+                if written.size != len {
+                    return Err(Error::Server(format!(
+                        "drive: the uploaded file is {} bytes, expected {len}",
+                        written.size
+                    )));
+                }
+                return Ok((written, server_secs(&response)));
             }
+            let sent_end = offset + take as u64;
             // `Range: bytes=0-<last>`; none means no byte is held yet.
             let held = match response.header_value("Range") {
                 None => 0,
@@ -632,10 +656,12 @@ impl Drive {
                     .strip_prefix("bytes=0-")
                     .and_then(|last| last.parse::<u64>().ok())
                     .and_then(|last| last.checked_add(1))
-                    .filter(|held| *held <= len)
                     .ok_or_else(|| Error::Server("drive: a bad upload range".into()))?,
             };
-            if held <= offset && take > 0 {
+            if held < offset || held > sent_end {
+                return Err(Error::Server("drive: a bad upload range".into()));
+            }
+            if held == offset && take > 0 {
                 stalls += 1;
                 if stalls > MAX_STALLS {
                     return Err(Error::Server("drive: the upload made no progress".into()));

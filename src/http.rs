@@ -277,11 +277,15 @@ impl Transport for UreqTransport {
         let mut exact = Exact {
             inner: body,
             left: len,
+            failed: None,
         };
         let response = match outgoing.send(&mut exact) {
             Ok(response) => response,
             Err(ureq::Error::Status(_, response)) => response,
             Err(ureq::Error::Transport(error)) => {
+                if let Some(message) = exact.failed {
+                    return Err(Error::Io(message));
+                }
                 return Err(Error::Unreachable(format!("{host}: {:?}", error.kind())));
             }
         };
@@ -334,6 +338,9 @@ impl UreqTransport {
 struct Exact<'a> {
     inner: &'a mut dyn Read,
     left: u64,
+    /// Set when reading from `inner` itself failed (not a network write error), so
+    /// `send_streaming` can surface `Error::Io` instead of `Error::Unreachable`.
+    failed: Option<String>,
 }
 
 #[cfg(feature = "http")]
@@ -345,11 +352,20 @@ impl Read for Exact<'_> {
         let want = buf
             .len()
             .min(usize::try_from(self.left).unwrap_or(usize::MAX));
-        let n = self.inner.read(&mut buf[..want])?;
+        let n = match self.inner.read(&mut buf[..want]) {
+            Ok(n) => n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => return Err(error),
+            Err(error) => {
+                self.failed = Some(error.to_string());
+                return Err(error);
+            }
+        };
         if n == 0 {
+            let message = "the file got shorter while it was uploaded";
+            self.failed = Some(message.into());
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
-                "the file got shorter while it was uploaded",
+                message,
             ));
         }
         self.left -= n as u64;

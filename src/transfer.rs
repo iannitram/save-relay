@@ -100,12 +100,19 @@ fn upload_files(
 fn upload_file(remote: &dyn Remote, path: &str, local: &Path, file: &FileEntry) -> Result<()> {
     let handle = fs::File::open(local).map_err(|e| io_err(local, e))?;
     let len = handle.metadata().map_err(|e| io_err(local, e))?.len();
-    let mut reader = HashingReader::new(handle);
     let changed = || Error::Io(format!("{} changed while uploading", file.path));
+    if len != file.size {
+        return Err(changed());
+    }
+    let mut reader = HashingReader::new(handle);
     match remote.put_file(path, &mut reader, len, &Precondition::Any) {
         Ok(_) => {}
-        // A file that shrank under the reader is the game writing, not a disk fault.
-        Err(Error::Io(message)) if message.contains("got shorter") => return Err(changed()),
+        // A file that changed size under the reader is the game writing, not a disk fault.
+        Err(Error::Io(message))
+            if message.contains("got shorter") || message.contains("changed size") =>
+        {
+            return Err(changed());
+        }
         Err(error) => return Err(error),
     }
     if reader.finish(len).as_deref() != Some(file.sha256.as_str()) {
