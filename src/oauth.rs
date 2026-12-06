@@ -11,12 +11,16 @@
 //!   phone (RFC 8628), polled by `setup --finish`. This is the Game Mode path.
 //!
 //! The refresh token goes to the credential store (`service::token_account`) and nowhere
-//! else; access tokens live in memory only (`TokenSource`). The pure parts (PKCE, URLs, the
-//! redirect, token answers, expiry) are separate functions so each is tested on its own.
+//! else; access tokens live in memory only (`TokenSource`). A refresh token the service rotates
+//! is stored the moment it is issued (`TokenSource::storing_rotation_in`), and a store that
+//! refuses it stops the command with `Error::TokenNotStored` (K8). Token-endpoint forms and
+//! answers are wiped from memory once read, and every token is a `Secret`, wiped when dropped.
+//! The pure parts (PKCE, URLs, the redirect, token answers, expiry) are separate functions so
+//! each is tested on its own.
 
 use crate::clients::Client;
-use crate::creds::Secret;
-use crate::error::Result;
+use crate::creds::{CredentialStore, Secret};
+use crate::error::{Error, Result};
 use crate::http::{Request, Transport};
 use crate::service::Service;
 use crate::stamp::Clock;
@@ -26,6 +30,7 @@ use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use zeroize::{Zeroize, Zeroizing};
 
 /// Refresh an access token this many seconds before it expires.
 pub const REFRESH_MARGIN: u64 = 60;
@@ -268,6 +273,26 @@ pub struct Tokens {
     pub refresh: Option<Secret>,
 }
 
+/// POST `pairs` as a form to a token endpoint. The form (it carries a refresh token, a code, a
+/// PKCE verifier or a client secret) and the raw answer (it carries the tokens) are wiped once
+/// sent and read (K8); the answer comes back as text that wipes itself when dropped. A transport
+/// failure is returned as it is.
+fn post_token_form(
+    transport: &dyn Transport,
+    url: &str,
+    pairs: &[(&str, &str)],
+) -> Result<(u16, Zeroizing<String>)> {
+    let mut request = Request::new("POST", url)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(form_encode(pairs).into_bytes());
+    let sent = transport.send(&request);
+    request.body.zeroize();
+    let mut response = sent?;
+    let text = Zeroizing::new(response.text());
+    response.body.zeroize();
+    Ok((response.status, text))
+}
+
 /// Read a token endpoint's answer (a code exchange or a refresh), checked in this order:
 ///
 /// 1. status 500-599, or a body that is not JSON: `Error::Server("token endpoint: <status>")`;
@@ -342,6 +367,16 @@ pub fn needs_refresh(expires_at: u64, now: u64) -> bool {
 /// Interior mutability (a `Mutex`), used through `&self` by a backend. A clone shares the state
 /// (the cached access token and any rotated refresh token), so a command can keep one clone to
 /// read `rotated()` after a backend took the other.
+///
+/// A service may answer a refresh with a new refresh token (rotation; Google and Dropbox both
+/// can), after which the old one may stop working. Inside `storing_rotation_in` the new one is
+/// written to the credential store before `bearer` hands out the access token that came with
+/// it; when the store refuses, `bearer` fails with `Error::TokenNotStored` (and keeps failing,
+/// trying the store again first, until it takes the token), so a command never carries on with a
+/// token that would be lost. Outside such a scope a rotated token waits in `rotated()`.
+///
+/// Not `Send`: the scope's store is borrowed, and only the thread that opened the scope may
+/// reach it.
 #[derive(Clone)]
 pub struct TokenSource {
     provider: &'static Provider,
@@ -351,11 +386,39 @@ pub struct TokenSource {
     state: Arc<Mutex<State>>,
 }
 
-#[derive(Debug)]
 struct State {
     cached: Option<Tokens>,
     refresh: Secret,
+    /// Issued by the service and not yet stored (with a store) or taken by `rotated()`.
     rotated: Option<Secret>,
+    /// Where a rotated token goes, while a `storing_rotation_in` scope runs.
+    store: Option<RotationStore>,
+}
+
+/// The credential store and account of a `storing_rotation_in` scope.
+///
+/// `store` is a borrowed `&dyn CredentialStore` with its lifetime erased. It is set only by
+/// `storing_rotation_in`, which puts the previous value back before it returns or unwinds, so it
+/// is never read after the borrow ends. The raw pointer also makes `State`, and so
+/// `TokenSource`, neither `Send` nor `Sync`: no other thread can reach it while it is set.
+struct RotationStore {
+    store: *const (dyn CredentialStore + 'static),
+    account: String,
+}
+
+impl RotationStore {
+    /// Write `secret` to the scope's store; a refusal is `Error::TokenNotStored`.
+    fn keep(&self, secret: &Secret) -> Result<()> {
+        // SAFETY: see `RotationStore`: the borrow this pointer came from outlives the scope that
+        // set it, and only that scope's thread reads it.
+        let store = unsafe { &*self.store };
+        store.set(&self.account, secret).map_err(|error| {
+            Error::TokenNotStored(match error {
+                Error::Credentials(why) => why,
+                other => other.code().to_string(),
+            })
+        })
+    }
 }
 
 impl fmt::Debug for TokenSource {
@@ -375,6 +438,9 @@ impl TokenSource {
         transport: Arc<dyn Transport>,
         clock: Clock,
     ) -> TokenSource {
+        // The state is shared by clones on one thread only (`Transport` is not `Send` either);
+        // the scope's store pointer makes it neither `Send` nor `Sync` on purpose.
+        #[allow(clippy::arc_with_non_send_sync)]
         TokenSource {
             provider,
             client,
@@ -384,14 +450,22 @@ impl TokenSource {
                 cached: None,
                 refresh,
                 rotated: None,
+                store: None,
             })),
         }
     }
 
     /// A valid access token: the cached one, or a new one from the token endpoint when none is
-    /// cached or `needs_refresh`. `invalid_grant` is `Error::ReauthNeeded`.
+    /// cached or `needs_refresh`. `invalid_grant` is `Error::ReauthNeeded`. Inside
+    /// `storing_rotation_in`, a rotated refresh token is stored first; a store that refuses it is
+    /// `Error::TokenNotStored`, now and on every later call until the store takes it.
     pub fn bearer(&self) -> Result<Secret> {
         let mut state = self.state.lock().expect("token source lock poisoned");
+        // A rotation an earlier call could not store is stored before anything uses its tokens.
+        if let (Some(store), Some(rotated)) = (&state.store, &state.rotated) {
+            store.keep(rotated)?;
+            state.rotated = None;
+        }
         let now = (self.clock)();
         if let Some(ref tokens) = state.cached {
             if !needs_refresh(tokens.expires_at, now) {
@@ -399,35 +473,28 @@ impl TokenSource {
             }
         }
 
-        let refresh_token = state.refresh.expose();
         let mut pairs: Vec<(&str, &str)> = Vec::new();
         pairs.push(("client_id", self.client.id));
         if self.provider.service == Service::Gdrive {
             pairs.push(("client_secret", self.client.secret.unwrap_or("")));
         }
-        pairs.push(("refresh_token", refresh_token));
+        pairs.push(("refresh_token", state.refresh.expose()));
         pairs.push(("grant_type", "refresh_token"));
 
-        let body = form_encode(&pairs);
-        let request = Request::new("POST", self.provider.token_url)
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .body(body.into_bytes());
-
-        let response = self.transport.send(&request)?;
-        let tokens = parse_token_response(
-            self.provider.service,
-            response.status,
-            &response.text(),
-            now,
-        )?;
-
-        if let Some(ref new_refresh) = tokens.refresh {
-            state.refresh = new_refresh.clone();
-            state.rotated = Some(new_refresh.clone());
-        }
+        let (status, text) = post_token_form(&*self.transport, self.provider.token_url, &pairs)?;
+        let tokens = parse_token_response(self.provider.service, status, &text, now)?;
 
         let access = tokens.access.clone();
+        let issued = tokens.refresh.clone();
         state.cached = Some(tokens);
+        if let Some(new_refresh) = issued {
+            state.refresh = new_refresh.clone();
+            state.rotated = Some(new_refresh);
+            if let (Some(store), Some(rotated)) = (&state.store, &state.rotated) {
+                store.keep(rotated)?;
+                state.rotated = None;
+            }
+        }
         Ok(access)
     }
 
@@ -437,11 +504,55 @@ impl TokenSource {
         state.cached = None;
     }
 
-    /// A new refresh token the service sent on a refresh, which the caller must store in place
-    /// of the old one; `None` when it did not rotate.
+    /// A new refresh token the service sent on a refresh and that is not stored yet, which the
+    /// caller must store in place of the old one; `None` when it did not rotate, or when
+    /// `storing_rotation_in` already stored it. Taken once.
     pub fn rotated(&self) -> Option<Secret> {
         let mut state = self.state.lock().expect("token source lock poisoned");
         state.rotated.take()
+    }
+
+    /// Run `work` with every refresh token the service rotates written to `store` under `account`
+    /// the moment it is issued, before the access token that came with it is handed out (K8).
+    /// A store that refuses makes `bearer` fail with `Error::TokenNotStored`; the token then
+    /// stays in `rotated()` for the caller to try once more. Outside `work`, nothing is stored.
+    /// Scopes nest; the outer one is back in force when the inner one returns.
+    pub fn storing_rotation_in<R>(
+        &self,
+        store: &dyn CredentialStore,
+        account: &str,
+        work: impl FnOnce() -> R,
+    ) -> R {
+        /// Puts the previous scope back when `work` returns or unwinds.
+        struct Restore<'a> {
+            state: &'a Mutex<State>,
+            previous: Option<RotationStore>,
+        }
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.store = self.previous.take();
+            }
+        }
+
+        let borrowed: *const (dyn CredentialStore + '_) = store;
+        // SAFETY: only the lifetime is erased. `Restore` takes the pointer out of the state
+        // before this function returns or unwinds, while `store` is still borrowed, and the
+        // state cannot leave this thread (`RotationStore` is neither `Send` nor `Sync`).
+        let erased: *const (dyn CredentialStore + 'static) =
+            unsafe { std::mem::transmute(borrowed) };
+        let previous = {
+            let mut state = self.state.lock().expect("token source lock poisoned");
+            state.store.replace(RotationStore {
+                store: erased,
+                account: account.to_string(),
+            })
+        };
+        let _restore = Restore {
+            state: &self.state,
+            previous,
+        };
+        work()
     }
 }
 
@@ -474,7 +585,7 @@ struct PendingRecord {
 
 impl Pending {
     pub fn to_secret(&self) -> Secret {
-        let record = PendingRecord {
+        let mut record = PendingRecord {
             service: self.service,
             url: self.url.clone(),
             user_code: self.user_code.clone(),
@@ -483,6 +594,8 @@ impl Pending {
             secret: self.secret.expose().to_string(),
         };
         let json = serde_json::to_string(&record).expect("pending sign-in serializes to JSON");
+        // The copy of the verifier or device code made for the record (K8).
+        record.secret.zeroize();
         Secret::new(json)
     }
 
@@ -798,12 +911,8 @@ fn exchange_code(
         }
     }
 
-    let body = form_encode(&pairs);
-    let req = Request::new("POST", provider.token_url)
-        .header("Content-Type", "application/x-www-form-urlencoded")
-        .body(body.into_bytes());
-    let resp = transport.send(&req)?;
-    parse_token_response(provider.service, resp.status, &resp.text(), (now)())
+    let (status, text) = post_token_form(transport, provider.token_url, &pairs)?;
+    parse_token_response(provider.service, status, &text, (now)())
 }
 
 /// A sign-in the app's own browser session completes (Android Custom Tabs, iOS
@@ -1047,13 +1156,8 @@ pub fn finish_code_with_sleep(
                 ("code_verifier", pending.secret.expose()),
             ];
 
-            let body = form_encode(&pairs);
-            let request = Request::new("POST", provider.token_url)
-                .header("Content-Type", "application/x-www-form-urlencoded")
-                .body(body.into_bytes());
-
-            let response = transport.send(&request)?;
-            parse_token_response(Service::Dropbox, response.status, &response.text(), (now)())
+            let (status, text) = post_token_form(transport, provider.token_url, &pairs)?;
+            parse_token_response(Service::Dropbox, status, &text, (now)())
         }
         Service::Gdrive => {
             // A server interval of 0 would poll with no pause: floor it at one second.
@@ -1076,14 +1180,7 @@ pub fn finish_code_with_sleep(
                     }
                 }
 
-                let body = form_encode(&pairs);
-                let request = Request::new("POST", provider.token_url)
-                    .header("Content-Type", "application/x-www-form-urlencoded")
-                    .body(body.into_bytes());
-
-                let response = transport.send(&request)?;
-                let status = response.status;
-                let text = response.text();
+                let (status, text) = post_token_form(transport, provider.token_url, &pairs)?;
 
                 if (500..=599).contains(&status) {
                     return Err(crate::error::Error::Server(format!(

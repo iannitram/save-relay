@@ -25,6 +25,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
+use zeroize::{Zeroize, Zeroizing};
 
 /// One change at a time within the process (a sign-in on one thread, a push on another).
 static FILE_STORE_LOCK: Mutex<()> = Mutex::new(());
@@ -36,6 +37,17 @@ fn lock() -> MutexGuard<'static, ()> {
 /// An error from what failed only: never the file's bytes or a secret.
 fn store_error(what: &str) -> Error {
     Error::Credentials(format!("the login file {what}"))
+}
+
+/// The file's logins in memory. Every secret in it is wiped when it is dropped (K8).
+struct Logins(BTreeMap<String, String>);
+
+impl Drop for Logins {
+    fn drop(&mut self) {
+        for secret in self.0.values_mut() {
+            secret.zeroize();
+        }
+    }
 }
 
 /// The logins in one private file. `Debug` shows the path only.
@@ -63,22 +75,31 @@ impl FileStore {
         &self.path
     }
 
-    fn load(&self) -> Result<BTreeMap<String, String>> {
+    fn load(&self) -> Result<Logins> {
         match std::fs::read(&self.path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| store_error("does not read")),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+            Ok(bytes) => {
+                let bytes = Zeroizing::new(bytes);
+                serde_json::from_slice(&bytes)
+                    .map(Logins)
+                    .map_err(|_| store_error("does not read"))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(Logins(BTreeMap::new()))
+            }
             Err(_) => Err(store_error("cannot be read")),
         }
     }
 
-    fn save(&self, all: &BTreeMap<String, String>) -> Result<()> {
+    fn save(&self, all: &Logins) -> Result<()> {
         let parent = match self.path.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => parent,
             _ => Path::new("."),
         };
         create_private_dir(parent)?;
         tighten_existing(&self.path)?;
-        let bytes = serde_json::to_vec(all).map_err(|_| store_error("cannot be written"))?;
+        let bytes = Zeroizing::new(
+            serde_json::to_vec(&all.0).map_err(|_| store_error("cannot be written"))?,
+        );
         craft_atomic::WriteOptions::default()
             .with_new_file_permissions(craft_atomic::NewFilePermissions::Private)
             .atomic_write(&self.path, &bytes)
@@ -154,13 +175,16 @@ fn create_private_dir(dir: &Path) -> Result<()> {
 impl CredentialStore for FileStore {
     fn get(&self, account: &str) -> Result<Option<Secret>> {
         let _one = lock();
-        Ok(self.load()?.remove(account).map(Secret::new))
+        let mut all = self.load()?;
+        Ok(all.0.remove(account).map(Secret::new))
     }
 
     fn set(&self, account: &str, secret: &Secret) -> Result<()> {
         let _one = lock();
         let mut all = self.load()?;
-        all.insert(account.to_owned(), secret.expose().to_owned());
+        if let Some(mut old) = all.0.insert(account.to_owned(), secret.expose().to_owned()) {
+            old.zeroize();
+        }
         self.save(&all)
     }
 
@@ -168,10 +192,11 @@ impl CredentialStore for FileStore {
     fn delete(&self, account: &str) -> Result<()> {
         let _one = lock();
         let mut all = self.load()?;
-        if all.remove(account).is_none() {
-            return Ok(());
+        match all.0.remove(account) {
+            Some(mut old) => old.zeroize(),
+            None => return Ok(()),
         }
-        if all.is_empty() {
+        if all.0.is_empty() {
             match std::fs::remove_file(&self.path) {
                 Ok(()) => Ok(()),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),

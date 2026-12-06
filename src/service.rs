@@ -103,10 +103,40 @@ pub fn token_account(service: Service, user: &str) -> Result<String> {
 }
 
 /// A backend opened for a command, and the token source behind it (Google Drive and Dropbox
-/// only). After the command, the caller stores `tokens.rotated()` when it is `Some`.
+/// only). Run the command inside `storing_rotation`, so a rotated refresh token is stored the
+/// moment the service issues it.
 pub struct Opened {
     pub remote: Box<dyn Remote>,
     pub tokens: Option<TokenSource>,
+}
+
+/// Run `work`, a command over the backend `tokens` feeds, with every refresh token the service
+/// rotates written to `store` under the config's `token_account` the moment it is issued
+/// (`TokenSource::storing_rotation_in`, K8). A store that refuses it fails the command with
+/// `Error::TokenNotStored` before the new token is used any further; the store is then tried
+/// once more after `work`, so a store that recovered still keeps the token. `work`'s own error
+/// comes first. With no token source (Nextcloud) this is just `work()`.
+pub fn storing_rotation<T>(
+    tokens: Option<&TokenSource>,
+    config: &Config,
+    store: &dyn CredentialStore,
+    work: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let Some(tokens) = tokens else {
+        return work();
+    };
+    let account = token_account(Service::from_server(&config.server)?, &config.user)?;
+    let result = tokens.storing_rotation_in(store, &account, work);
+    let stored = match tokens.rotated() {
+        Some(rotated) => store.set(&account, &rotated).map_err(|error| match error {
+            Error::Credentials(why) => Error::TokenNotStored(why),
+            other => Error::TokenNotStored(other.code().to_string()),
+        }),
+        None => Ok(()),
+    };
+    let value = result?;
+    stored?;
+    Ok(value)
 }
 
 /// The credential-store account a service's pending sign-in (`oauth::Pending`) waits under
@@ -154,7 +184,7 @@ pub fn open(
     open_with(config, store, transport, clock, &ClientSet::shipped()).map(|opened| opened.remote)
 }
 
-/// `open` with the client ids passed in, and the token source returned for `rotated()`.
+/// `open` with the client ids passed in, and the token source returned for `storing_rotation`.
 pub fn open_with(
     config: &Config,
     store: &dyn CredentialStore,
@@ -193,7 +223,7 @@ pub fn open_with(
 }
 
 /// A game-file source opened for the configured service, with the token source (when the
-/// service uses OAuth) so the caller can persist a rotated refresh token afterwards.
+/// service uses OAuth) for `storing_rotation`.
 pub struct OpenedGameSource {
     pub source: Box<dyn GameSource>,
     pub tokens: Option<TokenSource>,

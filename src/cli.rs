@@ -1205,7 +1205,10 @@ fn run_with_paths(
     match password_line {
         // `setup` read its password above; `run_with_net` reads it again from this one line.
         Some(line) => {
-            let mut again = std::io::Cursor::new(format!("{line}\n"));
+            // Both copies of the password are wiped when the command ends (K8).
+            let line = zeroize::Zeroizing::new(line);
+            let mut again =
+                std::io::Cursor::new(zeroize::Zeroizing::new(format!("{}\n", line.as_str())));
             run_with_net(
                 args, &mut again, stdout, &*remote, &*creds, &store, &vars, now, &net,
             )
@@ -1778,8 +1781,9 @@ fn uses_service_tokens(store: &LocalStore) -> Result<bool> {
 
 /// The server a command works on: the service the config names. Google Drive and Dropbox open
 /// their backend from the stored sign-in (`service::open_with`); any other service is `cx.remote`.
-/// A refresh token the service rotated during the command is stored, even when the command
-/// failed, so the next command still has a valid one.
+/// A refresh token the service rotates during the command is stored the moment it is issued
+/// (`service::storing_rotation`), and a store that refuses it fails the command with
+/// `token_not_stored`, so the next command still has a valid one.
 fn with_remote<T>(
     config: &Config,
     cx: &Context,
@@ -1795,22 +1799,9 @@ fn with_remote<T>(
         cx.net.clock,
         &cx.net.clients,
     )?;
-    let result = body(&*opened.remote);
-    let stored = store_rotated(&opened, config, cx);
-    let value = result?;
-    stored?;
-    Ok(value)
-}
-
-fn store_rotated(opened: &service::Opened, config: &Config, cx: &Context) -> Result<()> {
-    if let Some(tokens) = &opened.tokens {
-        if let Some(rotated) = tokens.rotated() {
-            let account =
-                service::token_account(Service::from_server(&config.server)?, &config.user)?;
-            cx.creds.set(&account, &rotated)?;
-        }
-    }
-    Ok(())
+    service::storing_rotation(opened.tokens.as_ref(), config, cx.creds, || {
+        body(&*opened.remote)
+    })
 }
 
 fn session<'a>(config: &Config, remote: &'a dyn Remote, cx: &Context) -> Result<Session<'a>> {
@@ -2930,9 +2921,11 @@ fn read_code(stdin: &mut dyn Read) -> Result<String> {
     Ok(line)
 }
 
-/// The first line of `stdin` without its line ending, possibly empty (at end of input too).
+/// The first line of `stdin` without its line ending, possibly empty (at end of input too). It
+/// may be an app password: the buffer is sized once (no copy left behind by growing) and wiped
+/// when read (K8).
 fn read_line(stdin: &mut dyn Read) -> Result<String> {
-    let mut line = Vec::new();
+    let mut line = zeroize::Zeroizing::new(Vec::with_capacity(4096));
     let mut byte = [0u8; 1];
     while line.len() < 4096 {
         match stdin.read(&mut byte) {
@@ -2943,8 +2936,8 @@ fn read_line(stdin: &mut dyn Read) -> Result<String> {
             Err(error) => return Err(Error::Io(format!("cannot read standard input: {error}"))),
         }
     }
-    let line =
-        String::from_utf8(line).map_err(|_| Error::Usage("standard input is not text".into()))?;
+    let line = std::str::from_utf8(&line)
+        .map_err(|_| Error::Usage("standard input is not text".into()))?;
     Ok(line.trim_end_matches('\r').to_string())
 }
 

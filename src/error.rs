@@ -49,6 +49,12 @@ pub enum Error {
     /// Google Drive or Dropbox refused the stored sign-in (the refresh token expired or was
     /// withdrawn): sign in again with `save-relay setup`. The string is the service's label.
     ReauthNeeded(String),
+    /// Google Drive or Dropbox issued a new refresh token (rotation) and the credential store
+    /// could not keep it. The command stops before the new token is used any further, so it is
+    /// never silently lost; the string says why the store refused (never the token). Code
+    /// `token_not_stored`, exit 4, class `fatal`: fix the credential store and run the command
+    /// again; if the service has already withdrawn the old token, sign in again.
+    TokenNotStored(String),
     /// A sign-in in the browser during `setup` did not finish: refused, timed out, or the
     /// answer did not match the request.
     SignInFailed(String),
@@ -130,6 +136,7 @@ impl Error {
             Error::NotFound(_) => "not_found",
             Error::Credentials(_) => "credentials",
             Error::ReauthNeeded(_) => "reauth_needed",
+            Error::TokenNotStored(_) => "token_not_stored",
             Error::SignInFailed(_) => "sign_in_failed",
             Error::SaveLocationUnclear(_) => "save_location_unclear",
             Error::SteamNotFound(_) => "steam_not_found",
@@ -221,6 +228,10 @@ impl fmt::Display for Error {
             Error::ReauthNeeded(s) => write!(
                 f,
                 "the sign-in to {s} has expired or was withdrawn: run `save-relay setup` again"
+            ),
+            Error::TokenNotStored(m) => write!(
+                f,
+                "the service issued a new sign-in token, but the credential store could not keep it ({m}): fix the credential store and try again; if it still fails, run `save-relay setup` again"
             ),
             Error::SignInFailed(m) => write!(f, "sign-in failed: {m}"),
             Error::SaveLocationUnclear(m) => write!(

@@ -84,7 +84,7 @@ The Drive 409 check uses two token-source sessions on this machine. Using an id 
 
 Switching services starts fresh. Saves in the old service are not copied to the new one. Set up the new service on every machine. Then push again from the machine that has the newest saves, before syncing from the other machines.
 
-To check which service this machine uses, run `save-relay status` for a game. If Drive or Dropbox reports `reauth_needed`, sign in again with the same setup for that service. If setup reports `sign_in_failed`, start that service's setup again and finish the sign-in. These errors do not mean you should choose a different service.
+To check which service this machine uses, run `save-relay status` for a game. If Drive or Dropbox reports `reauth_needed`, sign in again with the same setup for that service. If setup reports `sign_in_failed`, start that service's setup again and finish the sign-in. If a command reports `token_not_stored`, the service issued a new sign-in token and the credential store refused it: make the store usable (unlock the keychain, free space) and run the command again; sign in again only if it then reports `reauth_needed`. These errors do not mean you should choose a different service.
 
 ### Launcher setup contract
 

@@ -54,6 +54,9 @@ unicode-normalization = "0.1"
 # pure-Rust zbus Secret Service on Linux (no libdbus; keyring 3's sync backend needs it).
 keyring = { version = "4.2", optional = true }
 ureq = { version = "2.12", optional = true, default-features = false, features = ["tls"] }
+# Wipes passwords and tokens from memory when they are dropped (`creds::Secret`, K8): pure Rust,
+# MIT OR Apache-2.0, no platform code; already in the tree under rustls and keyring.
+zeroize = "1"
 
 # Handle-relative, no-follow file operations for the game-file engine (src/gamefiles/fsx.rs).
 [target.'cfg(unix)'.dependencies]

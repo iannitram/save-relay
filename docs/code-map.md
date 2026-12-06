@@ -171,16 +171,16 @@ The JSON records `LocalStore` writes, and `steam/cloud.json` through the same wr
 | `src/card.rs` | present | pure `Card`, `Sidecar`, picture check (512 KiB), `is_reserved` | `stamp` |
 | `src/remote.rs` | present | the `Remote` trait (list, get, put with `Precondition`, mkcol, copy, move_to, delete, plus two backend-specific repair hooks), `MemoryRemote` | implemented by the three backends; depends on `local` for Drive claim evidence |
 | `src/http.rs` | present | `Request` (hides `Authorization`; optional `max_response_bytes`, set by no save-sync caller), `Response`, `Transport`; `UreqTransport` behind feature `http` (connect 5 s, idle 60 s, `MAX_REQUEST_BODY` 256 MiB, bundled webpki roots only) | all backends, `oauth`, `ludusavi`, `steam::cloud` |
-| `src/service.rs` | present | `Service` (`ALL`, keys, labels), credential account names, `open` / `open_with`, `open_game_source` (the `GameSource` of the configured service, Nextcloud, Dropbox or Drive, with the token source so a rotated refresh token can be saved) | `webdav`, `dropbox`, `gdrive`, `oauth`, `creds` |
+| `src/service.rs` | present | `Service` (`ALL`, keys, labels), credential account names, `open` / `open_with`, `open_game_source` (the `GameSource` of the configured service, Nextcloud, Dropbox or Drive, with its token source), `storing_rotation` (runs a command with a rotated refresh token stored when it is issued; used by the CLI, the game-file commands and the C interface) | `webdav`, `dropbox`, `gdrive`, `oauth`, `creds` |
 | `src/webdav.rs` | present | URL and path encoding, `parse_propfind`, `WebDav` (`If-Match`, `rev/` claims), `http_warning` for plain `http://`, `GameSource` (Range reads, strong ETag as identity, `If-Match` on resume). No retry | `Remote`, `http` |
 | `src/dropbox.rs` | present | API v2 request builders and answer table, `Dropbox` with rev-checked uploads, range reads (`GameSource`, the file revision as identity) | `Remote`, `http`, `oauth` |
 | `src/dropbox/upload.rs` | present (#349) | the publisher's Dropbox part (#328): `content_hash`, `matching_file`, `upload_large` through an upload session with resume from a cursor and a size and hash check on the commit | `dropbox`, `http` |
 | `src/gdrive.rs`, `src/gdrive/guard.rs` | present | Drive v3 queries and parsers, oldest-wins path resolution, the claim guard (`LEASE_SECS` 120, `SLOW_SECS` 60, `MAX_HOPS` 3), `GameSource` (Range reads of `drive.file` files, file id and version as identity) | `Remote`, `http`, `oauth` |
-| `src/oauth.rs` | present | PKCE, authorize URL, redirect parsing, `TokenSource`, browser / code / device sign-in, `open_browser` | `http`, `clients`; used by `panel` for random bytes and the browser |
+| `src/oauth.rs` | present | PKCE, authorize URL, redirect parsing, `TokenSource` (inside `storing_rotation_in`, a rotated refresh token is written to the credential store before its access token is handed out; a refusal is `token_not_stored`, K8), token-endpoint forms and answers wiped once read, browser / code / device sign-in, `open_browser` | `http`, `clients`; used by `panel` for random bytes and the browser |
 | `src/clients.rs` | present | the app registrations; Google secrets come only from build-time environment (Actions secrets); `registered` refuses an empty id or secret | `oauth` |
 | `src/fake.rs`, `src/fake/` | present | `FakeDropbox`, `FakeDrive` as `Transport`s; compiled into every build, mobile included | tests |
 | `src/transfer.rs` | present | `upload_entry`, `stage_entry`, `commit_staged`, cards with entries; follows symlinks on download | `Remote`, `scan`, `card` |
-| `src/creds.rs` | present | `Secret` (prints `***`; not zeroed), `CredentialStore`, `MemoryStore`, `KeyringStore` (feature `keyring`), `EnvPasswordStore`; `FileStore` (one private `0600` login file) and `MigratingStore` (a one-time move out of an older store) in `creds/file.rs`, for a host whose builds change code identity (#342); the CLI never picks them | `cli`, `service`, `ffi` |
+| `src/creds.rs` | present | `Secret` (prints `***`; wiped on drop with the `zeroize` crate, K8; `FileStore` wipes the logins it read), `CredentialStore`, `MemoryStore`, `KeyringStore` (feature `keyring`), `EnvPasswordStore`; `FileStore` (one private `0600` login file) and `MigratingStore` (a one-time move out of an older store) in `creds/file.rs`, for a host whose builds change code identity (#342); the CLI never picks them | `cli`, `service`, `ffi` |
 | `src/local.rs` | present | `LocalStore`: `Config`, `LastSynced`, `GameRecord`, `Session`, pending choices, `DriveClaimEvidence`, `clear_config`, `list_games`, `list_pending`, `set_waiting` / `is_waiting` | `platform`, `state`, `manifest` |
 | `src/sync.rs` | present | the engine: `pull`, `push`, `status`, `history`, `restore`, `repair`, `where_open`, `picture`; `carry_left_out`; `check_strict_scope`. No lock between processes | everything above |
 | `src/api.rs` | present | the envelope, the typed `data` shapes, exit codes. Global `status` and `sign-out` data are built in `cli.rs`, not here | `cli`, `ffi`, `panel` |
@@ -238,7 +238,7 @@ The JSON records `LocalStore` writes, and `steam/cloud.json` through the same wr
 | `save_relay_game_files_status(manifest_json, dest_dir)` | `game-files-status` | same; Kotlin and Swift wrap both (`downloadGameFiles`, `gameFilesStatus`) |
 | `save_relay_game_files_plan`, `_download`, `_progress`, `_cancel`, `_cleanup`, and `save_relay_game_files_version()` (returns 1, no envelope) | `game-files-plan`, `game-files-download`, `game-files-progress`, `game-files-cancel`, `game-files-cleanup` | implemented, tested (`tests/ffi_game_files.rs`, `tests/ffi_header.rs`), not released; arguments `app_id`, `dest_dir`, `state_dir`; a versioned contract (within version 1 no signature, command or error code in the header changes). The two #324 functions stay as deprecated wrappers, removed after 1.0 (owner ruling 2026-11-25) |
 
-`SaveRelayHost`: `user_data`; folders `home`, `data`, `config`, `documents`; `cred_get`, `cred_set`, `cred_delete`; one `http` callback that receives a `SaveRelayHttpRequest` (method, url, headers, body, `max_response_bytes`) and answers through `save_relay_http_respond`.
+`SaveRelayHost`: `user_data`; folders `home`, `data`, `config`, `documents`; `cred_get`, `cred_set`, `cred_delete` (`cred_set` is also called mid-call when Google Drive or Dropbox rotates the refresh token, and a failure there is error code `token_not_stored`; the secret buffers on the library's side are wiped after each callback, K8); one `http` callback that receives a `SaveRelayHttpRequest` (method, url, headers, body, `max_response_bytes`) and answers through `save_relay_http_respond`.
 
 What the C interface does not reach today: play-anyway (`--anyway`), history, restore, where, sign-out, global status, `answer`. A slot is chosen by passing a manifest whose id is `<id>-slot-<n>` (#313; implemented, tested by `slot_suffixed_manifests_keep_ffi_slots_separate`, not released). `setup` data reports `credential_store: "host-app"`. Header drift is guarded for every exported signature (`tests/ffi_header.rs`, `every_exported_signature_matches_the_header`: return type, name, argument types and names); not struct layouts, callbacks or wrappers.
 
@@ -350,7 +350,7 @@ A `pull` answer:
 | 1 | `io`, `integrity_failed`, `destination_conflict`, `busy` |
 | 2 | `usage`, `manifest_invalid`, `game_unknown`, `no_such_entry`, `save_location_unclear`, `steam_not_found`, `steam_running`, `no_pending_choice` |
 | 3 | `conflict`: a choice is needed, nothing changed |
-| 4 | `not_set_up`, `auth_failed`, `credentials`, `reauth_needed`, `sign_in_failed` |
+| 4 | `not_set_up`, `auth_failed`, `credentials`, `reauth_needed`, `sign_in_failed`, `token_not_stored` |
 | 5 | `server_unreachable` (only from commands with no offline answer, such as history, restore, setup and where: `pull` answers `offline`, `push` `deferred`, `status` `reachable: false`, all exit 0), `server_error`, `state_invalid`, `changed_on_server`, `not_found`, `range_unsupported`, `remote_changed`, `not_yet_uploaded` |
 | 6 | `held`: another machine has the game open, nothing changed |
 | 7 | `game-files download` only (`EXIT_CANCELLED`): stopped by Ctrl-C after a durable checkpoint; nothing is wrong, run it again to continue |
@@ -359,7 +359,7 @@ A `pull` answer:
 
 On `main` before #331 (19, `Error::code` in `src/error.rs`): `usage` · `manifest_invalid` · `game_unknown` · `not_set_up` · `auth_failed` · `server_unreachable` · `server_error` · `state_invalid` · `changed_on_server` · `no_such_entry` · `not_found` · `credentials` · `reauth_needed` · `sign_in_failed` · `save_location_unclear` · `steam_not_found` · `steam_running` · `no_pending_choice` · `io`. There is no storage-full code and no structured HTTP status (retry decisions parse message prefixes; `Error::class` reads the `Server` message prefix).
 
-Added by #331 (25 in all): `range_unsupported` · `remote_changed` (also a replaced revision, `RemoteRevised`) · `integrity_failed` · `destination_conflict` · `busy` · `not_yet_uploaded`. Classes (`error.class`): `retryable` (unreachable, rate limited, busy, a replaced revision, a retryable server status), `not_yet_uploaded`, `reauth_needed` (not set up, auth failed, reauth needed) and `fatal` (everything else).
+Added by #331 (25 in all): `range_unsupported` · `remote_changed` (also a replaced revision, `RemoteRevised`) · `integrity_failed` · `destination_conflict` · `busy` · `not_yet_uploaded`. Added by K8 (#380, 26 in all): `token_not_stored` (the service rotated the refresh token and the credential store refused it; exit 4, class `fatal`). Classes (`error.class`): `retryable` (unreachable, rate limited, busy, a replaced revision, a retryable server status), `not_yet_uploaded`, `reauth_needed` (not set up, auth failed, reauth needed) and `fatal` (everything else).
 
 ### The launcher's flow
 
@@ -376,7 +376,7 @@ A wrapped game has no launcher: at `conflict` or `held`, `wrap` writes a pending
 
 ## Tests and CI
 
-105 integration test files in `tests/`, plus inline test modules in `src/sync.rs`, `src/transfer.rs`, `src/cli/game_files.rs`, `src/error.rs`, `src/ffi.rs`, `src/clients.rs`, `src/gdrive.rs`, `src/platform.rs`, `src/creds.rs` (only with feature `keyring`) and `src/wrap.rs` (only on Windows).
+105 integration test files in `tests/`, plus inline test modules in `src/sync.rs`, `src/transfer.rs`, `src/cli/game_files.rs`, `src/error.rs`, `src/ffi.rs`, `src/clients.rs`, `src/gdrive.rs`, `src/platform.rs`, `src/creds.rs` (the wipe-on-drop test always, the keyring tests only with feature `keyring`) and `src/wrap.rs` (only on Windows).
 
 | Area | Test files |
 |---|---|

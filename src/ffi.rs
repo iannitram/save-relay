@@ -35,6 +35,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use zeroize::{Zeroize, Zeroizing};
 
 /// The largest secret `cred_get` may hand back (a refresh token is a few hundred bytes).
 const MAX_SECRET: usize = 16 * 1024;
@@ -162,7 +163,8 @@ struct HostCreds(Arc<Host>);
 impl CredentialStore for HostCreds {
     fn get(&self, account: &str) -> Result<Option<Secret>> {
         let account = c_string(account, "account")?;
-        let mut buffer = vec![0u8; MAX_SECRET];
+        // The app's secret lands here: wiped when this returns (K8).
+        let mut buffer = Zeroizing::new(vec![0u8; MAX_SECRET]);
         let mut length = 0usize;
         // SAFETY: the app's callback gets a buffer of the capacity it is told.
         let status = unsafe {
@@ -174,20 +176,22 @@ impl CredentialStore for HostCreds {
                 &mut length,
             )
         };
-        let result = match status {
-            0 if length <= buffer.len() => String::from_utf8(buffer[..length].to_vec())
-                .map(|value| Some(Secret::new(value)))
-                .map_err(|_| Error::Credentials("the credential store gave non-UTF-8".into())),
+        match status {
+            0 if length <= buffer.len() => match std::str::from_utf8(&buffer[..length]) {
+                Ok(value) => Ok(Some(Secret::new(value))),
+                Err(_) => Err(Error::Credentials(
+                    "the credential store gave non-UTF-8".into(),
+                )),
+            },
             0 => Err(Error::Credentials("the stored secret is too large".into())),
             1 => Ok(None),
             _ => Err(Error::Credentials("the credential store failed".into())),
-        };
-        buffer.fill(0);
-        result
+        }
     }
 
     fn set(&self, account: &str, secret: &Secret) -> Result<()> {
         let account = c_string(account, "account")?;
+        // The NUL-terminated copy the app reads: wiped as soon as the callback returns (K8).
         let value = c_string(secret.expose(), "secret")?;
         // SAFETY: both pointers are NUL-terminated and live through the call.
         let status = unsafe {
@@ -197,10 +201,13 @@ impl CredentialStore for HostCreds {
                 value.as_ptr(),
             )
         };
+        value.into_bytes_with_nul().zeroize();
         if status == 0 {
             Ok(())
         } else {
-            Err(Error::Credentials("the credential store failed".into()))
+            Err(Error::Credentials(
+                "the app's cred_set callback failed".into(),
+            ))
         }
     }
 
@@ -441,6 +448,8 @@ pub unsafe fn init_with_net(
 /// Run `cli::run_with_net` with `--json` and return its envelope line. `password` is setup's,
 /// given on the standard input the CLI reads it from, and goes nowhere else.
 fn run_json(command: &str, args: Vec<String>, password: Option<String>) -> Result<String> {
+    // Every copy of the password is wiped when this returns (K8).
+    let password = password.map(Zeroizing::new);
     let host = host()?;
     let store = LocalStore::new(AppDirs::from_vars(&host.vars));
     let creds = HostCreds(host.clone());
@@ -460,7 +469,12 @@ fn run_json(command: &str, args: Vec<String>, password: Option<String>) -> Resul
                 ..
             }),
         ) => {
-            let secret = Secret::new(password.clone().unwrap_or_default());
+            let secret = Secret::new(
+                password
+                    .as_ref()
+                    .map(|p| p.as_str().to_owned())
+                    .unwrap_or_default(),
+            );
             owned = connect(server, user, secret)?;
             &*owned
         }
@@ -485,7 +499,12 @@ fn run_json(command: &str, args: Vec<String>, password: Option<String>) -> Resul
         game_mode: false,
         clock: crate::stamp::now,
     };
-    let mut stdin = std::io::Cursor::new(password.map(|p| format!("{p}\n")).unwrap_or_default());
+    let mut stdin = std::io::Cursor::new(Zeroizing::new(
+        password
+            .as_ref()
+            .map(|p| format!("{}\n", p.as_str()))
+            .unwrap_or_default(),
+    ));
     let mut out = Vec::new();
     cli::run_with_net(
         &args,
@@ -897,8 +916,10 @@ fn claim_download(app_id: Option<&str>) -> Result<(Arc<Host>, RunGuard, Arc<Atom
     ))
 }
 
-/// Run `work` with the game-file source of the configured service, then keep a rotated
-/// refresh token. Every service has a source (`service::open_game_source`).
+/// Run `work` with the game-file source of the configured service. A refresh token the service
+/// rotates goes to the app's `cred_set` the moment it is issued (`service::storing_rotation`);
+/// a `cred_set` that fails ends the call with `token_not_stored`. Every service has a source
+/// (`service::open_game_source`).
 fn with_game_source<T>(
     host: &Arc<Host>,
     work: impl FnOnce(&dyn GameSource) -> Result<T>,
@@ -913,15 +934,9 @@ fn with_game_source<T>(
         stamp::now,
         &host.clients,
     )?;
-    let result = work(opened.source.as_ref());
-    if let Some(new_refresh) = opened.tokens.as_ref().and_then(|tokens| tokens.rotated()) {
-        let service = Service::from_server(&config.server)?;
-        let _ = creds.set(
-            &crate::service::token_account(service, &config.user)?,
-            &new_refresh,
-        );
-    }
-    result
+    service::storing_rotation(opened.tokens.as_ref(), &config, &creds, || {
+        work(opened.source.as_ref())
+    })
 }
 
 /// What a game-file download would do: reads the app's manifest from the service and compares

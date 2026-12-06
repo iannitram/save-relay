@@ -38,6 +38,13 @@ public struct SaveRelayResponse {
 
 public protocol SaveRelayCredentials: AnyObject {
     func secret(for account: String) -> Data?
+    /// Store (or replace) `secret` under `account`; `false` when it could not be stored.
+    ///
+    /// Besides setup, the library calls this in the middle of `pull`, `push`, `status` or a
+    /// game-file call when Google Drive or Dropbox rotates the refresh token, before it uses the
+    /// new access token. Returning `false` then ends that call with error code
+    /// `"token_not_stored"` (class `"fatal"`) in its envelope, so the new token is never lost
+    /// silently: make the store writable and call again (`"reauth_needed"` means sign in again).
     func setSecret(_ secret: String, for account: String) -> Bool
     func deleteSecret(for account: String) -> Bool
 }
