@@ -245,27 +245,25 @@ impl Transport for UreqTransport {
                 headers.push((name.clone(), value.to_string()));
             }
         }
-        let mut body = Vec::new();
+        // `read_wiping`, not `read_to_end`: a token answer must not leave unwiped copies in the
+        // buffers a growing body outgrows (K8).
+        let body;
         if let Some(limit) = request.max_response_bytes {
-            response
-                .into_reader()
-                .take(limit.saturating_add(1) as u64)
-                .read_to_end(&mut body)
-                .map_err(|error| {
-                    crate::error::Error::Unreachable(format!("{host}: reading the answer: {error}"))
-                })?;
+            body = crate::creds::read_wiping(
+                response.into_reader().take(limit.saturating_add(1) as u64),
+            )
+            .map_err(|error| {
+                crate::error::Error::Unreachable(format!("{host}: reading the answer: {error}"))
+            })?;
             if body.len() > limit {
                 return Err(crate::error::Error::Server(format!(
                     "HTTP response body exceeds the {limit}-byte limit"
                 )));
             }
         } else {
-            response
-                .into_reader()
-                .read_to_end(&mut body)
-                .map_err(|error| {
-                    crate::error::Error::Unreachable(format!("{host}: reading the answer: {error}"))
-                })?;
+            body = crate::creds::read_wiping(response.into_reader()).map_err(|error| {
+                crate::error::Error::Unreachable(format!("{host}: reading the answer: {error}"))
+            })?;
         }
 
         Ok(Response {

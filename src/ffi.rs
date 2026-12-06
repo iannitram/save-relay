@@ -355,7 +355,10 @@ pub unsafe extern "C" fn save_relay_http_respond(
                 }
             }
         }
-        sink.response = Some(response);
+        // An app that answers twice: the first answer may carry tokens, so it is wiped (K8).
+        if let Some(mut earlier) = sink.response.replace(response) {
+            zeroize::Zeroize::zeroize(&mut earlier.body);
+        }
         0
     }))
     .unwrap_or(1)
@@ -530,12 +533,13 @@ fn run_json(command: &str, args: Vec<String>, password: Option<String>) -> Resul
         game_mode: false,
         clock: crate::stamp::now,
     };
-    let mut stdin = std::io::Cursor::new(Zeroizing::new(
+    // One exact allocation: `format!` would grow it and free smaller copies unwiped (K8).
+    let mut stdin = std::io::Cursor::new(
         password
             .as_ref()
-            .map(|p| format!("{}\n", p.as_str()))
+            .map(|p| crate::creds::line(p))
             .unwrap_or_default(),
-    ));
+    );
     let mut out = Vec::new();
     cli::run_with_net(
         &args,

@@ -19,12 +19,14 @@
 //! each is tested on its own.
 
 use crate::clients::Client;
-use crate::creds::{CredentialStore, Secret};
+use crate::creds::{json_secret, CredentialStore, Secret};
 use crate::error::{Error, Result};
 use crate::http::{Request, Transport};
 use crate::service::Service;
 use crate::stamp::Clock;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -266,13 +268,8 @@ fn redirect_parameters(
                 }
             }
         }
-        match String::from_utf8(std::mem::take(&mut *out)) {
-            Ok(text) => Zeroizing::new(text),
-            Err(err) => {
-                let raw = Zeroizing::new(err.into_bytes());
-                Zeroizing::new(String::from_utf8_lossy(&raw).into_owned())
-            }
-        }
+        // Not `from_utf8_lossy`: its copy of a code with a stray byte grows unwiped (K8).
+        crate::creds::lossy_text(&out)
     }
 
     let query = target.split_once('?').map(|(_, q)| q).unwrap_or("");
@@ -326,7 +323,8 @@ fn post_token_form(
     );
     let mut response = transport.send(&request.0)?;
     drop(request);
-    let text = Zeroizing::new(response.text());
+    // Not `Response::text`: its lossy copy grows unwiped when a byte is not UTF-8.
+    let text = crate::creds::lossy_text(&response.body);
     response.body.zeroize();
     Ok((response.status, text))
 }
@@ -346,30 +344,15 @@ pub fn parse_token_response(service: Service, status: u16, body: &str, now: u64)
     if (500..=599).contains(&status) {
         return Err(server_error());
     }
-    struct WipeJson(serde_json::Value);
-    impl Drop for WipeJson {
-        fn drop(&mut self) {
-            if let Some(map) = self.0.as_object_mut() {
-                for key in ["access_token", "refresh_token", "id_token"] {
-                    if let Some(serde_json::Value::String(s)) = map.get_mut(key) {
-                        s.zeroize();
-                    }
-                }
-            }
-        }
-    }
-
-    let mut answer = WipeJson(serde_json::from_str(body).map_err(|_| server_error())?);
-    match answer.0.get("error").and_then(serde_json::Value::as_str) {
+    // Each value as its raw JSON, borrowed from `body`: the tokens are unescaped from there
+    // straight into `Secret`s, so no copy of one is left in serde_json's buffers (K8).
+    let answer = json_fields(body).ok_or_else(server_error)?;
+    match field_text(&answer, "error").as_deref() {
         Some("invalid_grant") => {
             return Err(crate::Error::ReauthNeeded(service_label(service).into()));
         }
         Some(error) => {
-            let message = match answer
-                .0
-                .get("error_description")
-                .and_then(serde_json::Value::as_str)
-            {
+            let message = match field_text(&answer, "error_description") {
                 Some(description) => format!("{error}: {description}"),
                 None => error.to_string(),
             };
@@ -378,32 +361,37 @@ pub fn parse_token_response(service: Service, status: u16, body: &str, now: u64)
         None => {}
     }
     if status == 200 {
-        if let Some(map) = answer.0.as_object_mut() {
-            if matches!(map.get("access_token"), Some(serde_json::Value::String(_))) {
-                let expires_in = map
-                    .get("expires_in")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(3600);
-                let access = match map.remove("access_token") {
-                    Some(serde_json::Value::String(s)) => Secret::new(s),
-                    _ => unreachable!(),
-                };
-                let refresh = match map.get("refresh_token") {
-                    Some(serde_json::Value::String(_)) => match map.remove("refresh_token") {
-                        Some(serde_json::Value::String(s)) => Some(Secret::new(s)),
-                        _ => unreachable!(),
-                    },
-                    _ => None,
-                };
-                return Ok(Tokens {
-                    access,
-                    expires_at: now.saturating_add(expires_in),
-                    refresh,
-                });
-            }
+        if let Some(access) = answer.get("access_token").and_then(|raw| json_secret(raw)) {
+            let expires_in = field_u64(&answer, "expires_in").unwrap_or(3600);
+            let refresh = answer.get("refresh_token").and_then(|raw| json_secret(raw));
+            return Ok(Tokens {
+                access,
+                expires_at: now.saturating_add(expires_in),
+                refresh,
+            });
         }
     }
     Err(server_error())
+}
+
+/// A JSON object's members as raw JSON borrowed from `text` (nothing copied); `None` when
+/// `text` is not a JSON object.
+fn json_fields(text: &str) -> Option<BTreeMap<String, &RawValue>> {
+    serde_json::from_str(text).ok()
+}
+
+/// A member that is a JSON string, as text: for the non-secret members (`error`, `user_code`).
+fn field_text(fields: &BTreeMap<String, &RawValue>, name: &str) -> Option<String> {
+    fields
+        .get(name)
+        .and_then(|raw| serde_json::from_str(raw.get()).ok())
+}
+
+/// A member that is a JSON number that fits a `u64`.
+fn field_u64(fields: &BTreeMap<String, &RawValue>, name: &str) -> Option<u64> {
+    fields
+        .get(name)
+        .and_then(|raw| serde_json::from_str(raw.get()).ok())
 }
 
 /// The name a service is shown by, for a message about its sign-in.
@@ -660,43 +648,60 @@ pub struct Pending {
     pub secret: Secret,
 }
 
-#[derive(Serialize, Deserialize)]
-struct PendingRecord {
+/// A `Pending` as it is written: borrowed, so the verifier or device code is not copied first.
+#[derive(Serialize)]
+struct PendingOut<'a> {
+    service: Service,
+    url: &'a str,
+    user_code: Option<&'a str>,
+    expires_at: u64,
+    interval: u64,
+    secret: &'a str,
+}
+
+/// A `Pending` as it is read: the secret stays raw JSON in the stored `Secret` until it is
+/// unescaped into its own (`json_secret`), never through serde_json's scratch buffer.
+#[derive(Deserialize)]
+struct PendingIn<'a> {
     service: Service,
     url: String,
     user_code: Option<String>,
     expires_at: u64,
     interval: u64,
-    secret: String,
+    #[serde(borrow)]
+    secret: &'a RawValue,
 }
 
 impl Pending {
+    /// The sign-in as JSON in a `Secret`. Written once into a buffer of its exact length, which
+    /// becomes the `Secret` itself, so no smaller copy of the verifier or device code is left
+    /// behind by a growing buffer (K8).
     pub fn to_secret(&self) -> Secret {
-        let mut record = PendingRecord {
+        let record = PendingOut {
             service: self.service,
-            url: self.url.clone(),
-            user_code: self.user_code.clone(),
+            url: &self.url,
+            user_code: self.user_code.as_deref(),
             expires_at: self.expires_at,
             interval: self.interval,
-            secret: self.secret.expose().to_string(),
+            secret: self.secret.expose(),
         };
-        let json = serde_json::to_string(&record).expect("pending sign-in serializes to JSON");
-        // The copy of the verifier or device code made for the record (K8).
-        record.secret.zeroize();
-        Secret::new(json)
+        crate::creds::to_json(&record)
+            .ok()
+            .and_then(crate::creds::secret_from_json_bytes)
+            .expect("pending sign-in serializes to JSON")
     }
 
+    /// The error never repeats serde_json's message, which can quote a value.
     pub fn from_secret(secret: &Secret) -> Result<Pending> {
-        let record: PendingRecord = serde_json::from_str(secret.expose()).map_err(|e| {
-            crate::error::Error::Credentials(format!("invalid pending secret: {e}"))
-        })?;
+        let invalid = || crate::error::Error::Credentials("invalid pending secret".into());
+        let record: PendingIn = serde_json::from_str(secret.expose()).map_err(|_| invalid())?;
         Ok(Pending {
             service: record.service,
             url: record.url,
             user_code: record.user_code,
             expires_at: record.expires_at,
             interval: record.interval,
-            secret: Secret::new(record.secret),
+            secret: json_secret(record.secret).ok_or_else(invalid)?,
         })
     }
 }
@@ -932,9 +937,7 @@ fn classify_head(data: &[u8]) -> RequestHead {
             };
             // Lossy: a redirect's target is ASCII, so a stray byte cannot make a wrong request
             // look like one.
-            RequestHead::Line(Zeroizing::new(
-                String::from_utf8_lossy(&data[..line_end]).into_owned(),
-            ))
+            RequestHead::Line(crate::creds::lossy_text(&data[..line_end]))
         }
         Some(_) => RequestHead::TooLarge,
         None if data.len() >= MAX_REQUEST_HEAD => RequestHead::TooLarge,
@@ -1136,76 +1139,34 @@ pub fn start_code(
                     "device endpoint: {status}"
                 )));
             }
-            struct WipeDeviceJson(serde_json::Value);
-            impl Drop for WipeDeviceJson {
-                fn drop(&mut self) {
-                    if let Some(serde_json::Value::String(s)) = self
-                        .0
-                        .as_object_mut()
-                        .and_then(|map| map.get_mut("device_code"))
-                    {
-                        s.zeroize();
-                    }
-                }
-            }
-            let mut val =
-                WipeDeviceJson(serde_json::from_str(&text).map_err(|_| {
-                    crate::error::Error::Server(format!("device endpoint: {status}"))
-                })?);
+            let server = || crate::error::Error::Server(format!("device endpoint: {status}"));
+            // Raw members borrowed from the answer: the device code goes from there straight
+            // into a `Secret`, no copy left in serde_json's buffers (K8).
+            let answer = json_fields(&text).ok_or_else(server)?;
             if status != 200 {
-                let err = val
-                    .0
-                    .get("error")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("unknown error");
-                let msg = match val
-                    .0
-                    .get("error_description")
-                    .and_then(serde_json::Value::as_str)
-                {
+                let err = field_text(&answer, "error").unwrap_or_else(|| "unknown error".into());
+                let msg = match field_text(&answer, "error_description") {
                     Some(desc) => format!("{err}: {desc}"),
-                    None => err.to_string(),
+                    None => err,
                 };
                 return Err(crate::error::Error::SignInFailed(msg));
             }
-            let map = val
-                .0
-                .as_object_mut()
-                .ok_or_else(|| crate::error::Error::Server(format!("device endpoint: {status}")))?;
-            let device_code = match map.get("device_code") {
-                Some(serde_json::Value::String(_)) => match map.remove("device_code") {
-                    Some(serde_json::Value::String(s)) => Secret::new(s),
-                    _ => unreachable!(),
-                },
-                _ => {
-                    return Err(crate::error::Error::Server(
-                        "device endpoint: missing device_code".into(),
-                    ));
-                }
-            };
-            let user_code = map
-                .get("user_code")
-                .and_then(serde_json::Value::as_str)
+            let device_code = answer
+                .get("device_code")
+                .and_then(|raw| json_secret(raw))
                 .ok_or_else(|| {
-                    crate::error::Error::Server("device endpoint: missing user_code".into())
-                })?
-                .to_string();
-            let url = map
-                .get("verification_url")
-                .or_else(|| map.get("verification_uri"))
-                .and_then(serde_json::Value::as_str)
+                    crate::error::Error::Server("device endpoint: missing device_code".into())
+                })?;
+            let user_code = field_text(&answer, "user_code").ok_or_else(|| {
+                crate::error::Error::Server("device endpoint: missing user_code".into())
+            })?;
+            let url = field_text(&answer, "verification_url")
+                .or_else(|| field_text(&answer, "verification_uri"))
                 .ok_or_else(|| {
                     crate::error::Error::Server("device endpoint: missing verification_url".into())
-                })?
-                .to_string();
-            let expires_in = map
-                .get("expires_in")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(1800);
-            let interval = map
-                .get("interval")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(5);
+                })?;
+            let expires_in = field_u64(&answer, "expires_in").unwrap_or(1800);
+            let interval = field_u64(&answer, "interval").unwrap_or(5);
             Ok(Pending {
                 service: Service::Gdrive,
                 url,

@@ -1205,9 +1205,9 @@ fn run_with_paths(
     match password_line {
         // `setup` read its password above; `run_with_net` reads it again from this one line.
         Some(line) => {
-            // Both copies of the password are wiped when the command ends (K8).
-            let mut again =
-                std::io::Cursor::new(zeroize::Zeroizing::new(format!("{}\n", line.expose())));
+            // Both copies of the password are wiped when the command ends; the second is one
+            // exact allocation, where `format!` would grow it and free smaller copies (K8).
+            let mut again = std::io::Cursor::new(creds::line(line.expose()));
             run_with_net(
                 args, &mut again, stdout, &*remote, &*creds, &store, &vars, now, &net,
             )
@@ -2935,6 +2935,7 @@ fn read_line(stdin: &mut dyn Read) -> Result<String> {
             Err(error) => return Err(Error::Io(format!("cannot read standard input: {error}"))),
         }
     }
+    zeroize::Zeroize::zeroize(&mut byte);
     let line = std::str::from_utf8(&line)
         .map_err(|_| Error::Usage("standard input is not text".into()))?;
     Ok(line.trim_end_matches('\r').to_string())
