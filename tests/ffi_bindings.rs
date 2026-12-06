@@ -455,7 +455,13 @@ fn every_exported_function_has_a_native_a_kotlin_wrapper_and_a_swift_wrapper() {
             kotlin_body.contains(&format!("{native}(")),
             "Kotlin {method} never calls {native} for {name}"
         );
-        let swift_fn_body = swift_body(swift_class, &format!("public func {swift_method}("));
+        // A wrapper that needs no instance (the C call works before `init`) is a `static func`.
+        let swift_marker = if wrapped == "interface_version" {
+            format!("public static func {swift_method}(")
+        } else {
+            format!("public func {swift_method}(")
+        };
+        let swift_fn_body = swift_body(swift_class, &swift_marker);
         assert!(
             swift_fn_body.contains(&format!("{name}(")),
             "Swift {swift_method} never calls {name}"

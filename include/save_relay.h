@@ -19,6 +19,14 @@
 extern "C" {
 #endif
 
+/* The version of this whole interface, save sync and game files: 1. Not an envelope; no
+ * allocation; callable before save_relay_init. It changes only when a host built against an
+ * earlier header would break: a function, struct field, envelope command or error code removed
+ * or changed. New functions do not change it. A host compares it at start-up and refuses a
+ * library that answers something else. The game-files part also has its own number
+ * (save_relay_game_files_version). The rule: docs/adr/0007-compatibility-rule.md. */
+int save_relay_interface_version(void);
+
 /* Where the app's `http` callback puts its answer. Opaque. */
 typedef struct SaveRelayHttpSink SaveRelayHttpSink;
 

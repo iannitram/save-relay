@@ -264,6 +264,10 @@ private func hostHttp(
 /// `gameFilesCancel` from others; they return at once. One download runs at a time per process.
 /// `include/save_relay.h` is the reference for the contract (game-files version 1).
 public final class SaveRelay {
+    /// The version of the whole C interface (save sync and game files) this wrapper was written
+    /// against (`save_relay_interface_version`).
+    public static let expectedInterfaceVersion: Int32 = 1
+
     /// The game-file interface version this wrapper was written against
     /// (`save_relay_game_files_version`).
     public static let gameFilesVersion: Int32 = 1
@@ -497,6 +501,13 @@ public final class SaveRelay {
     //
     // The instance and its credentials/network stay alive while a download runs (a method call
     // keeps `self` alive), and creating another `SaveRelay` during a download is refused.
+
+    /// The version of the whole C interface the loaded native library speaks; compare it with
+    /// `SaveRelay.expectedInterfaceVersion` at start-up and refuse a library that answers something else.
+    /// Static, because the C call needs no `init`: check it before creating a `SaveRelay`.
+    public static func interfaceVersion() -> Int32 {
+        save_relay_interface_version()
+    }
 
     /// The version of the game-file interface the loaded native library speaks; compare it with
     /// `SaveRelay.gameFilesVersion`.
