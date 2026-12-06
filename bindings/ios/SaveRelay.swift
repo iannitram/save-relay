@@ -266,7 +266,7 @@ private func hostHttp(
 public final class SaveRelay {
     /// The version of the whole C interface (save sync and game files) this wrapper was written
     /// against (`save_relay_interface_version`).
-    public static let interfaceVersion: Int32 = 1
+    public static let expectedInterfaceVersion: Int32 = 1
 
     /// The game-file interface version this wrapper was written against
     /// (`save_relay_game_files_version`).
@@ -470,9 +470,9 @@ public final class SaveRelay {
     // keeps `self` alive), and creating another `SaveRelay` during a download is refused.
 
     /// The version of the whole C interface the loaded native library speaks; compare it with
-    /// `SaveRelay.interfaceVersion` at start-up and refuse a library that answers something else.
+    /// `SaveRelay.expectedInterfaceVersion` at start-up and refuse a library that answers something else.
     /// Static, because the C call needs no `init`: check it before creating a `SaveRelay`.
-    public static func nativeInterfaceVersion() -> Int32 {
+    public static func interfaceVersion() -> Int32 {
         save_relay_interface_version()
     }
 

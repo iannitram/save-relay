@@ -34,7 +34,7 @@ fn the_interface_version_is_the_same_everywhere() {
     assert_eq!(
         number_after(
             &read("bindings/ios/SaveRelay.swift"),
-            "static let interfaceVersion: Int32"
+            "static let expectedInterfaceVersion: Int32"
         ),
         version
     );
@@ -84,7 +84,7 @@ fn both_wrappers_and_the_jni_shim_reach_the_call() {
     );
 
     let swift = read("bindings/ios/SaveRelay.swift");
-    assert!(swift.contains("public static func nativeInterfaceVersion() -> Int32"));
+    assert!(swift.contains("public static func interfaceVersion() -> Int32"));
     assert!(swift.contains("save_relay_interface_version()"));
 }
 

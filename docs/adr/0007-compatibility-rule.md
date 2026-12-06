@@ -24,7 +24,7 @@
 
 - It changes only when a host built against the earlier header would break: a function, a struct field or its layout, an envelope command, a data field's meaning or an error code removed or changed. A new function, or a new optional envelope field, does not change it (a host that wants a new function links to it, and a library without it fails to load).
 - `SaveRelayHost` and `SaveRelayHttpRequest` have no size field, so any change to their layout counts as a change. This is the half of K13 that stays open: size negotiation would be its own interface change.
-- A host compares the number at start-up and refuses a library that answers something else, before creating a `SaveRelay` (calling `save_relay_init`). Kotlin: `SaveRelay.interfaceVersion()` against `SaveRelay.INTERFACE_VERSION`; Swift: `SaveRelay.nativeInterfaceVersion()` against `SaveRelay.interfaceVersion` (both static, no instance needed).
+- A host compares the number at start-up and refuses a library that answers something else, before creating a `SaveRelay` (calling `save_relay_init`). Kotlin: `SaveRelay.interfaceVersion()` against `SaveRelay.INTERFACE_VERSION`; Swift: `SaveRelay.interfaceVersion()` against `SaveRelay.expectedInterfaceVersion` (both static, no instance needed).
 - `save_relay_game_files_version()` stays, still 1, for hosts built on #310. A change that breaks the game-files part also raises the interface number; the game-files number alone does not have to follow the interface number.
 - `tests/ffi_interface_version.rs` fails when the header, `src/ffi.rs`, the JNI shim, the Kotlin and Swift wrappers disagree; `tests/ffi_header.rs` already checks the signature.
 
