@@ -319,11 +319,10 @@ impl Drive {
             {
                 return Err(too_slow());
             }
-            let response = self.transport.send(
-                &request
-                    .clone()
-                    .header("Authorization", &format!("Bearer {}", token.expose())),
-            )?;
+            let response = self
+                .transport
+                .send(&request.clone().bearer(token.expose()))?;
+            drop(token);
             if response.status == 401 {
                 if refreshed {
                     return Err(Error::ReauthNeeded("Google Drive".into()));

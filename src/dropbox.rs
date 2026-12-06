@@ -325,10 +325,10 @@ impl Dropbox {
         let mut retries = 0;
         loop {
             let token = self.tokens.bearer()?;
-            let outgoing = request
-                .clone()
-                .header("Authorization", &format!("Bearer {}", token.expose()));
+            let outgoing = request.clone().bearer(token.expose());
+            drop(token);
             let response = self.transport.send(&outgoing)?;
+            drop(outgoing);
             // The body is read for an error summary only on an error status: a successful range
             // answer is up to 32 MiB of payload, never copied into a String.
             let outcome = if matches!(response.status, 200 | 206) {

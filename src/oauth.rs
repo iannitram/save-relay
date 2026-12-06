@@ -129,7 +129,19 @@ pub fn random_bytes() -> Result<[u8; 32]> {
 /// `application/x-www-form-urlencoded` pairs joined with `&`, in the given order: keep
 /// `A-Z a-z 0-9 - . _ ~`, every other UTF-8 byte as `%XX` (uppercase hex; a space is `%20`).
 /// `[("a", "b c"), ("x", "1&2")]` -> `"a=b%20c&x=1%262"`.
+///
+/// Pre-sized to the exact output length so pushing a token or code never reallocates and leaves
+/// an unwiped prefix behind (K8).
 pub fn form_encode(pairs: &[(&str, &str)]) -> String {
+    fn encoded_len(s: &str) -> usize {
+        s.bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => 1,
+                _ => 3,
+            })
+            .sum()
+    }
+
     fn push_encoded(out: &mut String, s: &str) {
         for &b in s.as_bytes() {
             match b {
@@ -147,7 +159,12 @@ pub fn form_encode(pairs: &[(&str, &str)]) -> String {
         }
     }
 
-    let mut out = String::new();
+    let total = pairs
+        .iter()
+        .map(|(key, value)| encoded_len(key) + 1 + encoded_len(value))
+        .sum::<usize>()
+        + pairs.len().saturating_sub(1);
+    let mut out = String::with_capacity(total);
     for (i, (key, value)) in pairs.iter().enumerate() {
         if i > 0 {
             out.push('&');
@@ -156,6 +173,7 @@ pub fn form_encode(pairs: &[(&str, &str)]) -> String {
         out.push('=');
         push_encoded(&mut out, value);
     }
+    debug_assert_eq!(out.len(), total);
     out
 }
 
@@ -190,6 +208,10 @@ pub fn authorize_url(
 /// refused: `error=access_denied`) is `Error::SignInFailed("<error value>")`, checked before
 /// the state. No `code` is `Error::SignInFailed("no code in the answer")`.
 pub fn parse_redirect(target: &str, want_state: &str) -> Result<String> {
+    parse_redirect_secret(target, want_state).map(|mut code| std::mem::take(&mut *code))
+}
+
+fn parse_redirect_secret(target: &str, want_state: &str) -> Result<Zeroizing<String>> {
     let (code, state, error) = redirect_parameters(target);
     if let Some(error) = error {
         return Err(crate::error::Error::SignInFailed(error));
@@ -205,7 +227,9 @@ pub fn parse_redirect(target: &str, want_state: &str) -> Result<String> {
     code.ok_or_else(|| crate::error::Error::SignInFailed("no code in the answer".into()))
 }
 
-fn redirect_parameters(target: &str) -> (Option<String>, Option<String>, Option<String>) {
+fn redirect_parameters(
+    target: &str,
+) -> (Option<Zeroizing<String>>, Option<String>, Option<String>) {
     fn hex(b: u8) -> Option<u8> {
         match b {
             b'0'..=b'9' => Some(b - b'0'),
@@ -215,9 +239,10 @@ fn redirect_parameters(target: &str) -> (Option<String>, Option<String>, Option<
         }
     }
 
-    fn decode(s: &str) -> String {
+    fn decode(s: &str) -> Zeroizing<String> {
         let bytes = s.as_bytes();
-        let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+        // Upper bound: percent-decoding never expands past the input byte length.
+        let mut out = Zeroizing::new(Vec::with_capacity(bytes.len()));
         let mut i = 0;
         while i < bytes.len() {
             match bytes[i] {
@@ -241,21 +266,27 @@ fn redirect_parameters(target: &str) -> (Option<String>, Option<String>, Option<
                 }
             }
         }
-        String::from_utf8_lossy(&out).into_owned()
+        match String::from_utf8(std::mem::take(&mut *out)) {
+            Ok(text) => Zeroizing::new(text),
+            Err(err) => {
+                let raw = Zeroizing::new(err.into_bytes());
+                Zeroizing::new(String::from_utf8_lossy(&raw).into_owned())
+            }
+        }
     }
 
     let query = target.split_once('?').map(|(_, q)| q).unwrap_or("");
-    let mut code: Option<String> = None;
+    let mut code: Option<Zeroizing<String>> = None;
     let mut state: Option<String> = None;
     let mut error: Option<String> = None;
     for pair in query.split('&').filter(|p| !p.is_empty()) {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
         let key = decode(key);
-        let value = decode(value);
+        let mut value = decode(value);
         match key.as_str() {
             "code" => code = Some(value),
-            "state" => state = Some(value),
-            "error" => error = Some(value),
+            "state" => state = Some(std::mem::take(&mut *value)),
+            "error" => error = Some(std::mem::take(&mut *value)),
             _ => {}
         }
     }
@@ -510,6 +541,9 @@ impl TokenSource {
     /// cached or `needs_refresh`. `invalid_grant` is `Error::ReauthNeeded`. Inside
     /// `storing_rotation_in`, a rotated refresh token is stored first; a store that refuses it is
     /// `Error::TokenNotStored`, now and on every later call until the store takes it.
+    ///
+    /// Calling `bearer` from inside a `CredentialStore::set` or `Transport::send` callback is
+    /// unsupported (it may re-enter rotation storage or issue a duplicate refresh).
     pub fn bearer(&self) -> Result<Secret> {
         // A rotation an earlier call could not store is stored before anything uses its tokens.
         self.flush_rotated()?;
@@ -802,7 +836,7 @@ pub fn sign_in_browser_timeout(
         }
 
         // Check the redirect before answering, so the page never claims a sign-in that failed.
-        let code = match parse_redirect(target, &state) {
+        let code = match parse_redirect_secret(target, &state) {
             Ok(code) => code,
             Err(e) => {
                 let html = "<!DOCTYPE html><html><body><p>The sign-in did not complete. Run setup again.</p></body></html>";
@@ -827,7 +861,6 @@ pub fn sign_in_browser_timeout(
         break code;
     };
 
-    let code = Zeroizing::new(code);
     exchange_code(
         provider,
         client,
@@ -850,8 +883,8 @@ const HEAD_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What one read of a client's request head found.
 enum RequestHead {
-    /// A complete head arrived within the cap; here is its request line.
-    Line(String),
+    /// A complete head arrived within the cap; here is its request line, wiped on drop (K8).
+    Line(Zeroizing<String>),
     /// The head filled [`MAX_REQUEST_HEAD`] before its end arrived.
     TooLarge,
     /// The client closed or timed out before a complete head arrived.
@@ -862,10 +895,14 @@ enum RequestHead {
 /// client that sends nothing or trickles bytes cannot hold the listener. The headers are read,
 /// not only the request line: on Windows, closing a connection with request bytes still unread
 /// resets it, and the browser shows "connection reset" instead of the page.
+///
+/// Both the read chunk and the accumulated head buffer are wrapped in `Zeroizing` and pre-sized
+/// past the loop's upper bound so the auth code in the request line never reallocates into an
+/// unwiped buffer and is wiped on every return path (K8).
 fn read_request_head(stream: &mut TcpStream) -> RequestHead {
     let deadline = Instant::now() + HEAD_READ_TIMEOUT;
-    let mut data = Vec::new();
-    let mut chunk = [0_u8; 1024];
+    let mut chunk = Zeroizing::new([0_u8; 1024]);
+    let mut data = Zeroizing::new(Vec::with_capacity(MAX_REQUEST_HEAD + chunk.len()));
     while data.len() < MAX_REQUEST_HEAD && head_end(&data).is_none() {
         let Some(left) = deadline.checked_duration_since(Instant::now()) else {
             break;
@@ -876,7 +913,7 @@ fn read_request_head(stream: &mut TcpStream) -> RequestHead {
         {
             break;
         }
-        match stream.read(&mut chunk) {
+        match stream.read(&mut chunk[..]) {
             Ok(0) | Err(_) => break,
             Ok(n) => data.extend_from_slice(&chunk[..n]),
         }
@@ -895,7 +932,9 @@ fn classify_head(data: &[u8]) -> RequestHead {
             };
             // Lossy: a redirect's target is ASCII, so a stray byte cannot make a wrong request
             // look like one.
-            RequestHead::Line(String::from_utf8_lossy(&data[..line_end]).into_owned())
+            RequestHead::Line(Zeroizing::new(
+                String::from_utf8_lossy(&data[..line_end]).into_owned(),
+            ))
         }
         Some(_) => RequestHead::TooLarge,
         None if data.len() >= MAX_REQUEST_HEAD => RequestHead::TooLarge,
@@ -925,7 +964,7 @@ fn reject_oversized_head(stream: &mut TcpStream) {
     let _ = stream.flush();
     let _ = stream.shutdown(Shutdown::Write);
     let deadline = Instant::now() + HEAD_READ_TIMEOUT;
-    let mut chunk = [0_u8; 1024];
+    let mut chunk = Zeroizing::new([0_u8; 1024]);
     while let Some(left) = deadline.checked_duration_since(Instant::now()) {
         if stream
             .set_read_timeout(Some(left.max(Duration::from_millis(1))))
@@ -933,7 +972,7 @@ fn reject_oversized_head(stream: &mut TcpStream) {
         {
             break;
         }
-        match stream.read(&mut chunk) {
+        match stream.read(&mut chunk[..]) {
             Ok(0) | Err(_) => break,
             Ok(_) => {}
         }
@@ -1044,7 +1083,7 @@ pub fn finish_platform_sign_in(
             "the sign-in expired: start it again".into(),
         ));
     }
-    let code = Zeroizing::new(parse_redirect(redirect, &sign_in.state)?);
+    let code = parse_redirect_secret(redirect, &sign_in.state)?;
     exchange_code(
         provider,
         client,
@@ -1362,4 +1401,51 @@ pub fn open_browser(url: &str) -> Result<()> {
     cmd.spawn().map(|_| ()).map_err(|_| {
         crate::error::Error::SignInFailed("could not open a browser: use --no-browser".into())
     })
+}
+
+#[cfg(test)]
+mod wipe_tests {
+    use super::*;
+
+    #[test]
+    fn form_encode_pre_sizes_to_exact_length_without_reallocation() {
+        let long_token = "rt/secret+token=with spaces&symbols!".repeat(16);
+        let pairs = [
+            ("grant_type", "refresh_token"),
+            ("client_id", "save-relay-app"),
+            ("refresh_token", long_token.as_str()),
+            (
+                "code_verifier",
+                "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+            ),
+        ];
+        let encoded = form_encode(&pairs);
+        assert_eq!(
+            encoded.capacity(),
+            encoded.len(),
+            "form_encode must allocate exact capacity upfront"
+        );
+        assert!(encoded.contains("refresh_token=rt%2Fsecret%2Btoken%3Dwith%20spaces%26symbols%21"));
+        assert_eq!(form_encode(&[]).capacity(), 0);
+    }
+
+    #[test]
+    fn redirect_head_and_parsed_code_are_zeroizing() {
+        fn wipes_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+
+        let head =
+            classify_head(b"GET /?code=auth%2Fcode&state=st HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        let RequestHead::Line(line) = head else {
+            panic!("expected RequestHead::Line");
+        };
+        wipes_on_drop::<Zeroizing<String>>();
+        let line: Zeroizing<String> = line;
+        assert!(line.contains("code=auth%2Fcode"));
+
+        let (code, state, error) = redirect_parameters("/?code=auth%2Fcode&state=st");
+        let code: Option<Zeroizing<String>> = code;
+        assert_eq!(code.as_deref().map(String::as_str), Some("auth/code"));
+        assert_eq!(state.as_deref(), Some("st"));
+        assert_eq!(error, None);
+    }
 }

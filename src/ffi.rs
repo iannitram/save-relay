@@ -35,7 +35,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 /// The largest secret `cred_get` may hand back (a refresh token is a few hundred bytes).
 const MAX_SECRET: usize = 16 * 1024;
@@ -191,17 +191,24 @@ impl CredentialStore for HostCreds {
 
     fn set(&self, account: &str, secret: &Secret) -> Result<()> {
         let account = c_string(account, "account")?;
-        // The NUL-terminated copy the app reads: wiped as soon as the callback returns (K8).
-        let value = c_string(secret.expose(), "secret")?;
+        let raw = secret.expose();
+        if raw.contains('\0') {
+            return Err(Error::Usage("secret contains a NUL byte".into()));
+        }
+        // The NUL-terminated copy the app reads: pre-sized so it never reallocates, and wiped as
+        // soon as the callback returns or on unwind (K8).
+        let mut value = Zeroizing::new(String::with_capacity(raw.len() + 1));
+        value.push_str(raw);
+        value.push('\0');
         // SAFETY: both pointers are NUL-terminated and live through the call.
         let status = unsafe {
             (self.0.cred_set)(
                 self.0.user_data as *mut c_void,
                 account.as_ptr(),
-                value.as_ptr(),
+                value.as_ptr().cast::<c_char>(),
             )
         };
-        value.into_bytes_with_nul().zeroize();
+        drop(value);
         if status == 0 {
             Ok(())
         } else {
@@ -235,24 +242,46 @@ fn too_large() -> Error {
     Error::Unreachable("the answer is larger than allowed".into())
 }
 
+/// Join `headers` as `Name: value\n` lines with a trailing NUL for `SaveRelayHttpRequest`.
+/// Pre-sized to the exact byte length so pushing never reallocates an unwiped copy of an
+/// `Authorization` header, and wrapped in `Zeroizing` so it is wiped on drop (K8).
+fn format_header_lines(headers: &[(String, String)]) -> Zeroizing<String> {
+    let total: usize = headers
+        .iter()
+        .map(|(name, value)| name.len() + value.len() + 3)
+        .sum::<usize>()
+        + 1;
+    let mut lines = Zeroizing::new(String::with_capacity(total));
+    for (name, value) in headers {
+        lines.push_str(name);
+        lines.push_str(": ");
+        lines.push_str(value);
+        lines.push('\n');
+    }
+    lines.push('\0');
+    debug_assert_eq!(lines.len(), total);
+    lines
+}
+
 impl Transport for HostTransport {
     fn send(&self, request: &Request) -> Result<Response> {
         let bad = |what: &str| Error::Unreachable(format!("request {what} is not sendable"));
         let method = c_string(&request.method, "method").map_err(|_| bad("method"))?;
         let url = c_string(&request.url, "url").map_err(|_| bad("url"))?;
-        // Headers may carry Authorization: wiped once the callback returns (K8).
-        let mut lines = Zeroizing::new(String::new());
-        for (name, value) in &request.headers {
-            lines.push_str(name);
-            lines.push_str(": ");
-            lines.push_str(value);
-            lines.push('\n');
+        if request
+            .headers
+            .iter()
+            .any(|(name, value)| name.contains('\0') || value.contains('\0'))
+        {
+            return Err(bad("headers"));
         }
-        let headers = c_string(&lines, "headers").map_err(|_| bad("headers"))?;
+        // Headers may carry Authorization: pre-sized so pushing never reallocates an unwiped
+        // prefix, NUL-terminated in place, and wiped once the callback returns (K8).
+        let lines = format_header_lines(&request.headers);
         let native = SaveRelayHttpRequest {
             method: method.as_ptr(),
             url: url.as_ptr(),
-            headers: headers.as_ptr(),
+            headers: lines.as_ptr().cast::<c_char>(),
             body: request.body.as_ptr(),
             body_len: request.body.len(),
             max_response_bytes: request.max_response_bytes.unwrap_or(0),
@@ -264,7 +293,7 @@ impl Transport for HostTransport {
         };
         // SAFETY: every pointer in `native` lives through the call.
         let status = unsafe { (self.0.http)(self.0.user_data as *mut c_void, &native, &mut sink) };
-        headers.into_bytes_with_nul().zeroize();
+        drop(lines);
         // An answer past the bound is the same error the Rust transport gives, whatever the
         // callback returned: game files read it as `range_unsupported` (a whole file for a
         // range) or `manifest_invalid`, never as a dropped connection to retry.
@@ -1272,5 +1301,28 @@ mod range_sink_tests {
                 .unwrap_err();
             assert_eq!(error.code(), "manifest_invalid", "{returns}: {error:?}");
         }
+    }
+
+    #[test]
+    fn host_transport_header_lines_are_pre_sized_and_nul_terminated() {
+        let empty = format_header_lines(&[]);
+        assert_eq!(empty.as_str(), "\0");
+        assert_eq!(empty.capacity(), empty.len());
+
+        let token = format!("Bearer {}", "a".repeat(200));
+        let headers = vec![
+            ("Authorization".to_string(), token.clone()),
+            ("Content-Type".to_string(), "application/json".to_string()),
+        ];
+        let lines = format_header_lines(&headers);
+        assert_eq!(
+            lines.capacity(),
+            lines.len(),
+            "header lines buffer must be pre-sized without reallocation"
+        );
+        assert_eq!(
+            lines.as_str(),
+            format!("Authorization: {token}\nContent-Type: application/json\n\0")
+        );
     }
 }
