@@ -37,6 +37,7 @@ pub mod stamp;
 pub mod state;
 pub mod steam;
 pub mod sync;
+pub mod threeds;
 pub mod transfer;
 pub mod webdav;
 pub mod wrap;

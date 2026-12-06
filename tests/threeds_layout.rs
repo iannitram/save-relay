@@ -1,0 +1,418 @@
+//! The 3DS save-set contract (#393, `docs/3ds-layouts.md`): title and extdata ids, the path
+//! mapping between the save set, the console's archives (and Checkpoint-style backups) and an
+//! emulator's user folder, and the refusals. Synthetic strings and invented title ids only: no
+//! game data of any kind (#394 adds the fixture generator on top of these functions).
+use save_relay::error::Error;
+use save_relay::layout::Layout;
+use save_relay::local::LocalStore;
+use save_relay::manifest::Manifest;
+use save_relay::platform::AppDirs;
+use save_relay::remote::MemoryRemote;
+use save_relay::scan::{FileEntry, SaveSet};
+use save_relay::sync::{pull, push, Game, Session};
+use save_relay::threeds::layout::{
+    self, check_manifest, check_set, emulator_to_set, from_emulator_path, from_set_path,
+    set_to_emulator, Archive, ArchiveFile, ExtdataId, TitleId,
+};
+use std::fs;
+
+/// Invented: no real title has these ids.
+const TITLE: &str = "00040000000abc00";
+const OTHER_TITLE: &str = "0004000000123400";
+const SDMC: &str =
+    "sdmc/Nintendo 3DS/00000000000000000000000000000000/00000000000000000000000000000000";
+
+fn title() -> TitleId {
+    TitleId::parse(TITLE).unwrap()
+}
+
+fn ext(id: u64) -> ExtdataId {
+    ExtdataId::new(id).unwrap()
+}
+
+#[test]
+fn title_ids_parse_print_and_name_one_relay_game() {
+    let t = TitleId::parse("00040000000ABC00").unwrap();
+    assert_eq!(t, title());
+    assert_eq!(t.to_string(), TITLE);
+    assert_eq!((t.high(), t.low()), (0x0004_0000, 0x000a_bc00));
+    assert_eq!(t.game_id(), "3ds-00040000000abc00");
+    assert_eq!(TitleId::from_game_id("3ds-00040000000abc00").unwrap(), t);
+    assert_eq!(TitleId::new(0x0004_0000_000a_bc00).unwrap(), t);
+}
+
+#[test]
+fn title_ids_that_carry_no_save_or_are_malformed_are_refused() {
+    for (text, why) in [
+        ("0004000e000abc00", "update"),
+        ("0004008c000abc00", "DLC"),
+        ("00040010000abc00", "not a 3DS application"),
+        ("00040002000abc00", "not a 3DS application"),
+        ("000abc00", "16 hex digits"),
+        ("00040000000abc000", "16 hex digits"),
+        ("00040000000abcg0", "16 hex digits"),
+        ("", "16 hex digits"),
+    ] {
+        let refused = TitleId::parse(text).unwrap_err();
+        assert!(refused.0.contains(why), "{text}: {refused}");
+    }
+    for game in [
+        "3ds-00040000000ABC00",
+        "00040000000abc00",
+        "3ds-0004000e000abc00",
+        "3ds-",
+        "3DS-00040000000abc00",
+    ] {
+        assert!(TitleId::from_game_id(game).is_err(), "{game}");
+    }
+}
+
+#[test]
+fn extdata_ids_default_to_the_unique_id_and_refuse_shared_ones() {
+    assert_eq!(title().default_extdata(), Some(ext(0xabc)));
+    assert_eq!(ext(0xabc).to_string(), "00000abc");
+    assert_eq!(ExtdataId::parse_key("00000abc").unwrap(), ext(0xabc));
+    // A low half whose unique id is 0 has no default extdata.
+    assert_eq!(
+        TitleId::parse("00040000000000ff")
+            .unwrap()
+            .default_extdata(),
+        None
+    );
+    assert!(ExtdataId::new(0xefff_ffff).is_ok());
+    for (id, why) in [
+        (0u64, "0"),
+        (0xf000_000b, "shared"),
+        (0xf000_0000, "shared"),
+        (0xffff_ffff, "shared"),
+        (0x1_0000_0abc, "32 bits"),
+    ] {
+        let refused = ExtdataId::new(id).unwrap_err();
+        assert!(refused.0.contains(why), "{id:x}: {refused}");
+    }
+    for key in [
+        "00000ABC",
+        "0000abc",
+        "000000abc",
+        "f000000b",
+        "00000000",
+        "0000abcz",
+    ] {
+        assert!(ExtdataId::parse_key(key).is_err(), "{key}");
+    }
+}
+
+#[test]
+fn save_set_archive_and_emulator_paths_map_file_for_file() {
+    let t = title();
+    let cases = [
+        (
+            "savedata/main",
+            Archive::SaveData,
+            "main",
+            format!("{SDMC}/title/00040000/000abc00/data/00000001/main"),
+        ),
+        (
+            "savedata/folder/slot 1.bin",
+            Archive::SaveData,
+            "folder/slot 1.bin",
+            format!("{SDMC}/title/00040000/000abc00/data/00000001/folder/slot 1.bin"),
+        ),
+        (
+            "extdata/00000abc/data.dat",
+            Archive::ExtData(ext(0xabc)),
+            "data.dat",
+            format!("{SDMC}/extdata/00000000/00000ABC/user/data.dat"),
+        ),
+        (
+            "extdata/0000fe12/deep/er/file",
+            Archive::ExtData(ext(0xfe12)),
+            "deep/er/file",
+            format!("{SDMC}/extdata/00000000/0000FE12/user/deep/er/file"),
+        ),
+    ];
+    for (set_path, archive, inner, emulator) in cases {
+        let file = from_set_path(set_path).unwrap();
+        assert_eq!(file, ArchiveFile::new(archive, inner).unwrap());
+        assert_eq!(file.set_path(), set_path);
+        assert_eq!(file.emulator_path(t), emulator);
+        assert_eq!(from_emulator_path(t, &emulator).unwrap(), file);
+        assert_eq!(set_to_emulator(t, set_path).unwrap(), emulator);
+        assert_eq!(emulator_to_set(t, &emulator).unwrap(), set_path);
+    }
+    // Azahar reads the extdata folder in either case.
+    assert_eq!(
+        emulator_to_set(
+            t,
+            &format!("{SDMC}/extdata/00000000/00000abc/user/data.dat")
+        )
+        .unwrap(),
+        "extdata/00000abc/data.dat"
+    );
+}
+
+#[test]
+fn a_checkpoint_style_console_snapshot_maps_onto_the_emulator_and_back() {
+    // The console app's snapshot of one title: one folder per archive, holding the archive's
+    // files as FS lists them, with no metadata (Checkpoint's backup shape).
+    let save_backup = ["main", "sub/extra.bin"];
+    let extdata_backup = ["header", "pages/00"];
+    let t = title();
+    let id = t.default_extdata().unwrap();
+    let mut set: Vec<String> = save_backup
+        .iter()
+        .map(|p| ArchiveFile::new(Archive::SaveData, p).unwrap().set_path())
+        .chain(extdata_backup.iter().map(|p| {
+            ArchiveFile::new(Archive::ExtData(id), p)
+                .unwrap()
+                .set_path()
+        }))
+        .collect();
+    set.sort();
+    assert_eq!(
+        set,
+        [
+            "extdata/00000abc/header",
+            "extdata/00000abc/pages/00",
+            "savedata/main",
+            "savedata/sub/extra.bin",
+        ]
+    );
+    // Pulled onto an emulator, then pushed back: the same archive files, so the console writes
+    // each one back into the archive it came from.
+    for path in &set {
+        let emulator = set_to_emulator(t, path).unwrap();
+        let back = from_emulator_path(t, &emulator).unwrap();
+        assert_eq!(&back.set_path(), path);
+        match back.archive {
+            Archive::SaveData => assert!(save_backup.contains(&back.path.as_str())),
+            Archive::ExtData(got) => {
+                assert_eq!(got, id);
+                assert!(extdata_backup.contains(&back.path.as_str()));
+            }
+        }
+    }
+}
+
+#[test]
+fn save_set_paths_outside_the_contract_are_refused() {
+    for path in [
+        "",
+        "main",
+        "other/main",
+        "SAVEDATA/main",
+        "/savedata/main",
+        "savedata/",
+        "savedata//main",
+        "savedata/./main",
+        "savedata/../main",
+        "savedata/a/../../escape",
+        "savedata/a\\b",
+        "savedata/a\0b",
+        "savedata/.save-relay-card.json",
+        "savedata/dir/.save-relay-part",
+        "extdata/main",
+        "extdata/00000abc",
+        "extdata/00000abc/",
+        "extdata/00000ABC/data.dat",
+        "extdata/f000000b/data.dat",
+        "extdata/00000000/data.dat",
+        "extdata/0000abc/data.dat",
+        "extdata/00000abc/../../savedata/main",
+    ] {
+        assert!(from_set_path(path).is_err(), "{path:?} was accepted");
+    }
+    assert!(ArchiveFile::new(Archive::SaveData, "../escape").is_err());
+    assert!(ArchiveFile::new(Archive::SaveData, "/abs").is_err());
+}
+
+#[test]
+fn archive_metadata_and_other_titles_never_enter_the_set() {
+    let t = title();
+    let data = format!("{SDMC}/title/00040000/000abc00/data");
+    let ext_dir = format!("{SDMC}/extdata/00000000/00000ABC");
+    for (path, why) in [
+        (format!("{data}/00000001.metadata"), "metadata"),
+        (format!("{ext_dir}/metadata"), "bookkeeping"),
+        (format!("{ext_dir}/icon"), "bookkeeping"),
+        (format!("{ext_dir}/boss/feed"), "bookkeeping"),
+        (format!("{ext_dir}/user"), "user/"),
+        (format!("{data}/00000002/main"), "save archive"),
+        (
+            format!("{data}/00000001.save-relay-incoming/main"),
+            "save archive",
+        ),
+        (
+            format!("{SDMC}/title/00040000/00123400/data/00000001/main"),
+            "save data or extdata",
+        ),
+        (
+            format!("{SDMC}/title/0004000e/000abc00/data/00000001/main"),
+            "save data or extdata",
+        ),
+        (format!("{SDMC}/extdata/00000000/F000000B/user/x"), "shared"),
+        (
+            format!("{SDMC}/extdata/00048000/00000ABC/user/x"),
+            "save data or extdata",
+        ),
+        (
+            "sdmc/Nintendo 3DS/1234/5678/title/00040000/000abc00/data/00000001/main".into(),
+            "SD card",
+        ),
+        (format!("{data}/00000001/.save-relay-meta.json"), "reserved"),
+    ] {
+        let refused = from_emulator_path(t, &path).unwrap_err();
+        assert!(refused.0.contains(why), "{path}: {refused}");
+    }
+    // The other title's own save maps under its own id.
+    let other = TitleId::parse(OTHER_TITLE).unwrap();
+    assert_eq!(
+        emulator_to_set(
+            other,
+            &format!("{SDMC}/title/00040000/00123400/data/00000001/main")
+        )
+        .unwrap(),
+        "savedata/main"
+    );
+}
+
+fn entry(path: &str) -> FileEntry {
+    FileEntry {
+        path: path.into(),
+        size: 1,
+        mtime: 0,
+        sha256: "0".repeat(64),
+    }
+}
+
+fn set(paths: &[&str]) -> SaveSet {
+    SaveSet {
+        files: paths.iter().map(|p| entry(p)).collect(),
+    }
+}
+
+#[test]
+fn a_save_set_is_checked_whole() {
+    assert!(check_set(&SaveSet::default()).is_ok());
+    assert!(check_set(&set(&["savedata/main"])).is_ok());
+    assert!(check_set(&set(&["extdata/00000abc/data.dat", "savedata/main"])).is_ok());
+    // Two extdata ids (an exheader may list several) are each their own folder.
+    assert!(check_set(&set(&[
+        "extdata/00000abc/a",
+        "extdata/0000fe12/b",
+        "savedata/main"
+    ]))
+    .is_ok());
+    // Reserved names are never synced, so they are not judged.
+    assert!(check_set(&set(&[".save-relay-card.json", "savedata/main"])).is_ok());
+    assert!(check_set(&set(&["extdata/00000abc/data.dat"]))
+        .unwrap_err()
+        .0
+        .contains("no savedata/"));
+    assert!(check_set(&set(&["savedata/main", "notes.txt"])).is_err());
+    assert!(check_set(&set(&["savedata/main", "extdata/f000000b/x"])).is_err());
+}
+
+#[test]
+fn the_manifest_is_one_fixed_shape() {
+    let m = layout::manifest(title(), "Invented Game");
+    let json = serde_json::to_string(&m).unwrap();
+    assert!(json.contains(r#""format":"2""#), "{json}");
+    assert_eq!(Manifest::from_json(&json).unwrap(), m);
+    assert_eq!(check_manifest(&m).unwrap(), title());
+    assert_eq!(m.id, "3ds-00040000000abc00");
+    assert_eq!(m.include, ["savedata/**", "extdata/**"]);
+    assert!(m.exclude.is_empty() && m.strict_scope);
+    assert_eq!(m.saves_from.as_deref(), Some("launcher"));
+    assert_eq!(layout::manifest(title(), " ").name, TITLE);
+    // Include order does not matter.
+    let swapped = json.replace(
+        r#"["savedata/**","extdata/**"]"#,
+        r#"["extdata/**","savedata/**"]"#,
+    );
+    assert!(Manifest::from_json(&swapped).is_ok());
+
+    let bad = |from: &str, to: &str| {
+        let text = json.replace(from, to);
+        assert_ne!(text, json, "{from}");
+        match Manifest::from_json(&text) {
+            Err(Error::ManifestInvalid(message)) => message,
+            other => panic!("{to}: {other:?}"),
+        }
+    };
+    assert!(bad(r#""extdata/**""#, r#""extdata/**","notes/**""#).starts_with("include:"));
+    assert!(bad(r#","extdata/**""#, "").starts_with("include:"));
+    assert!(bad(r#""savedata/**""#, r#""savedata/*""#).starts_with("include:"));
+    assert!(bad(r#""exclude":[]"#, r#""exclude":["**/*.tmp"]"#).starts_with("exclude:"));
+    assert!(bad("3ds-00040000000abc00", "3ds-0004000e000abc00").starts_with("id:"));
+    assert!(bad("3ds-00040000000abc00", "3ds-0004008c000abc00").starts_with("id:"));
+    assert!(bad(r#""format":"2""#, r#""format":1"#).starts_with("format:"));
+    // An ordinary game whose id merely starts with `3ds-` is not in the 3DS namespace.
+    let plain = r#"{"format":1,"id":"3ds-fixture-game","name":"Fixture","saves":{"linux":"{data}/x"},"include":["**"]}"#;
+    assert!(Manifest::from_json(plain).is_ok());
+}
+
+#[test]
+fn the_engine_refuses_a_3ds_save_set_outside_the_contract() {
+    let root = std::env::temp_dir().join(format!("save-relay-3ds-layout-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let saves = root.join("staging");
+    let other_saves = root.join("other-staging");
+    let write = |dir: &std::path::Path, p: &str, b: &str| {
+        let f = dir.join(p);
+        fs::create_dir_all(f.parent().unwrap()).unwrap();
+        fs::write(f, b).unwrap();
+    };
+    let store = |name: &str| {
+        LocalStore::new(AppDirs {
+            config: root.join(name).join("config"),
+            data: root.join(name).join("data"),
+        })
+    };
+    let remote = MemoryRemote::new();
+    let session = |now| Session {
+        remote: &remote,
+        layout: Layout::new("save-relay").unwrap(),
+        device: "example-device".into(),
+        now,
+    };
+    let manifest = layout::manifest(title(), "Invented Game");
+    let game = |dir: &std::path::Path| Game {
+        manifest: manifest.clone(),
+        saves_dir: dir.to_path_buf(),
+    };
+
+    // A staged set with shared extdata is refused before anything is uploaded.
+    write(&saves, "savedata/main", "synthetic save v1");
+    write(&saves, "extdata/f000000b/x", "synthetic shared extdata");
+    match push(&session(1000), &game(&saves), &store("a"), None) {
+        Err(Error::StateInvalid(message)) => assert!(message.contains("shared"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    // Extdata alone, without its save, is refused too.
+    fs::remove_dir_all(saves.join("extdata")).unwrap();
+    fs::remove_dir_all(saves.join("savedata")).unwrap();
+    write(&saves, "extdata/00000abc/data.dat", "synthetic extdata");
+    assert!(push(&session(1100), &game(&saves), &store("a"), None).is_err());
+
+    // The contract's set pushes and pulls whole on another device.
+    write(&saves, "savedata/main", "synthetic save v1");
+    push(&session(1200), &game(&saves), &store("a"), None).unwrap();
+    pull(
+        &session(1300),
+        &game(&other_saves),
+        &store("b"),
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(other_saves.join("savedata/main")).unwrap(),
+        "synthetic save v1"
+    );
+    assert_eq!(
+        fs::read_to_string(other_saves.join("extdata/00000abc/data.dat")).unwrap(),
+        "synthetic extdata"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
