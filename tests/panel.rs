@@ -516,11 +516,69 @@ fn unused_panel_parameters_are_refused() {
 fn a_response_is_an_http_1_1_answer_with_length_and_no_store() {
     assert_eq!(
         response(200, "text/plain", b"hi"),
-        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nhi".to_vec()
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nCache-Control: no-store\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\nhi".to_vec()
     );
     let forbidden = String::from_utf8(response(403, "text/plain", b"")).unwrap();
     assert!(forbidden.starts_with("HTTP/1.1 403 Forbidden\r\n"));
     assert!(forbidden.contains("Content-Length: 0\r\n"));
+}
+
+#[test]
+fn the_token_page_is_served_only_to_the_users_own_top_level_navigation() {
+    let page = |extra: &[(&str, &str)]| {
+        let mut request = parsed("GET", "/", &[], "");
+        for (name, value) in extra {
+            request.headers.push((name.to_string(), value.to_string()));
+        }
+        route(&request, TOKEN)
+    };
+    // A typed address, a bookmark or the opened browser, and a client with no fetch metadata.
+    let own = [("Sec-Fetch-Site", "none"), ("Sec-Fetch-Dest", "document")];
+    assert_eq!(page(&own), Route::Asset("index.html"));
+    assert_eq!(
+        page(&[("Sec-Fetch-Site", "same-origin")]),
+        Route::Asset("index.html")
+    );
+    // Another site's link or frame, or any embedding, never gets the token.
+    for hostile in [
+        [
+            ("Sec-Fetch-Site", "cross-site"),
+            ("Sec-Fetch-Dest", "iframe"),
+        ],
+        [
+            ("Sec-Fetch-Site", "same-site"),
+            ("Sec-Fetch-Dest", "document"),
+        ],
+        [
+            ("Sec-Fetch-Site", "cross-site"),
+            ("Sec-Fetch-Dest", "document"),
+        ],
+        [("Sec-Fetch-Site", "none"), ("Sec-Fetch-Dest", "iframe")],
+        [
+            ("Sec-Fetch-Site", "same-origin"),
+            ("Sec-Fetch-Dest", "frame"),
+        ],
+        [
+            ("Sec-Fetch-Site", "same-origin"),
+            ("Sec-Fetch-Dest", "embed"),
+        ],
+        [
+            ("Sec-Fetch-Site", "same-origin"),
+            ("Sec-Fetch-Dest", "object"),
+        ],
+        [
+            ("Sec-Fetch-Site", "cross-site"),
+            ("Sec-Fetch-Dest", "empty"),
+        ],
+    ] {
+        assert_eq!(page(&hostile), Route::Forbidden, "{hostile:?}");
+    }
+    // `/index.html` is the same page.
+    let mut framed = parsed("GET", "/index.html", &[], "");
+    framed
+        .headers
+        .push(("Sec-Fetch-Dest".into(), "iframe".into()));
+    assert_eq!(route(&framed, TOKEN), Route::Forbidden);
 }
 
 // ---- the panel arm of the command line ------------------------------------------------------
@@ -1075,4 +1133,63 @@ fn a_port_that_is_taken_is_an_error_and_nothing_is_announced() {
     let run = fake_run(Vec::new());
     let error = panel::serve(Some(port), false, &announce, &run).expect_err("port in use");
     assert_eq!(error.code(), "io");
+}
+
+/// The whole head of an answer (status line and headers) as text.
+fn head_of(answer: &[u8]) -> String {
+    let end = answer
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("a header end");
+    String::from_utf8_lossy(&answer[..end]).into_owned()
+}
+
+#[test]
+fn every_answer_forbids_framing_and_a_framed_page_request_gets_no_token() {
+    let data = start(fake_run(Vec::new()));
+    let token = token_in(&data.url);
+    let header = format!("{TOKEN_HEADER}: {token}");
+    let page = |extra: &str| {
+        exchange(
+            data.port,
+            format!("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n{extra}\r\n").as_bytes(),
+        )
+    };
+    let answers = [
+        // the page, a refusal, a bad request, an unknown route, an API answer, a picture miss
+        page(""),
+        page("Sec-Fetch-Site: cross-site\r\nSec-Fetch-Dest: iframe\r\n"),
+        exchange(data.port, b"GET / HTTP/1.0\r\n\r\n"),
+        exchange(
+            data.port,
+            format!("GET /nope HTTP/1.1\r\nHost: 127.0.0.1\r\n{header}\r\n\r\n").as_bytes(),
+        ),
+        exchange(
+            data.port,
+            format!(
+                "POST /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\n{header}\r\nContent-Length: 2\r\n\r\n{{}}"
+            )
+            .as_bytes(),
+        ),
+        exchange(
+            data.port,
+            format!("GET /picture/g/e HTTP/1.1\r\nHost: 127.0.0.1\r\n{header}\r\n\r\n").as_bytes(),
+        ),
+    ];
+    for answer in &answers {
+        let head = head_of(answer);
+        assert!(head.contains("\r\nX-Frame-Options: DENY"), "{head}");
+        assert!(
+            head.contains("\r\nContent-Security-Policy: frame-ancestors 'none'"),
+            "{head}"
+        );
+    }
+    // The page for the user's own navigation has the token; the framed request is refused and
+    // its answer, like every refusal, has no token in it.
+    let (status, body) = split(&answers[0]);
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    assert!(String::from_utf8_lossy(&body).contains(&token));
+    let (status, body) = split(&answers[1]);
+    assert_eq!(status, "HTTP/1.1 403 Forbidden");
+    assert!(!String::from_utf8_lossy(&body).contains(&token));
 }
