@@ -113,7 +113,7 @@ else
 fi
 
 if [ -z "$recorded" ] && [ -n "${MACOSX_DEPLOYMENT_TARGET:-}" ]; then
-  minos="$(otool -l "$binary" | awk '/cmd LC_BUILD_VERSION/ { found = 1 } found && $1 == "minos" { print $2; exit }')"
+  minos="$(otool -l "$binary" | awk '/cmd LC_BUILD_VERSION/ { found = 1 } found && !printed && $1 == "minos" { print $2; printed = 1 }')"
   if [ "$minos" = "$MACOSX_DEPLOYMENT_TARGET" ]; then
     echo "release-mac-check: minimum macOS is $minos (MACOSX_DEPLOYMENT_TARGET)"
   else

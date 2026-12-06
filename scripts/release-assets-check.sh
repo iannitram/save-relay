@@ -78,7 +78,7 @@ zip_files() {
 check_licences_in_zip() {
   local zip="$1" listing="$2" name
   for name in LICENSE NOTICE; do
-    if ! awk '{ print $2 }' <<<"$listing" | grep -Eq "^([^/]+/)?$name\$"; then
+    if ! grep -Eq "^[^ ]+ ([^/]+/)?$name\$" <<<"$listing"; then
       fail "$(basename "$zip") has no $name at its root or in its top folder"
     fi
   done
@@ -141,7 +141,7 @@ for path in "$dist"/*; do
       fail "$name: save-relay/bin/save-relay lost its executable bit ($mode)"
     fi
     for file in LICENSE NOTICE; do
-      awk '{ print $2 }' <<<"$listing" | grep -qx "save-relay/$file" \
+      grep -Eq "^[^ ]+ save-relay/$file\$" <<<"$listing" \
         || fail "$name lacks save-relay/$file (the plugin folder Decky installs)"
     done
   fi
@@ -158,7 +158,8 @@ for path in "$dist"/*; do
       mode="${bin_line%% *}"
       entry="${bin_line#* }"
       executable "$mode" || fail "$name: $entry lost its executable bit ($mode)"
-      head8="$(unzip -p "$path" "$entry" | od -An -tx1 -N8 | tr -d ' \n')"
+      # od -N8 closes the pipe after 8 bytes, so unzip -p gets SIGPIPE on a real multi-MB binary.
+      head8="$({ unzip -p "$path" "$entry" 2>/dev/null || true; } | od -An -tx1 -N8 | tr -d ' \n')"
       case "$head8" in
         cffaedfe0c000001) ;;
         cafebabe* | bebafeca*) fail "$name: $entry is universal; the Mac asset is arm64 only" ;;

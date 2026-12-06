@@ -24,7 +24,8 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/.." && pwd)"
 fixtures="$repo/tests/fixtures/release"
-work="$(mktemp -d)"
+tmpdir="${TMPDIR:-/tmp}"
+work="$(mktemp -d "${tmpdir%/}/release-gates.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 
 passed=0
@@ -262,6 +263,12 @@ expect 1 "the only Mac asset is" "assets: an Intel Mac asset fails" assets "$dis
 dist="$work/dist-mac-bare"; make_dist "$dist"
 rm "$dist/save-relay-$v-aarch64-apple-darwin.zip"; cp "$work/arm64" "$dist/save-relay-$v-aarch64-apple-darwin"
 expect 1 "missing asset save-relay-$v-aarch64-apple-darwin.zip" "assets: an unpacked Mac binary fails" assets "$dist"
+
+dist="$work/dist-mac-large"; make_dist "$dist"
+{ printf '\317\372\355\376\014\000\000\001'; dd if=/dev/zero bs=1024 count=512 2>/dev/null; } >"$work/arm64-large"
+chmod +x "$work/arm64-large"
+rezip "$dist/save-relay-$v-aarch64-apple-darwin.zip" cp "$work/arm64-large" "save-relay-$v-aarch64-apple-darwin/save-relay"
+expect 0 "save-relay-$v-aarch64-apple-darwin.zip checked" "assets: a large Mac binary passes without SIGPIPE" assets "$dist"
 
 dist="$work/dist-decky-mode"; make_dist "$dist"
 rezip "$dist/save-relay-decky-$v.zip" chmod -x save-relay/bin/save-relay
