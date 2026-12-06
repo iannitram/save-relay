@@ -95,13 +95,6 @@ class SaveRelay(
     fun gameFilesVersion(): Int = nativeGameFilesVersion()
 
     /**
-     * The version of the whole C interface (save sync and game files) the loaded native library
-     * speaks; compare it with [INTERFACE_VERSION] at start-up and refuse a library that answers
-     * something else.
-     */
-    fun interfaceVersion(): Int = nativeInterfaceVersion()
-
-    /**
      * What a download would do, from file sizes only (nothing is written). Makes one network
      * request: call it off the main thread.
      */
@@ -292,8 +285,6 @@ class SaveRelay(
 
     private external fun nativeGameFilesVersion(): Int
 
-    private external fun nativeInterfaceVersion(): Int
-
     private external fun nativeDownloadGameFiles(manifestJson: String?, destDir: String?): Long
 
     private external fun nativeGameFilesStatus(manifestJson: String?, destDir: String?): Long
@@ -304,6 +295,17 @@ class SaveRelay(
 
         /** The game-file interface version this wrapper was written against (`save_relay_game_files_version`). */
         const val GAME_FILES_VERSION = 1
+
+        /**
+         * The version of the whole C interface (save sync and game files) the loaded native library
+         * speaks; compare it with [INTERFACE_VERSION] at start-up, before creating a [SaveRelay],
+         * and refuse a library that answers something else.
+         */
+        @JvmStatic
+        fun interfaceVersion(): Int = nativeInterfaceVersion()
+
+        @JvmStatic
+        private external fun nativeInterfaceVersion(): Int
 
         /** How often [close] repeats its cancel while it waits for a download to return. */
         private const val CANCEL_REPEAT_MS = 200L

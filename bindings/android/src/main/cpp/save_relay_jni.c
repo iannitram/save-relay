@@ -534,9 +534,9 @@ JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeGameFilesCleanup(
 }
 
 JNIEXPORT jint JNICALL Java_org_saverelay_SaveRelay_nativeInterfaceVersion(
-    JNIEnv *env, jobject thiz) {
+    JNIEnv *env, jclass clazz) {
   (void)env;
-  (void)thiz;
+  (void)clazz;
   return (jint)save_relay_interface_version();
 }
 

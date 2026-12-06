@@ -54,12 +54,37 @@ fn the_interface_version_is_the_same_everywhere() {
 fn both_wrappers_and_the_jni_shim_reach_the_call() {
     let jni = read("bindings/android/src/main/cpp/save_relay_jni.c");
     assert!(jni.contains("Java_org_saverelay_SaveRelay_nativeInterfaceVersion("));
+    let jni_sig = jni
+        .split("Java_org_saverelay_SaveRelay_nativeInterfaceVersion(")
+        .nth(1)
+        .unwrap()
+        .split(')')
+        .next()
+        .unwrap();
+    assert!(
+        jni_sig.contains("jclass"),
+        "nativeInterfaceVersion must be a static JNI method taking jclass"
+    );
     assert!(jni.contains("save_relay_interface_version()"));
+
     let kotlin = read("bindings/android/src/main/kotlin/org/saverelay/SaveRelay.kt");
-    assert!(kotlin.contains("private external fun nativeInterfaceVersion(): Int"));
-    assert!(kotlin.contains("fun interfaceVersion(): Int = nativeInterfaceVersion()"));
+    let companion = kotlin
+        .split("companion object {")
+        .nth(1)
+        .expect("SaveRelay.kt lacks companion object");
+    assert!(
+        companion
+            .contains("@JvmStatic\n        fun interfaceVersion(): Int = nativeInterfaceVersion()"),
+        "SaveRelay.interfaceVersion() must be callable before creating a SaveRelay"
+    );
+    assert!(
+        companion
+            .contains("@JvmStatic\n        private external fun nativeInterfaceVersion(): Int"),
+        "nativeInterfaceVersion() must be a @JvmStatic external in companion object"
+    );
+
     let swift = read("bindings/ios/SaveRelay.swift");
-    assert!(swift.contains("func nativeInterfaceVersion() -> Int32"));
+    assert!(swift.contains("public static func nativeInterfaceVersion() -> Int32"));
     assert!(swift.contains("save_relay_interface_version()"));
 }
 
