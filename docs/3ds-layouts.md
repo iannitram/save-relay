@@ -10,12 +10,12 @@ save-relay's one contract for 3DS saves (#393). The console app (#341, `3ds/`), 
 
 Rulings of 2026-12-05 by the owner and the PM, recorded on #341, #393, Azahar-Universal #4, #6, #22 and #23.
 
-1. **One relay game per title.** The game id is `3ds-<title id>`, the title id as 16 lowercase hex digits (`3ds-00040000000abc00`). Only application titles (high half `00040000`) have one. Update (`0004000e`) and DLC (`0004008c`) title ids are refused: they carry no save. Any other high half is refused too.
+1. **One relay game per title.** The game id is `3ds-<title id>`, the title id as 16 lowercase hex digits (`3ds-00040000000abc00`). Only application titles (high half `00040000`) have one. Update (`0004000e`) and DLC (`0004008c`) title ids are refused: they carry no save. Any other high half is refused too, demos (`00040002`) included: they are after 1.0 (PM ruling 2026-12-05), because a demo's save rarely carries over to the full game and a demo has its own title id.
 2. **Two kinds of file in the save set:**
    - `savedata/<path>`: the files of the title's save data archive. On Azahar they live in `sdmc/Nintendo 3DS/<32 zeros>/<32 zeros>/title/00040000/<title id low>/data/00000001/`.
    - `extdata/<extdata id, 8 lowercase hex>/<path>`: the files of the title's extdata archive. On Azahar they are the files of `user/` in the title's extdata folder.
 
-   `<path>` is the file's path inside its archive, `/`-separated (`a/b.bin`). Nothing else is ever in the set.
+   `<path>` is the file's path inside its archive, `/`-separated (`a/b.bin`). Every name in it is printable ASCII (spaces and punctuation allowed, no control characters), because the console's FS takes ASCII names only (PM ruling 2026-12-05). A set with any other name is refused at push on every side, so the service never holds a set the console cannot write; the console app keeps its own ASCII check (`3ds/src/ctr_fs/path.rs`) as a second guard. Nothing else is ever in the set.
 3. **Archive metadata is never in the set.** Each device keeps its own:
    - Azahar's `data/00000001.metadata` (16 bytes of archive format info);
    - the extdata folder's `metadata`, `icon` and `boss/` (SpotPass data, a separate archive).
@@ -34,6 +34,7 @@ Rulings of 2026-12-05 by the owner and the PM, recorded on #341, #393, Azahar-Un
 | Application | high `00040000`: the only titles synced | verified on device (one title) |
 | Update | high `0004000e`: no save, refused | from source |
 | DLC | high `0004008c`: no save, refused | from source |
+| Demo | high `00040002`: refused; after 1.0 (a demo's save rarely carries over, and a demo has its own title id) | from source |
 | Relay game id | `3ds-` and the 16 hex digits, lower case | from source (Azahar-Universal #22) |
 | Emulator title folder | `title/<high, 8 lowercase hex>/<low, 8 lowercase hex>/` | verified on device (one title) |
 | Console | the FS service takes the title id as a number; no folder names | from source (`3ds/src/ctr_fs.rs`) |
@@ -140,6 +141,4 @@ Build the synthetic trees with `ArchiveFile::emulator_path` (emulator), `Archive
 
 ## Open questions
 
-- **Demo titles** (high `00040002`) have saves but are refused on both sides today. Should they sync?
 - **Two titles sharing one extdata id** (a demo and its game, or two regions) each carry it in their own relay game (PM ruling on Azahar-Universal #23). Left as is.
-- **Non-ASCII file names:** the console's FS paths are ASCII (`3ds/src/ctr_fs.rs`), so a save-set path the console cannot write must be refused there before anything is written.

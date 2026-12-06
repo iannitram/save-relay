@@ -250,8 +250,9 @@ impl ArchiveFile {
     }
 }
 
-/// A path inside an archive: relative, `/`-separated, no empty, `.` or `..` segment, no `\` or
-/// NUL, and no save-relay reserved name (`card::is_reserved`).
+/// A path inside an archive: relative, `/`-separated, printable ASCII only (spaces and
+/// punctuation allowed, no control characters), no empty, `.` or `..` segment, no `\`, and no
+/// save-relay reserved name (`card::is_reserved`).
 pub fn check_archive_path(path: &str) -> Result<()> {
     if path.is_empty() {
         return refused("an empty path is no file");
@@ -263,6 +264,14 @@ pub fn check_archive_path(path: &str) -> Result<()> {
         return refused(format!(
             "{:?} has a backslash or NUL",
             path.replace('\0', "?")
+        ));
+    }
+    // The console's FS takes ASCII names (`3ds/src/ctr_fs/path.rs`); the contract keeps to
+    // printable ASCII, spaces and punctuation included, so no side ever pushes a set the console
+    // cannot write.
+    if !path.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+        return refused(format!(
+            "{path:?} has a name outside printable ASCII, which the console cannot write"
         ));
     }
     if path
@@ -381,7 +390,8 @@ pub fn manifest(title: TitleId, name: &str) -> Manifest {
 }
 
 /// Checks a 3DS game's manifest against the contract: its id names an application title, it is
-/// format 2 with `strict_scope`, `include` is [`INCLUDE`] (in any order) and `exclude` is empty.
+/// format 2 with `strict_scope`, `include` is [`INCLUDE`] (in any order), `exclude` is empty,
+/// and it is `saves_from: "launcher"` with empty `saves`.
 /// Each message starts with the field, as `Manifest::validate`'s do.
 pub fn check_manifest(manifest: &Manifest) -> Result<TitleId> {
     let title = TitleId::from_game_id(&manifest.id).map_err(|r| Refused(format!("id: {r}")))?;
@@ -397,6 +407,11 @@ pub fn check_manifest(manifest: &Manifest) -> Result<TitleId> {
     }
     if !manifest.exclude.is_empty() {
         return refused("exclude: a 3DS game excludes nothing");
+    }
+    if manifest.saves_from.as_deref() != Some(SAVES_FROM_LAUNCHER) || !manifest.saves.is_empty() {
+        return refused(
+            "saves_from: a 3DS game's client stages the set and passes it (\"launcher\", saves {})",
+        );
     }
     Ok(title)
 }

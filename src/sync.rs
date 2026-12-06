@@ -1032,6 +1032,7 @@ pub fn status(s: &Session, game: &Game, store: &LocalStore) -> Result<StatusData
         &game.manifest.include,
         &game.manifest.exclude,
     )?;
+    check_threeds_set(game, &local, "local")?;
     let (local, _) = match state.as_ref() {
         Some(state) => carry_left_out(local, &transfer::without_reserved(&state.save_set()), game),
         None => (local, Vec::new()),
@@ -1390,6 +1391,8 @@ pub fn restore(s: &Session, game: &Game, store: &LocalStore, entry: &str) -> Res
         &game.manifest.include,
         &game.manifest.exclude,
     )?;
+    // Before the backup upload: a local 3DS set outside the contract is never uploaded.
+    check_threeds_set(game, &local, "local")?;
     let last = store.load_last(id)?;
     // The entry's paths and file hashes are checked (the files downloaded into part files)
     // before the backup is uploaded or anything is published: a bad entry changes nothing.

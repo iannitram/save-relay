@@ -9,7 +9,7 @@ use save_relay::manifest::Manifest;
 use save_relay::platform::AppDirs;
 use save_relay::remote::MemoryRemote;
 use save_relay::scan::{FileEntry, SaveSet};
-use save_relay::sync::{pull, push, Game, Session};
+use save_relay::sync::{history, pull, push, restore, status, Game, Session};
 use save_relay::threeds::layout::{
     self, check_manifest, check_set, emulator_to_set, from_emulator_path, from_set_path,
     set_to_emulator, Archive, ArchiveFile, ExtdataId, TitleId,
@@ -208,6 +208,12 @@ fn save_set_paths_outside_the_contract_are_refused() {
         "savedata/../main",
         "savedata/a/../../escape",
         "savedata/a\\b",
+        "savedata/caf\u{e9}.bin",
+        "savedata/\u{30bb}\u{30fc}\u{30d6}",
+        "savedata/tab\there",
+        "savedata/line\nbreak",
+        "savedata/del\u{7f}",
+        "extdata/00000abc/caf\u{e9}",
         "savedata/a\0b",
         "savedata/.save-relay-card.json",
         "savedata/dir/.save-relay-part",
@@ -223,6 +229,14 @@ fn save_set_paths_outside_the_contract_are_refused() {
         assert!(from_set_path(path).is_err(), "{path:?} was accepted");
     }
     assert!(ArchiveFile::new(Archive::SaveData, "../escape").is_err());
+    // Printable ASCII, spaces and punctuation included, is accepted, as the console's FS takes it.
+    for path in [
+        "savedata/My Save (1) [v2], #3!.bin",
+        "savedata/~a-b_c+d=e;f'g@h{i}$%^&`",
+        "extdata/00000abc/sub dir/file name.dat",
+    ] {
+        assert_eq!(from_set_path(path).unwrap().set_path(), path);
+    }
     assert!(ArchiveFile::new(Archive::SaveData, "/abs").is_err());
 }
 
@@ -347,6 +361,12 @@ fn the_manifest_is_one_fixed_shape() {
     assert!(bad("3ds-00040000000abc00", "3ds-0004000e000abc00").starts_with("id:"));
     assert!(bad("3ds-00040000000abc00", "3ds-0004008c000abc00").starts_with("id:"));
     assert!(bad(r#""format":"2""#, r#""format":1"#).starts_with("format:"));
+    assert!(bad(
+        r#""saves":{},"saves_from":"launcher""#,
+        r#""saves":{"linux":"{data}/x"}"#
+    )
+    .starts_with("saves_from:"));
+    assert!(bad(r#""saves":{}"#, r#""saves":{"linux":"{data}/x"}"#).starts_with("saves_from:"));
     // An ordinary game whose id merely starts with `3ds-` is not in the 3DS namespace.
     let plain = r#"{"format":1,"id":"3ds-fixture-game","name":"Fixture","saves":{"linux":"{data}/x"},"include":["**"]}"#;
     assert!(Manifest::from_json(plain).is_ok());
@@ -395,8 +415,31 @@ fn the_engine_refuses_a_3ds_save_set_outside_the_contract() {
     write(&saves, "extdata/00000abc/data.dat", "synthetic extdata");
     assert!(push(&session(1100), &game(&saves), &store("a"), None).is_err());
 
-    // The contract's set pushes and pulls whole on another device.
+    // A non-ASCII name and a control character are each refused at push, nothing uploaded.
+    for name in ["savedata/caf\u{e9}.bin", "savedata/tab\there"] {
+        write(&saves, "savedata/main", "synthetic save v1");
+        write(&saves, name, "synthetic");
+        match push(&session(1150), &game(&saves), &store("a"), None) {
+            Err(Error::StateInvalid(message)) => {
+                assert!(message.contains("printable ASCII"), "{message}")
+            }
+            other => panic!("{name:?}: {other:?}"),
+        }
+        fs::remove_file(saves.join(name)).unwrap();
+    }
+    assert!(history(&session(1160), &manifest.id)
+        .unwrap()
+        .entries
+        .is_empty());
+
+    // The contract's set, printable ASCII with spaces and punctuation, pushes and pulls whole on
+    // another device.
     write(&saves, "savedata/main", "synthetic save v1");
+    write(
+        &saves,
+        "savedata/My Save (1) [v2], #3!.bin",
+        "synthetic punctuated",
+    );
     push(&session(1200), &game(&saves), &store("a"), None).unwrap();
     pull(
         &session(1300),
@@ -414,5 +457,41 @@ fn the_engine_refuses_a_3ds_save_set_outside_the_contract() {
         fs::read_to_string(other_saves.join("extdata/00000abc/data.dat")).unwrap(),
         "synthetic extdata"
     );
+    assert_eq!(
+        fs::read_to_string(other_saves.join("savedata/My Save (1) [v2], #3!.bin")).unwrap(),
+        "synthetic punctuated"
+    );
+
+    // Restore on a device whose local set breaks the contract is refused before its backup is
+    // uploaded or a file is written; status refuses it too.
+    let entries = history(&session(1400), &manifest.id).unwrap();
+    let entry = entries.current.clone().unwrap();
+    write(
+        &other_saves,
+        "savedata/main",
+        "synthetic save v2, changed here",
+    );
+    write(
+        &other_saves,
+        "extdata/f000000b/x",
+        "synthetic shared extdata",
+    );
+    match restore(&session(1500), &game(&other_saves), &store("b"), &entry) {
+        Err(Error::StateInvalid(message)) => assert!(message.contains("local"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        history(&session(1600), &manifest.id).unwrap().entries.len(),
+        entries.entries.len(),
+        "no backup entry was uploaded"
+    );
+    assert_eq!(
+        fs::read_to_string(other_saves.join("savedata/main")).unwrap(),
+        "synthetic save v2, changed here"
+    );
+    assert!(matches!(
+        status(&session(1700), &game(&other_saves), &store("b")),
+        Err(Error::StateInvalid(_))
+    ));
     fs::remove_dir_all(root).unwrap();
 }
