@@ -139,6 +139,11 @@ impl Manifest {
         for pattern in &self.exclude {
             validate_pattern(pattern, "exclude")?;
         }
+        // `3ds-<16 hex>` is the 3DS namespace: one title, one fixed shape (#393).
+        if crate::threeds::layout::is_title_game(&self.id) {
+            crate::threeds::layout::check_manifest(self)
+                .map_err(|refused| Error::ManifestInvalid(refused.0))?;
+        }
         Ok(())
     }
 
