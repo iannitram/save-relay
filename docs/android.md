@@ -1,6 +1,32 @@
 # Android integration notes
 
-Android apps link `libsave_relay.a` (built with `--no-default-features --features ffi`), compile `bindings/android/src/main/cpp/save_relay_jni.c`, and call it through `org.saverelay.SaveRelay` and `org.saverelay.SaveRelayHost` (`bindings/android/src/main/kotlin/org/saverelay/`).
+Android apps call save-relay through `org.saverelay.SaveRelay` and `org.saverelay.SaveRelayHost` (`bindings/android/src/main/kotlin/org/saverelay/`) over the JNI file `bindings/android/src/main/cpp/save_relay_jni.c` and the C interface (`--no-default-features --features ffi`). Take them from a release's `.aar` (below), or build them from source: link `libsave_relay.a` and compile the JNI file.
+
+## The release asset
+
+**Minimum API level: 29 (Android 10).** It is the floor of the phone ports that use save-relay (ACNH-Universal and Azahar both have `minSdk 29`); the `.aar`'s manifest declares it and the library is linked for `aarch64-linux-android29`. 64-bit ARM only (`arm64-v8a`): no 32-bit ARM or x86 slice, so no emulator image other than an arm64 one.
+
+Each release tag carries `save-relay-<version>-aarch64-linux-android.aar` (#375), built and checked by `scripts/android-aar.sh` in the release workflow. Check it against the release's `SHA256SUMS` (`sha256sum -c --ignore-missing SHA256SUMS`) before you use it. Inside:
+
+| Entry | What |
+|---|---|
+| `AndroidManifest.xml` | package `org.saverelay`, `minSdkVersion` 29, the `INTERNET` permission |
+| `classes.jar` | the Kotlin wrapper: `SaveRelay`, `SaveRelayHost`, `HttpUrlConnectionHost`, `FileCredentialStore`, `LoopbackSignIn` |
+| `jni/arm64-v8a/libsave_relay.so` | the JNI file and the C interface in one library, the name `System.loadLibrary("save_relay")` loads; 16 KB page aligned; only `JNI_OnLoad` and the `Java_org_saverelay_SaveRelay_*` entries are exported |
+| `R.txt` | empty: no resources |
+| `LICENSE`, `NOTICE` | save-relay's licence and the projects it uses |
+| `sources/` | what the binary parts are built from: `kotlin/org/saverelay/*.kt`, `cpp/save_relay_jni.c`, `include/save_relay.h` |
+
+With Gradle, put the file in the app module's `libs/` and depend on it and on the Kotlin standard library, which the `.aar` does not carry (a Kotlin app has it already):
+
+```kotlin
+dependencies {
+    implementation(files("libs/save-relay-1.0.0-aarch64-linux-android.aar"))
+    implementation("org.jetbrains.kotlin:kotlin-stdlib:2.0.21") // or newer
+}
+```
+
+Restrict the app's ABIs to `arm64-v8a` (`ndk { abiFilters += "arm64-v8a" }`), or the other ABIs install without the library and `SaveRelay` fails to load. Without Gradle's `.aar` support, unzip it: put `classes.jar` on the compile classpath and `libsave_relay.so` in the APK's `lib/arm64-v8a/`. An app that calls the C interface from its own native code builds from source instead: the `.so` keeps the `save_relay_*` symbols to itself.
 
 This note records platform rules verified on Android 15 (API 35) devices so every host app avoids the same pitfalls.
 

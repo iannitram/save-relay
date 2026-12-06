@@ -92,6 +92,12 @@ char *save_relay_pull(const char *manifest_json, const char *saves_dir, const ch
 char *save_relay_push(const char *manifest_json, const char *saves_dir, const char *resolve);
 char *save_relay_status(const char *manifest_json, const char *saves_dir);
 
+/* A checkpoint push, for an app going to the background while its game goes on: the saves go up
+ * as save_relay_push sends them, but this device keeps its open-elsewhere mark and its play
+ * session (owner ruling 2026-12-05, "Keep the lock until quit"). Only save_relay_push, the real
+ * quit, clears the mark. Arguments and envelope as save_relay_push (command "push"). */
+char *save_relay_checkpoint(const char *manifest_json, const char *saves_dir, const char *resolve);
+
 /* Nextcloud setup, once per machine. The password goes to `cred_set` only. `device` and `root`
  * may be NULL. */
 char *save_relay_setup(const char *server, const char *user, const char *password,

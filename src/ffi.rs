@@ -638,6 +638,28 @@ pub unsafe extern "C" fn save_relay_push(
     })
 }
 
+/// A checkpoint push (owner ruling 2026-12-05: "Keep the lock until quit"): the saves of
+/// `saves_dir` go up as `save_relay_push` sends them, but this device keeps its open-elsewhere
+/// mark and its play session, because the game goes on. A phone app calls it when it goes to the
+/// background; only `save_relay_push` (the real quit) clears the mark. Arguments and result as
+/// `save_relay_push` (the envelope's command is `push`).
+///
+/// # Safety
+/// As `save_relay_pull`.
+#[no_mangle]
+pub unsafe extern "C" fn save_relay_checkpoint(
+    manifest_json: *const c_char,
+    saves_dir: *const c_char,
+    resolve: *const c_char,
+) -> *mut c_char {
+    guard("push", || {
+        let mut args = game_args("push", manifest_json, saves_dir, resolve, true)?;
+        // Before the trailing `--json`.
+        args.insert(args.len() - 1, "--checkpoint".into());
+        run_json("push", args, None)
+    })
+}
+
 /// What a pull or push would do, changing nothing. Returns the `--json` envelope (`status`).
 ///
 /// # Safety
