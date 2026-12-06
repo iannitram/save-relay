@@ -1,8 +1,65 @@
 # Android integration notes
 
-Android apps link `libsave_relay.a` (built with `--no-default-features --features ffi`), compile `bindings/android/src/main/cpp/save_relay_jni.c`, and call it through `org.saverelay.SaveRelay` and `org.saverelay.SaveRelayHost` (`bindings/android/src/main/kotlin/org/saverelay/`).
+Android apps call save-relay through `org.saverelay.SaveRelay` and `org.saverelay.SaveRelayHost` (`bindings/android/src/main/kotlin/org/saverelay/`) over the JNI file `bindings/android/src/main/cpp/save_relay_jni.c` and the C interface (`--no-default-features --features ffi`). Take them from a release's `.aar` (below), or build them from source: link `libsave_relay.a` and compile the JNI file.
+
+## The release asset
+
+**Minimum API level: 29 (Android 10).** It is the floor of the phone ports that use save-relay (ACNH-Universal and Azahar both have `minSdk 29`); the `.aar`'s manifest declares it and the library is linked for `aarch64-linux-android29`. 64-bit ARM only (`arm64-v8a`): no 32-bit ARM or x86 slice, so no emulator image other than an arm64 one.
+
+Each release tag carries `save-relay-<version>-aarch64-linux-android.aar` (#375), built and checked by `scripts/android-aar.sh` in the release workflow. Check it against the release's `SHA256SUMS` (`sha256sum -c --ignore-missing SHA256SUMS`) before you use it. Inside:
+
+| Entry | What |
+|---|---|
+| `AndroidManifest.xml` | package `org.saverelay`, `minSdkVersion` 29, the `INTERNET` permission |
+| `classes.jar` | the Kotlin wrapper: `SaveRelay`, `SaveRelayHost`, `HttpUrlConnectionHost`, `FileCredentialStore`, `LoopbackSignIn` |
+| `jni/arm64-v8a/libsave_relay.so` | the JNI file and the C interface in one library, the name `System.loadLibrary("save_relay")` loads; 16 KB page aligned; only `JNI_OnLoad` and the `Java_org_saverelay_SaveRelay_*` entries are exported |
+| `R.txt` | empty: no resources |
+| `LICENSE`, `NOTICE` | save-relay's licence and the projects it uses |
+| `sources/` | what the binary parts are built from: `kotlin/org/saverelay/*.kt`, `cpp/save_relay_jni.c`, `include/save_relay.h` |
+
+With Gradle, put the file in the app module's `libs/` and depend on it and on the Kotlin standard library, which the `.aar` does not carry (a Kotlin app has it already):
+
+```kotlin
+dependencies {
+    implementation(files("libs/save-relay-1.0.0-aarch64-linux-android.aar"))
+    implementation("org.jetbrains.kotlin:kotlin-stdlib:2.0.21") // or newer
+}
+```
+
+Restrict the app's ABIs to `arm64-v8a` (`ndk { abiFilters += "arm64-v8a" }`), or the other ABIs install without the library and `SaveRelay` fails to load. Without Gradle's `.aar` support, unzip it: put `classes.jar` on the compile classpath and `libsave_relay.so` in the APK's `lib/arm64-v8a/`. An app that calls the C interface from its own native code builds from source instead: the `.so` keeps the `save_relay_*` symbols to itself.
 
 This note records platform rules verified on Android 15 (API 35) devices so every host app avoids the same pitfalls.
+
+## When a phone app pulls and pushes
+
+These are the moments an Android app calls save-relay, as ACNH-Universal's Android app ships them (links below), under the owner's rule for phones (Q11 as changed by owner ruling 2026-12-05, "Keep the lock until quit": the open-elsewhere mark is written at launch and stays until the game quits; the background push is a checkpoint that keeps it; a failed push leaves it up as a warning). Nothing here is device-verified in this repo.
+
+| Moment | Call | Notes |
+|---|---|---|
+| Before Play | `pull` on a worker thread, with a "syncing" screen | Start the game only after `ok`, or when save sync is not set up. `conflict`: ask, then `pull` again with `keep-server` or `keep-local`. `held`: show the other device and offer Check again; the C interface has no play-anyway yet (ROADMAP P4). Offline: keep the person on the screen with Retry rather than starting on an old save. A pull writes the mark (Q11). |
+| App goes to the background (`onPause` / `APP_CMD_PAUSE`) | `checkpoint` on a worker thread; return at once | The saves go up, but this device keeps its mark and its play session: another device still sees the game as open here (#364). The process may be frozen or killed right after, so never block the main thread on it. |
+| Game quits, or the activity is destroyed | `push`, waited for at most about 3 s | The real quit: a successful `push` clears the mark. The main thread must not hang while Android ends the activity. Write your own "push waiting" flag file before the push starts and remove it when it succeeds; if the wait runs out, leave the flag. |
+| Next start | `push` first when the flag is there, then `pull` | The flag file is what saves the progress of a push that did not finish in time. |
+| A restart or "back to the start screen" inside the app | the bounded push above, after saying "Saving..." on screen | Draw the notice before the push starts: a blank pause of seconds reads as a crash. |
+
+- **One sync at a time.** Run the pull, the background push and the final push through one lock in the app, and let only the first caller run the final push (the others return at once).
+- **The bound is the app's.** The C interface has no bounded push and no waiting flag today: the app runs `push` on its own worker and waits on it. Moving both into the library is not decided.
+- **Checkpoint, not push, in the background.** The C interface does not have `checkpoint` yet (#364; to be ported from ACNH-Universal's `crates/core/src/relay.rs` `SaveRelay::checkpoint`), which keeps the device marked as playing through the background push.
+
+Sources: the bounded final push and its waiting flag, ACNH-Universal PR #424 ([`051faf5`](https://github.com/iannitram/ACNH-Universal/commit/051faf52), [`07d8beb`](https://github.com/iannitram/ACNH-Universal/commit/07d8beb0)); "Saving..." before a restart, [`b6bdd63`](https://github.com/iannitram/ACNH-Universal/commit/b6bdd63887c629f21fa0843857f2240717205d97) (#677/#690); pull before the game and the background push, [`44f39b3`](https://github.com/iannitram/ACNH-Universal/commit/44f39b37), [`dc9fd7b`](https://github.com/iannitram/ACNH-Universal/commit/dc9fd7b1).
+
+### Folders
+
+Keep everything in the app's private files folder (`Context.getFilesDir()`), apart from each other: save-relay's `config` and `data` folders (for example `relay-config/` and `relay-data/`), the game's saves, and the game-file download's `destDir` and `stateDir` (`SaveRelay.gameFilesDownload`: same file system, neither inside the other, neither inside a saves folder). ACNH-Universal puts its prepared game in `game/` and its saves and settings in `root/` ([`0f666bc`](https://github.com/iannitram/ACNH-Universal/commit/0f666bc4), #192). Exclude all of it from cloud backup and device transfer.
+
+### The game-file download in the background
+
+`gameFilesDownload` runs for minutes to hours. ACNH-Universal runs its download ([`2f72295`](https://github.com/iannitram/ACNH-Universal/commit/2f72295c), #230):
+
+- on Android 14 and later (API 34+), as a **user-initiated data transfer job** (`JobInfo.Builder.setUserInitiated(true)`, permission `RUN_USER_INITIATED_JOBS`, a `JobService` whose `onStopJob` cancels and asks to be rescheduled), which is not held to the daily time limit Android 15 puts on `dataSync` foreground services;
+- before that, as a **foreground service** of type `dataSync` with a progress notification and a partial wake lock.
+
+In both, call `gameFilesCancel` when the system stops the work, and `gameFilesDownload` again when it runs again: it continues where it stopped. Starting the download's service before the browser opens for the sign-in also keeps the app's network while the browser is in front (see Browser OAuth below).
 
 ## Browser OAuth (`signInStart` / `signInFinish`) on Android 15+
 
@@ -21,9 +78,85 @@ Dropbox and Google Drive sign-in use PKCE in the system browser, returning to a 
 3. **Wait for foreground (or a foreground service).** Track `onResume()` / `onPause()` on the host Activity. Wait until the Activity is foregrounded (or a foreground service is running) before calling `signInFinish(redirectUrl)` on a worker thread.
 4. **Retry briefly on network errors.** `netd` lifts the UID background firewall rule as the Activity resumes; if the first `signInFinish` call races it, sleep briefly (e.g., 300 ms) and retry up to a few times. `save_relay_sign_in_finish` preserves the pending sign-in state on `server_unreachable` and `server_error` specifically so retries with the same `redirectUrl` work without restarting OAuth.
 
+### The reference helper: `LoopbackSignIn`
+
+`bindings/android/src/main/kotlin/org/saverelay/LoopbackSignIn.kt` does steps 1-4 for you (ported from ACNH-Universal's Dropbox sign-in, #346). It uses no Android SDK class, so the app supplies the three Android parts:
+
+```kotlin
+val signIn = LoopbackSignIn(
+    relay,                                   // the app's one SaveRelay
+    returnLink = "intent://signed-in#Intent;scheme=myapp;package=com.example.myapp;end",
+    words = LoopbackSignIn.Words(appName = "My App"),
+)
+// Activity.onResume / onPause
+signIn.setForeground(true)  /  signIn.setForeground(false)
+// on a worker thread
+val gen = signIn.start("dropbox", device = "Android") { url -> openInCustomTab(activity, url) }
+val failure = signIn.await(gen)            // null: signed in and set up
+// a Cancel button
+signIn.cancel(gen)
+```
+
+- `start` answers the browser's redirect with a page that opens `returnLink` (and a button for a browser that asks for a tap first), waits for `setForeground(true)` (or `hasNetwork`, for an app whose foreground service already runs), then calls `signInFinish`, up to 4 times 300 ms apart while the answer is `server_unreachable` or `server_error`.
+- A request without this sign-in's `state` (a favicon, a preconnect, an older sign-in's page reloaded) gets a 404 page and the helper keeps listening; a newer `start` supersedes an older one.
+- Nothing is logged: not the redirect, the code, the state or a token.
+
+### Open the page in a Custom Tab
+
+Open the sign-in page in a Chrome Custom Tab (`androidx.browser.customtabs.CustomTabsIntent`, or an `ACTION_VIEW` intent with the `android.support.customtabs.extra.SESSION` extra set) and fall back to the default browser only when no Custom Tab provider is installed. In ACNH-Universal's tests, Firefox as the default browser answered Dropbox's Allow with a 404 page instead of following the loopback redirect (ACNH-Universal #673/#737, [`78bf40c`](https://github.com/iannitram/ACNH-Universal/commit/78bf40c1da71aae4f083ea9aa81de35f8e8f4249)). That finding is from one app's testing, not a run recorded here.
+
+### Return through a separate activity
+
+The return link needs an activity with a `BROWSABLE` filter. Give that filter to a small exported activity that forwards only the link's `Uri` to the main `singleTask` activity and finishes, rather than to the main activity itself, so nothing else a web page puts in an intent reaches it (ACNH-Universal #364, [`fbe8999`](https://github.com/iannitram/ACNH-Universal/commit/fbe89998)):
+
+```xml
+<activity android:name=".SignInReturn" android:exported="true" android:noHistory="true"
+          android:excludeFromRecents="true" android:theme="@android:style/Theme.Translucent.NoTitleBar">
+    <intent-filter>
+        <action android:name="android.intent.action.VIEW"/>
+        <category android:name="android.intent.category.DEFAULT"/>
+        <category android:name="android.intent.category.BROWSABLE"/>
+        <data android:scheme="myapp" android:host="signed-in"/>
+    </intent-filter>
+</activity>
+```
+
 ## `SaveRelayHost.http` with `HttpURLConnection`
 
 - **Dropbox bodyless `POST` requests:** Android's `HttpURLConnection` sets `Content-Type: application/x-www-form-urlencoded` on a `POST` that has no `Content-Type` header, which Dropbox's download and list RPCs reject with HTTP 400 (their arguments travel in `Dropbox-API-Arg`). When `method` is `POST` and the caller did not supply `Content-Type`, set `Content-Type: application/octet-stream`.
 - **Empty request bodies:** Only call `setDoOutput(true)` and `setFixedLengthStreamingMode(body.size)` when `body.isNotEmpty()`.
 - **No transparent gzip:** If the caller did not set `Accept-Encoding`, set `Accept-Encoding: identity` so response bytes and lengths match what the server sent.
 - **Diagnostics without leaking secrets:** Catch `Throwable` (not only `Exception`) and log the exception class, a sanitized message, HTTP method, and a sanitized URL. Remove the query, fragment, and userinfo; redact sensitive path components and secrets from the message as well, or omit the message/path if they cannot be safely sanitized. Never log headers, bodies, authorization codes, or tokens. Returning `null` without diagnostics reduces every failure to `"the app's network call failed"`.
+
+### A ready host: `HttpUrlConnectionHost`
+
+`bindings/android/src/main/kotlin/org/saverelay/HttpUrlConnectionHost.kt` follows the rules above and the game-file contract of `SaveRelay.gameFilesDownload` (it sends `Range` and `If-Match` as given, returns every header, follows no redirect, and hands back `maxResponseBytes + 1` bytes of an over-long answer so the core refuses it as too large instead of retrying). Ported from ACNH-Universal's host (#347):
+
+```kotlin
+val files = context.filesDir
+val host = HttpUrlConnectionHost(
+    FileCredentialStore(File(files, "save-relay-credentials")),
+    log = { Log.w("save-relay", it) },
+)
+val relay = SaveRelay(files.path, "$files/relay-data", "$files/relay-config", null, host)
+```
+
+- **Methods.** Android's `HttpURLConnection` sends GET, POST, PUT, DELETE, HEAD and PATCH: enough for Dropbox and Google Drive. Nextcloud's WebDAV also needs PROPFIND, MKCOL, MOVE and COPY, so an app that offers Nextcloud writes its host on a client that sends any method (OkHttp, for example); this one answers such a request as a transport failure and says why in `lastFailure`.
+- **Logging.** One line per failure: the exception's class, the method and the server's scheme and host. Never a path, query, header, body or token.
+- **`open(url)`** can be overridden to send over one network (`Network.openConnection`, for a Wi-Fi-only download) or through a proxy.
+
+### Credentials: `FileCredentialStore`
+
+The same file holds `FileCredentialStore`: the refresh token and any app password in one file in the app's private files folder, readable by the app's user only, replaced through a flushed temporary file so a crash never leaves half of it. A file it cannot read is a credential store failure, not "signed out". Keep it out of cloud backup and device transfer, because a refresh token belongs to one device (`android:dataExtractionRules`, Android 12 and later; `android:fullBackupContent` before):
+
+```xml
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="file" path="save-relay-credentials"/>
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="file" path="save-relay-credentials"/>
+    </device-transfer>
+</data-extraction-rules>
+```
+

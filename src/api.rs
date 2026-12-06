@@ -348,6 +348,35 @@ pub struct InstallWrapData {
     pub message: String,
 }
 
+/// `data` of `uninstall`: what it took out of Steam's launch options, which of its own backups it
+/// pruned, what `--forget` removed from this machine, and what it left alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UninstallData {
+    pub dry_run: bool,
+    /// False when no Steam folder was found: there was no launch option to take out.
+    pub steam_found: bool,
+    /// The launch options restored to what they were before save-relay (or that would be).
+    pub changed: Vec<InstallWrapApp>,
+    /// Steam users without a `localconfig.vdf`.
+    #[serde(default)]
+    pub skipped: Vec<InstallWrapSkipped>,
+    /// The backup files this run wrote before rewriting a `localconfig.vdf` (none with `--dry-run`).
+    pub backups_written: Vec<String>,
+    /// Older save-relay backups deleted (or that would be).
+    pub backups_deleted: Vec<String>,
+    /// The newest save-relay backups, kept.
+    pub backups_kept: Vec<String>,
+    /// True when `--forget` ran: the sign-in and the local state folders are gone.
+    pub forgot: bool,
+    /// What `--forget` removed (or would): the stored sign-in and the state folders.
+    pub removed: Vec<String>,
+    /// What this command left in place, one line each.
+    pub kept: Vec<String>,
+    /// How to remove the Decky plugin in Game Mode.
+    pub decky: String,
+    pub message: String,
+}
+
 /// `data` of `answer`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnswerData {

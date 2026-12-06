@@ -74,7 +74,15 @@ pub fn pull(
     resolve: Option<Resolve>,
     anyway: bool,
 ) -> Result<SyncReport> {
-    sync(s, game, store, resolve, Intent::Launch, anyway)
+    sync(
+        s,
+        game,
+        store,
+        resolve,
+        Intent::Launch,
+        anyway,
+        Ending::Quit,
+    )
 }
 
 /// After the game quits (M2, M3, M5, M11). `plan::decide(Intent::Exit, ..)`, then: Push (upload,
@@ -93,7 +101,39 @@ pub fn push(
     store: &LocalStore,
     resolve: Option<Resolve>,
 ) -> Result<SyncReport> {
-    sync(s, game, store, resolve, Intent::Exit, false)
+    sync(s, game, store, resolve, Intent::Exit, false, Ending::Quit)
+}
+
+/// A push while the game keeps running (a phone app went to the background; owner ruling
+/// 2026-12-05: "Keep the lock until quit"). It decides and uploads exactly as `push` does, but
+/// after a sync this device keeps its open-elsewhere mark (M11) and its play session (M14):
+/// another machine still sees the game as open here, and the quit's card counts the whole
+/// session. A mark that is gone is written back for this device; another machine's mark is
+/// never touched. A `deferred` or unresolved checkpoint changes nothing, as a push would.
+/// Only `push` (the real quit) clears the mark.
+pub fn checkpoint(
+    s: &Session,
+    game: &Game,
+    store: &LocalStore,
+    resolve: Option<Resolve>,
+) -> Result<SyncReport> {
+    sync(
+        s,
+        game,
+        store,
+        resolve,
+        Intent::Exit,
+        false,
+        Ending::Checkpoint,
+    )
+}
+
+/// How an exit-side sync ends the play session: a quit clears the mark and the session start,
+/// a checkpoint keeps both. A launch ignores it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ending {
+    Quit,
+    Checkpoint,
 }
 
 // The mark (M11) is read and written by `pull`, and cleared by `push`; the session start (M14)
@@ -105,6 +145,7 @@ fn sync(
     resolve: Option<Resolve>,
     intent: Intent,
     anyway: bool,
+    ending: Ending,
 ) -> Result<SyncReport> {
     let id = &game.manifest.id;
     let (state, pre, reachable) = read_server(s, id)?;
@@ -305,27 +346,30 @@ fn sync(
         },
     }
     if synced(data.action) {
-        let outcome = match intent {
-            Intent::Launch => write_mark(s, id, data.revision),
-            Intent::Exit => clear_mark(s, id),
+        let outcome = match (intent, ending) {
+            (Intent::Launch, _) => write_mark(s, id, data.revision),
+            (Intent::Exit, Ending::Quit) => clear_mark(s, id),
+            (Intent::Exit, Ending::Checkpoint) => keep_mark(s, id, data.revision),
         };
         if let Err(error) = outcome {
-            let verb = match intent {
-                Intent::Launch => "write",
-                Intent::Exit => "clear",
+            let verb = match (intent, ending) {
+                (Intent::Exit, Ending::Quit) => "clear",
+                _ => "write",
             };
             // The saves are already in step; the mark is advice, so this is not the command's error.
             data.message = format!("{} Could not {verb} playing.json: {error}.", data.message);
         }
         // The playtime start follows the mark (M14): a launch that synced starts the session, an
         // exit that synced ends it. Not the command's error either.
-        let session = match intent {
-            Intent::Launch => store.save_session(&crate::local::Session {
+        let session = match (intent, ending) {
+            (Intent::Launch, _) => store.save_session(&crate::local::Session {
                 format: crate::local::FORMAT,
                 game: id.clone(),
                 started: s.now,
             }),
-            Intent::Exit => store.clear_session(id),
+            (Intent::Exit, Ending::Quit) => store.clear_session(id),
+            // The game goes on: its session goes on too.
+            (Intent::Exit, Ending::Checkpoint) => Ok(()),
         };
         if let Err(error) = session {
             data.message = format!(
@@ -567,6 +611,18 @@ fn clear_mark(s: &Session, game: &str) -> Result<()> {
     match s.remote.delete(&s.layout.playing_path(game)) {
         Err(Error::NotFound(_)) => Ok(()),
         other => other,
+    }
+}
+
+/// After a checkpoint that synced: this device's mark stays as it is. When no mark is there (it
+/// was removed meanwhile, or does not parse, which `read_mark` counts as none), this device's is
+/// written back, so the game still reads as open here. Another machine's mark and an unreachable
+/// server are left alone.
+fn keep_mark(s: &Session, game: &str, revision: Option<u64>) -> Result<()> {
+    match read_mark(s, game) {
+        Ok(None) => write_mark(s, game, revision),
+        Ok(Some(_)) | Err(Error::Unreachable(_)) => Ok(()),
+        Err(error) => Err(error),
     }
 }
 
@@ -1458,7 +1514,8 @@ fn write_through_part(out: &Path, bytes: &[u8]) -> Result<()> {
     let result = written
         .map_err(|error| Error::Io(format!("{}: {error}", part.display())))
         .and_then(|()| {
-            fs::rename(&part, out).map_err(|error| Error::Io(format!("{}: {error}", out.display())))
+            transfer::rename_retrying(&part, out)
+                .map_err(|error| Error::Io(format!("{}: {error}", out.display())))
         });
     if result.is_err() {
         let _ = fs::remove_file(&part);

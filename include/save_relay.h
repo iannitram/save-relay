@@ -45,6 +45,15 @@ typedef struct SaveRelayHttpRequest {
   size_t max_response_bytes;
 } SaveRelayHttpRequest;
 
+/* The app's folders, credential store and network.
+ *
+ * CALLBACKS RETURN NORMALLY. Each callback below is called from the library's Rust code, which
+ * cannot be unwound through: a C++ exception, an Objective-C exception or a longjmp that leaves
+ * a callback is undefined behaviour, and in practice ends the process (on Windows with MSVC a
+ * longjmp unwinds too). Catch everything inside the callback and return its failure code instead
+ * (nonzero; for `http`, a connection failure). The library itself never lets a Rust panic out
+ * of a function in this header. The Kotlin and Swift wrappers already keep this rule: the JNI
+ * shim clears a pending Java exception, and Swift cannot throw through a C function pointer. */
 typedef struct SaveRelayHost {
   /* Passed back to every callback. */
   void *user_data;
@@ -81,6 +90,12 @@ char *save_relay_init(const SaveRelayHost *host);
 char *save_relay_pull(const char *manifest_json, const char *saves_dir, const char *resolve);
 char *save_relay_push(const char *manifest_json, const char *saves_dir, const char *resolve);
 char *save_relay_status(const char *manifest_json, const char *saves_dir);
+
+/* A checkpoint push, for an app going to the background while its game goes on: the saves go up
+ * as save_relay_push sends them, but this device keeps its open-elsewhere mark and its play
+ * session (owner ruling 2026-12-05, "Keep the lock until quit"). Only save_relay_push, the real
+ * quit, clears the mark. Arguments and envelope as save_relay_push (command "push"). */
+char *save_relay_checkpoint(const char *manifest_json, const char *saves_dir, const char *resolve);
 
 /* Nextcloud setup, once per machine. The password goes to `cred_set` only. `device` and `root`
  * may be NULL. */

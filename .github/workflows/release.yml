@@ -1,9 +1,9 @@
 name: release
 
 # Release binaries (#24, M8, M15). A `v*` tag builds the binaries, writes SHA256SUMS and attaches
-# them, with the Decky plugin zip, the panel zip and the iOS library zip, to a GitHub release. A workflow_dispatch run
-# does the same builds and uploads the files as run artifacts only: the dry run, and it makes no
-# release. A pull request that changes this file gets the same dry run, so its head is built.
+# them, with the Decky plugin zip, the panel zip, the iOS library zip and the Android .aar, to a
+# GitHub release. A workflow_dispatch run does the same builds and uploads the files as run
+# artifacts only: the dry run, and it makes no release. A pull request that changes this file gets the same dry run, so its head is built.
 
 on:
   push:
@@ -319,10 +319,94 @@ jobs:
           path: dist/save-relay-${{ needs.prepare.outputs.version }}-aarch64-apple-ios.zip
           if-no-files-found: error
 
+  android:
+    # The Android library (#375, M20): `save-relay-<version>-aarch64-linux-android.aar`, the C
+    # interface and the JNI file linked into one libsave_relay.so (arm64-v8a, minSdk 29) with the
+    # Kotlin wrapper's classes.jar, the licences and the sources, so an Android port pins a tag
+    # instead of building from source. `scripts/android-aar.sh` builds it and checks it (entries,
+    # the .so's architecture and JNI exports, a caller compiled against the unpacked classes.jar);
+    # it runs the same way locally. Needs no panel, like the iOS job.
+    needs: prepare
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      NDK_VERSION: 27.3.13750724
+      ANDROID_PLATFORM: android-35
+      KOTLIN_VERSION: 2.0.21
+      KOTLIN_SHA256: 0352c0a45bd22f80f6b26e485cd04da8047baa5de54865281fb9f89a4a7bcf2a
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-bin: false
+          key: release-aarch64-linux-android
+      - name: Pinned NDK, SDK platform and Kotlin compiler
+        shell: bash
+        run: |
+          set -eu
+          # The runner image ships both; sdkmanager fetches the pinned ones if an image drops them.
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          ndk="$ANDROID_HOME/ndk/$NDK_VERSION"
+          jar="$ANDROID_HOME/platforms/$ANDROID_PLATFORM/android.jar"
+          [ -d "$ndk" ] || { yes | "$sdkmanager" --install "ndk;$NDK_VERSION" > /dev/null || true; }
+          [ -f "$jar" ] || { yes | "$sdkmanager" --install "platforms;$ANDROID_PLATFORM" > /dev/null || true; }
+          [ -d "$ndk" ] || { echo "::error::no NDK $NDK_VERSION"; exit 1; }
+          [ -f "$jar" ] || { echo "::error::no $ANDROID_PLATFORM android.jar"; exit 1; }
+          zip="$RUNNER_TEMP/kotlin-compiler-$KOTLIN_VERSION.zip"
+          curl -fsSL -o "$zip" "https://github.com/JetBrains/kotlin/releases/download/v$KOTLIN_VERSION/kotlin-compiler-$KOTLIN_VERSION.zip"
+          echo "$KOTLIN_SHA256  $zip" | sha256sum -c -
+          unzip -q "$zip" -d "$RUNNER_TEMP/kotlin"
+          {
+            echo "ANDROID_NDK_HOME=$ndk"
+            echo "ANDROID_JAR=$jar"
+            echo "KOTLINC=$RUNNER_TEMP/kotlin/kotlinc/bin/kotlinc"
+            # kotlinc 2.0.21 cannot parse the runner's default Java version (as in check.yml).
+            echo "JAVA_HOME=$JAVA_HOME_17_X64"
+          } >> "$GITHUB_ENV"
+      - name: Build the .aar
+        shell: bash
+        env:
+          SAVE_RELAY_GOOGLE_DESKTOP_ID: ${{ vars.SAVE_RELAY_GOOGLE_DESKTOP_ID }}
+          SAVE_RELAY_GOOGLE_DESKTOP_SECRET: ${{ secrets.SAVE_RELAY_GOOGLE_DESKTOP_SECRET }}
+          SAVE_RELAY_GOOGLE_DEVICE_ID: ${{ vars.SAVE_RELAY_GOOGLE_DEVICE_ID }}
+          SAVE_RELAY_GOOGLE_DEVICE_SECRET: ${{ secrets.SAVE_RELAY_GOOGLE_DEVICE_SECRET }}
+          SAVE_RELAY_DROPBOX_APP_KEY: ${{ vars.SAVE_RELAY_DROPBOX_APP_KEY }}
+        run: |
+          # The FFI uses ClientSet::shipped(), so embed the same registrations as the binaries.
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            for name in SAVE_RELAY_GOOGLE_DESKTOP_SECRET SAVE_RELAY_GOOGLE_DEVICE_SECRET; do
+              if [ -z "${!name:-}" ]; then
+                echo "::error::$name is not set: a release needs the Google app registration (#36)"
+                exit 1
+              fi
+            done
+          fi
+          for name in SAVE_RELAY_GOOGLE_DESKTOP_ID SAVE_RELAY_GOOGLE_DESKTOP_SECRET \
+                      SAVE_RELAY_GOOGLE_DEVICE_ID SAVE_RELAY_GOOGLE_DEVICE_SECRET \
+                      SAVE_RELAY_DROPBOX_APP_KEY; do
+            case "${!name:-}" in
+              *[[:space:]]*)
+                echo "::error::$name has whitespace: an app registration override must be one token (#36)"
+                exit 1 ;;
+            esac
+          done
+          OUT_DIR=dist bash scripts/android-aar.sh build
+      - name: Check the .aar
+        shell: bash
+        run: bash scripts/android-aar.sh check "dist/save-relay-${VERSION}-aarch64-linux-android.aar"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: save-relay-${{ needs.prepare.outputs.version }}-aarch64-linux-android
+          path: dist/save-relay-${{ needs.prepare.outputs.version }}-aarch64-linux-android.aar
+          if-no-files-found: error
+
   publish:
     # Runs on a dry run too: the SHA256SUMS file is part of what the dry run must produce. Only a
     # tag attaches the files to a release.
-    needs: [prepare, build, decky, ios]
+    needs: [prepare, build, decky, ios, android]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -348,7 +432,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         with:
-          # The glob also takes the Decky plugin zip, the panel zip and the iOS library zip (save-relay-decky-*, save-relay-panel-*, save-relay-*-aarch64-apple-ios.zip).
+          # The glob also takes the Decky plugin zip, the panel zip, the iOS library zip and the Android .aar (save-relay-decky-*, save-relay-panel-*, save-relay-*-aarch64-apple-ios.zip, save-relay-*-aarch64-linux-android.aar).
           files: |
             dist/save-relay-*
             dist/SHA256SUMS

@@ -72,6 +72,12 @@ struct Inner {
     next_cursor: u64,
     revoked: bool,
     reachable: bool,
+    /// Open upload sessions: id -> the bytes appended so far.
+    sessions: BTreeMap<String, Vec<u8>>,
+    next_session: u64,
+    /// Routes (`"/2/files/upload_session/append_v2"`, ...) whose next request is carried out
+    /// and then answered 503, as when the answer is lost on the way back.
+    lose_answer: Vec<String>,
 }
 
 impl Default for Inner {
@@ -87,6 +93,9 @@ impl Default for Inner {
             next_cursor: 1,
             revoked: false,
             reachable: true,
+            sessions: BTreeMap::new(),
+            next_session: 1,
+            lose_answer: Vec::new(),
         }
     }
 }
@@ -359,6 +368,9 @@ impl Inner {
                 "server_modified": SERVER_MODIFIED,
                 "rev": node.rev,
                 "size": node.bytes.len(),
+                "content_hash": crate::dropbox::content_hash(&mut node.bytes.as_slice())
+                    .map(|(_, hash)| hash)
+                    .unwrap_or_default(),
                 "is_downloadable": true,
             }))
         }
@@ -599,6 +611,12 @@ impl Inner {
             Ok(arg) => arg,
             Err(response) => return response,
         };
+        let body = request.body.clone();
+        self.commit(&arg, &body)
+    }
+
+    /// Write `bytes` where an upload's `arg` (or a session's `commit`) says, by its mode.
+    fn commit(&mut self, arg: &Value, bytes: &[u8]) -> Response {
         let path = normalize(arg.get("path").and_then(Value::as_str).unwrap_or(""));
         if path.is_empty() {
             return path_conflict_file();
@@ -630,11 +648,87 @@ impl Inner {
                 _ => {}
             },
         }
-        self.write_file(&path, &request.body);
+        self.write_file(&path, bytes);
         match self.metadata(&path) {
             Some(metadata) => Response::new(200, metadata.to_string()),
             None => path_not_found(),
         }
+    }
+
+    fn session_start(&mut self, request: &Request) -> Response {
+        if let Err(response) = Self::header_arg(request) {
+            return response;
+        }
+        let id = format!("fake-session-{}", self.next_session);
+        self.next_session += 1;
+        self.sessions.insert(id.clone(), request.body.clone());
+        Response::new(200, json!({"session_id": id}).to_string())
+    }
+
+    /// The session a cursor names, checked against its offset: the session's id, or the 409 a
+    /// lookup gives (`not_found`, `incorrect_offset`), nested under `lookup_failed` for `finish`.
+    fn session_lookup(
+        &self,
+        cursor: &Value,
+        nested: bool,
+    ) -> std::result::Result<String, Response> {
+        let wrap = |summary: &str, error: Value| {
+            if nested {
+                error_response(
+                    409,
+                    &format!("lookup_failed/{summary}"),
+                    json!({".tag": "lookup_failed", "lookup_failed": error}),
+                )
+            } else {
+                error_response(409, summary, error)
+            }
+        };
+        let id = cursor["session_id"].as_str().unwrap_or_default();
+        let offset = cursor["offset"].as_u64().ok_or_else(bad_request)?;
+        let Some(bytes) = self.sessions.get(id) else {
+            return Err(wrap("not_found/..", json!({".tag": "not_found"})));
+        };
+        if bytes.len() as u64 != offset {
+            return Err(wrap(
+                "incorrect_offset/..",
+                json!({".tag": "incorrect_offset", "correct_offset": bytes.len()}),
+            ));
+        }
+        Ok(id.to_string())
+    }
+
+    fn session_append(&mut self, request: &Request) -> Response {
+        let arg = match Self::header_arg(request) {
+            Ok(arg) => arg,
+            Err(response) => return response,
+        };
+        match self.session_lookup(&arg["cursor"], false) {
+            Ok(id) => {
+                if let Some(bytes) = self.sessions.get_mut(&id) {
+                    bytes.extend_from_slice(&request.body);
+                }
+                Response::new(200, "null")
+            }
+            Err(response) => response,
+        }
+    }
+
+    fn session_finish(&mut self, request: &Request) -> Response {
+        let arg = match Self::header_arg(request) {
+            Ok(arg) => arg,
+            Err(response) => return response,
+        };
+        let id = match self.session_lookup(&arg["cursor"], true) {
+            Ok(id) => id,
+            Err(response) => return response,
+        };
+        let mut bytes = self.sessions.get(&id).cloned().unwrap_or_default();
+        bytes.extend_from_slice(&request.body);
+        let response = self.commit(&arg["commit"], &bytes);
+        if response.status == 200 {
+            self.sessions.remove(&id);
+        }
+        response
     }
 
     fn download(&mut self, request: &Request) -> Response {
@@ -779,6 +873,9 @@ impl Inner {
             "/2/files/list_folder/continue" => self.list_continue(request),
             "/2/files/get_metadata" => self.get_metadata(request),
             "/2/files/upload" => self.upload(request),
+            "/2/files/upload_session/start" => self.session_start(request),
+            "/2/files/upload_session/append_v2" => self.session_append(request),
+            "/2/files/upload_session/finish" => self.session_finish(request),
             "/2/files/download" => self.download(request),
             "/2/files/create_folder_v2" => self.create_folder(request),
             "/2/files/copy_v2" => self.copy_or_move(request, false),
@@ -791,8 +888,9 @@ impl Inner {
 }
 
 /// Answers `files/list_folder` (+ `/continue`, pages of 2 so paging is exercised),
-/// `files/get_metadata`, `files/upload` (modes `add`, `overwrite`, `update` with
-/// `strict_conflict`), `files/download` (`Dropbox-API-Result` header), `files/create_folder_v2`,
+/// `files/get_metadata` (with `content_hash`), `files/upload` (modes `add`, `overwrite`,
+/// `update` with `strict_conflict`), `files/upload_session/start`, `append_v2` and `finish`
+/// (offset checks, the same modes on the commit), `files/download` (`Dropbox-API-Result` header), `files/create_folder_v2`,
 /// `files/copy_v2`, `files/move_v2`, `files/delete_v2`, `users/get_current_account`, and
 /// `oauth2/token` (refresh). Like real Dropbox it creates missing parent folders on upload;
 /// every write gives a new `rev`. Interior mutability (a `Mutex`).
@@ -842,6 +940,17 @@ impl FakeDropbox {
             .collect()
     }
 
+    /// Carry out the next request to `route` (`"/2/files/upload_session/append_v2"`, say),
+    /// then answer it 503, as when the answer is lost on the way back.
+    pub fn lose_next_answer(&self, route: &str) {
+        self.lock().lose_answer.push(route.to_string());
+    }
+
+    /// Drop every open upload session, as when they expire.
+    pub fn forget_upload_sessions(&self) {
+        self.lock().sessions.clear();
+    }
+
     /// `"<METHOD> <url>"` of every request so far, in order (no headers, no tokens).
     pub fn requests(&self) -> Vec<String> {
         self.lock().requests.clone()
@@ -857,6 +966,12 @@ impl Transport for FakeDropbox {
         if !inner.reachable {
             return Err(Error::Unreachable("fake dropbox is offline".to_string()));
         }
-        Ok(inner.handle(request))
+        let response = inner.handle(request);
+        let route = url_path(&request.url).to_string();
+        if let Some(index) = inner.lose_answer.iter().position(|lost| *lost == route) {
+            inner.lose_answer.remove(index);
+            return Ok(Response::new(503, "lost"));
+        }
+        Ok(response)
     }
 }
