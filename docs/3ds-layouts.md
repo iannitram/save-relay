@@ -135,9 +135,9 @@ Both sides, before writing anything: check every path (`threeds::layout::from_se
 - **The engine** (`sync`): beside the strict scope, every remote save set of a 3DS game (state, history entry, restore) and the local set before a pull or push must pass `check_set`. A refusal is `state_invalid`, and nothing is written.
 - **Not in the engine:** the per-device extdata id, the metadata rules, the pending extdata and the first-sync choice. Those belong to each client, which knows its own device.
 
-## For the test plan (#394)
+## Tests
 
-Build the synthetic trees with `ArchiveFile::emulator_path` (emulator), `ArchiveFile::path` (a Checkpoint-style backup folder) and `ArchiveFile::set_path` (a staged save set). Use invented title ids (high `00040000`, a low half nobody uses) and random bytes. `tests/threeds_layout.rs` is the place for the mapping cases. The round trips, interruption, clock and conflict cases belong to #394.
+The plan is `docs/3ds-testing.md` (#394). The contract's cases are in `tests/threeds_layout.rs`; the synthetic fixture generator (`tests/support/threeds_fixtures.rs`) builds whole Checkpoint-style, emulator and save-set trees with `ArchiveFile::path`, `emulator_path` and `set_path`, from invented title ids (unique ids `0xE00000` to `0xEFFFFF`) and random bytes, and `tests/threeds_fixtures.rs` runs the round trips, pull rules, first sync, newest wins, interruption and corruption cases. An extdata folder names no title, so `from_emulator_path` maps any own extdata id: a client reading its tree keeps only the ids it expects for the title.
 
 ## Open questions
 
