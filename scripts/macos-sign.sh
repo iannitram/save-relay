@@ -6,9 +6,11 @@
 # With the Apple secrets set, the binary is signed with the hardened runtime and a secure
 # timestamp, the signature is checked, the binary is sent to Apple's notary service and waited
 # for, and it is run once more (`version`) to prove it still starts. Without them it is left
-# unsigned and the script says so; on a tag (GITHUB_EVENT_NAME=push) that is a warning.
+# unsigned and the script says so; on a tag (GITHUB_EVENT_NAME=push) that is a warning, and
+# scripts/release-mac-check.sh, the next step of release.yml, fails a final (non-rc) tag (#374).
 #
-# Environment (repo secrets, read by .github/workflows/release.yml):
+# Environment (secrets of the protected `release` environment, which release.yml reads only on
+# a tag push):
 #   MACOS_CERTIFICATE_P12_BASE64  the Developer ID Application certificate and key, .p12, base64
 #   MACOS_CERTIFICATE_PASSWORD    the .p12's password
 #   MACOS_SIGNING_IDENTITY        optional: the identity's name or SHA-1; default: the first
@@ -53,7 +55,7 @@ binary="$1"
 
 if [ -z "${MACOS_CERTIFICATE_P12_BASE64:-}" ]; then
   if [ "${GITHUB_EVENT_NAME:-}" = "push" ]; then
-    echo "::warning::MACOS_CERTIFICATE_P12_BASE64 is not set: the macOS binary is unsigned (#238)"
+    echo "::warning::MACOS_CERTIFICATE_P12_BASE64 is not set: the macOS binary is unsigned (#238); a final tag fails at the signature check"
   else
     echo "macos-sign: no signing certificate set; $binary stays unsigned"
   fi

@@ -204,11 +204,12 @@ The JSON records `LocalStore` writes, and `steam/cloud.json` through the same wr
 | `bindings/ios/example/` | present | `RelayCheck.swift` and README: the device-only harness for #289 (Nextcloud); type-checked in CI, never run | `bindings/ios/` |
 | `panel/` | present | React 18, Vite, vitest: `src/api.ts` (envelope types), `src/bridge.ts`, `src/App.tsx`, views, `src/theme.ts`, `tokens.css`, `app.css`, fixtures read by `tests/api_contract.rs`. No slot handling | `src/panel.rs`, `decky/` |
 | `decky/` | present | `plugin.json`, `main.py` (runs `save-relay --json`; stall and ceiling timeouts), `src/` including `launch-options.ts` (the Steam client launch-option calls), `test_main.py` | `panel/` |
-| `scripts/macos-sign.sh` | present | sign and notarize; leaves the binary unsigned with a warning when no certificate is set | `release.yml` |
+| `scripts/macos-sign.sh` | present | sign and notarize; leaves the binary unsigned with a warning when no certificate is set (a final tag then fails at `release-mac-check.sh`) | `release.yml` |
+| `scripts/release-*.sh` | present (#374) | release gates: `release-version-check.sh` (tag equals the three version files), `release-github-check.sh` (commit on `main`, green `check`, `release` environment tag-only; `gh api`), `release-mac-check.sh` (thin arm64 Mach-O; a final version needs Developer ID, hardened runtime, timestamp), `release-assets-check.sh` (every asset there, the Android `.aar` included, with LICENSE and NOTICE; the Mac zip), `release-secret-guard.sh`, `release-notes.sh`; tests in `scripts/test-release-gates.sh` | `release.yml`, `check.yml` |
 | `scripts/android-aar.sh` | present | `build`: the Android `.aar` (libsave_relay.so for arm64-v8a, minSdk 29, Kotlin classes.jar, LICENSE, NOTICE, sources); `check`: its entries, the .so's architecture and JNI exports, a caller compiled against it (#375). Runs locally with the NDK, an SDK platform and kotlinc | `release.yml` |
 | `examples/slot-contract-v1.0.0-rc.2.json` | present | the slot contract a launcher codes against (#301) | `tests/cli_run.rs` |
 | `.github/workflows/check.yml` | present | § Tests and CI | |
-| `.github/workflows/release.yml` | present | on a `v*` tag (also on pull requests that change it, and by hand): Linux musl, Windows and macOS arm64 binaries with `panel-dist`, Decky zip, panel zip, iOS arm64 library zip, Android arm64 `.aar`, `SHA256SUMS`. No Mac library. Secrets are not environment-gated (`ROADMAP.md` K2) | `scripts/macos-sign.sh`, `scripts/android-aar.sh` |
+| `.github/workflows/release.yml` | present | on a `v*` tag (also on pull requests that change it, and by hand): Linux musl, Windows and macOS arm64 binaries with `panel-dist`, Decky zip, panel zip, iOS arm64 library zip, Android arm64 `.aar`, `SHA256SUMS`; the Mac binary is packed as `save-relay-<version>-aarch64-apple-darwin.zip`. No Mac library. Gates (#374): secrets only on a tag push, in the `release` environment (the owner creates it, tag-only), read by `build`, `ios` and `android`, each after the gates; a `gates` job (version equality, on `main` with a green check); the Mac signature check; a `verify` job runs each desktop asset; the asset check and release notes in `publish`. `workflow_dispatch` takes `dry_tag` to run the tag gates with no secret and no release | `scripts/macos-sign.sh`, `scripts/release-*.sh`, `scripts/android-aar.sh` |
 | `docs/manifest.md` | present | the manifest format for port maintainers, format 2 included | |
 | `docs/wrap.md` | present | wrap, which, install-wrap, Proton, Steam Cloud guidance | |
 | `docs/panel.md` | present | the panel in Game Mode and the browser; the Add games flow | |
@@ -404,7 +405,7 @@ A wrapped game has no launcher: at `conflict` or `held`, `wrap` writes a pending
 
 Fixtures: `tests/fixtures/` (`games/`, `saves/`, `sidecar/`, `steam/`, `steam-games/`, `steam-store/`, `ludusavi/`), all made up; `tests/common/` builds the backends. One fixture was written by a released build's own code: `rc2_tree/` (synthetic saves, run at tag `v1.0.0-rc.2`, #377); none was captured from a real player's data.
 
-`check.yml` runs 11 jobs on push, pull request and by hand:
+`check.yml` runs 12 jobs on push, pull request and by hand:
 
 | Job | Runners | Does |
 |---|---|---|
@@ -413,5 +414,6 @@ Fixtures: `tests/fixtures/` (`games/`, `saves/`, `sidecar/`, `steam/`, `steam-ga
 | `bindings` | Linux, macOS | first `cargo test --no-default-features --features ffi --test ffi_header --test ffi_bindings` (header, struct layout and wrapper parity), then the same library build, then `kotlinc` and the NDK clang for the JNI shim, or `swiftc` type-check of `SaveRelay.swift` and `bindings/ios/example/` |
 | `frontend` | Linux | panel and decky typecheck, test, build; `cargo clippy` and `cargo test --test panel` with `panel-dist` |
 | `integration` | Linux (Nextcloud container), Windows and macOS (rclone) | `tests/cli_webdav.rs` against a real WebDAV server; Linux also checks Nextcloud's write preconditions |
+| `release-gates` | Linux | `shellcheck scripts/*.sh` and `scripts/test-release-gates.sh` (stub `gh`, codesign output in `tests/fixtures/release/`) |
 
 Gaps: a newer push to `main` cancels the running check, and `main` is unprotected, so 9 of the 14 pushes to `main` since rc.2 had their check cancelled, and the audited commit had no completed check at audit time; tests never run in the mobile configuration; the release configuration (musl, `--release`, the zips) is built only by `release.yml`; no job has a timeout; the toolchain floats; there is no dependency audit; `KeyringStore` is never exercised. Artifact retention follows R42. All of these are `ROADMAP.md` step P6.
