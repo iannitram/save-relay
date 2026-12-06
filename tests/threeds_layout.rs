@@ -325,6 +325,21 @@ fn a_save_set_is_checked_whole() {
         .contains("no savedata/"));
     assert!(check_set(&set(&["savedata/main", "notes.txt"])).is_err());
     assert!(check_set(&set(&["savedata/main", "extdata/f000000b/x"])).is_err());
+    // A name outside printable ASCII refuses the whole set. Control characters are checked here,
+    // with no files: Windows cannot create a file with one in its name, so the engine test below
+    // writes them only where the OS can.
+    for name in [
+        "savedata/caf\u{e9}.bin",
+        "savedata/tab\there",
+        "savedata/line\nbreak",
+        "savedata/del\u{7f}",
+        "extdata/00000abc/bell\u{7}",
+    ] {
+        assert!(check_set(&set(&["savedata/main", name]))
+            .unwrap_err()
+            .0
+            .contains("printable ASCII"));
+    }
 }
 
 #[test]
@@ -415,8 +430,14 @@ fn the_engine_refuses_a_3ds_save_set_outside_the_contract() {
     write(&saves, "extdata/00000abc/data.dat", "synthetic extdata");
     assert!(push(&session(1100), &game(&saves), &store("a"), None).is_err());
 
-    // A non-ASCII name and a control character are each refused at push, nothing uploaded.
-    for name in ["savedata/caf\u{e9}.bin", "savedata/tab\there"] {
+    // A non-ASCII name and a control character are each refused at push, nothing uploaded. Every
+    // OS can create the non-ASCII name; Windows cannot create a file with a control character in
+    // its name, so that case runs elsewhere and `a_save_set_is_checked_whole` covers it on all.
+    let mut refused_names = vec!["savedata/caf\u{e9}.bin"];
+    if cfg!(not(windows)) {
+        refused_names.push("savedata/tab\there");
+    }
+    for name in refused_names {
         write(&saves, "savedata/main", "synthetic save v1");
         write(&saves, name, "synthetic");
         match push(&session(1150), &game(&saves), &store("a"), None) {
