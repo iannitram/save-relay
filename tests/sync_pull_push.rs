@@ -714,3 +714,36 @@ fn keep_local_retains_an_old_server_backup_within_the_ten_entry_limit() {
     let current = server_state(&f.remote);
     assert!(history.iter().any(|entry| entry.name == current.entry));
 }
+
+/// Windows: another program (antivirus, the search indexer) holds the save file open without
+/// delete sharing for a moment while a pull replaces it. The pull's renames wait it out (#345)
+/// instead of rolling back and failing the launch.
+#[cfg(windows)]
+#[test]
+fn pull_waits_out_a_brief_hold_on_a_save_file_on_windows() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 0x1;
+
+    let f = Fixture::new();
+    f.local("old");
+    f.server("new", 6);
+    f.last("old", 5);
+    let save = f.game.saves_dir.join("a.sav");
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(&save)
+        .unwrap();
+    // While it is held, a plain rename of the save file fails: the hold is real.
+    let aside = f.game.saves_dir.join("probe.tmp");
+    assert!(fs::rename(&save, &aside).is_err());
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(60));
+        drop(held);
+    });
+    let data = f.run(Intent::Launch, None);
+    release.join().unwrap();
+    assert_eq!(data.action, Action::Pulled);
+    assert_eq!(fs::read_to_string(&save).unwrap(), "new");
+    assert!(!aside.exists());
+}

@@ -740,3 +740,47 @@ fn the_flag_keeps_its_first_since_and_clearing_twice_is_fine() {
     amd.store.clear_push_waiting(GAME).unwrap();
     assert!(!amd.store.push_waiting(GAME));
 }
+
+#[test]
+fn a_conflicting_checkpoint_changes_nothing() {
+    let w = World::new();
+    let amd = w.machine(AMD);
+    let tablet = w.machine(TABLET);
+    amd.save("one");
+    amd.push(&w.remote, NOW);
+    amd.pull(&w.remote, NOW + 60, None, false);
+    let launched = mark(&w.remote);
+    let session = amd.store.load_session(GAME).unwrap();
+
+    // Another machine plays past the mark and pushes rev 2 (clearing its own mark).
+    tablet.pull(&w.remote, NOW + 120, None, true);
+    tablet.save("tablet");
+    tablet.push(&w.remote, NOW + 180);
+    assert_eq!(mark(&w.remote), None);
+
+    // Local saves also changed: an unresolved checkpoint changes nothing and writes no mark back.
+    amd.save("amd");
+    let before = snapshot(&w.remote);
+    let data = amd.checkpoint(&w.remote, NOW + 240);
+    assert_eq!(data.sync.action, Action::Conflict);
+    assert_eq!(snapshot(&w.remote), before);
+    assert_eq!(mark(&w.remote), None);
+    assert_eq!(amd.store.load_session(GAME).unwrap(), session);
+    assert_eq!(amd.saves(), Some(b"amd".to_vec()));
+
+    // With this device's mark present, an unresolved checkpoint leaves it untouched too.
+    w.remote
+        .put(
+            &layout().playing_path(GAME),
+            launched.as_ref().unwrap().to_json().as_bytes(),
+            &Precondition::Any,
+        )
+        .unwrap();
+    let before = snapshot(&w.remote);
+    let data = amd.checkpoint(&w.remote, NOW + 300);
+    assert_eq!(data.sync.action, Action::Conflict);
+    assert_eq!(snapshot(&w.remote), before);
+    assert_eq!(mark(&w.remote), launched);
+    assert_eq!(amd.store.load_session(GAME).unwrap(), session);
+    assert_eq!(amd.saves(), Some(b"amd".to_vec()));
+}

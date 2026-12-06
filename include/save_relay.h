@@ -37,6 +37,15 @@ typedef struct SaveRelayHttpRequest {
   size_t max_response_bytes;
 } SaveRelayHttpRequest;
 
+/* The app's folders, credential store and network.
+ *
+ * CALLBACKS RETURN NORMALLY. Each callback below is called from the library's Rust code, which
+ * cannot be unwound through: a C++ exception, an Objective-C exception or a longjmp that leaves
+ * a callback is undefined behaviour, and in practice ends the process (on Windows with MSVC a
+ * longjmp unwinds too). Catch everything inside the callback and return its failure code instead
+ * (nonzero; for `http`, a connection failure). The library itself never lets a Rust panic out
+ * of a function in this header. The Kotlin and Swift wrappers already keep this rule: the JNI
+ * shim clears a pending Java exception, and Swift cannot throw through a C function pointer. */
 typedef struct SaveRelayHost {
   /* Passed back to every callback. */
   void *user_data;

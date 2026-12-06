@@ -143,6 +143,35 @@ impl LocalStore {
         LocalStore { dirs }
     }
 
+    /// `uninstall --forget`: remove this machine's state folders (`AppDirs::config` and
+    /// `AppDirs::data`: the config, last-synced records, game records, pending choices, and the
+    /// Steam and ludusavi caches) and return the paths that existed, each once. Nothing else is
+    /// touched: save files live in the games' own folders, never here. With `dry_run` nothing is
+    /// removed and the same paths come back.
+    pub fn forget_state(&self, dry_run: bool) -> Result<Vec<PathBuf>> {
+        let mut folders: Vec<PathBuf> = Vec::new();
+        for dir in [&self.dirs.config, &self.dirs.data] {
+            if !folders.contains(dir) {
+                folders.push(dir.clone());
+            }
+        }
+        let mut removed = Vec::new();
+        for dir in folders {
+            if !dir.is_dir() {
+                continue;
+            }
+            if !dry_run {
+                match fs::remove_dir_all(&dir) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            removed.push(dir);
+        }
+        Ok(removed)
+    }
+
     /// `None` when there is no config file yet. Unreadable JSON is `Error::StateInvalid`.
     pub fn load_config(&self) -> Result<Option<Config>> {
         read_json(&self.dirs.config.join("config.json"))
