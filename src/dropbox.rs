@@ -446,6 +446,28 @@ impl GameSource for Dropbox {
         "dropbox"
     }
 
+    fn content_host(&self) -> Option<&'static str> {
+        Some("content.dropboxapi.com")
+    }
+
+    /// `users/get_current_account` on the API host, once, with no retry or wait. Any HTTP
+    /// answer counts (a 5xx or 429 means the host is up); a dropped connection or a sign-in
+    /// problem found before any request does not.
+    fn api_reachable(&self) -> bool {
+        let answer = self.send_with(
+            Request::new("POST", &format!("{API}/users/get_current_account"))
+                .header("Content-Type", "application/json")
+                .body(Value::Null.to_string().into_bytes()),
+            Op::Get,
+            "",
+            0,
+        );
+        matches!(
+            answer,
+            Ok(_) | Err(Error::Server(_)) | Err(Error::RateLimited { .. })
+        )
+    }
+
     fn read_bounded(&self, path: &str, max: usize) -> Result<Vec<u8>> {
         checked(path)?;
         let response = self.send_with(
