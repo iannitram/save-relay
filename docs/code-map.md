@@ -183,6 +183,7 @@ The JSON records `LocalStore` writes, and `steam/cloud.json` through the same wr
 | `src/transfer.rs` | present | `upload_entry`, `stage_entry`, `commit_staged`, cards with entries; follows symlinks on download. K5: a save is uploaded from a reader (`Remote::put_file`) and downloaded straight into its part file (`Remote::get_to`, bounded by the recorded size), each hashed as it streams | `Remote`, `scan`, `card` |
 | `src/creds.rs` | present | `Secret` (prints `***`; not zeroed), `CredentialStore`, `MemoryStore`, `KeyringStore` (feature `keyring`), `EnvPasswordStore`; `FileStore` (one private `0600` login file) and `MigratingStore` (a one-time move out of an older store) in `creds/file.rs`, for a host whose builds change code identity (#342); the CLI never picks them | `cli`, `service`, `ffi` |
 | `src/local.rs` | present | `LocalStore`: `Config`, `LastSynced`, `GameRecord`, `Session`, pending choices, `DriveClaimEvidence`, `clear_config`, `list_games`, `list_pending`, `set_waiting` / `is_waiting`, `PushWaiting` with `mark_push_waiting` / `push_waiting` / `clear_push_waiting` (#365) | `platform`, `state`, `manifest` |
+| `src/threeds/tie.rs` | present (#394) | the 3DS conflict rule, pure: `Winner`, `newest_wins(local, service)` (a tie goes to the service), `resolve_conflict(&SyncData)` (first sync to the service, else newest wins); every 3DS client calls it | `api`, `stamp`, `sync::Resolve` |
 | `src/threeds.rs`, `src/threeds/layout.rs` | present (#393) | the 3DS save-set contract, pure: `TitleId` (application titles only; `3ds-<16 hex>` game ids), `ExtdataId` (own ids only, never shared), `ArchiveFile` with save-set and emulator paths, `from_set_path`, `from_emulator_path`, `manifest`, `check_manifest`, `check_set`; in words `docs/3ds-layouts.md` | `manifest`, `scan`, `card`; read by `manifest::validate` and `sync` |
 | `src/sync.rs` | present | the engine: `pull`, `push`, `checkpoint` (a push that keeps the mark and the session, #364), `status`, `history`, `restore`, `repair`, `where_open`, `picture`; `carry_left_out`; `check_strict_scope` (with `threeds::layout::check_set` for a 3DS game, remote and local). No lock between processes | everything above |
 | `src/api.rs` | present | the envelope, the typed `data` shapes, exit codes. Global `status` and `sign-out` data are built in `cli.rs`, not here | `cli`, `ffi`, `panel` |
@@ -208,6 +209,7 @@ The JSON records `LocalStore` writes, and `steam/cloud.json` through the same wr
 | `scripts/macos-sign.sh` | present | sign and notarize; leaves the binary unsigned with a warning when no certificate is set (a final tag then fails at `release-mac-check.sh`) | `release.yml` |
 | `scripts/release-*.sh` | present (#374) | release gates: `release-version-check.sh` (tag equals the three version files), `release-github-check.sh` (commit on `main`, green `check`, `release` environment tag-only; `gh api`), `release-mac-check.sh` (thin arm64 Mach-O; a final version needs Developer ID, hardened runtime, timestamp), `release-assets-check.sh` (every asset there, the Android `.aar` included, with LICENSE and NOTICE; the Mac zip), `release-secret-guard.sh`, `release-notes.sh`; tests in `scripts/test-release-gates.sh` | `release.yml`, `check.yml` |
 | `scripts/android-aar.sh` | present | `build`: the Android `.aar` (libsave_relay.so for arm64-v8a, minSdk 29, Kotlin classes.jar, LICENSE, NOTICE, sources); `check`: its entries, the .so's architecture and JNI exports, a caller compiled against it (#375). Runs locally with the NDK, an SDK platform and kotlinc | `release.yml` |
+| `scripts/no_game_data.rs` | present (#394) | the no-game-data check: one std-only file, built with `rustc` by CI's `no-game-data` job; fails on console key and dump names, 3DS and Switch extensions and magic bytes, oversized binaries and title ids outside the invented range (one file allowlisted, `3ds/src/skip.rs`) (`docs/3ds-testing.md`) | `check.yml`; included by `tests/no_game_data.rs` |
 | `examples/slot-contract-v1.0.0-rc.2.json` | present | the slot contract a launcher codes against (#301) | `tests/cli_run.rs` |
 | `.github/workflows/check.yml` | present | § Tests and CI | |
 | `.github/workflows/release.yml` | present | on a `v*` tag (also on pull requests that change it, and by hand): Linux musl, Windows and macOS arm64 binaries with `panel-dist`, Decky zip, panel zip, iOS arm64 library zip, Android arm64 `.aar`, `SHA256SUMS`; the Mac binary is packed as `save-relay-<version>-aarch64-apple-darwin.zip`. No Mac library. Gates (#374): secrets only on a tag push, in the `release` environment (the owner creates it, tag-only), read by `build`, `ios` and `android`, each after the gates; a `gates` job (version equality, on `main` with a green check); the Mac signature check; a `verify` job runs each desktop asset; the asset check and release notes in `publish`. `workflow_dispatch` takes `dry_tag` to run the tag gates with no secret and no release | `scripts/macos-sign.sh`, `scripts/release-*.sh`, `scripts/android-aar.sh` |
@@ -220,6 +222,7 @@ The JSON records `LocalStore` writes, and `steam/cloud.json` through the same wr
 | `docs/mac.md` | present | a Mac port linking save-relay: pinned commit and features, folders, code identity and the keychain, one store for every program, the exit push on the close button (#355); no device run recorded | |
 | `docs/3ds.md` | present | 3DS bridge design; nothing implemented (planned, #300, #319) | |
 | `docs/3ds-layouts.md` | present (#393) | the 3DS save-set contract: game id, `savedata/` and `extdata/<id>/`, metadata never in the set, first sync, manifest; one layout table per emulator and the console, each row verified, from source or unverified | `src/threeds/layout.rs` |
+| `docs/3ds-testing.md` | present (#394) | the 3DS test plan: the order, the fixture generator, the automated host cases, what needs a console and Azahar (owner steps for #399 and Azahar-Universal #9), the no-game-data check and its allowlists | `tests/threeds_fixtures.rs`, `scripts/no_game_data.rs` |
 | `3ds/` | in review (#405) | `save-relay-3ds`, its own crate and workspace: the console app's platform layer (#341): `http::CurlTransport` (save-relay's `Transport` over libcurl and mbedTLS, checks always on), `ctr_fs::SaveArchive` (console only: list, read, write, delete, commit), `skip`; adapted from Cloudpoint (MIT, `NOTICE`); host tests only, never built for the console yet (`3ds/README.md`) | depends on this crate with `--no-default-features` (`http`, `error`) |
 | `docs/PRIVACY.md` | present | the OAuth apps' privacy policy; does not yet cover mobile or game files | |
 | `docs/adr/0001`-`0004`, `0007` | present | current-is-a-history-entry; storage backends; mark, wrap, cards, panel; Steam games without Steam Cloud; the compatibility rule and the C interface version (0005 and 0006 are in review) | |
@@ -387,7 +390,7 @@ A wrapped game has no launcher: at `conflict` or `held`, `wrap` writes a pending
 
 ## Tests and CI
 
-110 integration test files in `tests/`, plus inline test modules in `src/sync.rs`, `src/transfer.rs`, `src/cli/game_files.rs`, `src/error.rs`, `src/ffi.rs`, `src/clients.rs`, `src/gdrive.rs`, `src/platform.rs`, `src/creds.rs` (only with feature `keyring`) and `src/wrap.rs` (only on Windows).
+116 integration test files in `tests/`, plus inline test modules in `src/sync.rs`, `src/transfer.rs`, `src/cli/game_files.rs`, `src/error.rs`, `src/ffi.rs`, `src/clients.rs`, `src/gdrive.rs`, `src/platform.rs`, `src/creds.rs` (only with feature `keyring`) and `src/wrap.rs` (only on Windows).
 
 | Area | Test files |
 |---|---|
@@ -404,13 +407,15 @@ A wrapped game has no launcher: at `conflict` or `held`, `wrap` writes a pending
 | Compatibility (#377) | `rc2_tree` (a server tree written by rc.2, `tests/fixtures/rc2_tree/`) |
 | Docs (locked) | `docs_wrap_panel`, `manifest_doc`, `services_doc`. None for `docs/assets.md`, `docs/android.md` or the header |
 | Game files (#309, #310) | `gamefiles_engine`, `gamefiles_exec`, `gamefiles_fs_safety`, `gamefiles_host_blocked`, `gamefiles_http`, `gamefiles_layouts`, `gamefiles_manifest`, `gamefiles_providers` (one contract through Dropbox, Nextcloud and Drive), `gamefiles_nextcloud_live` (ignored, real Nextcloud), `cli_game_files`, `ffi_game_files`; helpers in `tests/support_gamefiles/` |
+| 3DS (#393, #394) | `threeds_layout` (the contract), `threeds_tie` (the conflict rule), `threeds_fixtures` (generator round trips, pull rules, trips through the engine: first sync, newest wins, interruption, corruption), `no_game_data` (the check on the tree, the generator's output and planted files); the generator in `tests/support/threeds_fixtures.rs`; plan in `docs/3ds-testing.md` |
 
 Fixtures: `tests/fixtures/` (`games/`, `saves/`, `sidecar/`, `steam/`, `steam-games/`, `steam-store/`, `ludusavi/`), all made up; `tests/common/` builds the backends. One fixture was written by a released build's own code: `rc2_tree/` (synthetic saves, run at tag `v1.0.0-rc.2`, #377); none was captured from a real player's data.
 
-`check.yml` runs 12 jobs on push, pull request and by hand:
+`check.yml` runs 13 jobs on push, pull request and by hand:
 
 | Job | Runners | Does |
 |---|---|---|
+| `no-game-data` | Linux | `rustc` builds `scripts/no_game_data.rs` alone; it checks every tracked file, then must fail on a planted `movable.sed` (#394) |
 | `rust` | Linux, Windows, macOS | fmt; clippy with default, no and `ffi` features; build; test, also with `--features ffi` |
 | `mobile` | Linux (Android), macOS (iOS) | `cargo build --lib --no-default-features --features ffi` for `aarch64-linux-android` and `aarch64-apple-ios`; build only |
 | `bindings` | Linux, macOS | first `cargo test --no-default-features --features ffi --test ffi_header --test ffi_bindings` (header, struct layout and wrapper parity), then the same library build, then `kotlinc` and the NDK clang for the JNI shim, or `swiftc` type-check of `SaveRelay.swift` and `bindings/ios/example/` |
