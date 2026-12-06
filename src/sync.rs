@@ -148,6 +148,15 @@ fn sync(
     ending: Ending,
 ) -> Result<SyncReport> {
     let id = &game.manifest.id;
+    // #365: the flag goes up before an exit-side push reads or sends anything, so a process that
+    // ends mid-push leaves it; only a sync that leaves the saves in step lowers it (below).
+    let flag_note = match intent {
+        Intent::Exit => store
+            .mark_push_waiting(id, s.now)
+            .err()
+            .map(|error| format!("Could not mark the push as waiting: {error}.")),
+        Intent::Launch => None,
+    };
     let (state, pre, reachable) = read_server(s, id)?;
     if let Some(state) = &state {
         check_strict_scope(game, &state.save_set())?;
@@ -346,7 +355,18 @@ fn sync(
             }
         },
     }
+    if let Some(note) = flag_note {
+        data.message = format!("{} {note}", data.message);
+    }
     if synced(data.action) {
+        // The saves are in step: a push that was waiting (this one, or an earlier one cut short)
+        // is done. Not the command's error.
+        if let Err(error) = store.clear_push_waiting(id) {
+            data.message = format!(
+                "{} Could not clear the push-waiting flag: {error}.",
+                data.message
+            );
+        }
         let outcome = match (intent, ending) {
             (Intent::Launch, _) => write_mark(s, id, data.revision),
             (Intent::Exit, Ending::Quit) => clear_mark(s, id),
@@ -1073,6 +1093,7 @@ pub fn status(s: &Session, game: &Game, store: &LocalStore) -> Result<StatusData
         // Another machine's mark (M11) and this machine's pending choice (M12).
         held,
         pending: store.load_pending(id)?,
+        push_waiting: store.push_waiting(id),
     })
 }
 
@@ -1349,10 +1370,10 @@ fn complete_entry(s: &Session, game: &str, entry: &str) -> bool {
         Ok(set) => set,
         Err(_) => return false,
     };
+    // Each file is hashed as a stream, bounded by its recorded size (K5).
     set.files.iter().all(|file| {
-        s.remote
-            .get(&format!("{dir}/{}", file.path))
-            .is_ok_and(|(bytes, _)| crate::scan::hash_bytes(&bytes) == file.sha256)
+        transfer::remote_hash_matches(s.remote, &format!("{dir}/{}", file.path), file)
+            .unwrap_or(false)
     })
 }
 

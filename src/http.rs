@@ -7,10 +7,9 @@
 //! A `Transport` returns every HTTP answer, 4xx and 5xx included, as a `Response`; only a
 //! connection, DNS, TLS or timeout failure is an error (`Error::Unreachable`).
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use std::fmt;
-#[cfg(feature = "http")]
-use std::io::Read;
+use std::io::{Read, Write};
 #[cfg(feature = "http")]
 use std::time::Duration;
 
@@ -135,11 +134,98 @@ pub trait Transport {
     /// If `request.max_response_bytes` is set, implementations must cap bytes read from the
     /// response stream and fail when the response is larger than that bound.
     fn send(&self, request: &Request) -> Result<Response>;
+
+    /// Send `request` with a body of exactly `len` bytes read from `body` (`request.body` is
+    /// ignored), so a large save is never held in memory whole (K5). The default reads the
+    /// body into memory and calls `send`: a transport that cannot stream (an app's, through
+    /// the C interface) still works up to `MAX_REQUEST_BODY`; past it the answer is
+    /// `Error::TooLarge` before anything is sent. `UreqTransport` streams with a
+    /// `Content-Length` header.
+    fn send_streaming(&self, request: &Request, body: &mut dyn Read, len: u64) -> Result<Response> {
+        if len > MAX_REQUEST_BODY as u64 {
+            return Err(Error::TooLarge(format!(
+                "a {len}-byte request body is over the {MAX_REQUEST_BODY}-byte limit of this transport"
+            )));
+        }
+        let mut bytes = Vec::with_capacity(len as usize);
+        body.take(len).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 != len {
+            return Err(Error::Io(
+                "the file got shorter while it was uploaded".into(),
+            ));
+        }
+        self.send(&request.clone().body(bytes))
+    }
+
+    /// Send `request`; a success answer (2xx) has its body copied into `sink`, at most `max`
+    /// bytes, and comes back with an empty `Response::body`. More than `max` is
+    /// `Error::TooLarge` (what was copied so far is the caller's to discard). Any other status
+    /// comes back as from `send`, its body bounded by `request.max_response_bytes` (or
+    /// `ERROR_BODY_BYTES` when unset), so an error can still be read. The default sends with
+    /// the bound `max` (at least `ERROR_BODY_BYTES`), then copies: memory is bounded by `max`
+    /// but not streamed. `UreqTransport` streams to `sink`.
+    fn send_to(&self, request: &Request, sink: &mut dyn Write, max: u64) -> Result<Response> {
+        let bound = usize::try_from(max)
+            .unwrap_or(usize::MAX)
+            .max(ERROR_BODY_BYTES);
+        let mut bounded = request.clone();
+        bounded.max_response_bytes = Some(bound);
+        let mut response = self.send(&bounded)?;
+        if (200..300).contains(&response.status) {
+            if response.body.len() as u64 > max {
+                return Err(over_answer_limit(max));
+            }
+            sink.write_all(&response.body)?;
+            response.body = Vec::new();
+        }
+        Ok(response)
+    }
 }
 
 /// The most request body bytes a transport sends. A body is held in memory whole, so this is
 /// the bound on that memory: a larger one is refused before any connection is made.
 pub const MAX_REQUEST_BODY: usize = 256 * 1024 * 1024;
+
+/// The bound on a JSON or XML answer of a backend (a listing page, metadata, an upload's
+/// reply): every backend request that sets no bound of its own gets this one (K5).
+pub const MAX_ANSWER_BYTES: usize = 16 * 1024 * 1024;
+
+/// Room for an error answer's body on a `send_to` call, whatever its `max`.
+pub const ERROR_BODY_BYTES: usize = 64 * 1024;
+
+/// `request` with `MAX_ANSWER_BYTES` as its bound when it sets none.
+pub fn bounded(mut request: Request) -> Request {
+    if request.max_response_bytes.is_none() {
+        request.max_response_bytes = Some(MAX_ANSWER_BYTES);
+    }
+    request
+}
+
+fn over_answer_limit(max: u64) -> Error {
+    Error::TooLarge(format!("the answer is over the {max}-byte limit"))
+}
+
+/// Whether `error` is a transport refusing an answer past the request's bound: `TooLarge`,
+/// `UreqTransport`'s `Server("... exceeds the N-byte limit")`, or the C interface's
+/// `Unreachable("the answer is larger than allowed")`.
+pub fn is_over_limit(error: &Error) -> bool {
+    match error {
+        Error::TooLarge(_) => true,
+        Error::Server(message) => message.contains("exceeds the"),
+        Error::Unreachable(message) => message.contains("larger than allowed"),
+        _ => false,
+    }
+}
+
+/// An over-bound refusal (`is_over_limit`) as `Error::TooLarge` naming `what` and `limit`;
+/// any other error as it is.
+pub fn too_large(error: Error, what: &str, limit: u64) -> Error {
+    if is_over_limit(&error) {
+        Error::TooLarge(format!("{what} is over the {limit}-byte limit"))
+    } else {
+        error
+    }
+}
 
 /// The default idle timeout: each read or write step may wait this long.
 #[cfg(feature = "http")]
@@ -184,65 +270,177 @@ impl Default for UreqTransport {
 
 #[cfg(feature = "http")]
 impl Transport for UreqTransport {
+    fn send_streaming(&self, request: &Request, body: &mut dyn Read, len: u64) -> Result<Response> {
+        let host = host_of(&request.url);
+        let mut outgoing = self.outgoing(request);
+        outgoing = outgoing.set("Content-Length", &len.to_string());
+        let mut exact = Exact {
+            inner: body,
+            left: len,
+            failed: None,
+        };
+        let response = match outgoing.send(&mut exact) {
+            Ok(response) => response,
+            Err(ureq::Error::Status(_, response)) => response,
+            Err(ureq::Error::Transport(error)) => {
+                if let Some(message) = exact.failed {
+                    return Err(Error::Io(message));
+                }
+                return Err(Error::Unreachable(format!("{host}: {:?}", error.kind())));
+            }
+        };
+        read_answer(request, response, None)
+    }
+
+    fn send_to(&self, request: &Request, sink: &mut dyn Write, max: u64) -> Result<Response> {
+        let response = self.call(request)?;
+        read_answer(request, response, Some((sink, max)))
+    }
+
     fn send(&self, request: &Request) -> Result<Response> {
         if request.body.len() > MAX_REQUEST_BODY {
-            return Err(crate::error::Error::Server(format!(
+            return Err(Error::Server(format!(
                 "request body exceeds the {MAX_REQUEST_BODY}-byte limit"
             )));
         }
-        let host = host_of(&request.url);
+        let response = self.call(request)?;
+        read_answer(request, response, None)
+    }
+}
+
+#[cfg(feature = "http")]
+impl UreqTransport {
+    /// The ureq request for `request`: method, URL and headers, no body yet.
+    fn outgoing(&self, request: &Request) -> ureq::Request {
         let mut outgoing = self.agent.request(&request.method, &request.url);
         for (name, value) in &request.headers {
             outgoing = outgoing.set(name, value);
         }
+        outgoing
+    }
 
-        let response = match outgoing.send_bytes(&request.body) {
-            Ok(response) => response,
-            Err(ureq::Error::Status(_, response)) => response,
+    /// Send `request` with its in-memory body; any status is an answer.
+    fn call(&self, request: &Request) -> Result<ureq::Response> {
+        let host = host_of(&request.url);
+        match self.outgoing(request).send_bytes(&request.body) {
+            Ok(response) => Ok(response),
+            Err(ureq::Error::Status(_, response)) => Ok(response),
             Err(ureq::Error::Transport(error)) => {
-                return Err(crate::error::Error::Unreachable(format!(
-                    "{host}: {:?}",
-                    error.kind()
-                )));
+                Err(Error::Unreachable(format!("{host}: {:?}", error.kind())))
+            }
+        }
+    }
+}
+
+/// A body reader that gives exactly `left` bytes: ending early is an error, so a file that
+/// shrank mid-upload never leaves the server waiting for bytes that will not come.
+#[cfg(feature = "http")]
+struct Exact<'a> {
+    inner: &'a mut dyn Read,
+    left: u64,
+    /// Set when reading from `inner` itself failed (not a network write error), so
+    /// `send_streaming` can surface `Error::Io` instead of `Error::Unreachable`.
+    failed: Option<String>,
+}
+
+#[cfg(feature = "http")]
+impl Read for Exact<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.left == 0 {
+            return Ok(0);
+        }
+        let want = buf
+            .len()
+            .min(usize::try_from(self.left).unwrap_or(usize::MAX));
+        let n = match self.inner.read(&mut buf[..want]) {
+            Ok(n) => n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => return Err(error),
+            Err(error) => {
+                self.failed = Some(error.to_string());
+                return Err(error);
             }
         };
-
-        let status = response.status();
-        let mut headers = Vec::new();
-        for name in response.headers_names() {
-            for value in response.all(&name) {
-                headers.push((name.clone(), value.to_string()));
-            }
+        if n == 0 {
+            let message = "the file got shorter while it was uploaded";
+            self.failed = Some(message.into());
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                message,
+            ));
         }
-        let mut body = Vec::new();
-        if let Some(limit) = request.max_response_bytes {
-            response
-                .into_reader()
-                .take(limit.saturating_add(1) as u64)
-                .read_to_end(&mut body)
-                .map_err(|error| {
-                    crate::error::Error::Unreachable(format!("{host}: reading the answer: {error}"))
-                })?;
-            if body.len() > limit {
-                return Err(crate::error::Error::Server(format!(
-                    "HTTP response body exceeds the {limit}-byte limit"
-                )));
-            }
-        } else {
-            response
-                .into_reader()
-                .read_to_end(&mut body)
-                .map_err(|error| {
-                    crate::error::Error::Unreachable(format!("{host}: reading the answer: {error}"))
-                })?;
-        }
-
-        Ok(Response {
-            status,
-            headers,
-            body,
-        })
+        self.left -= n as u64;
+        Ok(n)
     }
+}
+
+/// Read `response` into a `Response`. With a `sink`, a 2xx body is streamed into it (at most
+/// `max` bytes, else `TooLarge`; a failed write is `Error::Io`) and the returned body is empty;
+/// otherwise the body is read whole, bounded by `request.max_response_bytes` (with a `sink`,
+/// by `ERROR_BODY_BYTES` when unset).
+#[cfg(feature = "http")]
+fn read_answer(
+    request: &Request,
+    response: ureq::Response,
+    sink: Option<(&mut dyn Write, u64)>,
+) -> Result<Response> {
+    let host = host_of(&request.url);
+    let status = response.status();
+    let mut headers = Vec::new();
+    for name in response.headers_names() {
+        for value in response.all(&name) {
+            headers.push((name.clone(), value.to_string()));
+        }
+    }
+    let reading =
+        |error: std::io::Error| Error::Unreachable(format!("{host}: reading the answer: {error}"));
+    let mut body = Vec::new();
+    match sink {
+        Some((sink, max)) if (200..300).contains(&status) => {
+            let mut reader = response.into_reader();
+            let mut buffer = vec![0u8; 64 * 1024];
+            let mut total: u64 = 0;
+            loop {
+                let n = match reader.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(reading(error)),
+                };
+                total += n as u64;
+                if total > max {
+                    return Err(over_answer_limit(max));
+                }
+                sink.write_all(&buffer[..n])?;
+            }
+        }
+        sink => {
+            let limit = request
+                .max_response_bytes
+                .or(sink.map(|_| ERROR_BODY_BYTES));
+            if let Some(limit) = limit {
+                response
+                    .into_reader()
+                    .take(limit.saturating_add(1) as u64)
+                    .read_to_end(&mut body)
+                    .map_err(reading)?;
+                if body.len() > limit {
+                    return Err(Error::Server(format!(
+                        "HTTP response body exceeds the {limit}-byte limit"
+                    )));
+                }
+            } else {
+                response
+                    .into_reader()
+                    .read_to_end(&mut body)
+                    .map_err(reading)?;
+            }
+        }
+    }
+    Ok(Response {
+        status,
+        headers,
+        body,
+    })
 }
 
 /// The host part of `url`, so an error can name the server without ever repeating a header.

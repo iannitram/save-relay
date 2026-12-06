@@ -17,6 +17,7 @@ fn c_type(rust: &str) -> String {
         "c_void" => "void",
         "u8" => "uint8_t",
         "u16" => "uint16_t",
+        "u32" => "uint32_t",
         "usize" => "size_t",
         "SaveRelayHost" => "SaveRelayHost",
         "SaveRelayHttpSink" => "SaveRelayHttpSink",

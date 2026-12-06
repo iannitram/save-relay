@@ -19,6 +19,14 @@
 extern "C" {
 #endif
 
+/* The version of this whole interface, save sync and game files: 1. Not an envelope; no
+ * allocation; callable before save_relay_init. It changes only when a host built against an
+ * earlier header would break: a function, struct field, envelope command or error code removed
+ * or changed. New functions do not change it. A host compares it at start-up and refuses a
+ * library that answers something else. The game-files part also has its own number
+ * (save_relay_game_files_version). The rule: docs/adr/0007-compatibility-rule.md. */
+int save_relay_interface_version(void);
+
 /* Where the app's `http` callback puts its answer. Opaque. */
 typedef struct SaveRelayHttpSink SaveRelayHttpSink;
 
@@ -88,6 +96,21 @@ char *save_relay_status(const char *manifest_json, const char *saves_dir);
  * session (owner ruling 2026-12-05, "Keep the lock until quit"). Only save_relay_push, the real
  * quit, clears the mark. Arguments and envelope as save_relay_push (command "push"). */
 char *save_relay_checkpoint(const char *manifest_json, const char *saves_dir, const char *resolve);
+
+/* The final push of an app that is ending (an Android activity being destroyed, an iOS app in
+ * applicationWillTerminate): save_relay_push on a worker thread, waited for at most `timeout_ms`
+ * (more than 0; about 3000 on Android), so the calling thread never hangs. Returns a `push`
+ * envelope (`ok: true`) with `data.state`:
+ *   - "done": the push finished within the bound; `data` also carries the normal `push` report.
+ *   - "late": still running past the bound; it keeps going while the process lives, and the
+ *     push-waiting flag stays raised until it finishes.
+ *   - "taken": another final push is already running (a new one is allowed once it finishes).
+ * Inner push failures within the bound and invalid arguments return the normal `push` error
+ * envelope (`ok: false`, no `error.class`). Every push and checkpoint raises a push-waiting flag
+ * before it sends anything and lowers it once the saves are in step, so a push cut short shows as
+ * `push_waiting` in save_relay_status and the next save_relay_pull sends the saves first. */
+char *save_relay_push_bounded(const char *manifest_json, const char *saves_dir,
+                              const char *resolve, uint32_t timeout_ms);
 
 /* Nextcloud setup, once per machine. The password goes to `cred_set` only. `device` and `root`
  * may be NULL. */
@@ -179,10 +202,16 @@ char *save_relay_sign_in_finish(const char *redirect_url);
  * in the service folder yet), "reauth_needed" (sign in again) or "fatal" (do not retry
  * unchanged). error.code is stable within a version: "busy", "not_set_up", "usage",
  * "not_yet_uploaded", "range_unsupported", "remote_changed", "integrity_failed",
- * "destination_conflict", "manifest_invalid", "io" and the usual network and sign-in codes.
+ * "destination_conflict", "download_host_blocked", "manifest_invalid", "io" and the usual network and sign-in codes.
  * "remote_changed" is one code with two classes, so decide by class: a file that changed on the
  * service mid-download is "retryable" (the next call restarts that file); a total size that
  * differs from the manifest is "fatal".
+ * "download_host_blocked" (class "fatal") means the service answers but this network blocks the
+ * host that serves the file bytes (Dropbox: content.dropboxapi.com): the content host failed
+ * three requests in a row while the service's API host answered. error.message ends with that
+ * host name and holds no URL or token. Show "this network blocks the download server; try
+ * mobile data or another Wi-Fi"; calling again on a working network continues from the
+ * checkpoint. A device that is simply offline stays "server_unreachable" (class "retryable").
  *
  * DURABILITY. A killed process, a dead battery or a dropped network is designed to lose at most
  * one chunk: every chunk is fsynced before its checkpoint. That is tested with a local server and

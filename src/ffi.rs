@@ -441,7 +441,15 @@ pub unsafe fn init_with_net(
 /// Run `cli::run_with_net` with `--json` and return its envelope line. `password` is setup's,
 /// given on the standard input the CLI reads it from, and goes nowhere else.
 fn run_json(command: &str, args: Vec<String>, password: Option<String>) -> Result<String> {
-    let host = host()?;
+    run_json_with_host(command, host()?, args, password)
+}
+
+fn run_json_with_host(
+    command: &str,
+    host: Arc<Host>,
+    args: Vec<String>,
+    password: Option<String>,
+) -> Result<String> {
     let store = LocalStore::new(AppDirs::from_vars(&host.vars));
     let creds = HostCreds(host.clone());
     let transport = transport_for(&host);
@@ -513,7 +521,7 @@ fn stage_manifest(host: &Host, json: &str) -> Result<(String, PathBuf)> {
     std::fs::create_dir_all(&folder)
         .map_err(|e| Error::Io(format!("cannot create {}: {e}", folder.display())))?;
     let path = folder.join(format!("{}.manifest.json", manifest.id));
-    std::fs::write(&path, json)
+    craft_atomic::atomic_write(&path, json.as_bytes())
         .map_err(|e| Error::Io(format!("cannot write {}: {e}", path.display())))?;
     Ok((manifest.id, path))
 }
@@ -603,6 +611,140 @@ pub unsafe extern "C" fn save_relay_checkpoint(
         // Before the trailing `--json`.
         args.insert(args.len() - 1, "--checkpoint".into());
         run_json("push", args, None)
+    })
+}
+
+/// Set while a `save_relay_push_bounded` push runs, so a second one does not queue behind it.
+static FINAL_PUSH: AtomicBool = AtomicBool::new(false);
+
+/// Clears `FINAL_PUSH` whenever a claimed bounded push fails to start, panics or finishes.
+struct FinalPushGuard;
+
+impl Drop for FinalPushGuard {
+    fn drop(&mut self) {
+        FINAL_PUSH.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Adds `"state":"done"` to a `push` success envelope's `data` object while leaving error
+/// envelopes (`ok: false`) unchanged.
+fn with_done_state(line: String) -> Result<String> {
+    let mut envelope: serde_json::Value =
+        serde_json::from_str(&line).map_err(|_| Error::Io("push returned invalid JSON".into()))?;
+    if envelope.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
+        let data = envelope
+            .get_mut("data")
+            .and_then(serde_json::Value::as_object_mut)
+            .ok_or_else(|| Error::Io("push envelope data is not an object".into()))?;
+        data.insert("state".into(), serde_json::Value::String("done".into()));
+        return serde_json::to_string(&envelope)
+            .map_err(|_| Error::Io("cannot serialize push envelope".into()));
+    }
+    Ok(line)
+}
+
+/// The final push of an app that is ending (an Android activity being destroyed, an iOS app in
+/// `applicationWillTerminate`): `save_relay_push` on a worker thread, waited for at most
+/// `timeout_ms` (more than 0), so the calling thread never hangs. Returns a `push` envelope
+/// (`ok: true`) with `data.state`:
+/// - `done`: the push finished within the bound; `data` also carries the normal `SyncReport`.
+/// - `late`: still running past the bound; it goes on while the process lives, and its
+///   push-waiting flag (raised before spawning) stays up until it finishes, so the next start
+///   (`status`'s `push_waiting`) sees it and its `pull` sends the saves first.
+/// - `taken`: another final push already owns `FINAL_PUSH` (a new one is allowed once it
+///   finishes).
+///
+/// Inner push failures within the bound and invalid arguments return the normal `push` error
+/// envelope (`ok: false`). Ported from ACNH-Universal's `FinalPush::run_bounded` (#365).
+///
+/// # Safety
+/// As `save_relay_pull`.
+#[no_mangle]
+pub unsafe extern "C" fn save_relay_push_bounded(
+    manifest_json: *const c_char,
+    saves_dir: *const c_char,
+    resolve: *const c_char,
+    timeout_ms: u32,
+) -> *mut c_char {
+    guard("push", || {
+        if timeout_ms == 0 {
+            return Err(Error::Usage("timeout_ms must be more than 0".into()));
+        }
+        let host = host()?;
+        // Copied to owned strings here: the app frees its pointers when this returns.
+        let (manifest_json, saves_dir, resolve) = (
+            text(manifest_json, "manifest_json")?,
+            text(saves_dir, "saves_dir")?,
+            optional_text(resolve, "resolve")?,
+        );
+        let manifest = Manifest::from_json(manifest_json)?;
+        let staged_path = AppDirs::from_vars(&host.vars)
+            .data
+            .join("ffi")
+            .join(format!("{}.manifest.json", manifest.id));
+        let mut args = vec![
+            "push".to_string(),
+            manifest.id.clone(),
+            "--manifest".into(),
+            staged_path.to_string_lossy().into_owned(),
+            "--saves-dir".into(),
+            saves_dir.to_string(),
+        ];
+        if let Some(resolve) = resolve {
+            args.push("--resolve".into());
+            args.push(resolve.to_string());
+        }
+        args.push("--json".into());
+        cli::parse(&args)?;
+        if FINAL_PUSH.swap(true, Ordering::SeqCst) {
+            return Ok(api::success(
+                "push",
+                &serde_json::json!({
+                    "state": "taken",
+                    "message": "a final push is already running",
+                }),
+            ));
+        }
+        let slot_guard = FinalPushGuard;
+        stage_manifest(&host, manifest_json)?;
+        // Raise push-waiting synchronously before spawning so a short timeout or immediate
+        // process termination never returns without the flag durably on disk.
+        let store = LocalStore::new(AppDirs::from_vars(&host.vars));
+        if store.load_config().ok().flatten().is_some() {
+            let _ = store.mark_push_waiting(&manifest.id, stamp::now());
+        }
+        let (done, finished) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("save-relay final push".into())
+            .spawn(move || {
+                let line = catch_unwind(AssertUnwindSafe(|| {
+                    run_json_with_host("push", host, args, None)
+                }))
+                .unwrap_or_else(|_| Err(Error::Io("internal error".into())));
+                drop(slot_guard);
+                let _ = done.send(line);
+            });
+        if spawned.is_err() {
+            return Err(Error::Io(
+                "the final push could not start its thread".into(),
+            ));
+        }
+        match finished.recv_timeout(std::time::Duration::from_millis(timeout_ms.into())) {
+            Ok(Ok(line)) => with_done_state(line),
+            Ok(Err(error)) => Err(error),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err(Error::Io("internal error".into()))
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(api::success(
+                "push",
+                &serde_json::json!({
+                    "state": "late",
+                    "message": format!(
+                        "the push did not finish within {timeout_ms} ms; it goes on while the app runs, and the saves stay marked waiting for the next start"
+                    ),
+                }),
+            )),
+        }
     })
 }
 
@@ -817,6 +959,11 @@ static DOWNLOAD: Mutex<DownloadSlot> = Mutex::new(DownloadSlot {
 static GAME_FILES_PROGRESS: Mutex<Option<Progress>> = Mutex::new(None);
 /// Tests: the chunk size the C functions ask for (0 = the default).
 static GAME_FILES_CHUNK: AtomicU64 = AtomicU64::new(0);
+
+/// The version of the whole C interface (`save_relay_interface_version`): save sync and game
+/// files. Raised only for a change a host must notice, that is one that breaks a host built
+/// against the earlier header (`docs/adr/0007-compatibility-rule.md`).
+pub const INTERFACE_VERSION: c_int = 1;
 
 /// The version of the game-files part of the C interface (`save_relay_game_files_version`).
 /// Raised only for a change a host must notice; existing signatures never change within one.
@@ -1058,6 +1205,14 @@ pub extern "C" fn save_relay_game_files_cancel() -> *mut c_char {
             &serde_json::json!({ "running": running }),
         ))
     })
+}
+
+/// The version of the whole C interface (`INTERFACE_VERSION`, 1 today): a host built against one
+/// header can check at start-up that the library it loaded speaks the same one. No allocation,
+/// no envelope, callable before `save_relay_init`.
+#[no_mangle]
+pub extern "C" fn save_relay_interface_version() -> c_int {
+    INTERFACE_VERSION
 }
 
 /// The version of the game-files functions (`GAME_FILES_ABI_VERSION`, 1 today): a host built

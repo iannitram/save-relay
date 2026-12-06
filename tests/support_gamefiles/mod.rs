@@ -74,6 +74,12 @@ pub struct MemorySource {
     pub hook: Mutex<Option<Hook>>,
     /// Fail the next n fetches with `Unreachable`.
     pub fail_next: Mutex<u32>,
+    /// What `content_host` answers (`None`: one host serves everything).
+    pub content_host: Mutex<Option<&'static str>>,
+    /// What the API probe answers.
+    pub api_up: Mutex<bool>,
+    /// How many times the engine probed the API host.
+    pub probes: Mutex<u32>,
 }
 
 impl MemorySource {
@@ -84,6 +90,9 @@ impl MemorySource {
             log: Mutex::new(Vec::new()),
             hook: Mutex::new(None),
             fail_next: Mutex::new(0),
+            content_host: Mutex::new(None),
+            api_up: Mutex::new(false),
+            probes: Mutex::new(0),
         };
         source.files.lock().unwrap().insert(
             format!("game-files/{app}/manifest.json"),
@@ -136,6 +145,13 @@ impl GameSource for MemorySource {
             return Err(Error::Server("exceeds the limit".into()));
         }
         Ok(bytes)
+    }
+    fn content_host(&self) -> Option<&'static str> {
+        *self.content_host.lock().unwrap()
+    }
+    fn api_reachable(&self) -> bool {
+        *self.probes.lock().unwrap() += 1;
+        *self.api_up.lock().unwrap()
     }
     fn fetch(&self, path: &str, start: u64, len: u64) -> save_relay::Result<RangeAnswer> {
         self.log.lock().unwrap().push((path.into(), start, len));

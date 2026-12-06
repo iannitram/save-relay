@@ -636,8 +636,43 @@ fn retry_wait(error: &Error, attempt: u32) -> Duration {
     backoff(attempt).max(asked)
 }
 
+/// Content-host failures in a row that, with the API host still answering, mean the network
+/// blocks the content host.
+const BLOCKED_AFTER: u32 = 3;
+
+/// The count of consecutive content-host failures in one download session (one `run`, one
+/// `plan`). Only a dropped connection (`Error::Unreachable`) counts: an HTTP answer, even a 5xx,
+/// proves the host is reachable. Any successful content request resets it. The API probe runs
+/// only from the third failure on, so the happy path makes no extra request.
+#[derive(Default)]
+struct HostWatch {
+    failures: u32,
+}
+
+impl HostWatch {
+    /// `error` is the failure of one content request. Returns `DownloadHostBlocked` (the host
+    /// name only) once the third failure in a row meets an answering API host; else `error`.
+    fn judge(&mut self, source: &dyn GameSource, error: Error) -> Error {
+        if !matches!(error, Error::Unreachable(_)) {
+            self.failures = 0;
+            return error;
+        }
+        self.failures += 1;
+        if self.failures < BLOCKED_AFTER {
+            return error;
+        }
+        match source.content_host() {
+            Some(host) if source.api_reachable() => Error::DownloadHostBlocked(host.to_string()),
+            _ => error,
+        }
+    }
+}
+
 /// Run `request`, retrying a retryable failure with a wait. `None` when stopped while waiting.
+/// `watch` counts content-host failures across calls (see `HostWatch`).
 fn retrying<T>(
+    source: &dyn GameSource,
+    watch: &mut HostWatch,
     options: &Options,
     stop: &AtomicBool,
     mut request: impl FnMut() -> Result<T>,
@@ -645,14 +680,20 @@ fn retrying<T>(
     let mut attempt = 0;
     loop {
         match request() {
-            Ok(value) => return Ok(Some(value)),
-            Err(error) if error.class() == Class::Retryable && attempt < options.retries => {
+            Ok(value) => {
+                watch.failures = 0;
+                return Ok(Some(value));
+            }
+            Err(error) => {
+                let error = watch.judge(source, error);
+                if error.class() != Class::Retryable || attempt >= options.retries {
+                    return Err(error);
+                }
                 attempt += 1;
                 if wait(options, stop, retry_wait(&error, attempt)) {
                     return Ok(None);
                 }
             }
-            Err(error) => return Err(error),
         }
     }
 }
@@ -662,6 +703,7 @@ fn load_manifest(
     app_id: &str,
     options: &Options,
     stop: &AtomicBool,
+    watch: &mut HostWatch,
 ) -> Result<Option<Manifest>> {
     // Before any remote path is built from it.
     manifest::check_app_id(app_id)?;
@@ -673,7 +715,7 @@ fn load_manifest(
         };
         return options.layout.parse(manifest, app_id).map(Some);
     };
-    let fetched = retrying(options, stop, || {
+    let fetched = retrying(source, watch, options, stop, || {
         source
             .read_bounded(&path, MANIFEST_MAX_BYTES)
             .map_err(|error| match error {
@@ -739,7 +781,7 @@ pub fn plan(
     // Read-only, but the same folder rules as a run: a plan never reports on a saves folder.
     judge_roots(dest, state_dir, &options.layout, &options.protected)?;
     let never = AtomicBool::new(false);
-    let manifest = load_manifest(source, app_id, options, &never)?
+    let manifest = load_manifest(source, app_id, options, &never, &mut HostWatch::default())?
         .ok_or_else(|| Error::Io("stopped".into()))?;
     check_manifest_clear_of_saves(dest, &options.protected, &manifest)?;
     let dest = open_existing(dest);
@@ -847,6 +889,8 @@ struct Run<'a> {
     downloaded_files: u64,
     skipped_files: u64,
     bytes_fetched: u64,
+    /// Consecutive content-host failures of this session.
+    watch: HostWatch,
 }
 
 impl Run<'_> {
@@ -925,7 +969,7 @@ impl Run<'_> {
     ) -> Result<Option<Chunk>> {
         let path = self.options.layout.file_path(self.app_id, &entry.path);
         let source = self.source;
-        retrying(self.options, self.stop, || {
+        retrying(source, &mut self.watch, self.options, self.stop, || {
             let answer = match source.fetch_matching(&path, start, len, expected) {
                 Ok(answer) => answer,
                 Err(Error::RemoteRevised(_)) => return Ok(Chunk::Revised),
@@ -1225,6 +1269,7 @@ pub fn run_report(
         downloaded_files: 0,
         skipped_files: 0,
         bytes_fetched: 0,
+        watch: HostWatch::default(),
     };
     let outcome = run.go();
     match &outcome {
@@ -1293,7 +1338,13 @@ impl Run<'_> {
     fn go(&mut self) -> Result<Progress> {
         self.progress.state = State::Running;
         (self.observe)(&self.progress);
-        let Some(manifest) = load_manifest(self.source, self.app_id, self.options, self.stop)?
+        let Some(manifest) = load_manifest(
+            self.source,
+            self.app_id,
+            self.options,
+            self.stop,
+            &mut self.watch,
+        )?
         else {
             return Ok(self.stopped());
         };
