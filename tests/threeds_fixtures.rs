@@ -263,6 +263,9 @@ fn an_extdata_folder_without_metadata_another_titles_extdata_and_stray_paths_are
     let before = snapshot(&user);
 
     // Stray files in a staged set, and extdata without its save, are refused before writing.
+    // The upper-case folder must not be this save's own id, or a case-insensitive file system
+    // folds it into the save's lower-case folder.
+    assert_ne!(id.value(), 0x00E0_1234);
     for (path, why) in [
         ("notes.txt", "not part of a 3DS save set"),
         ("extdata/f000000b/x", "shared"),
@@ -774,12 +777,21 @@ fn the_engine_uploads_nothing_from_a_mis_mapped_or_stray_staged_set() {
     assert!(remote.file_paths().is_empty(), "nothing was uploaded");
 
     // A set with an extdata folder in Azahar's upper case (mapped without `set_path`): refused.
-    let id = save.extdata_ids()[0];
+    // The folder is a second invented id with hex letters, not the save's own: on a
+    // case-insensitive file system (Windows, macOS) the save's id in upper case would fold into
+    // its lower-case folder and the set would be valid.
+    let upper = 0x00EF_ABCD;
+    assert!((INVENTED_UNIQUE_FIRST..=INVENTED_UNIQUE_LAST).contains(&upper));
+    assert!(save.extdata_ids().iter().all(|id| id.value() != upper));
+    let folder = format!("{upper:08X}");
+    assert_ne!(
+        folder,
+        folder.to_ascii_lowercase(),
+        "the folder name has upper case"
+    );
     stage(&console, &save, T0);
     write(
-        &console
-            .staging
-            .join(format!("extdata/{:08X}/x", id.value())),
+        &console.staging.join(format!("extdata/{folder}/x")),
         b"synthetic",
     );
     match push(
