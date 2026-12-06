@@ -187,7 +187,7 @@ The JSON records `LocalStore` writes, and `steam/cloud.json` through the same wr
 | `src/pending.rs` | present | `PendingChoice`, `answer`, `wait_for_answer` (120 s) | `local`, `wrap` |
 | `src/steam.rs` | present | Steam root per OS, libraries, app names, Proton prefix, users, screenshots, `game_id` | `steam::vdf`, `platform` |
 | `src/steam/vdf.rs` | present | pure KeyValues: `parse`, `to_text`, `set_path`, `replace_string` (byte-preserving, #293); public, builds without default features | `steam`, `steam::launch` |
-| `src/steam/launch.rs` | present | `install-wrap`: launch-option text, `localconfig.vdf` edit with dated backup (never pruned), `steam_running` (a debug build honours `SAVE_RELAY_TEST_STEAM_RUNNING`, #329) | `steam::vdf` |
+| `src/steam/launch.rs` | present | `install-wrap`: launch-option text, `localconfig.vdf` edit with dated backup, `uninstall` (#383: every wrapped option restored, own backups pruned to the newest 3 per user), `steam_running` (a debug build honours `SAVE_RELAY_TEST_STEAM_RUNNING`, #329) | `steam::vdf` |
 | `src/steam/cloud.rs` | present | Steam store answer parser and week-long cache (100 requests per run) | `http` |
 | `src/ludusavi.rs` | present | the ludusavi data: parse, index, weekly refresh, pure `translate` | `http`, `steam`, `manifest` |
 | `src/wrap.rs` | present | `play`: pull, child, push; signals and console events; pending choices | `sync`, `pending`, `ludusavi` |
@@ -262,6 +262,7 @@ save-relay which   <appid>
 save-relay steam-games [--no-steam-cloud] [--refresh]
 save-relay install-wrap (<appid>... | --all-known) [--remove] [--dry-run]
 save-relay install-wrap --no-steam-cloud [--dry-run]
+save-relay uninstall [--forget] [--yes] [--dry-run]
 save-relay launch-option <appid> [--remove] [--current=<text>]
 save-relay answer  <game> keep-server|keep-local|play-anyway|wait [--slot <n>]
 save-relay where
@@ -303,6 +304,7 @@ Exactly one line on stdout with `--json`, and the return value of every C functi
 | `which` | `WhichData` | `app_id`, `game`, `name`, `saves_dir`, `include`, `source`, `message` |
 | `steam-games` | `SteamGamesData` | `games[]` (app_id, name, steam_cloud, saves, wrapped), `unknown` |
 | `install-wrap` | `InstallWrapData` | `dry_run`, `changed[]` (app_id, user_id, before, after), `skipped[]` (app_id, name, reason), `backups`, `message` |
+| `uninstall` | `UninstallData` | `dry_run`, `steam_found`, `changed[]` (as `install-wrap`), `skipped[]`, `backups_written`, `backups_deleted`, `backups_kept`, `forgot`, `removed[]`, `kept[]`, `decky`, `message` |
 | `launch-option` | `LaunchOptionData` | `app_id`, `before`, `after` |
 | `answer` | `AnswerData` | `game`, `kind`, `answer`, `message` |
 | `picture` | `PictureData` | `path`, `bytes` |
