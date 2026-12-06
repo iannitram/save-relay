@@ -898,7 +898,10 @@ fn a_blocked_content_host_is_download_host_blocked_in_the_envelope() {
     );
     assert_eq!(blocked["error"]["class"], "fatal");
     let message = blocked["error"]["message"].as_str().unwrap();
-    assert!(message.contains("content.dropboxapi.com"), "{message}");
+    assert!(
+        message.contains("content.dropboxapi.com") && message.ends_with("content.dropboxapi.com"),
+        "{message}"
+    );
     assert!(
         !message.contains("://") && !message.contains('?'),
         "{message}"

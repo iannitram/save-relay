@@ -654,6 +654,7 @@ impl HostWatch {
     /// name only) once the third failure in a row meets an answering API host; else `error`.
     fn judge(&mut self, source: &dyn GameSource, error: Error) -> Error {
         if !matches!(error, Error::Unreachable(_)) {
+            self.failures = 0;
             return error;
         }
         self.failures += 1;

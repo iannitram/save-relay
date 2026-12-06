@@ -68,7 +68,7 @@ fn three_content_failures_while_the_api_answers_is_download_host_blocked() {
     // The message names the host and nothing else: no scheme, path, query or token.
     let text = error.to_string();
     assert!(
-        text.contains(HOST) && !text.contains("://") && !text.contains('?'),
+        text.contains(HOST) && text.ends_with(HOST) && !text.contains("://") && !text.contains('?'),
         "{text}"
     );
     // Exactly three content requests were made, and the API was probed once, after the third.
@@ -131,6 +131,26 @@ fn an_http_error_answer_is_not_a_blocked_host() {
         .set_hook(|_, _, _, _| Err(Error::Server("dropbox 503".into())));
     let error = s.run().unwrap_err();
     assert!(matches!(error, Error::Server(_)), "{error:?}");
+    assert_eq!(s.probes(), 0);
+}
+
+#[test]
+fn an_http_error_answer_resets_the_consecutive_count() {
+    // Two drops, then a 503 (the content host answered), then two more drops, then success:
+    // four drops in all, never three consecutive drops, so no block and no probe.
+    let s = setup("http-reset", true);
+    let calls = Arc::new(std::sync::Mutex::new(0u32));
+    let counter = calls.clone();
+    s.source.set_hook(move |_, _, _, answer| {
+        let mut n = counter.lock().unwrap();
+        *n += 1;
+        match *n {
+            1 | 2 | 4 | 5 => Err(Error::Unreachable("drop".into())),
+            3 => Err(Error::Server("dropbox 503".into())),
+            _ => Ok(answer),
+        }
+    });
+    s.run().unwrap();
     assert_eq!(s.probes(), 0);
 }
 

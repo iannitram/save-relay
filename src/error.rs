@@ -252,7 +252,7 @@ impl fmt::Display for Error {
             Error::NotYetUploaded(m) => write!(f, "not on the server yet: {m}"),
             Error::DownloadHostBlocked(host) => write!(
                 f,
-                "this network blocks the download host {host}, though the service itself answers: try another network"
+                "this network blocks the download host, though the service itself answers (try another network): {host}"
             ),
         }
     }
