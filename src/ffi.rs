@@ -552,6 +552,11 @@ fn game_args(
         saves_dir.to_string(),
     ];
     if let Some(resolve) = resolve.filter(|_| with_resolve) {
+        if !matches!(resolve, "keep-server" | "keep-local") {
+            return Err(Error::Usage(format!(
+                "unknown --resolve '{resolve}': use keep-server or keep-local"
+            )));
+        }
         args.push("--resolve".into());
         args.push(resolve.to_string());
     }
@@ -760,6 +765,108 @@ pub unsafe extern "C" fn save_relay_status(
     guard("status", || {
         let args = game_args("status", manifest_json, saves_dir, std::ptr::null(), false)?;
         run_json("status", args, None)
+    })
+}
+
+/// Play anyway (M11): `pull --anyway`, for a game another device has open (`pull` answered
+/// `held`). The saves come down as `save_relay_pull` brings them, past the other device's
+/// open-elsewhere mark, and this device writes its own. Arguments and result as
+/// `save_relay_pull` (the envelope's command is `pull`).
+///
+/// # Safety
+/// As `save_relay_pull`.
+#[no_mangle]
+pub unsafe extern "C" fn save_relay_pull_anyway(
+    manifest_json: *const c_char,
+    saves_dir: *const c_char,
+    resolve: *const c_char,
+) -> *mut c_char {
+    guard("pull", || {
+        let mut args = game_args("pull", manifest_json, saves_dir, resolve, true)?;
+        // Before the trailing `--json`.
+        args.insert(args.len() - 1, "--anyway".into());
+        run_json("pull", args, None)
+    })
+}
+
+/// The server's history of `game` (a manifest id, `<id>-slot-<n>` for a slot), newest first:
+/// the `--json` envelope of `history <game>` (`history`, `HistoryData`). An entry name is what
+/// `save_relay_restore` takes.
+///
+/// # Safety
+/// `game` is null (refused) or a NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn save_relay_history(game: *const c_char) -> *mut c_char {
+    guard("history", || {
+        let game = text(game, "game")?;
+        // The CLI's own check and words, before the id can be read as a flag.
+        if crate::manifest::check_id(game).is_err() {
+            return Err(Error::Usage("invalid <game> id".into()));
+        }
+        run_json(
+            "history",
+            vec!["history".into(), game.into(), "--json".into()],
+            None,
+        )
+    })
+}
+
+/// Restore `manifest_json`'s game from the history entry `entry` into `saves_dir`: the `--json`
+/// envelope of `restore` (`restore`, `RestoreData`). Unsynced local changes are kept first as a
+/// history entry (`data.backup`).
+///
+/// # Safety
+/// Each pointer is null (refused) or a NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn save_relay_restore(
+    manifest_json: *const c_char,
+    saves_dir: *const c_char,
+    entry: *const c_char,
+) -> *mut c_char {
+    guard("restore", || {
+        let entry = text(entry, "entry")?;
+        // A history entry never starts with '-'; reject flag-shaped values before `cli::parse`
+        // can read them as flags (such as `--manifest`, `--slot`, `--json` or `--password`).
+        if entry.starts_with('-') {
+            return Err(Error::Usage("invalid <entry>".into()));
+        }
+        let mut args = game_args("restore", manifest_json, saves_dir, std::ptr::null(), false)?;
+        // `restore <game> <entry> ...`.
+        args.insert(2, entry.to_string());
+        run_json("restore", args, None)
+    })
+}
+
+/// Every game this device remembers, with who has it open and the server's current side: the
+/// `--json` envelope of `where` (`where`, `WhereData`).
+#[no_mangle]
+pub extern "C" fn save_relay_where_open() -> *mut c_char {
+    guard("where", || {
+        run_json("where", vec!["where".into(), "--json".into()], None)
+    })
+}
+
+/// Sign this device out: the `--json` envelope of `sign-out` (`sign-out`, empty `data`). Every
+/// credential the setup used goes through the app's `cred_delete`, then the setup is forgotten;
+/// a browser sign-in still waiting for `save_relay_sign_in_finish` is dropped first. The saves and
+/// the games this device remembers stay.
+#[no_mangle]
+pub extern "C" fn save_relay_sign_out() -> *mut c_char {
+    guard("sign-out", || {
+        *SIGN_IN
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        run_json("sign-out", vec!["sign-out".into(), "--json".into()], None)
+    })
+}
+
+/// Whether this device is set up, for which service and which account, read from the saved
+/// setup without touching a credential or the network: the `--json` envelope of `status` with no
+/// game (`status`; `data` is `configured`, `service`, `account`).
+#[no_mangle]
+pub extern "C" fn save_relay_account_status() -> *mut c_char {
+    guard("status", || {
+        run_json("status", vec!["status".into(), "--json".into()], None)
     })
 }
 
