@@ -60,7 +60,12 @@ static JNIEnv *get_env(int *attached) {
   }
   jint status = (*g_vm)->GetEnv(g_vm, (void **)&env, JNI_VERSION_1_6);
   if (status == JNI_EDETACHED) {
+    /* The NDK's jni.h takes JNIEnv ** here; the desktop JDK's takes void ** (#414). */
+#ifdef __ANDROID__
+    if ((*g_vm)->AttachCurrentThread(g_vm, &env, NULL) != JNI_OK) {
+#else
     if ((*g_vm)->AttachCurrentThread(g_vm, (void **)&env, NULL) != JNI_OK) {
+#endif
       return NULL;
     }
     *attached = 1;
