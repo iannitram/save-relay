@@ -17,7 +17,7 @@ use crate::http::Request;
 use crate::remote::Precondition;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, SeekFrom};
 
 /// Dropbox hashes a file in blocks of this many bytes.
 pub const HASH_BLOCK: usize = 4 * 1024 * 1024;
@@ -485,9 +485,8 @@ impl Dropbox {
     }
 }
 
-/// What `upload_large` reads from: a file, or a `Cursor` in tests.
-pub trait ReadSeek: Read + Seek {}
-impl<T: Read + Seek> ReadSeek for T {}
+/// What `upload_large` reads from: a file, or a `Cursor` in tests (`remote::ReadSeek`).
+pub use crate::remote::ReadSeek;
 
 #[cfg(test)]
 mod tests {

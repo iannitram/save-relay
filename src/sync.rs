@@ -1281,10 +1281,10 @@ fn complete_entry(s: &Session, game: &str, entry: &str) -> bool {
         Ok(set) => set,
         Err(_) => return false,
     };
+    // Each file is hashed as a stream, bounded by its recorded size (K5).
     set.files.iter().all(|file| {
-        s.remote
-            .get(&format!("{dir}/{}", file.path))
-            .is_ok_and(|(bytes, _)| crate::scan::hash_bytes(&bytes) == file.sha256)
+        transfer::remote_hash_matches(s.remote, &format!("{dir}/{}", file.path), file)
+            .unwrap_or(false)
     })
 }
 

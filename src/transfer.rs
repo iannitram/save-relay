@@ -12,10 +12,9 @@ use crate::card::{is_reserved, Card, PictureKind, CARD_FILE};
 use crate::error::{Error, Result};
 use crate::layout::Layout;
 use crate::remote::{ensure_dir, Precondition, Remote};
-use crate::scan::{hash_bytes, SaveSet};
+use crate::scan::{FileEntry, HashingReader, HashingWriter, SaveSet};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -87,18 +86,31 @@ fn upload_files(
             ensure_dir(remote, &format!("{incoming}/{folders}"))?;
         }
         let local = local_path(saves_dir, &file.path);
-        let bytes = fs::read(&local).map_err(|e| io_err(&local, e))?;
-        if hash_bytes(&bytes) != file.sha256 {
-            return Err(Error::Io(format!("{} changed while uploading", file.path)));
-        }
-        remote.put(
-            &format!("{incoming}/{}", file.path),
-            &bytes,
-            &Precondition::Any,
-        )?;
+        upload_file(remote, &format!("{incoming}/{}", file.path), &local, file)?;
     }
     let record = serde_json::to_vec(set).map_err(|e| Error::Io(format!("file list: {e}")))?;
     remote.put(&format!("{incoming}/{RECORD}"), &record, &Precondition::Any)?;
+    Ok(())
+}
+
+/// Upload the save file at `local` to `path` through `Remote::put_file`, read as a stream (K5:
+/// a file over the service's threshold is never held in memory whole) and hashed as it is
+/// read. Bytes that do not hash to `file.sha256` (the game wrote meanwhile) are
+/// `Error::Io("<path> changed while uploading")`; the caller drops the incoming folder.
+fn upload_file(remote: &dyn Remote, path: &str, local: &Path, file: &FileEntry) -> Result<()> {
+    let handle = fs::File::open(local).map_err(|e| io_err(local, e))?;
+    let len = handle.metadata().map_err(|e| io_err(local, e))?.len();
+    let mut reader = HashingReader::new(handle);
+    let changed = || Error::Io(format!("{} changed while uploading", file.path));
+    match remote.put_file(path, &mut reader, len, &Precondition::Any) {
+        Ok(_) => {}
+        // A file that shrank under the reader is the game writing, not a disk fault.
+        Err(Error::Io(message)) if message.contains("got shorter") => return Err(changed()),
+        Err(error) => return Err(error),
+    }
+    if reader.finish(len).as_deref() != Some(file.sha256.as_str()) {
+        return Err(changed());
+    }
     Ok(())
 }
 
@@ -116,11 +128,13 @@ fn stage_downloads(
             .files
             .iter()
             .any(|l| l.path == file.path && l.sha256 == file.sha256);
-        let (bytes, _) = remote.get(&format!("{entry_dir}/{}", file.path))?;
-        if hash_bytes(&bytes) != file.sha256 {
-            return Err(Error::Server(format!("hash mismatch: {}", file.path)));
-        }
+        let remote_path = format!("{entry_dir}/{}", file.path);
+        let mismatch = || Error::Server(format!("hash mismatch: {}", file.path));
         if unchanged {
+            // Still read and checked, as a stream into nothing: the server's copy must be whole.
+            if !remote_hash_matches(remote, &remote_path, file)? {
+                return Err(mismatch());
+            }
             continue;
         }
         let target = local_path(saves_dir, &file.path);
@@ -131,14 +145,42 @@ fn stage_downloads(
             fs::create_dir_all(parent).map_err(|e| io_err(parent, e))?;
         }
         staged.push((part.clone(), target));
-        let mut handle = fs::File::create(&part).map_err(|e| io_err(&part, e))?;
-        handle.write_all(&bytes).map_err(|e| io_err(&part, e))?;
+        let handle = fs::File::create(&part).map_err(|e| io_err(&part, e))?;
+        // Streamed into the part file, hashed on the way, bounded by the recorded size (K5).
+        let mut writer = HashingWriter::new(std::io::BufWriter::new(handle));
+        match remote.get_to(&remote_path, &mut writer, file.size) {
+            Ok(_) => {}
+            Err(Error::TooLarge(_)) => return Err(mismatch()),
+            Err(error) => return Err(error),
+        }
+        let (buffered, hash) = writer.finish();
+        if hash != file.sha256 {
+            return Err(mismatch());
+        }
+        let handle = buffered
+            .into_inner()
+            .map_err(|e| io_err(&part, e.into_error()))?;
         handle
             .set_modified(UNIX_EPOCH + Duration::from_secs(file.mtime))
             .map_err(|e| io_err(&part, e))?;
         handle.sync_all().map_err(|e| io_err(&part, e))?;
     }
     Ok(())
+}
+
+/// Whether the server's copy of `file` at `path` hashes to `file.sha256`, read as a stream and
+/// bounded by `file.size` (a longer answer is a mismatch). Nothing is kept.
+pub(crate) fn remote_hash_matches(
+    remote: &dyn Remote,
+    path: &str,
+    file: &FileEntry,
+) -> Result<bool> {
+    let mut sink = HashingWriter::new(std::io::sink());
+    match remote.get_to(path, &mut sink, file.size) {
+        Ok(_) => Ok(sink.finish().1 == file.sha256),
+        Err(Error::TooLarge(_)) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// The file inside every history entry that lists its save files (a `SaveSet` as JSON), so any

@@ -212,7 +212,19 @@ pub struct Drive {
     transport: Arc<dyn Transport>,
     clock: Clock,
     wait: Arc<dyn Fn(u64)>,
+    /// `Remote::put_file` sends a file larger than this as a resumable upload.
+    stream_threshold: u64,
+    /// The bytes per resumable upload request.
+    upload_chunk: usize,
 }
+
+/// The chunk of a resumable upload (`Remote::put_file`). Drive wants every chunk but the last
+/// to be a multiple of `RESUMABLE_GRANULE`.
+pub const UPLOAD_CHUNK: usize = 32 * RESUMABLE_GRANULE;
+/// Drive's unit for a resumable upload chunk: 256 KiB.
+pub const RESUMABLE_GRANULE: usize = 256 * 1024;
+/// How many answers in a row may confirm no new byte before a resumable upload gives up.
+const MAX_STALLS: u32 = 3;
 
 const FILE_FIELDS: &str = "id,name,mimeType,size,version,createdTime,appProperties";
 
@@ -279,7 +291,18 @@ impl Drive {
             transport,
             clock,
             wait: Arc::new(|seconds| std::thread::sleep(Duration::from_secs(seconds))),
+            stream_threshold: crate::remote::STREAM_THRESHOLD,
+            upload_chunk: UPLOAD_CHUNK,
         }
+    }
+
+    /// `Remote::put_file` sends a file over `threshold` bytes as a resumable upload in
+    /// `chunk`-byte requests (at least 1). Drive itself wants a multiple of
+    /// `RESUMABLE_GRANULE`; tests pass a few bytes to the fake.
+    pub fn with_streaming(mut self, threshold: u64, chunk: usize) -> Drive {
+        self.stream_threshold = threshold;
+        self.upload_chunk = chunk.max(1);
+        self
     }
 
     /// Replace retry waits (seconds); tests can record them without sleeping.
@@ -310,6 +333,23 @@ impl Drive {
         pass: &[u16],
         max_retries: u32,
     ) -> Result<Response> {
+        self.exchange(request, path, held_since, pass, max_retries, None)
+    }
+
+    /// `send_inner`; with a `sink`, a success answer's body is streamed into it (at most its
+    /// `u64` bytes) through `Transport::send_to`. A request with no bound of its own gets
+    /// `http::MAX_ANSWER_BYTES` (K5); an answer past its bound is `Error::TooLarge`.
+    fn exchange(
+        &self,
+        request: Request,
+        path: &str,
+        held_since: Option<u64>,
+        pass: &[u16],
+        max_retries: u32,
+        mut sink: Option<(&mut dyn std::io::Write, u64)>,
+    ) -> Result<Response> {
+        let request = crate::http::bounded(request);
+        let limit = request.max_response_bytes.unwrap_or(0) as u64;
         let mut refreshed = false;
         let mut retries = 0;
         loop {
@@ -319,11 +359,17 @@ impl Drive {
             {
                 return Err(too_slow());
             }
-            let response = self.transport.send(
-                &request
-                    .clone()
-                    .header("Authorization", &format!("Bearer {}", token.expose())),
-            )?;
+            let outgoing = request
+                .clone()
+                .header("Authorization", &format!("Bearer {}", token.expose()));
+            let sent = match sink.as_mut() {
+                Some((out, max)) => self.transport.send_to(&outgoing, &mut **out, *max),
+                None => self.transport.send(&outgoing),
+            };
+            let response = sent.map_err(|error| {
+                let limit = sink.as_ref().map_or(limit, |(_, max)| *max);
+                crate::http::too_large(error, &format!("the drive answer for {path}"), limit)
+            })?;
             if response.status == 401 {
                 if refreshed {
                     return Err(Error::ReauthNeeded("Google Drive".into()));
@@ -511,6 +557,99 @@ impl Drive {
             held_since,
         )?;
         Ok((parse_file(&response.text())?, server_secs(&response)))
+    }
+
+    /// A resumable upload (`uploadType=resumable`) of the `len` bytes of `source`: a session
+    /// is opened with `metadata`, then the bytes go up `upload_chunk` at a time, each request
+    /// carrying `Content-Range`; Drive's 308 `Range` says how much it holds, and the next
+    /// request starts there (so a chunk that landed in part is not sent twice). The session
+    /// URL must be under `UPLOAD`, so the token is never sent anywhere else. Memory is one
+    /// chunk, whatever `len` is (K5).
+    fn upload_resumable(
+        &self,
+        file: Option<&DriveFile>,
+        metadata: &Value,
+        source: &mut dyn crate::remote::ReadSeek,
+        len: u64,
+    ) -> Result<(DriveFile, Option<u64>)> {
+        let name = file.map_or("", |file| file.name.as_str());
+        let (method, endpoint) = match file {
+            Some(file) => ("PATCH", format!("files/{}", encode_segment(&file.id))),
+            None => ("POST", "files".into()),
+        };
+        let opened = self.send(
+            Request::new(
+                method,
+                &format!("{UPLOAD}/{endpoint}?uploadType=resumable&fields={FILE_FIELDS}"),
+            )
+            .header("Content-Type", "application/json; charset=UTF-8")
+            .header("X-Upload-Content-Type", "application/octet-stream")
+            .header("X-Upload-Content-Length", &len.to_string())
+            .body(metadata.to_string().into_bytes()),
+            name,
+            None,
+        )?;
+        let session = opened
+            .header_value("Location")
+            .filter(|url| url.starts_with(&format!("{UPLOAD}/")))
+            .ok_or_else(|| Error::Server("drive: no upload session in the answer".into()))?
+            .to_string();
+        let mut offset = 0u64;
+        let mut stalls = 0;
+        loop {
+            let take = (len - offset).min(self.upload_chunk as u64) as usize;
+            let mut chunk = vec![0u8; take];
+            source.seek(std::io::SeekFrom::Start(offset))?;
+            source.read_exact(&mut chunk).map_err(|error| {
+                if error.kind() == std::io::ErrorKind::UnexpectedEof {
+                    Error::Io("the file got shorter while it was uploaded".into())
+                } else {
+                    error.into()
+                }
+            })?;
+            let range = if take == 0 {
+                format!("bytes */{len}")
+            } else {
+                format!("bytes {offset}-{}/{len}", offset + take as u64 - 1)
+            };
+            let response = self.send_inner(
+                Request::new("PUT", &session)
+                    .header("Content-Range", &range)
+                    .body(chunk),
+                name,
+                None,
+                &[308],
+                SYNC_RETRIES,
+            )?;
+            if response.status != 308 {
+                return Ok((parse_file(&response.text())?, server_secs(&response)));
+            }
+            // `Range: bytes=0-<last>`; none means no byte is held yet.
+            let held = match response.header_value("Range") {
+                None => 0,
+                Some(range) => range
+                    .trim()
+                    .strip_prefix("bytes=0-")
+                    .and_then(|last| last.parse::<u64>().ok())
+                    .and_then(|last| last.checked_add(1))
+                    .filter(|held| *held <= len)
+                    .ok_or_else(|| Error::Server("drive: a bad upload range".into()))?,
+            };
+            if held <= offset && take > 0 {
+                stalls += 1;
+                if stalls > MAX_STALLS {
+                    return Err(Error::Server("drive: the upload made no progress".into()));
+                }
+            } else {
+                stalls = 0;
+            }
+            offset = held;
+            if take == 0 && held == len {
+                return Err(Error::Server(
+                    "drive: the upload holds every byte but did not finish".into(),
+                ));
+            }
+        }
     }
 
     fn guarded_put(
@@ -1117,7 +1256,8 @@ impl Remote for Drive {
             Request::new(
                 "GET",
                 &format!("{API}/files/{}?alt=media", encode_segment(&file.id)),
-            ),
+            )
+            .max_response_bytes(crate::remote::MAX_GET_BYTES),
             path,
             None,
         )?;
@@ -1132,47 +1272,50 @@ impl Remote for Drive {
         ))
     }
 
+    fn get_to(&self, path: &str, out: &mut dyn std::io::Write, max: u64) -> Result<String> {
+        let file = self.resolve(path)?;
+        if file.is_dir {
+            return Err(Error::NotFound(path.into()));
+        }
+        self.exchange(
+            Request::new(
+                "GET",
+                &format!("{API}/files/{}?alt=media", encode_segment(&file.id)),
+            )
+            .max_response_bytes(crate::http::ERROR_BODY_BYTES),
+            path,
+            None,
+            &[],
+            SYNC_RETRIES,
+            Some((out, max)),
+        )?;
+        // As in `get`: the bytes and the etag must be of one version.
+        let seen = self.metadata(&file.id, path)?;
+        if file.version != seen.version || file.claim != seen.claim {
+            return Err(Error::Changed);
+        }
+        Ok(guard::make_etag(
+            file.version,
+            file.claim.as_deref().unwrap_or(""),
+        ))
+    }
+
     fn put(&self, path: &str, bytes: &[u8], pre: &Precondition) -> Result<String> {
-        if path.is_empty() {
-            return Err(Error::Server("drive: cannot write the files root".into()));
+        self.write(path, Body::Bytes(bytes), pre)
+    }
+
+    fn put_file(
+        &self,
+        path: &str,
+        source: &mut dyn crate::remote::ReadSeek,
+        len: u64,
+        pre: &Precondition,
+    ) -> Result<String> {
+        if len <= self.stream_threshold {
+            let bytes = crate::remote::read_whole(source, len)?;
+            return self.put(path, &bytes, pre);
         }
-        let (parent, name) = split_path(path);
-        let parent = self.folder(parent)?;
-        let existing = pick(&self.children(&parent.id, Some(name))?, name).cloned();
-        match pre {
-            Precondition::Absent if existing.is_some() => return Err(Error::Changed),
-            Precondition::Match(etag) => {
-                let file = existing.filter(|file| !file.is_dir).ok_or(Error::Changed)?;
-                return self.guarded_put(path, &file, &parent.id, bytes, etag);
-            }
-            _ => {}
-        }
-        if existing.as_ref().is_some_and(|file| file.is_dir) {
-            return Err(Error::Server("drive: a folder is there".into()));
-        }
-        let fresh = self.generate_id()?;
-        let mut metadata = json!({"appProperties": {guard::CLAIM_PROPERTY: fresh}});
-        if existing.is_none() {
-            metadata["name"] = json!(name);
-            metadata["parents"] = json!([parent.id]);
-        }
-        let (written, now) = self.upload(existing.as_ref(), &metadata, bytes, None)?;
-        if existing.is_none() {
-            let files = self.children(&parent.id, Some(name))?;
-            if pick(&files, name).map(|file| &file.id) != Some(&written.id) {
-                self.send(
-                    Request::new(
-                        "DELETE",
-                        &format!("{API}/files/{}", encode_segment(&written.id)),
-                    ),
-                    path,
-                    None,
-                )?;
-                return Err(Error::Changed);
-            }
-        }
-        self.clean_claims(&parent.id, now)?;
-        Ok(guard::make_etag(written.version, &fresh))
+        self.write(path, Body::Stream(source, len), pre)
     }
 
     fn mkcol(&self, dir: &str) -> Result<()> {
@@ -1262,6 +1405,71 @@ impl Remote for Drive {
             )?;
         }
         Ok(())
+    }
+}
+
+/// What `Drive::write` sends: bytes in memory (`put`), or a file read in chunks (`put_file`).
+enum Body<'a> {
+    Bytes(&'a [u8]),
+    Stream(&'a mut dyn crate::remote::ReadSeek, u64),
+}
+
+impl Drive {
+    /// `Remote::put` and `put_file`: `Any` updates or creates, `Absent` creates then keeps the
+    /// oldest, `Match` runs the guard (in memory). A stream goes up as a resumable upload.
+    fn write(&self, path: &str, body: Body<'_>, pre: &Precondition) -> Result<String> {
+        if path.is_empty() {
+            return Err(Error::Server("drive: cannot write the files root".into()));
+        }
+        let (parent, name) = split_path(path);
+        let parent = self.folder(parent)?;
+        let existing = pick(&self.children(&parent.id, Some(name))?, name).cloned();
+        match pre {
+            Precondition::Absent if existing.is_some() => return Err(Error::Changed),
+            Precondition::Match(etag) => {
+                let file = existing.filter(|file| !file.is_dir).ok_or(Error::Changed)?;
+                // A guarded write is `state.json`'s, small: it is held in memory.
+                let bytes = match body {
+                    Body::Bytes(bytes) => std::borrow::Cow::Borrowed(bytes),
+                    Body::Stream(source, len) => {
+                        std::borrow::Cow::Owned(crate::remote::read_whole(source, len)?)
+                    }
+                };
+                return self.guarded_put(path, &file, &parent.id, &bytes, etag);
+            }
+            _ => {}
+        }
+        if existing.as_ref().is_some_and(|file| file.is_dir) {
+            return Err(Error::Server("drive: a folder is there".into()));
+        }
+        let fresh = self.generate_id()?;
+        let mut metadata = json!({"appProperties": {guard::CLAIM_PROPERTY: fresh}});
+        if existing.is_none() {
+            metadata["name"] = json!(name);
+            metadata["parents"] = json!([parent.id]);
+        }
+        let (written, now) = match body {
+            Body::Bytes(bytes) => self.upload(existing.as_ref(), &metadata, bytes, None)?,
+            Body::Stream(source, len) => {
+                self.upload_resumable(existing.as_ref(), &metadata, source, len)?
+            }
+        };
+        if existing.is_none() {
+            let files = self.children(&parent.id, Some(name))?;
+            if pick(&files, name).map(|file| &file.id) != Some(&written.id) {
+                self.send(
+                    Request::new(
+                        "DELETE",
+                        &format!("{API}/files/{}", encode_segment(&written.id)),
+                    ),
+                    path,
+                    None,
+                )?;
+                return Err(Error::Changed);
+            }
+        }
+        self.clean_claims(&parent.id, now)?;
+        Ok(guard::make_etag(written.version, &fresh))
     }
 }
 

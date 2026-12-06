@@ -320,10 +320,10 @@ pub(crate) fn over_bound(error: Error, path: &str) -> Error {
             "the answer for {path} is longer than the range asked for"
         ))
     };
-    match &error {
-        Error::Server(message) if message.contains("exceeds the") => longer(),
-        Error::Unreachable(message) if message.contains("larger than allowed") => longer(),
-        _ => error,
+    if crate::http::is_over_limit(&error) {
+        longer()
+    } else {
+        error
     }
 }
 

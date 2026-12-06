@@ -5,7 +5,7 @@ use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
@@ -50,6 +50,100 @@ impl SaveSet {
 /// SHA-256 of `bytes`, lowercase hex.
 pub fn hash_bytes(bytes: &[u8]) -> String {
     hex(Sha256::digest(bytes))
+}
+
+/// A writer that hashes (SHA-256) every byte on its way to `inner`: a download is checked as
+/// it streams to its part file, never held whole (K5).
+pub(crate) struct HashingWriter<W: Write> {
+    inner: W,
+    hasher: Sha256,
+}
+
+impl<W: Write> HashingWriter<W> {
+    pub(crate) fn new(inner: W) -> HashingWriter<W> {
+        HashingWriter {
+            inner,
+            hasher: Sha256::new(),
+        }
+    }
+
+    /// `inner` back, and the hash of everything written, lowercase hex.
+    pub(crate) fn finish(self) -> (W, String) {
+        (self.inner, hex(self.hasher.finalize()))
+    }
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// A reader over a save file that hashes (SHA-256) its bytes in file order as they are first
+/// read, so an upload can check that what it sent is the file that was scanned without
+/// reading it twice or holding it (K5). A chunked upload may seek back and read bytes again
+/// (they are not hashed twice); a seek to the start begins a new pass and a new hash; a read
+/// that skips bytes leaves the hash incomplete.
+pub(crate) struct HashingReader<R: Read + Seek> {
+    inner: R,
+    hasher: Sha256,
+    /// Where the next read starts.
+    pos: u64,
+    /// Bytes `0..hashed` are in `hasher`.
+    hashed: u64,
+    /// A read began past `hashed`: some bytes were never hashed.
+    gap: bool,
+}
+
+impl<R: Read + Seek> HashingReader<R> {
+    pub(crate) fn new(inner: R) -> HashingReader<R> {
+        HashingReader {
+            inner,
+            hasher: Sha256::new(),
+            pos: 0,
+            hashed: 0,
+            gap: false,
+        }
+    }
+
+    /// The hash of bytes `0..len`, lowercase hex, when exactly those were read with no gap.
+    pub(crate) fn finish(self, len: u64) -> Option<String> {
+        (!self.gap && self.hashed == len).then(|| hex(self.hasher.finalize()))
+    }
+}
+
+impl<R: Read + Seek> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        let end = self.pos + n as u64;
+        if self.pos > self.hashed && n > 0 {
+            self.gap = true;
+        } else if end > self.hashed {
+            let skip = (self.hashed - self.pos) as usize;
+            self.hasher.update(&buf[skip..n]);
+            self.hashed = end;
+        }
+        self.pos = end;
+        Ok(n)
+    }
+}
+
+impl<R: Read + Seek> Seek for HashingReader<R> {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        self.pos = self.inner.seek(to)?;
+        if self.pos == 0 {
+            self.hasher = Sha256::new();
+            self.hashed = 0;
+            self.gap = false;
+        }
+        Ok(self.pos)
+    }
 }
 
 /// SHA-256 of the file at `path`, lowercase hex, read in fixed-size chunks so a large save is
