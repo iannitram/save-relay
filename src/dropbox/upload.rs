@@ -17,7 +17,7 @@ use crate::http::Request;
 use crate::remote::Precondition;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, SeekFrom};
 
 /// Dropbox hashes a file in blocks of this many bytes.
 pub const HASH_BLOCK: usize = 4 * 1024 * 1024;
@@ -338,15 +338,28 @@ impl Dropbox {
             None => None,
         };
         let mut buffer = Vec::new();
+        let mut buf_start = session.as_ref().map_or(0, |cursor| cursor.offset);
         loop {
             let offset = session.as_ref().map_or(0, |cursor| cursor.offset);
             let take = (size - offset).min(chunk as u64) as usize;
             // `finish` carries no bytes: every byte is appended first, so a lost `finish`
-            // answer never leaves a chunk whose fate is unknown.
+            // answer never leaves a chunk whose fate is unknown. Retain any unacknowledged
+            // tail in `buffer` across `IncorrectOffset` so `source` is never sought backward.
             if take > 0 || session.is_none() {
-                buffer.resize(take, 0);
-                source.seek(SeekFrom::Start(offset))?;
-                read_chunk(source, &mut buffer)?;
+                if offset >= buf_start && offset <= buf_start + buffer.len() as u64 {
+                    buffer.drain(..(offset - buf_start) as usize);
+                    buf_start = offset;
+                } else {
+                    buffer.clear();
+                    buf_start = offset;
+                }
+                if buffer.len() < take {
+                    let have = buffer.len();
+                    let read_at = buf_start + have as u64;
+                    buffer.resize(take, 0);
+                    source.seek(SeekFrom::Start(read_at))?;
+                    read_chunk(source, &mut buffer[have..])?;
+                }
             }
             let (endpoint, arg, body) = match &session {
                 None => ("start", json!({"close": false}), buffer.clone()),
@@ -485,9 +498,8 @@ impl Dropbox {
     }
 }
 
-/// What `upload_large` reads from: a file, or a `Cursor` in tests.
-pub trait ReadSeek: Read + Seek {}
-impl<T: Read + Seek> ReadSeek for T {}
+/// What `upload_large` reads from: a file, or a `Cursor` in tests (`remote::ReadSeek`).
+pub use crate::remote::ReadSeek;
 
 #[cfg(test)]
 mod tests {

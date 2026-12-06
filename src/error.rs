@@ -19,6 +19,11 @@ pub enum Error {
     Unreachable(String),
     /// The server answered, but not as its API should (unexpected status or body).
     Server(String),
+    /// An answer (or a file to send whole) is longer than the bound save-relay sets for it
+    /// (K5): a backend read past its size limit, or a body too large to hold in memory. The
+    /// string names what and the limit, never a response body. Code `server_error`, class
+    /// `fatal`: running again meets the same size.
+    TooLarge(String),
     /// The service is busy (HTTP 429, or any 5xx that names a wait): retry later. Carries the
     /// seconds its `Retry-After` header asked for, when it sent one, so a caller that waits
     /// can wait at least that long. Code `server_error`, class `retryable`.
@@ -121,7 +126,7 @@ impl Error {
             Error::NotSetUp => "not_set_up",
             Error::AuthFailed => "auth_failed",
             Error::Unreachable(_) => "server_unreachable",
-            Error::Server(_) | Error::RateLimited { .. } => "server_error",
+            Error::Server(_) | Error::RateLimited { .. } | Error::TooLarge(_) => "server_error",
             Error::StateInvalid(_) => "state_invalid",
             Error::Changed | Error::ChangedRepair(_) | Error::MissingDriveClaim { .. } => {
                 "changed_on_server"
@@ -205,6 +210,7 @@ impl fmt::Display for Error {
             Error::Server(m) | Error::RateLimited { message: m, .. } => {
                 write!(f, "server error: {m}")
             }
+            Error::TooLarge(m) => write!(f, "too large: {m}"),
             Error::StateInvalid(m) => write!(f, "state file: {m}"),
             Error::ChangedRepair(message) => write!(f, "{message}"),
             Error::MissingDriveClaim { path, .. } => write!(
