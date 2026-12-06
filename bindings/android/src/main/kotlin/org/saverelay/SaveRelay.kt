@@ -119,6 +119,22 @@ class SaveRelay(
     // carries `error.class`
     // ("retryable", "not_yet_uploaded", "reauth_needed" or "fatal"). Contract version
     // [GAME_FILES_VERSION]; the header `include/save_relay.h` is the reference.
+    //
+    // Layout: `game-files/<appId>/android/manifest.json` with the payload under
+    // `game-files/<appId>/android/files/`; the `android` part is the library's own, never a
+    // manifest's. Without that manifest the flat folder of 1.0.0-rc.3 (`game-files/<appId>/`) is
+    // read in place. An app whose files sit in a legacy folder of its own uses
+    // [gameFilesPlanLegacy] and [gameFilesDownloadLegacy].
+    //
+    // Pause is cancel: there is no separate pause call and no "paused" state. A cancel stops
+    // the download after the chunk in flight is durable and keeps the checkpoint, and the next
+    // download call continues from it; only cleanup discards the checkpoint. One download runs at
+    // a time per process; a second answers "busy".
+    //
+    // Free space: a download that needs more bytes than the device has free answers error code
+    // `storage_full` (class `fatal` until space is freed) before the file is fetched; what was
+    // fetched is kept. The plan's `data.bytes_free` and `data.bytes_to_fetch` let the app ask
+    // the player first.
 
     /** The version of the game-file interface the loaded native library speaks (see [GAME_FILES_VERSION]). */
     fun gameFilesVersion(): Int = nativeGameFilesVersion()
@@ -154,6 +170,35 @@ class SaveRelay(
     fun gameFilesDownload(appId: String?, destDir: String?, stateDir: String?): String =
         trackedDownload("game-files-download") {
             take(nativeGameFilesDownload(appId, destDir, stateDir))
+        }
+
+    /**
+     * [gameFilesPlan] for an app whose files sit in a legacy folder (`legacyRoot`, for ACNH
+     * `acnh-universal-game/android`): the manifest is `<legacyRoot>/manifest.json` and the
+     * payload sits beside it. Read in place; nothing on the service is moved. `legacyRoot` is a
+     * plain relative path from the app's own code, never from a manifest.
+     */
+    fun gameFilesPlanLegacy(
+        appId: String?,
+        destDir: String?,
+        stateDir: String?,
+        legacyRoot: String?,
+    ): String = take(nativeGameFilesPlanLegacy(appId, destDir, stateDir, legacyRoot))
+
+    /**
+     * [gameFilesDownload] for an app whose files sit in a legacy folder (see
+     * [gameFilesPlanLegacy]), with the same rules: it blocks, one download runs at a time, a
+     * cancel keeps the checkpoint. A partial legacy folder installs the files that are there
+     * and ends in `not_yet_uploaded`; a later call continues.
+     */
+    fun gameFilesDownloadLegacy(
+        appId: String?,
+        destDir: String?,
+        stateDir: String?,
+        legacyRoot: String?,
+    ): String =
+        trackedDownload("game-files-download") {
+            take(nativeGameFilesDownloadLegacy(appId, destDir, stateDir, legacyRoot))
         }
 
     /**
@@ -321,6 +366,20 @@ class SaveRelay(
         stateDir: String?,
     ): Long
 
+    private external fun nativeGameFilesPlanLegacy(
+        appId: String?,
+        destDir: String?,
+        stateDir: String?,
+        legacyRoot: String?,
+    ): Long
+
+    private external fun nativeGameFilesDownloadLegacy(
+        appId: String?,
+        destDir: String?,
+        stateDir: String?,
+        legacyRoot: String?,
+    ): Long
+
     private external fun nativeGameFilesProgress(): Long
 
     private external fun nativeGameFilesCancel(): Long
@@ -338,7 +397,7 @@ class SaveRelay(
         const val INTERFACE_VERSION = 1
 
         /** The game-file interface version this wrapper was written against (`save_relay_game_files_version`). */
-        const val GAME_FILES_VERSION = 1
+        const val GAME_FILES_VERSION = 2
 
         /** The wait [pushBounded] uses by default: what a destroyed activity can spare. */
         const val FINAL_PUSH_TIMEOUT_MS = 3000

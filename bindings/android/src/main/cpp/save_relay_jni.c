@@ -545,6 +545,36 @@ JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeGameFilesDownload(
   return (jlong)(intptr_t)line;
 }
 
+JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeGameFilesPlanLegacy(
+    JNIEnv *env, jobject thiz, jstring app, jstring dest, jstring state, jstring root) {
+  (void)thiz;
+  const char *app_text = ENTER_STRING(app);
+  const char *dest_text = ENTER_STRING(dest);
+  const char *state_text = ENTER_STRING(state);
+  const char *root_text = ENTER_STRING(root);
+  char *line = save_relay_game_files_plan_legacy(app_text, dest_text, state_text, root_text);
+  LEAVE_STRING(app, app_text);
+  LEAVE_STRING(dest, dest_text);
+  LEAVE_STRING(state, state_text);
+  LEAVE_STRING(root, root_text);
+  return (jlong)(intptr_t)line;
+}
+
+JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeGameFilesDownloadLegacy(
+    JNIEnv *env, jobject thiz, jstring app, jstring dest, jstring state, jstring root) {
+  (void)thiz;
+  const char *app_text = ENTER_STRING(app);
+  const char *dest_text = ENTER_STRING(dest);
+  const char *state_text = ENTER_STRING(state);
+  const char *root_text = ENTER_STRING(root);
+  char *line = save_relay_game_files_download_legacy(app_text, dest_text, state_text, root_text);
+  LEAVE_STRING(app, app_text);
+  LEAVE_STRING(dest, dest_text);
+  LEAVE_STRING(state, state_text);
+  LEAVE_STRING(root, root_text);
+  return (jlong)(intptr_t)line;
+}
+
 JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeGameFilesProgress(
     JNIEnv *env, jobject thiz) {
   (void)env;

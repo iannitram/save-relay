@@ -315,7 +315,7 @@ Verified security and correctness findings with no issue of their own. Each is a
 | K15 | WebDAV over plain `http://` sends the app password with only a text warning; a self-hosted server with a private CA cannot connect over HTTPS (bundled roots only); undocumented | `src/webdav.rs`, `src/http.rs` | P10 documents; After 1.0 A6 |
 | K16 | No dependency audit, no update bot, floating toolchain, unverified CI downloads | workflows | P6 |
 | K17 | Releases carry only `SHA256SUMS`: no signature or provenance; no licences inside the assets | `release.yml` | P5; After 1.0 A7 |
-| K18 | A full cloud account has no error code and no free-space check; multi-GB game files sit in each player's own account | backends, installer | P2 |
+| K18 | A full cloud account had no error code and the installer no free-space check; multi-GB game files sit in each player's own account. Since #371: `storage_full` before a file is fetched on a device without room, and `account_full` on an upload where the service says so (Dropbox `insufficient_space`, WebDAV 507, Drive `storageQuotaExceeded`). Left: no service is asked for its free space before an upload | backends, installer | P2 (#371) |
 | K19 | Removing the binary or the Decky plugin leaves Steam launch options pointing at a missing program; `localconfig.vdf` backups are never pruned | `src/steam/launch.rs` | P10 documents; #383 (uninstall and backup pruning) |
 | K20 | `sign-out` deletes local tokens but does not revoke them at the provider | `src/cli.rs` | After 1.0 A8 |
 | K21 | Mobile sign-in uses the desktop Google client and a loopback redirect; how an iPhone receives the redirect is undocumented and unrun; Android has no reference credential store | `src/clients.rs`, `bindings/` | G4, P10 |

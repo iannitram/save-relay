@@ -9,9 +9,11 @@
 //! - `engine`: plan, run (checkpointed `.part` files, resume, verify, no-replace publish),
 //!   cancel and cleanup.
 //!
-//! The layout on the service is `game-files/<app-id>/manifest.json` and the payload under
-//! `game-files/<app-id>/files/`, apart from the save folders. `Layout` selects the two other
-//! shapes: a host-trusted legacy mapping (ACNH) and the compatibility shape behind
+//! The standard layout on the service is `game-files/<app-id>/<os>/manifest.json` and the
+//! payload under `game-files/<app-id>/<os>/files/`, apart from the save folders; `<os>` is the
+//! host's (`HostOs`), never a manifest's. `Layout` selects the other shapes: the flat layout of
+//! 1.0.0-rc.3 (`game-files/<app-id>/`, read in place when the `<os>` folder has no manifest), a
+//! host-trusted legacy mapping (ACNH) and the compatibility shape behind
 //! `save_relay_download_game_files` (`game_files`).
 
 pub mod engine;
@@ -67,9 +69,16 @@ pub const INLINE_STATE_DIR: &str = ".save-relay-game-files";
 /// chosen by the host's code, never by a remote manifest (docs/assets.md).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Layout {
-    /// `game-files/<app-id>/manifest.json`, payload under `game-files/<app-id>/files/`.
+    /// `game-files/<app-id>/<os>/manifest.json`, payload under `game-files/<app-id>/<os>/files/`,
+    /// `<os>` being the host's (`engine::Options::os`). When that folder has no manifest, the
+    /// flat layout below is read in place instead (files an owner staged for 1.0.0-rc.3 keep
+    /// working, and nothing is moved on the service).
     #[default]
     Standard,
+    /// The layout of 1.0.0-rc.3, with no `<os>` folder: `game-files/<app-id>/manifest.json`,
+    /// payload under `game-files/<app-id>/files/`. Chosen by a host that wants only this one;
+    /// `Standard` falls back to it by itself.
+    Flat,
     /// An explicitly configured legacy app (ACNH, `acnh-universal-game/android`): the manifest
     /// is `<root>/manifest.json`, may omit `app_id`, and the payload sits directly under
     /// `root`. The player's `user/`, `config.ini` and logs are refused as manifest paths.
@@ -160,28 +169,12 @@ impl Layout {
         })
     }
 
-    /// The `Remote` path of the manifest, or `None` when the caller supplied it.
-    pub fn manifest_path(&self, app_id: &str) -> Option<String> {
-        match self {
-            Layout::Standard => Some(remote_manifest_path(app_id)),
-            Layout::Legacy { root } => Some(format!("{root}/manifest.json")),
-            Layout::Inline { .. } => None,
-        }
-    }
-
-    /// The `Remote` path of one payload file. `rel` must already be validated.
-    pub fn file_path(&self, app_id: &str, rel: &str) -> String {
-        match self {
-            Layout::Standard => remote_file_path(app_id, rel),
-            Layout::Legacy { root } => format!("{root}/{rel}"),
-            Layout::Inline { prefix, .. } => format!("{prefix}/{rel}"),
-        }
-    }
-
     /// Parse the manifest bytes under this layout's trust rules.
     pub fn parse(&self, bytes: &[u8], app_id: &str) -> Result<manifest::Manifest> {
         match self {
-            Layout::Standard | Layout::Inline { .. } => manifest::parse(bytes, app_id),
+            Layout::Standard | Layout::Flat | Layout::Inline { .. } => {
+                manifest::parse(bytes, app_id)
+            }
             Layout::Legacy { root } => {
                 manifest::parse_with(bytes, app_id, manifest::Mode::Legacy { root })
             }
@@ -191,19 +184,9 @@ impl Layout {
     /// Check the layout's own fields (the legacy root, the inline prefix).
     pub fn validate(&self) -> Result<()> {
         match self {
-            Layout::Standard => Ok(()),
+            Layout::Standard | Layout::Flat => Ok(()),
             Layout::Legacy { root } => manifest::check_remote_root(root),
             Layout::Inline { prefix, .. } => manifest::check_remote_root(prefix),
-        }
-    }
-
-    /// A short key stored in the session, so staging made under one layout never resumes under
-    /// another.
-    pub(crate) fn key(&self) -> String {
-        match self {
-            Layout::Standard => "standard".into(),
-            Layout::Legacy { root } => format!("legacy:{root}"),
-            Layout::Inline { prefix, .. } => format!("inline:{prefix}"),
         }
     }
 
@@ -213,14 +196,79 @@ impl Layout {
     }
 }
 
-/// Where an app's manifest lives, as a `Remote` path.
-pub fn remote_manifest_path(app_id: &str) -> String {
+/// The folder of the standard layout, as a `Remote` path: `game-files/<app-id>/<os>`.
+pub fn remote_root(app_id: &str, os: HostOs) -> String {
+    format!("game-files/{app_id}/{}", os.token())
+}
+
+/// Where an app's manifest lives in the standard layout, as a `Remote` path.
+pub fn remote_manifest_path(app_id: &str, os: HostOs) -> String {
+    format!("{}/manifest.json", remote_root(app_id, os))
+}
+
+/// Where one payload file lives in the standard layout, as a `Remote` path. `rel` must already
+/// be validated.
+pub fn remote_file_path(app_id: &str, os: HostOs, rel: &str) -> String {
+    format!("{}/files/{rel}", remote_root(app_id, os))
+}
+
+/// The manifest of the flat layout (`Layout::Flat`): `game-files/<app-id>/manifest.json`.
+pub fn flat_manifest_path(app_id: &str) -> String {
     format!("game-files/{app_id}/manifest.json")
 }
 
-/// Where one payload file lives, as a `Remote` path. `rel` must already be validated.
-pub fn remote_file_path(app_id: &str, rel: &str) -> String {
+/// One payload file of the flat layout: `game-files/<app-id>/files/<rel>`.
+pub fn flat_file_path(app_id: &str, rel: &str) -> String {
     format!("game-files/{app_id}/files/{rel}")
+}
+
+/// Where one run reads, once the layout is settled: `Layout::Standard` becomes the host's
+/// `<os>` folder or, when that has no manifest, the flat folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Place {
+    Os(HostOs),
+    Flat,
+    Legacy(String),
+    Inline(String),
+}
+
+impl Place {
+    /// The folder on the service everything of this run is read from.
+    pub(crate) fn root(&self, app_id: &str) -> String {
+        match self {
+            Place::Os(os) => remote_root(app_id, *os),
+            Place::Flat => format!("game-files/{app_id}"),
+            Place::Legacy(root) | Place::Inline(root) => root.clone(),
+        }
+    }
+
+    /// The `Remote` path of the manifest, or `None` when the caller supplied it.
+    pub(crate) fn manifest_path(&self, app_id: &str) -> Option<String> {
+        match self {
+            Place::Inline(_) => None,
+            other => Some(format!("{}/manifest.json", other.root(app_id))),
+        }
+    }
+
+    /// The `Remote` path of one payload file. `rel` must already be validated.
+    pub(crate) fn file_path(&self, app_id: &str, rel: &str) -> String {
+        match self {
+            Place::Os(_) | Place::Flat => format!("{}/files/{rel}", self.root(app_id)),
+            Place::Legacy(root) | Place::Inline(root) => format!("{root}/{rel}"),
+        }
+    }
+
+    /// A short key stored in the session, so staging made under one place never resumes under
+    /// another. The flat layout keeps `standard`, the key 1.0.0-rc.3 wrote for it, so a
+    /// download that build started resumes.
+    pub(crate) fn key(&self) -> String {
+        match self {
+            Place::Os(os) => format!("os:{}", os.token()),
+            Place::Flat => "standard".into(),
+            Place::Legacy(root) => format!("legacy:{root}"),
+            Place::Inline(prefix) => format!("inline:{prefix}"),
+        }
+    }
 }
 
 /// What a finished run did, beyond its final `Progress`.
@@ -410,6 +458,10 @@ impl Progress {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Plan {
     pub app_id: String,
+    /// The folder on the service the manifest was read from: `game-files/<app-id>/<os>` (the
+    /// standard layout), `game-files/<app-id>` (the flat layout of 1.0.0-rc.3, read in place)
+    /// or the legacy root the host named.
+    pub remote_root: String,
     pub files_total: u64,
     pub bytes_total: u64,
     /// Present with the manifest's size; the run still rehashes each before trusting it.
@@ -424,4 +476,7 @@ pub struct Plan {
     /// Files in the way that a run would refuse to overwrite (at most 100 listed).
     pub conflicts: Vec<String>,
     pub conflict_count: u64,
+    /// Bytes free on the volume of the game and state folders, or `null` when the system
+    /// does not say. A run with `bytes_to_fetch` above it ends in `storage_full`.
+    pub bytes_free: Option<u64>,
 }

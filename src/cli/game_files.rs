@@ -3,6 +3,11 @@
 //! (`service::open_game_source`). The envelopes are the C interface's (`game-files-plan`,
 //! `game-files-download`) plus `game-files-cleanup`, and failures carry `error.class`.
 //!
+//! The files are read from `game-files/<app-id>/<os>/`, `<os>` being this machine's (the flat
+//! `game-files/<app-id>/` of 1.0.0-rc.3 is read in place when that folder has no manifest). A
+//! download that needs more room than the drive has ends in `storage_full` (exit 1) before the
+//! file is fetched.
+//!
 //! The operator names the folders: `--dest` (the game's files) and `--state` (the library's
 //! checkpoints). Neither may be, contain or sit inside a saves folder this machine syncs, this
 //! program's own config and data folders, or the other. A remote manifest never chooses a root:
@@ -581,9 +586,10 @@ pub(super) fn execute(
                 )
             })?;
             let text = format!(
-                "{}: {} files, {} to fetch ({} already present, {} partly fetched, {} missing{}).",
+                "{}: {} files in {}, {} to fetch ({} already present, {} partly fetched, {} missing{}).{}",
                 plan.app_id,
                 plan.files_total,
+                plan.remote_root,
                 bytes(plan.bytes_to_fetch),
                 plan.files_present,
                 plan.files_partial,
@@ -592,6 +598,13 @@ pub(super) fn execute(
                     format!(", {} in the way", plan.conflict_count)
                 } else {
                     String::new()
+                },
+                match plan.bytes_free {
+                    Some(free) if free < plan.bytes_to_fetch => format!(
+                        " This drive has only {} free: a download would stop with storage_full.",
+                        bytes(free)
+                    ),
+                    _ => String::new(),
                 }
             );
             Ok(outcome("game-files-plan", &plan, text, 0))

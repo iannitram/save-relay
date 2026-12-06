@@ -92,6 +92,16 @@ pub enum Error {
     /// Game files: a file in the destination is not ours or is not what the manifest says;
     /// it is never overwritten.
     DestinationConflict(String),
+    /// Game files: the device has too little free space for what is still to fetch (checked
+    /// before a file is fetched), or a write failed because the volume is full. The checkpoint
+    /// stays. Class `fatal`: running again fails the same way until space is freed.
+    StorageFull(String),
+    /// The account on the service is full, and the service said so on an upload (Dropbox
+    /// `insufficient_space`, Drive `storageQuotaExceeded`). The string is the service's label.
+    /// Nothing was written; class `fatal` until space is freed there. A WebDAV 507 has the
+    /// same code and text, but stays the `Server("PUT <path>: 507")` its locked tests pin
+    /// (`webdav_full`).
+    AccountFull(String),
     /// Game files: another download already holds this destination.
     Busy(String),
     /// Game files: the manifest or a file it lists is not on the service (yet). The owner may
@@ -137,6 +147,7 @@ impl Error {
             Error::NotSetUp => "not_set_up",
             Error::AuthFailed => "auth_failed",
             Error::Unreachable(_) => "server_unreachable",
+            Error::Server(message) if webdav_full(message) => "account_full",
             Error::Server(_) | Error::RateLimited { .. } | Error::TooLarge(_) => "server_error",
             Error::StateInvalid(_) => "state_invalid",
             Error::Changed | Error::ChangedRepair(_) | Error::MissingDriveClaim { .. } => {
@@ -158,6 +169,8 @@ impl Error {
             Error::RemoteRevised(_) => "remote_changed",
             Error::IntegrityFailed(_) => "integrity_failed",
             Error::DestinationConflict(_) => "destination_conflict",
+            Error::StorageFull(_) => "storage_full",
+            Error::AccountFull(_) => "account_full",
             Error::Busy(_) => "busy",
             Error::NotYetUploaded(_) => "not_yet_uploaded",
             Error::DownloadHostBlocked(_) => "download_host_blocked",
@@ -208,6 +221,24 @@ fn retryable_status(message: &str) -> bool {
         .is_some_and(|status| status == 429 || (500..=599).contains(&status))
 }
 
+/// A WebDAV write the server refused with 507 Insufficient Storage: the account's quota (or
+/// the server's disk) is full. `WebDav` reports every unexpected status of a write as
+/// `Server("<METHOD> <path>: <status>")`, and its tests lock that shape, so the full account is
+/// recognised here, by the method at the start and the status at the very end (a path can
+/// hold anything in between, but nothing follows the status).
+fn webdav_full(message: &str) -> bool {
+    ["PUT ", "MKCOL ", "COPY ", "MOVE "]
+        .iter()
+        .any(|method| message.starts_with(method))
+        && message.ends_with(": 507")
+}
+
+fn account_full_text(service: &str) -> String {
+    format!(
+        "the {service} account is full: free some space there (or get more), then run this again"
+    )
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -220,6 +251,7 @@ impl fmt::Display for Error {
             Error::NotSetUp => write!(f, "this machine is not set up: run `save-relay setup`"),
             Error::AuthFailed => write!(f, "the server refused the user name or app password"),
             Error::Unreachable(m) => write!(f, "the server is unreachable: {m}"),
+            Error::Server(m) if webdav_full(m) => write!(f, "{}", account_full_text("Nextcloud")),
             Error::Server(m) | Error::RateLimited { message: m, .. } => {
                 write!(f, "server error: {m}")
             }
@@ -265,6 +297,8 @@ impl fmt::Display for Error {
             Error::RemoteRevised(m) => write!(f, "the file was replaced on the server meanwhile: {m}"),
             Error::IntegrityFailed(m) => write!(f, "the downloaded file is not what the manifest lists: {m}"),
             Error::DestinationConflict(m) => write!(f, "{m}"),
+            Error::StorageFull(m) => write!(f, "{m}"),
+            Error::AccountFull(s) => write!(f, "{}", account_full_text(s)),
             Error::Busy(m) => write!(f, "{m}"),
             Error::NotYetUploaded(m) => write!(f, "not on the server yet: {m}"),
             Error::DownloadHostBlocked(host) => write!(
@@ -301,6 +335,22 @@ mod class_tests {
             assert_eq!(
                 Error::Server(message.into()).class(),
                 Class::Retryable,
+                "{message}"
+            );
+        }
+        // A full WebDAV account is fatal, and has its own code and text.
+        let full = Error::Server("PUT save-relay/game/state.json: 507".into());
+        assert_eq!((full.code(), full.class()), ("account_full", Class::Fatal));
+        assert!(full.to_string().contains("Nextcloud account is full"));
+        for message in [
+            "PUT disc: 507/state.json: 404",
+            "GET save-relay/x: 507",
+            "PUT f: 5070",
+            "webdav 507",
+        ] {
+            assert_eq!(
+                Error::Server(message.into()).code(),
+                "server_error",
                 "{message}"
             );
         }

@@ -1021,7 +1021,10 @@ pub const INTERFACE_VERSION: c_int = 1;
 
 /// The version of the game-files part of the C interface (`save_relay_game_files_version`).
 /// Raised only for a change a host must notice; existing signatures never change within one.
-pub const GAME_FILES_ABI_VERSION: c_int = 1;
+/// 1 shipped in 1.0.0-rc.3. 2 (#371): the standard layout is `game-files/<app_id>/<os>/` (the
+/// flat folder of version 1 is still read in place), the two `_legacy` calls exist, plan data
+/// carries `remote_root` and `bytes_free`, and the error code `storage_full` exists.
+pub const GAME_FILES_ABI_VERSION: c_int = 2;
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
@@ -1036,9 +1039,24 @@ pub fn set_game_files_chunk_for_tests(bytes: u64) {
     GAME_FILES_CHUNK.store(bytes, Ordering::SeqCst);
 }
 
-fn game_files_options(host: &Host) -> Result<engine::Options> {
+/// The layout a C call reads: the standard one, or the legacy root the host's own code names
+/// (`legacy_root`, validated as a plain relative folder; never read from a manifest).
+fn game_files_layout(legacy_root: Option<&str>) -> Result<gamefiles::Layout> {
+    match legacy_root {
+        None => Ok(gamefiles::Layout::Standard),
+        Some(root) => {
+            gamefiles::manifest::check_remote_root(root)?;
+            Ok(gamefiles::Layout::Legacy {
+                root: root.to_string(),
+            })
+        }
+    }
+}
+
+fn game_files_options(host: &Host, layout: gamefiles::Layout) -> Result<engine::Options> {
     let mut options = engine::Options {
         protected: protected_saves(host)?,
+        layout,
         ..engine::Options::default()
     };
     let chunk = GAME_FILES_CHUNK.load(Ordering::SeqCst);
@@ -1159,24 +1177,59 @@ pub unsafe extern "C" fn save_relay_game_files_plan(
     state_dir: *const c_char,
 ) -> *mut c_char {
     guard("game-files-plan", || {
-        let host = host()?;
         let (app_id, dest, state) = (
             text(app_id, "app_id")?,
             text(dest_dir, "dest_dir")?,
             text(state_dir, "state_dir")?,
         );
-        let options = game_files_options(&host)?;
-        let plan = with_game_source(&host, |source| {
-            engine::plan(
-                source,
-                app_id,
-                std::path::Path::new(dest),
-                std::path::Path::new(state),
-                &options,
-            )
-        })?;
-        Ok(api::success("game-files-plan", &plan))
+        plan_game_files(app_id, dest, state, None)
     })
+}
+
+/// `save_relay_game_files_plan` for an app whose files sit in a legacy folder the host names
+/// (`legacy_root`, ACNH's `acnh-universal-game/android`): the manifest is
+/// `<legacy_root>/manifest.json` (it may omit `app_id`) and the payload sits directly beside
+/// it. The folder is read in place; nothing on the service is moved or rewritten. The root
+/// comes from the host's own code, never from a manifest. Same envelope, `game-files-plan`.
+///
+/// # Safety
+/// Each pointer is null (refused) or a NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn save_relay_game_files_plan_legacy(
+    app_id: *const c_char,
+    dest_dir: *const c_char,
+    state_dir: *const c_char,
+    legacy_root: *const c_char,
+) -> *mut c_char {
+    guard("game-files-plan", || {
+        let (app_id, dest, state, root) = (
+            text(app_id, "app_id")?,
+            text(dest_dir, "dest_dir")?,
+            text(state_dir, "state_dir")?,
+            text(legacy_root, "legacy_root")?,
+        );
+        plan_game_files(app_id, dest, state, Some(root))
+    })
+}
+
+fn plan_game_files(
+    app_id: &str,
+    dest: &str,
+    state: &str,
+    legacy_root: Option<&str>,
+) -> Result<String> {
+    let host = host()?;
+    let options = game_files_options(&host, game_files_layout(legacy_root)?)?;
+    let plan = with_game_source(&host, |source| {
+        engine::plan(
+            source,
+            app_id,
+            std::path::Path::new(dest),
+            std::path::Path::new(state),
+            &options,
+        )
+    })?;
+    Ok(api::success("game-files-plan", &plan))
 }
 
 /// Download (or resume) every file of `app_id` that `dest_dir` does not have yet. Blocks until
@@ -1202,24 +1255,60 @@ pub unsafe extern "C" fn save_relay_game_files_download(
             text(dest_dir, "dest_dir")?,
             text(state_dir, "state_dir")?,
         );
-        let (host, _run, stop) = claim_download(Some(app_id))?;
-        let mut observe = |progress: &Progress| {
-            *lock(&GAME_FILES_PROGRESS) = Some(progress.clone());
-        };
-        let options = game_files_options(&host)?;
-        let done = with_game_source(&host, |source| {
-            engine::run(
-                source,
-                app_id,
-                std::path::Path::new(dest),
-                std::path::Path::new(state),
-                &options,
-                &stop,
-                &mut observe,
-            )
-        })?;
-        Ok(api::success("game-files-download", &done))
+        download_game_files(app_id, dest, state, None)
     })
+}
+
+/// `save_relay_game_files_download` for an app whose files sit in a legacy folder the host
+/// names (see `save_relay_game_files_plan_legacy`). The same rules: it blocks, one download
+/// runs at a time per process, a cancel keeps the checkpoint and a later call continues. A
+/// partial legacy folder (the manifest is up, some files are not yet) installs what is there
+/// and ends in `not_yet_uploaded`; the next call continues. Same envelope,
+/// `game-files-download`.
+///
+/// # Safety
+/// As `save_relay_game_files_plan_legacy`.
+#[no_mangle]
+pub unsafe extern "C" fn save_relay_game_files_download_legacy(
+    app_id: *const c_char,
+    dest_dir: *const c_char,
+    state_dir: *const c_char,
+    legacy_root: *const c_char,
+) -> *mut c_char {
+    guard("game-files-download", || {
+        let (app_id, dest, state, root) = (
+            text(app_id, "app_id")?,
+            text(dest_dir, "dest_dir")?,
+            text(state_dir, "state_dir")?,
+            text(legacy_root, "legacy_root")?,
+        );
+        download_game_files(app_id, dest, state, Some(root))
+    })
+}
+
+fn download_game_files(
+    app_id: &str,
+    dest: &str,
+    state: &str,
+    legacy_root: Option<&str>,
+) -> Result<String> {
+    let (host, _run, stop) = claim_download(Some(app_id))?;
+    let mut observe = |progress: &Progress| {
+        *lock(&GAME_FILES_PROGRESS) = Some(progress.clone());
+    };
+    let options = game_files_options(&host, game_files_layout(legacy_root)?)?;
+    let done = with_game_source(&host, |source| {
+        engine::run(
+            source,
+            app_id,
+            std::path::Path::new(dest),
+            std::path::Path::new(state),
+            &options,
+            &stop,
+            &mut observe,
+        )
+    })?;
+    Ok(api::success("game-files-download", &done))
 }
 
 /// The latest progress of the running or last game-file download: the envelope
@@ -1265,7 +1354,7 @@ pub extern "C" fn save_relay_interface_version() -> c_int {
     INTERFACE_VERSION
 }
 
-/// The version of the game-files functions (`GAME_FILES_ABI_VERSION`, 1 today): a host built
+/// The version of the game-files functions (`GAME_FILES_ABI_VERSION`, 2 today): a host built
 /// against one header can check at start-up that the library it loaded speaks the same one.
 #[no_mangle]
 pub extern "C" fn save_relay_game_files_version() -> c_int {
