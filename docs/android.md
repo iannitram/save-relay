@@ -28,7 +28,7 @@ dependencies {
 
 Restrict the app's ABIs to `arm64-v8a` (`ndk { abiFilters += "arm64-v8a" }`), or the other ABIs install without the library and `SaveRelay` fails to load. Without Gradle's `.aar` support, unzip it: put `classes.jar` on the compile classpath and `libsave_relay.so` in the APK's `lib/arm64-v8a/`. An app that calls the C interface from its own native code builds from source instead: the `.so` keeps the `save_relay_*` symbols to itself.
 
-This note records platform rules verified on Android 15 (API 35) devices so every host app avoids the same pitfalls.
+This note records host-integration guidance for Android 15 (API 35), including lessons from the linked ACNH-Universal work. There is no recorded Android device run in this repo; builds and automated tests do not establish device verification.
 
 ## When a phone app pulls and pushes
 
@@ -36,15 +36,15 @@ These are the moments an Android app calls save-relay, as ACNH-Universal's Andro
 
 | Moment | Call | Notes |
 |---|---|---|
-| Before Play | `pull` on a worker thread, with a "syncing" screen | Start the game only after `ok`, or when save sync is not set up. `conflict`: ask, then `pull` again with `keep-server` or `keep-local`. `held`: show the other device and offer Check again; the C interface has no play-anyway yet (ROADMAP P4). Offline: keep the person on the screen with Retry rather than starting on an old save. A pull writes the mark (Q11). |
+| Before Play | `pull` on a worker thread, with a "syncing" screen | Start the game only after `ok`, or when save sync is not set up. `conflict`: ask, then `pull` again with `keep-server` or `keep-local`. `held`: show the other device and offer Check again or Play anyway (`pullAnyway`, which writes this device's mark past the other one). Offline: keep the person on the screen with Retry rather than starting on an old save. A pull writes the mark (Q11). |
 | App goes to the background (`onPause` / `APP_CMD_PAUSE`) | `checkpoint` on a worker thread; return at once | The saves go up, but this device keeps its mark and its play session: another device still sees the game as open here (#364). The process may be frozen or killed right after, so never block the main thread on it. |
-| Game quits, or the activity is destroyed | `push`, waited for at most about 3 s | The real quit: a successful `push` clears the mark. The main thread must not hang while Android ends the activity. Write your own "push waiting" flag file before the push starts and remove it when it succeeds; if the wait runs out, leave the flag. |
-| Next start | `push` first when the flag is there, then `pull` | The flag file is what saves the progress of a push that did not finish in time. |
+| Game quits, or the activity is destroyed | `pushBounded`, default wait 3000 ms | The real quit: a successful push clears the mark. The library raises `push_waiting` before starting its worker; if the wait runs out, the worker continues while the process lives. See the bounded final push section below. |
+| Next start | `status`, then `pull` | If `data.push_waiting` is true, `pull` uploads the local saves first. The library's durable flag records an unfinished push. |
 | A restart or "back to the start screen" inside the app | the bounded push above, after saying "Saving..." on screen | Draw the notice before the push starts: a blank pause of seconds reads as a crash. |
 
 - **One sync at a time.** Run the pull, the background push and the final push through one lock in the app, and let only the first caller run the final push (the others return at once).
-- **The bound is the app's.** The C interface has no bounded push and no waiting flag today: the app runs `push` on its own worker and waits on it. Moving both into the library is not decided.
-- **Checkpoint, not push, in the background.** The C interface does not have `checkpoint` yet (#364; to be ported from ACNH-Universal's `crates/core/src/relay.rs` `SaveRelay::checkpoint`), which keeps the device marked as playing through the background push.
+- **Bounded final push is implemented.** Kotlin `pushBounded` calls `save_relay_push_bounded` in `src/ffi.rs`; the library owns its worker and durable `push_waiting` flag. Keep the host alive if the result is `late`, as described below.
+- **Checkpoint, not push, in the background.** Kotlin `checkpoint` calls `save_relay_checkpoint` in `src/ffi.rs` (#364), which keeps the device marked as playing through the background upload.
 
 Sources: the bounded final push and its waiting flag, ACNH-Universal PR #424 ([`051faf5`](https://github.com/iannitram/ACNH-Universal/commit/051faf52), [`07d8beb`](https://github.com/iannitram/ACNH-Universal/commit/07d8beb0)); "Saving..." before a restart, [`b6bdd63`](https://github.com/iannitram/ACNH-Universal/commit/b6bdd63887c629f21fa0843857f2240717205d97) (#677/#690); pull before the game and the background push, [`44f39b3`](https://github.com/iannitram/ACNH-Universal/commit/44f39b37), [`dc9fd7b`](https://github.com/iannitram/ACNH-Universal/commit/dc9fd7b1).
 

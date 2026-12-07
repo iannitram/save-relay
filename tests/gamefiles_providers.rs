@@ -15,6 +15,7 @@ use save_relay::creds::Secret;
 use save_relay::dropbox::{Dropbox, CONTENT};
 use save_relay::error::Class;
 use save_relay::gamefiles::engine::{self, Options};
+use save_relay::gamefiles::{flat_file_path, flat_manifest_path, Layout, Plan};
 use save_relay::gamefiles::{
     remote_file_path, remote_manifest_path, GameSource, State, MANIFEST_MAX_BYTES,
     RANGE_RESPONSE_FLOOR,
@@ -28,9 +29,9 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use support_gamefiles::{body, folder, manifest};
+use support_gamefiles::{body, folder, host_os, manifest, OS};
 
 const APP: &str = "contract-app";
 const CHUNK: u64 = 64 * 1024;
@@ -221,10 +222,14 @@ impl Scripted {
             .insert(path.into(), SimFile { bytes, version: 7 });
     }
     fn put_game(&self, files: &[(&str, &[u8])]) {
-        self.put(&remote_manifest_path(APP), manifest(APP, files));
+        self.put(&remote_manifest_path(APP, host_os()), manifest(APP, files));
         for (path, bytes) in files {
-            self.put(&remote_file_path(APP, path), bytes.to_vec());
+            self.put(&remote_file_path(APP, host_os(), path), bytes.to_vec());
         }
+    }
+    /// Every path the service holds, sorted: unchanged by a download, which only reads.
+    fn paths(&self) -> Vec<String> {
+        self.sim.lock().unwrap().files.keys().cloned().collect()
     }
     fn script(&self, edit: impl FnOnce(&mut Script)) {
         edit(&mut self.sim.lock().unwrap().script);
@@ -925,7 +930,7 @@ fn a_missing_manifest_or_file_is_not_yet_uploaded() {
         assert_eq!(error.class(), Class::NotYetUploaded, "{kind:?}: {error:?}");
         // The manifest lists a file that is not there yet.
         service.put(
-            &remote_manifest_path(APP),
+            &remote_manifest_path(APP, host_os()),
             manifest(APP, &[("later.bin", b"later")]),
         );
         let error = go().unwrap_err();
@@ -946,12 +951,12 @@ fn an_oversize_manifest_is_refused_within_its_bound() {
     for kind in KINDS {
         let service = Scripted::new(kind);
         service.put(
-            &remote_manifest_path(APP),
+            &remote_manifest_path(APP, host_os()),
             vec![b' '; MANIFEST_MAX_BYTES + 1],
         );
         let source = source(kind, &service);
         let error = source
-            .read_bounded(&remote_manifest_path(APP), MANIFEST_MAX_BYTES)
+            .read_bounded(&remote_manifest_path(APP, host_os()), MANIFEST_MAX_BYTES)
             .unwrap_err();
         assert_eq!(error.code(), "manifest_invalid", "{kind:?}: {error:?}");
         let seen = service.log();
@@ -988,7 +993,7 @@ fn drive_refuses_duplicate_names_missing_versions_folders_and_endless_listings()
     let (case, ..) = setup(Kind::Drive, "folder");
     let error = case
         .source
-        .fetch(&format!("game-files/{APP}/files/data"), 0, 10)
+        .fetch(&format!("game-files/{APP}/{OS}/files/data"), 0, 10)
         .unwrap_err();
     assert!(matches!(error, Error::NotFound(_)), "{error:?}");
 
@@ -1137,7 +1142,9 @@ fn every_provider_fetches_names_with_spaces_unicode_percent_and_apostrophes() {
             .service
             .ranged()
             .into_iter()
-            .filter(|seen| seen.path.as_deref() == Some(remote_file_path(APP, rel).as_str()))
+            .filter(|seen| {
+                seen.path.as_deref() == Some(remote_file_path(APP, host_os(), rel).as_str())
+            })
             .collect();
         assert_eq!(
             named.len(),
@@ -1177,7 +1184,7 @@ fn drive_errors_whose_names_look_like_a_status_stay_fatal() {
     case.service.script(|s| s.no_version = true);
     let error = case
         .source
-        .fetch(&remote_file_path(APP, rel), 0, 1)
+        .fetch(&remote_file_path(APP, host_os(), rel), 0, 1)
         .unwrap_err();
     assert!(error.to_string().contains("no version"), "{error}");
     assert_eq!(error.class(), Class::Fatal, "{error:?}");
@@ -1242,4 +1249,453 @@ fn a_drive_503_on_a_chunk_costs_retries_plus_one_requests_and_no_inner_waits() {
         .filter(|seen| seen.content)
         .count();
     assert_eq!(media, 1 + 4, "the manifest read plus 4 chunk attempts");
+}
+
+// ---------------------------------------------------------------------------------------
+// #371: the `<os>` layout, the flat layout read in place, a legacy root, free space.
+// ---------------------------------------------------------------------------------------
+
+/// A system this build is not: its folder must never be read.
+fn other_os() -> &'static str {
+    if OS == "android" {
+        "ios"
+    } else {
+        "android"
+    }
+}
+
+fn plan_with(case: &Case, options: &Options) -> Plan {
+    engine::plan(case.source.as_ref(), APP, &case.dest, &case.state, options).unwrap()
+}
+
+fn case_over(kind: Kind, service: Arc<Scripted>, name: &str) -> Case {
+    let root = folder(&format!("providers-{name}-{kind:?}"));
+    let source = source(kind, &service);
+    Case {
+        kind,
+        service,
+        source,
+        dest: root.join("game"),
+        state: root.join("state"),
+    }
+}
+
+fn content_paths(service: &Scripted) -> Vec<String> {
+    service
+        .log()
+        .into_iter()
+        .filter(|seen| seen.content)
+        .filter_map(|seen| seen.path)
+        .collect()
+}
+
+fn session_layout(case: &Case) -> String {
+    let session: Value =
+        serde_json::from_slice(&fs::read(case.state.join("session.json")).unwrap()).unwrap();
+    session["layout"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn every_provider_reads_the_standard_layout_in_the_hosts_os_folder_and_no_other() {
+    for kind in KINDS {
+        let (case, big, small) = setup(kind, "os-layout");
+        // Another system's folder holds another build of the game: it is never read.
+        let decoy = body(9, 77);
+        let elsewhere = format!("game-files/{APP}/{}", other_os());
+        case.service.put(
+            &format!("{elsewhere}/manifest.json"),
+            manifest(APP, &[("decoy.bin", &decoy)]),
+        );
+        case.service
+            .put(&format!("{elsewhere}/files/decoy.bin"), decoy);
+
+        let plan = plan_with(&case, &options());
+        assert_eq!(
+            plan.remote_root,
+            format!("game-files/{APP}/{OS}"),
+            "{kind:?}"
+        );
+        assert_eq!(plan.files_total, 2, "{kind:?}");
+        assert_eq!(case.run().unwrap().state, State::Complete, "{kind:?}");
+        assert_eq!(case.installed("data/big.bin").unwrap(), big, "{kind:?}");
+        assert_eq!(case.installed("small.bin").unwrap(), small, "{kind:?}");
+        assert!(case.installed("decoy.bin").is_none(), "{kind:?}");
+        assert_eq!(session_layout(&case), format!("os:{OS}"), "{kind:?}");
+        let read = content_paths(&case.service);
+        assert!(!read.is_empty(), "{kind:?}");
+        for path in read {
+            assert!(
+                path.starts_with(&format!("game-files/{APP}/{OS}/")),
+                "{kind:?}: read {path}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_game_staged_only_for_another_system_is_not_yet_uploaded_for_this_one() {
+    for kind in KINDS {
+        let service = Scripted::new(kind);
+        let data = body(9, 77);
+        let elsewhere = format!("game-files/{APP}/{}", other_os());
+        service.put(
+            &format!("{elsewhere}/manifest.json"),
+            manifest(APP, &[("data.bin", &data)]),
+        );
+        service.put(&format!("{elsewhere}/files/data.bin"), data);
+        let case = case_over(kind, service, "other-os");
+        let error = case.run().unwrap_err();
+        assert_eq!(error.code(), "not_yet_uploaded", "{kind:?}: {error:?}");
+        // The message names the folder of this system, where the owner should upload.
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("game-files/{APP}/{OS}/manifest.json")),
+            "{kind:?}: {error}"
+        );
+        for path in content_paths(&case.service) {
+            assert!(!path.starts_with(&elsewhere), "{kind:?}: read {path}");
+        }
+        assert!(case.installed("data.bin").is_none(), "{kind:?}");
+    }
+}
+
+#[test]
+fn every_provider_reads_the_flat_layout_in_place_when_the_os_folder_has_no_manifest() {
+    for kind in KINDS {
+        // What an owner staged for 1.0.0-rc.3: no `<os>` folder.
+        let service = Scripted::new(kind);
+        let big = body(3, 200_000);
+        let small = body(4, 5_000);
+        service.put(
+            &flat_manifest_path(APP),
+            manifest(APP, &[("data/big.bin", &big), ("small.bin", &small)]),
+        );
+        service.put(&flat_file_path(APP, "data/big.bin"), big.clone());
+        service.put(&flat_file_path(APP, "small.bin"), small.clone());
+        let before = service.paths();
+        let case = case_over(kind, service, "flat");
+
+        let plan = plan_with(&case, &options());
+        assert_eq!(plan.remote_root, format!("game-files/{APP}"), "{kind:?}");
+        assert_eq!(plan.files_missing, 2, "{kind:?}");
+        assert_eq!(case.run().unwrap().state, State::Complete, "{kind:?}");
+        assert_eq!(case.installed("data/big.bin").unwrap(), big, "{kind:?}");
+        assert_eq!(case.installed("small.bin").unwrap(), small, "{kind:?}");
+        // The key 1.0.0-rc.3 wrote for this layout, so a download that build began resumes.
+        assert_eq!(session_layout(&case), "standard", "{kind:?}");
+        // Read in place: nothing on the service was moved, renamed or written.
+        assert_eq!(case.service.paths(), before, "{kind:?}");
+        case.assert_bounded();
+
+        // Once the owner stages the `<os>` folder it is the one that is read; the files
+        // already installed are adopted by their hashes, not fetched again.
+        let extra = body(5, 900);
+        case.service.put_game(&[
+            ("data/big.bin", &big),
+            ("small.bin", &small),
+            ("extra.bin", &extra),
+        ]);
+        case.service.clear_log();
+        let plan = plan_with(&case, &options());
+        assert_eq!(
+            plan.remote_root,
+            format!("game-files/{APP}/{OS}"),
+            "{kind:?}"
+        );
+        assert_eq!((plan.files_present, plan.files_missing), (2, 1), "{kind:?}");
+        case.service.clear_log();
+        assert_eq!(case.run().unwrap().state, State::Complete, "{kind:?}");
+        assert_eq!(case.installed("extra.bin").unwrap(), extra, "{kind:?}");
+        assert_eq!(
+            case.service.ranged().len(),
+            1,
+            "{kind:?}: only the new file"
+        );
+        assert_eq!(session_layout(&case), format!("os:{OS}"), "{kind:?}");
+    }
+}
+
+const LEGACY: &str = "acnh-universal-game/android";
+
+/// A legacy manifest: no `app_id`.
+fn legacy_manifest(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let entries: Vec<String> = files
+        .iter()
+        .map(|(path, bytes)| {
+            json!({"path": path, "size": bytes.len(), "sha256": support_gamefiles::sha(bytes)})
+                .to_string()
+        })
+        .collect();
+    format!(r#"{{"version":1,"files":[{}]}}"#, entries.join(",")).into_bytes()
+}
+
+fn legacy_options() -> Options {
+    Options {
+        layout: Layout::Legacy {
+            root: LEGACY.into(),
+        },
+        ..options()
+    }
+}
+
+/// Every file under `dir` with its bytes, sorted by path.
+fn snapshot(dir: &std::path::Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut found = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        for entry in fs::read_dir(&next).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                found.push((path.clone(), fs::read(&path).unwrap()));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+#[test]
+fn every_provider_reads_a_partial_legacy_folder_in_place_and_finishes_when_the_rest_arrives() {
+    for kind in KINDS {
+        let a = body(1, 150_000);
+        let b = body(2, 3_000);
+        let d = body(4, 500);
+        let late = body(3, 90_000);
+        // On the service: the owner's legacy folder, mid-upload. The manifest lists four
+        // files; the last is not up yet.
+        let service = Scripted::new(kind);
+        service.put(
+            &format!("{LEGACY}/manifest.json"),
+            legacy_manifest(&[
+                ("lib/a.bin", &a),
+                ("data/b.bin", &b),
+                ("d.bin", &d),
+                ("zz/late.bin", &late),
+            ]),
+        );
+        service.put(&format!("{LEGACY}/lib/a.bin"), a.clone());
+        service.put(&format!("{LEGACY}/data/b.bin"), b.clone());
+        service.put(&format!("{LEGACY}/d.bin"), d.clone());
+        let before = service.paths();
+
+        // On the device: what the app's own old downloader left. One file already installed,
+        // its installed manifest, the player's own files, and its partial folder beside it.
+        let root = folder(&format!("providers-legacy-{kind:?}"));
+        let dest = root.join("gamedata");
+        let old_partial = root.join("gamedata.partial");
+        for dir in [
+            dest.join("data"),
+            dest.join("user"),
+            dest.join("logs"),
+            old_partial.join("lib"),
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(dest.join("data/b.bin"), &b).unwrap();
+        fs::write(dest.join("manifest.json"), b"the old installer's copy").unwrap();
+        fs::write(dest.join("user/save.dat"), b"the player's save").unwrap();
+        fs::write(dest.join("config.ini"), b"volume=3").unwrap();
+        fs::write(dest.join("logs/run.log"), b"log").unwrap();
+        fs::write(old_partial.join("lib/a.bin"), &a[..1000]).unwrap();
+        fs::write(old_partial.join("started.txt"), b"1").unwrap();
+        let player = [
+            ("manifest.json", b"the old installer's copy".to_vec()),
+            ("user/save.dat", b"the player's save".to_vec()),
+            ("config.ini", b"volume=3".to_vec()),
+            ("logs/run.log", b"log".to_vec()),
+        ];
+        let partial_before = snapshot(&old_partial);
+
+        let source = source(kind, &service);
+        let case = Case {
+            kind,
+            service,
+            source,
+            dest,
+            state: root.join("sr-state"),
+        };
+        let go = || {
+            engine::run(
+                case.source.as_ref(),
+                "acnh",
+                &case.dest,
+                &case.state,
+                &legacy_options(),
+                &AtomicBool::new(false),
+                &mut |_| {},
+            )
+        };
+        let plan = engine::plan(
+            case.source.as_ref(),
+            "acnh",
+            &case.dest,
+            &case.state,
+            &legacy_options(),
+        )
+        .unwrap();
+        assert_eq!(plan.remote_root, LEGACY, "{kind:?}");
+        assert_eq!(
+            (plan.files_total, plan.files_present, plan.files_missing),
+            (4, 1, 3),
+            "{kind:?}"
+        );
+        assert_eq!(plan.conflict_count, 0, "{kind:?}");
+
+        // The partial folder: what is up is installed, then the run says what is missing.
+        let error = go().unwrap_err();
+        assert_eq!(error.code(), "not_yet_uploaded", "{kind:?}: {error:?}");
+        assert_eq!(error.class(), Class::NotYetUploaded, "{kind:?}");
+        assert!(
+            error.to_string().contains("zz/late.bin"),
+            "{kind:?}: {error}"
+        );
+        assert_eq!(case.installed("lib/a.bin").unwrap(), a, "{kind:?}");
+        assert_eq!(case.installed("data/b.bin").unwrap(), b, "{kind:?}");
+        assert_eq!(case.installed("d.bin").unwrap(), d, "{kind:?}");
+        assert!(case.installed("zz/late.bin").is_none(), "{kind:?}");
+        let read = content_paths(&case.service);
+        for path in &read {
+            assert!(
+                path.starts_with(&format!("{LEGACY}/")),
+                "{kind:?}: read {path}"
+            );
+        }
+        // The file the old downloader had installed was adopted by its hash, not fetched.
+        assert!(
+            !read.contains(&format!("{LEGACY}/data/b.bin")),
+            "{kind:?}: {read:?}"
+        );
+        // No migration: the service folder is as it was, and so is everything the old
+        // downloader and the player left on the device.
+        assert_eq!(case.service.paths(), before, "{kind:?}");
+        for (rel, bytes) in &player {
+            assert_eq!(&case.installed(rel).unwrap(), bytes, "{kind:?}: {rel}");
+        }
+        assert_eq!(snapshot(&old_partial), partial_before, "{kind:?}");
+        case.assert_bounded();
+
+        // The rest arrives: the next run fetches only that.
+        case.service
+            .put(&format!("{LEGACY}/zz/late.bin"), late.clone());
+        case.service.clear_log();
+        assert_eq!(go().unwrap().state, State::Complete, "{kind:?}");
+        assert_eq!(case.installed("zz/late.bin").unwrap(), late, "{kind:?}");
+        let read: Vec<String> = case
+            .service
+            .ranged()
+            .into_iter()
+            .filter_map(|seen| seen.path)
+            .collect();
+        assert!(
+            read.iter()
+                .all(|path| path == &format!("{LEGACY}/zz/late.bin")),
+            "{kind:?}: {read:?}"
+        );
+        for (rel, bytes) in &player {
+            assert_eq!(&case.installed(rel).unwrap(), bytes, "{kind:?}: {rel}");
+        }
+        assert_eq!(snapshot(&old_partial), partial_before, "{kind:?}");
+    }
+}
+
+#[test]
+fn every_provider_stops_with_storage_full_before_a_file_the_device_has_no_room_for() {
+    for kind in KINDS {
+        // A file of 2^60 bytes: no device has room, and its bytes are never asked for.
+        let service = Scripted::new(kind);
+        let small = body(4, 5_000);
+        let huge: u64 = 1 << 60;
+        let listing = format!(
+            r#"{{"version":1,"app_id":"{APP}","files":[{{"path":"small.bin","size":{},"sha256":"{}"}},{{"path":"huge.bin","size":{huge},"sha256":"{}"}}]}}"#,
+            small.len(),
+            support_gamefiles::sha(&small),
+            "ab".repeat(32)
+        );
+        service.put(&remote_manifest_path(APP, host_os()), listing.into_bytes());
+        service.put(&remote_file_path(APP, host_os(), "small.bin"), small);
+        let case = case_over(kind, service, "storage-full");
+
+        // The plan lets a host ask the player first.
+        let plan = plan_with(&case, &options());
+        assert_eq!(plan.bytes_to_fetch, huge + 5_000, "{kind:?}");
+        let free = plan.bytes_free.expect("this system reports free space");
+        assert!(free < plan.bytes_to_fetch, "{kind:?}: {free}");
+
+        let error = case.run().unwrap_err();
+        assert_eq!(error.code(), "storage_full", "{kind:?}: {error:?}");
+        assert_eq!(error.class(), Class::Fatal, "{kind:?}");
+        assert!(error.to_string().contains("free"), "{kind:?}: {error}");
+        // Before any file is fetched: not one payload byte was requested.
+        assert!(case.service.ranged().is_empty(), "{kind:?}");
+        assert!(case.installed("small.bin").is_none(), "{kind:?}");
+    }
+}
+
+#[test]
+fn every_provider_keeps_what_it_has_when_the_device_fills_up_and_continues_once_there_is_room() {
+    for kind in KINDS {
+        let (case, big, small) = setup(kind, "fills-up");
+        // Room at the start of the run and for its first file; then something else filled
+        // the disk (the stand-in for free space answers 10 bytes from its third question on).
+        let asked = Arc::new(AtomicU32::new(0));
+        let counter = asked.clone();
+        let filling = Options {
+            free_space: Some(Arc::new(move || {
+                Some(if counter.fetch_add(1, Ordering::SeqCst) < 2 {
+                    u64::MAX
+                } else {
+                    10
+                })
+            })),
+            ..options()
+        };
+        let error = engine::run(
+            case.source.as_ref(),
+            APP,
+            &case.dest,
+            &case.state,
+            &filling,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), "storage_full", "{kind:?}: {error:?}");
+        assert_eq!(error.class(), Class::Fatal, "{kind:?}");
+        // Exactly one file made it; the error names the other, which was never requested.
+        let files = [("data/big.bin", &big), ("small.bin", &small)];
+        let (done, blocked): (Vec<_>, Vec<_>) = files
+            .iter()
+            .partition(|(rel, _)| case.installed(rel).is_some());
+        assert_eq!((done.len(), blocked.len()), (1, 1), "{kind:?}");
+        let (blocked_rel, blocked_bytes) = blocked[0];
+        assert!(error.to_string().contains(blocked_rel), "{kind:?}: {error}");
+        let blocked_path = remote_file_path(APP, host_os(), blocked_rel);
+        assert!(
+            !content_paths(&case.service).contains(&blocked_path),
+            "{kind:?}"
+        );
+        assert_eq!(&case.installed(done[0].0).unwrap(), done[0].1, "{kind:?}");
+
+        // Space was freed: the same call continues, and fetches only what was left.
+        case.service.clear_log();
+        assert_eq!(case.run().unwrap().state, State::Complete, "{kind:?}");
+        assert_eq!(
+            &case.installed(blocked_rel).unwrap(),
+            blocked_bytes,
+            "{kind:?}"
+        );
+        let read: Vec<String> = case
+            .service
+            .ranged()
+            .into_iter()
+            .filter_map(|seen| seen.path)
+            .collect();
+        assert!(
+            read.iter().all(|path| path == &blocked_path),
+            "{kind:?}: {read:?}"
+        );
+    }
 }

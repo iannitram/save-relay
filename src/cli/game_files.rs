@@ -3,6 +3,11 @@
 //! (`service::open_game_source`). The envelopes are the C interface's (`game-files-plan`,
 //! `game-files-download`) plus `game-files-cleanup`, and failures carry `error.class`.
 //!
+//! The files are read from `game-files/<app-id>/<os>/`, `<os>` being this machine's (the flat
+//! `game-files/<app-id>/` of 1.0.0-rc.3 is read in place when that folder has no manifest). A
+//! download that needs more room than the drive has ends in `storage_full` (exit 1) before the
+//! file is fetched.
+//!
 //! The operator names the folders: `--dest` (the game's files) and `--state` (the library's
 //! checkpoints). Neither may be, contain or sit inside a saves folder this machine syncs, this
 //! program's own config and data folders, or the other. A remote manifest never chooses a root:
@@ -14,7 +19,7 @@ use crate::gamefiles::engine::{self, Options};
 use crate::gamefiles::{self, manifest, Layout, Progress, State, DEFAULT_CHUNK, MAX_CHUNK};
 use crate::local::LocalStore;
 use crate::platform::AppDirs;
-use crate::service::{self, Service};
+use crate::service;
 use serde::Serialize;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -535,7 +540,8 @@ fn options(
     }
 }
 
-/// Run `work` with the game source of the configured service, then keep a rotated refresh token.
+/// Run `work` with the game source of the configured service; a rotated refresh token is stored
+/// the moment it is issued (`service::storing_rotation`).
 fn with_source<T>(
     cx: &Context,
     work: impl FnOnce(&dyn crate::gamefiles::GameSource) -> Result<T>,
@@ -548,17 +554,9 @@ fn with_source<T>(
         cx.net.clock,
         &cx.net.clients,
     )?;
-    let result = work(opened.source.as_ref());
-    let stored = match opened.tokens.as_ref().and_then(|tokens| tokens.rotated()) {
-        Some(rotated) => {
-            service::token_account(Service::from_server(&config.server)?, &config.user)
-                .and_then(|account| cx.creds.set(&account, &rotated))
-        }
-        None => Ok(()),
-    };
-    let value = result?;
-    stored?;
-    Ok(value)
+    service::storing_rotation(opened.tokens.as_ref(), &config, cx.creds, || {
+        work(opened.source.as_ref())
+    })
 }
 
 /// Run one `game-files` command. Text mode prints progress lines to `stdout` while a download
@@ -588,9 +586,10 @@ pub(super) fn execute(
                 )
             })?;
             let text = format!(
-                "{}: {} files, {} to fetch ({} already present, {} partly fetched, {} missing{}).",
+                "{}: {} files in {}, {} to fetch ({} already present, {} partly fetched, {} missing{}).{}",
                 plan.app_id,
                 plan.files_total,
+                plan.remote_root,
                 bytes(plan.bytes_to_fetch),
                 plan.files_present,
                 plan.files_partial,
@@ -599,6 +598,13 @@ pub(super) fn execute(
                     format!(", {} in the way", plan.conflict_count)
                 } else {
                     String::new()
+                },
+                match plan.bytes_free {
+                    Some(free) if free < plan.bytes_to_fetch => format!(
+                        " This drive has only {} free: a download would stop with storage_full.",
+                        bytes(free)
+                    ),
+                    _ => String::new(),
                 }
             );
             Ok(outcome("game-files-plan", &plan, text, 0))

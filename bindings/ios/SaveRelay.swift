@@ -38,6 +38,13 @@ public struct SaveRelayResponse {
 
 public protocol SaveRelayCredentials: AnyObject {
     func secret(for account: String) -> Data?
+    /// Store (or replace) `secret` under `account`; `false` when it could not be stored.
+    ///
+    /// Besides setup, the library calls this in the middle of `pull`, `push`, `status` or a
+    /// game-file call when Google Drive or Dropbox rotates the refresh token, before it uses the
+    /// new access token. Returning `false` then ends that call with error code
+    /// `"token_not_stored"` (class `"fatal"`) in its envelope, so the new token is never lost
+    /// silently: make the store writable and call again (`"reauth_needed"` means sign in again).
     func setSecret(_ secret: String, for account: String) -> Bool
     func deleteSecret(for account: String) -> Bool
 }
@@ -258,8 +265,10 @@ private func hostHttp(
 /// host (credentials and network) at a time, and the newest instance the library accepted owns
 /// it. Check `isReady` (or `initialized`) after creating one.
 ///
-/// Threading: every method may block on the network or the disk, so call them all off the main
-/// thread. The game-file methods are meant to be used from several threads at once: run
+/// Threading: every method may block on the network, disk, or a game lock, so call them all off
+/// the main thread. Save-sync calls for one game serialize through a per-game lock (a second call
+/// waits up to 10 seconds, then answers `errorBusy`); calls for different games may run at once.
+/// The game-file methods are meant to be used from several threads at once: run
 /// `gameFilesDownload` on one background queue and call `gameFilesProgress` and
 /// `gameFilesCancel` from others; they return at once. One download runs at a time per process.
 /// `include/save_relay.h` is the reference for the contract (game-files version 1).
@@ -270,11 +279,14 @@ public final class SaveRelay {
 
     /// The game-file interface version this wrapper was written against
     /// (`save_relay_game_files_version`).
-    public static let gameFilesVersion: Int32 = 1
+    public static let gameFilesVersion: Int32 = 2
     /// The `error.code` of a game-files answer when the service answers but this network blocks
     /// the host that serves the file bytes (class "fatal"; `error.message` ends with the host
     /// name). A device that is only offline gets "server_unreachable" (class "retryable").
     public static let errorDownloadHostBlocked = "download_host_blocked"
+    /// The `error.code` when another sync holds this game's lock past the 10-second wait, or
+    /// another game-file download runs (class "retryable"; retry after a short wait).
+    public static let errorBusy = "busy"
 
     public let initialized: String
     /// Whether the native library accepted this instance's host. It refuses (error code "busy")
@@ -423,6 +435,65 @@ public final class SaveRelay {
         }
     }
 
+    /// Play anyway: `pull --anyway`, after `pull` answered `held` (another device has the game
+    /// open; `data.held` names it). The saves come down past that device's open-elsewhere mark
+    /// and this device writes its own. The envelope is `pull`'s.
+    public func pullAnyway(
+        manifestJson: String?,
+        savesDir: String?,
+        resolve: String? = nil
+    ) -> String {
+        withOptionalCString(manifestJson) { manifestPointer in
+            withOptionalCString(savesDir) { savesPointer in
+                withOptionalCString(resolve) { resolvePointer in
+                    takeString(
+                        save_relay_pull_anyway(
+                            manifestPointer,
+                            savesPointer,
+                            resolvePointer
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    /// The server's history of `game` (a manifest id), newest first: the `history` envelope.
+    public func history(game: String?) -> String {
+        withOptionalCString(game) { gamePointer in
+            takeString(save_relay_history(gamePointer))
+        }
+    }
+
+    /// Bring back the history entry `entry` into `savesDir` as the newest revision: the `restore`
+    /// envelope. Unsynced local changes are kept first as an entry (`data.backup`).
+    public func restore(manifestJson: String?, savesDir: String?, entry: String?) -> String {
+        withOptionalCString(manifestJson) { manifestPointer in
+            withOptionalCString(savesDir) { savesPointer in
+                withOptionalCString(entry) { entryPointer in
+                    takeString(save_relay_restore(manifestPointer, savesPointer, entryPointer))
+                }
+            }
+        }
+    }
+
+    /// Every game this device remembers, who has it open and the server's side: `where`.
+    public func whereOpen() -> String {
+        takeString(save_relay_where_open())
+    }
+
+    /// Sign this device out (`sign-out`): every credential of the setup goes through the
+    /// credential store's `deleteSecret`, then the setup is forgotten. Saves stay.
+    public func signOut() -> String {
+        takeString(save_relay_sign_out())
+    }
+
+    /// Whether this device is set up, for which service and account (`status` with no game:
+    /// `data.configured`, `data.service`, `data.account`). Reads no credential and no network.
+    public func accountStatus() -> String {
+        takeString(save_relay_account_status())
+    }
+
     public func setup(
         server: String?,
         user: String?,
@@ -505,6 +576,22 @@ public final class SaveRelay {
     // chunk; call `gameFilesDownload` again at the next launch and it continues. The library
     // does not schedule anything: the app decides when to download and when to call again.
     //
+    // Layout: `game-files/<appId>/ios/manifest.json` with the payload under
+    // `game-files/<appId>/ios/files/`; the `ios` part is the library's own, never a manifest's.
+    // Without that manifest the flat folder of 1.0.0-rc.3 (`game-files/<appId>/`) is read in
+    // place. An app whose files sit in a legacy folder of its own uses `gameFilesPlanLegacy`
+    // and `gameFilesDownloadLegacy`.
+    //
+    // Pause is cancel: there is no separate pause call and no "paused" state. A cancel stops
+    // the download after the chunk in flight is durable and keeps the checkpoint, and the next
+    // download call continues from it; only cleanup discards the checkpoint. One download runs at
+    // a time per process; a second answers "busy".
+    //
+    // Free space: a download that needs more bytes than the device has free answers error code
+    // "storage_full" (class "fatal" until space is freed) before the file is fetched; what was
+    // fetched is kept. The plan's `data.bytes_free` and `data.bytes_to_fetch` let the app ask
+    // the player first.
+    //
     // The instance and its credentials/network stay alive while a download runs (a method call
     // keeps `self` alive), and creating another `SaveRelay` during a download is refused.
 
@@ -540,6 +627,46 @@ public final class SaveRelay {
             withOptionalCString(destDir) { destPointer in
                 withOptionalCString(stateDir) { statePointer in
                     takeString(save_relay_game_files_download(appPointer, destPointer, statePointer))
+                }
+            }
+        }
+    }
+
+    /// `gameFilesPlan` for an app whose files sit in a legacy folder (`legacyRoot`, such as
+    /// `acnh-universal-game/ios`): the manifest is `<legacyRoot>/manifest.json` and the payload
+    /// sits beside it. Read in place; nothing on the service is moved. `legacyRoot` is a plain
+    /// relative path from the app's own code, never from a manifest.
+    public func gameFilesPlanLegacy(
+        appId: String?, destDir: String?, stateDir: String?, legacyRoot: String?
+    ) -> String {
+        withOptionalCString(appId) { appPointer in
+            withOptionalCString(destDir) { destPointer in
+                withOptionalCString(stateDir) { statePointer in
+                    withOptionalCString(legacyRoot) { rootPointer in
+                        takeString(
+                            save_relay_game_files_plan_legacy(
+                                appPointer, destPointer, statePointer, rootPointer))
+                    }
+                }
+            }
+        }
+    }
+
+    /// `gameFilesDownload` for an app whose files sit in a legacy folder (see
+    /// `gameFilesPlanLegacy`), with the same rules: it blocks, one download runs at a time, a
+    /// cancel keeps the checkpoint. A partial legacy folder installs the files that are there
+    /// and ends in "not_yet_uploaded"; a later call continues.
+    public func gameFilesDownloadLegacy(
+        appId: String?, destDir: String?, stateDir: String?, legacyRoot: String?
+    ) -> String {
+        withOptionalCString(appId) { appPointer in
+            withOptionalCString(destDir) { destPointer in
+                withOptionalCString(stateDir) { statePointer in
+                    withOptionalCString(legacyRoot) { rootPointer in
+                        takeString(
+                            save_relay_game_files_download_legacy(
+                                appPointer, destPointer, statePointer, rootPointer))
+                    }
                 }
             }
         }

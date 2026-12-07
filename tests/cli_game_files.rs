@@ -436,7 +436,7 @@ fn a_manifest_that_names_a_path_outside_the_folder_is_manifest_invalid_exit_2() 
     let _turn = serial();
     let m = Machine::signed_in(&[]);
     m.server.put(
-        &format!("game-files/{APP}/manifest.json"),
+        &format!("game-files/{APP}/{OS}/manifest.json"),
         manifest(APP, &[("../escape.bin", b"abc")]),
     );
     for sub in ["plan", "download"] {
@@ -933,7 +933,7 @@ fn a_standard_manifest_cannot_choose_a_root_for_itself() {
         sha(b"abc")
     );
     m.server.put(
-        &format!("game-files/{APP}/manifest.json"),
+        &format!("game-files/{APP}/{OS}/manifest.json"),
         sneaky.into_bytes(),
     );
     let (code, e) = m.json(&m.with("plan", ""));
@@ -972,4 +972,139 @@ fn a_link_into_the_saves_folder_is_seen_through() {
     assert_eq!(code, 1, "{e}");
     assert_eq!(e["error"]["code"], "destination_conflict");
     assert_eq!(fs::read_dir(&saves).unwrap().count(), 0);
+}
+
+// ---------------------------------------------------------------------------------------
+// #371: the `<os>` layout, the flat layout read in place, a partial legacy folder, free space.
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn plan_names_the_os_folder_it_read_and_the_free_space() {
+    let (big, small) = two_files();
+    let m = Machine::signed_in(&[("data/big.bin", &big), ("small.bin", &small)]);
+    let (code, e) = m.json(&m.with("plan", ""));
+    assert_eq!(code, 0, "{e}");
+    assert_eq!(
+        e["data"]["remote_root"],
+        format!("game-files/{APP}/{OS}"),
+        "{e}"
+    );
+    assert!(e["data"]["bytes_free"].as_u64().is_some(), "{e}");
+    let (_, text) = m.line(&m.with("plan", ""));
+    assert!(text.contains(&format!("game-files/{APP}/{OS}")), "{text}");
+    assert!(!text.contains("storage_full"), "{text}");
+}
+
+#[test]
+fn the_flat_folder_of_rc3_is_read_in_place_when_the_os_folder_has_no_manifest() {
+    let _turn = serial();
+    let m = Machine::bare();
+    m.sign_in();
+    let (big, small) = two_files();
+    m.server.put(
+        &format!("game-files/{APP}/manifest.json"),
+        manifest(APP, &[("data/big.bin", &big), ("small.bin", &small)]),
+    );
+    m.server
+        .put(&format!("game-files/{APP}/files/data/big.bin"), big.clone());
+    m.server
+        .put(&format!("game-files/{APP}/files/small.bin"), small.clone());
+    let (code, e) = m.json(&m.with("plan", ""));
+    assert_eq!(code, 0, "{e}");
+    assert_eq!(e["data"]["remote_root"], format!("game-files/{APP}"), "{e}");
+    let (code, e) = m.json(&m.with("download", ""));
+    assert_eq!(code, 0, "{e}");
+    assert_eq!(e["data"]["state"], "complete", "{e}");
+    assert_eq!(fs::read(m.dir("game/data/big.bin")).unwrap(), big);
+    assert_eq!(fs::read(m.dir("game/small.bin")).unwrap(), small);
+}
+
+#[test]
+fn a_partial_legacy_folder_installs_what_is_there_and_a_later_run_finishes() {
+    let _turn = serial();
+    let m = Machine::bare();
+    m.sign_in();
+    let (here, late) = (body(7, 5_000), body(8, 700));
+    let listing = format!(
+        r#"{{"version":1,"files":[{{"path":"lib/game.bin","size":{},"sha256":"{}"}},{{"path":"zz/late.bin","size":{},"sha256":"{}"}}]}}"#,
+        here.len(),
+        sha(&here),
+        late.len(),
+        sha(&late)
+    );
+    let root = "acnh-universal-game/android";
+    m.server
+        .put(&format!("{root}/manifest.json"), listing.into_bytes());
+    m.server.put(&format!("{root}/lib/game.bin"), here.clone());
+    let legacy = format!("--legacy-root {root}");
+
+    let (code, e) = m.json(&m.with("plan", &legacy));
+    assert_eq!(code, 0, "{e}");
+    assert_eq!(e["data"]["remote_root"], root, "{e}");
+    let (code, e) = m.json(&m.with("download", &legacy));
+    assert_eq!(code, 5, "{e}");
+    assert_eq!(e["error"]["code"], "not_yet_uploaded", "{e}");
+    assert_eq!(e["error"]["class"], "not_yet_uploaded", "{e}");
+    assert_eq!(fs::read(m.dir("game/lib/game.bin")).unwrap(), here);
+    assert!(!m.dir("game/zz/late.bin").exists());
+
+    m.server.put(&format!("{root}/zz/late.bin"), late.clone());
+    m.server.clear_log();
+    let (code, e) = m.json(&m.with("download", &legacy));
+    assert_eq!(code, 0, "{e}");
+    assert_eq!(e["data"]["downloaded_files"], 1, "{e}");
+    assert_eq!(e["data"]["skipped_files"], 1, "{e}");
+    assert_eq!(fs::read(m.dir("game/zz/late.bin")).unwrap(), late);
+    assert!(
+        m.server
+            .log()
+            .iter()
+            .all(|(path, range)| range.is_none() || path.ends_with("zz/late.bin")),
+        "{:?}",
+        m.server.log()
+    );
+}
+
+#[test]
+fn a_download_the_drive_has_no_room_for_is_storage_full_exit_1() {
+    let _turn = serial();
+    let m = Machine::bare();
+    m.sign_in();
+    let small = body(2, 3_000);
+    // A file of 2^60 bytes: no drive has room for it, and its bytes are never asked for.
+    let huge: u64 = 1 << 60;
+    let listing = format!(
+        r#"{{"version":1,"app_id":"{APP}","files":[{{"path":"small.bin","size":{},"sha256":"{}"}},{{"path":"huge.bin","size":{huge},"sha256":"{}"}}]}}"#,
+        small.len(),
+        sha(&small),
+        "ab".repeat(32)
+    );
+    m.server.put(
+        &format!("game-files/{APP}/{OS}/manifest.json"),
+        listing.into_bytes(),
+    );
+    m.server
+        .put(&format!("game-files/{APP}/{OS}/files/small.bin"), small);
+
+    let (code, e) = m.json(&m.with("plan", ""));
+    assert_eq!(code, 0, "{e}");
+    let free = e["data"]["bytes_free"].as_u64().unwrap();
+    assert!(free < e["data"]["bytes_to_fetch"].as_u64().unwrap(), "{e}");
+    let (_, text) = m.line(&m.with("plan", ""));
+    assert!(text.contains("storage_full"), "{text}");
+
+    m.server.clear_log();
+    let (code, e) = m.json(&m.with("download", ""));
+    assert_eq!(code, 1, "{e}");
+    assert_eq!(e["command"], "game-files-download");
+    assert_eq!(e["error"]["code"], "storage_full", "{e}");
+    assert_eq!(e["error"]["class"], "fatal", "{e}");
+    assert!(
+        m.server.log().iter().all(|(_, range)| range.is_none()),
+        "a payload byte was requested: {:?}",
+        m.server.log()
+    );
+    assert!(!m.dir("game/small.bin").exists());
+    let (code, text) = m.line(&m.with("download", ""));
+    assert_eq!(code, 1, "{text}");
 }

@@ -1,11 +1,11 @@
 use save_relay::clients::{Client, DROPBOX as DROPBOX_CLIENT};
-use save_relay::creds::Secret;
+use save_relay::creds::{CredentialStore, MemoryStore, Secret};
 use save_relay::fake::{FakeDropbox, REFRESH_TOKEN};
 use save_relay::http::{Request, Response, Transport};
 use save_relay::oauth::{TokenSource, DROPBOX, GOOGLE};
 use save_relay::Error;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 thread_local! {
@@ -454,4 +454,326 @@ fn works_against_fake_dropbox() {
     fake.revoke();
     let revoked_err = source.bearer().unwrap_err();
     assert_eq!(revoked_err, Error::ReauthNeeded("Dropbox".into()));
+}
+
+/// A credential store that refuses every write while `refuse` is set (a locked keychain, a host
+/// whose `cred_set` fails), and counts the writes it took.
+#[derive(Default)]
+struct FlakyStore {
+    inner: MemoryStore,
+    refuse: AtomicBool,
+    writes: AtomicUsize,
+}
+
+impl CredentialStore for FlakyStore {
+    fn get(&self, account: &str) -> save_relay::Result<Option<Secret>> {
+        self.inner.get(account)
+    }
+    fn set(&self, account: &str, secret: &Secret) -> save_relay::Result<()> {
+        if self.refuse.load(Ordering::SeqCst) {
+            return Err(Error::Credentials("the store is locked".into()));
+        }
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        self.inner.set(account, secret)
+    }
+    fn delete(&self, account: &str) -> save_relay::Result<()> {
+        self.inner.delete(account)
+    }
+    fn kind(&self) -> &'static str {
+        "flaky"
+    }
+}
+
+fn stored(store: &FlakyStore, account: &str) -> Option<String> {
+    store
+        .get(account)
+        .unwrap()
+        .map(|secret| secret.expose().to_string())
+}
+
+/// K8: Google and Dropbox can both rotate. Inside `storing_rotation_in` the new refresh token is
+/// in the store by the time `bearer` hands out the access token that came with it, not at the
+/// end of the command.
+#[test]
+fn a_rotated_refresh_token_is_stored_the_moment_it_is_issued() {
+    for (provider, secret) in [(&DROPBOX, None), (&GOOGLE, Some("google-secret"))] {
+        set_clock(1000);
+        let transport = Arc::new(MockTransport::new());
+        transport.queue_json(
+            200,
+            r#"{"access_token":"acc-1","expires_in":3600,"refresh_token":"rotated-1"}"#,
+        );
+        let source = TokenSource::new(
+            provider,
+            Client { id: "app", secret },
+            Secret::new("original-refresh"),
+            transport.clone(),
+            test_clock,
+        );
+        let store = FlakyStore::default();
+        store
+            .set("svc:me@example.org", &Secret::new("original-refresh"))
+            .unwrap();
+
+        source.storing_rotation_in(&store, "svc:me@example.org", || {
+            let access = source.bearer().unwrap();
+            assert_eq!(access.expose(), "acc-1");
+            // Already stored, before the access token is used for anything.
+            assert_eq!(
+                stored(&store, "svc:me@example.org").as_deref(),
+                Some("rotated-1"),
+                "{:?}",
+                provider.service
+            );
+            // A cached token stores nothing again.
+            assert_eq!(source.bearer().unwrap().expose(), "acc-1");
+        });
+        assert_eq!(
+            store.writes.load(Ordering::SeqCst),
+            2,
+            "the seed and the rotation"
+        );
+        // Stored already: nothing is left for the caller.
+        assert_eq!(source.rotated(), None);
+        assert_eq!(transport.recorded_requests().len(), 1);
+    }
+}
+
+/// K8: a store that refuses the rotated token is a typed error, `token_not_stored`, and the
+/// access token that came with it is not handed out until the store takes the new token.
+#[test]
+fn a_store_that_refuses_a_rotated_token_stops_with_token_not_stored() {
+    set_clock(1000);
+    let transport = Arc::new(MockTransport::new());
+    transport.queue_json(
+        200,
+        r#"{"access_token":"acc-1","expires_in":3600,"refresh_token":"rotated-secret-2"}"#,
+    );
+    let source = TokenSource::new(
+        &DROPBOX,
+        Client {
+            id: "db-app",
+            secret: None,
+        },
+        Secret::new("original-refresh"),
+        transport.clone(),
+        test_clock,
+    );
+    let store = FlakyStore::default();
+    store.refuse.store(true, Ordering::SeqCst);
+
+    source.storing_rotation_in(&store, "dropbox:me", || {
+        let error = source.bearer().unwrap_err();
+        assert!(matches!(error, Error::TokenNotStored(_)), "{error:?}");
+        assert_eq!(error.code(), "token_not_stored");
+        assert_eq!(save_relay::api::exit_code(&error), 4);
+        assert!(error.to_string().contains("the store is locked"), "{error}");
+        assert!(!error.to_string().contains("rotated-secret-2"), "{error}");
+
+        // Still refused: the store is tried again first, and no access token comes out.
+        let again = source.bearer().unwrap_err();
+        assert_eq!(again.code(), "token_not_stored");
+        assert_eq!(stored(&store, "dropbox:me"), None);
+
+        // The store recovers: the pending token goes in, and the cached access token is used
+        // with no second refresh.
+        store.refuse.store(false, Ordering::SeqCst);
+        assert_eq!(source.bearer().unwrap().expose(), "acc-1");
+        assert_eq!(
+            stored(&store, "dropbox:me").as_deref(),
+            Some("rotated-secret-2")
+        );
+    });
+    assert_eq!(transport.recorded_requests().len(), 1);
+    assert_eq!(source.rotated(), None);
+}
+
+/// A refusal that outlasts the scope leaves the token in `rotated()` for the caller's last try
+/// (`service::storing_rotation`), and once the scope ends no store is written to any more.
+#[test]
+fn after_the_scope_a_rotation_waits_in_rotated_and_no_store_is_written() {
+    set_clock(1000);
+    let transport = Arc::new(MockTransport::new());
+    transport.queue_json(
+        200,
+        r#"{"access_token":"acc-1","expires_in":3600,"refresh_token":"rotated-a"}"#,
+    );
+    let source = TokenSource::new(
+        &DROPBOX,
+        Client {
+            id: "db-app",
+            secret: None,
+        },
+        Secret::new("original-refresh"),
+        transport.clone(),
+        test_clock,
+    );
+    let store = FlakyStore::default();
+    store.refuse.store(true, Ordering::SeqCst);
+    let error = source.storing_rotation_in(&store, "dropbox:me", || source.bearer().unwrap_err());
+    assert_eq!(error.code(), "token_not_stored");
+    assert_eq!(
+        source.rotated().map(|s| s.expose().to_string()).as_deref(),
+        Some("rotated-a")
+    );
+
+    // Outside any scope a new rotation waits in `rotated()` and the store sees no write.
+    store.refuse.store(false, Ordering::SeqCst);
+    source.invalidate();
+    transport.queue_json(
+        200,
+        r#"{"access_token":"acc-2","expires_in":3600,"refresh_token":"rotated-b"}"#,
+    );
+    assert_eq!(source.bearer().unwrap().expose(), "acc-2");
+    assert_eq!(store.writes.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        source.rotated().map(|s| s.expose().to_string()).as_deref(),
+        Some("rotated-b")
+    );
+}
+
+/// `Secret` (every password and token, and so `Tokens`) is marked wipe-on-drop; the wipe itself is
+/// checked in `creds`' unit tests.
+#[test]
+fn secrets_are_marked_wipe_on_drop() {
+    fn wipes_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+    wipes_on_drop::<Secret>();
+}
+
+/// A panic inside `CredentialStore::set` during a rotation must clear the borrowed store pointer,
+/// leave `TokenSource` unpoisoned, and keep the rotated refresh token recoverable via `rotated()`.
+#[test]
+fn a_panicking_store_clears_its_scope_without_poisoning_or_losing_the_rotated_token() {
+    struct PanickingStore;
+    impl CredentialStore for PanickingStore {
+        fn get(&self, _: &str) -> save_relay::Result<Option<Secret>> {
+            Ok(None)
+        }
+        fn set(&self, _: &str, _: &Secret) -> save_relay::Result<()> {
+            panic!("store exploded");
+        }
+        fn delete(&self, _: &str) -> save_relay::Result<()> {
+            Ok(())
+        }
+        fn kind(&self) -> &'static str {
+            "panicking"
+        }
+    }
+
+    set_clock(1000);
+    let transport = Arc::new(MockTransport::new());
+    transport.queue_json(
+        200,
+        r#"{"access_token":"acc-1","expires_in":3600,"refresh_token":"rotated-before-panic"}"#,
+    );
+    let source = TokenSource::new(
+        &DROPBOX,
+        Client {
+            id: "db-app",
+            secret: None,
+        },
+        Secret::new("original-refresh"),
+        transport.clone(),
+        test_clock,
+    );
+
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let store = PanickingStore;
+        source.storing_rotation_in(&store, "dropbox:me", || {
+            let _ = source.bearer();
+        });
+    }));
+    assert!(caught.is_err(), "the store panic propagates");
+
+    // The borrowed `PanickingStore` has been dropped; `TokenSource` is unpoisoned and holds the
+    // unstored rotated token, and a subsequent call outside the scope never dereferences it.
+    assert_eq!(
+        source.rotated().map(|s| s.expose().to_string()).as_deref(),
+        Some("rotated-before-panic")
+    );
+    assert_eq!(source.bearer().unwrap().expose(), "acc-1");
+}
+
+/// Re-entering `TokenSource` from `CredentialStore::set` must not deadlock, and nested
+/// `storing_rotation_in` scopes must restore the outer store on both return and panic.
+#[test]
+fn reentrant_store_and_nested_scopes_do_not_deadlock_and_restore_outer_store() {
+    struct ReentrantStore {
+        source: TokenSource,
+        inner: FlakyStore,
+    }
+    impl CredentialStore for ReentrantStore {
+        fn get(&self, account: &str) -> save_relay::Result<Option<Secret>> {
+            self.inner.get(account)
+        }
+        fn set(&self, account: &str, secret: &Secret) -> save_relay::Result<()> {
+            // Re-enter `TokenSource` (invalidate + nested scope) while storing a rotation.
+            self.source.invalidate();
+            let nested = FlakyStore::default();
+            self.source.storing_rotation_in(&nested, "nested:acc", || {
+                // Nothing rotates here; just verifies nested scope + restore do not deadlock.
+            });
+            self.inner.set(account, secret)
+        }
+        fn delete(&self, account: &str) -> save_relay::Result<()> {
+            self.inner.delete(account)
+        }
+        fn kind(&self) -> &'static str {
+            "reentrant"
+        }
+    }
+
+    set_clock(1000);
+    let transport = Arc::new(MockTransport::new());
+    transport.queue_json(
+        200,
+        r#"{"access_token":"acc-1","expires_in":3600,"refresh_token":"rotated-1"}"#,
+    );
+    transport.queue_json(
+        200,
+        r#"{"access_token":"acc-2","expires_in":3600,"refresh_token":"rotated-2"}"#,
+    );
+    let source = TokenSource::new(
+        &DROPBOX,
+        Client {
+            id: "db-app",
+            secret: None,
+        },
+        Secret::new("original-refresh"),
+        transport.clone(),
+        test_clock,
+    );
+    let outer = ReentrantStore {
+        source: source.clone(),
+        inner: FlakyStore::default(),
+    };
+
+    source.storing_rotation_in(&outer, "dropbox:outer", || {
+        // First refresh triggers `ReentrantStore::set`, which calls `invalidate()` and opens a
+        // nested scope, then stores `rotated-1`.
+        assert_eq!(source.bearer().unwrap().expose(), "acc-1");
+        assert_eq!(
+            stored(&outer.inner, "dropbox:outer").as_deref(),
+            Some("rotated-1")
+        );
+
+        // An inner scope that panics must restore `outer` before unwinding.
+        let inner = FlakyStore::default();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            source.storing_rotation_in(&inner, "dropbox:inner", || {
+                panic!("inner scope failed");
+            });
+        }));
+        assert!(caught.is_err());
+
+        // `invalidate()` cleared the cache, so this refreshes again and must store into `outer`,
+        // not the unwound `inner`.
+        assert_eq!(source.bearer().unwrap().expose(), "acc-2");
+        assert_eq!(
+            stored(&outer.inner, "dropbox:outer").as_deref(),
+            Some("rotated-2")
+        );
+        assert_eq!(inner.writes.load(Ordering::SeqCst), 0);
+    });
+    assert_eq!(source.rotated(), None);
 }

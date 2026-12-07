@@ -66,7 +66,7 @@ fn every_exported_function_is_called_by_the_jni_shim_and_the_swift_wrapper() {
     let jni = read("bindings/android/src/main/cpp/save_relay_jni.c");
     let swift = read("bindings/ios/SaveRelay.swift");
     let names = header_functions();
-    assert!(names.len() >= 17, "{names:?}");
+    assert!(names.len() >= 19, "{names:?}");
     // The sink function is used inside the http callbacks; `free` inside `take`.
     for name in &names {
         let call = format!("{name}(");
@@ -136,6 +136,8 @@ fn each_game_files_function_has_a_native_and_a_wrapper_in_both_languages() {
     for method in [
         "gameFilesPlan",
         "gameFilesDownload",
+        "gameFilesPlanLegacy",
+        "gameFilesDownloadLegacy",
         "gameFilesProgress",
         "gameFilesCancel",
         "gameFilesCleanup",
@@ -194,6 +196,19 @@ fn the_blocked_download_host_code_is_mirrored_in_the_header_and_both_wrappers() 
     assert!(swift.contains(&format!("errorDownloadHostBlocked = {quoted}")));
     let kotlin = read("bindings/android/src/main/kotlin/org/saverelay/SaveRelay.kt");
     assert!(kotlin.contains(&format!("ERROR_DOWNLOAD_HOST_BLOCKED = {quoted}")));
+}
+
+/// The `busy` error code is mirrored across the engine, header and both wrappers.
+#[test]
+fn the_busy_error_code_is_mirrored_in_the_header_and_both_wrappers() {
+    let code = save_relay::Error::Busy("busy".into()).code();
+    assert_eq!(code, "busy");
+    let quoted = format!("\"{code}\"");
+    assert!(read("include/save_relay.h").contains(&quoted));
+    let swift = read("bindings/ios/SaveRelay.swift");
+    assert!(swift.contains(&format!("errorBusy = {quoted}")));
+    let kotlin = read("bindings/android/src/main/kotlin/org/saverelay/SaveRelay.kt");
+    assert!(kotlin.contains(&format!("ERROR_BUSY = {quoted}")));
 }
 
 /// Comments removed (outside string literals), so doc lines and `/* */` blocks never satisfy

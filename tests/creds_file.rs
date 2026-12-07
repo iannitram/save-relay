@@ -319,3 +319,34 @@ fn migrating_delete_on_an_unreadable_file_keeps_the_older_store() {
         "keychain-copy"
     );
 }
+
+#[test]
+fn secrets_that_need_json_escapes_round_trip_and_the_file_is_plain_json() {
+    // K8: reading unescapes each secret itself (not through serde_json's scratch buffer) and
+    // writing sizes its buffer once; neither may change what is stored or the file's format.
+    let dir = Scratch::new("escapes");
+    let store = FileStore::new(dir.file());
+    let odd = "p\"a\\s/s\u{1}\n\té✓😀";
+    store.set("me@cloud.example.org", &secret(odd)).unwrap();
+    store.set("other@x", &secret("plain-token")).unwrap();
+    assert_eq!(text(&store, "me@cloud.example.org").as_deref(), Some(odd));
+    let written = std::fs::read(dir.file()).unwrap();
+    let mut want = std::collections::BTreeMap::new();
+    want.insert("me@cloud.example.org", odd);
+    want.insert("other@x", "plain-token");
+    assert_eq!(written, serde_json::to_vec(&want).unwrap());
+
+    // A file another writer escaped differently (`\/`, `\u` escapes, spaces) reads the same.
+    std::fs::write(
+        dir.file(),
+        br#" { "a@b" : "1\/\/0g\u0041\ud83d\ude00" , "c@d":"x" } "#,
+    )
+    .unwrap();
+    assert_eq!(text(&store, "a@b").as_deref(), Some("1//0gA😀"));
+    assert_eq!(text(&store, "c@d").as_deref(), Some("x"));
+
+    // A value that is not a string is an unreadable file, as before.
+    std::fs::write(dir.file(), br#"{"a@b": 7}"#).unwrap();
+    let error = store.get("a@b").unwrap_err();
+    assert_eq!(error.code(), "credentials");
+}

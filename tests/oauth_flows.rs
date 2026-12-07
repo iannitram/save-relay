@@ -781,6 +781,32 @@ fn pending_round_trips_through_secret() {
 }
 
 #[test]
+fn pending_with_escaped_parts_round_trips_and_errors_quote_nothing() {
+    // K8: written into one exact buffer and read back without serde_json's scratch buffer.
+    let pending = Pending {
+        service: Service::Gdrive,
+        url: "https://www.google.com/device?x=\"y\"".into(),
+        user_code: Some("AB\\CD".into()),
+        expires_at: u64::MAX,
+        interval: 7,
+        secret: Secret::new("dev\"ice\\code/é\u{1}"),
+    };
+    let stored = pending.to_secret();
+    assert_eq!(Pending::from_secret(&stored).unwrap(), pending);
+
+    // A record whose secret is not a string, or whose other fields hold the wrong type, is
+    // refused without repeating any value.
+    for bad in [
+        r#"{"service":"gdrive","url":"u","user_code":null,"expires_at":1,"interval":1,"secret":7}"#,
+        r#"{"service":"gdrive","url":"u","user_code":null,"expires_at":"leaked-9f3a","interval":1,"secret":"s"}"#,
+    ] {
+        let err = Pending::from_secret(&Secret::new(bad)).unwrap_err();
+        assert!(matches!(err, Error::Credentials(_)));
+        assert!(!err.to_string().contains("leaked-9f3a"), "{err}");
+    }
+}
+
+#[test]
 fn in_game_mode_cases() {
     // 1. gamescope on Linux
     let var_gamescope = |k: &str| match k {

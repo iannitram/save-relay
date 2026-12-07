@@ -487,13 +487,18 @@ fn before_play(
         report_note(&report);
         return;
     };
-    if let Err(error) = store.save_pending(&choice) {
+    // Say this wrap is waiting before the choice is there to answer. An answer that finds the
+    // choice but no waiting wrap applies itself as a late answer and removes the choice, and
+    // this wrap would then read that as no answer (#334).
+    if let Err(error) = store.set_waiting(game, true) {
         note(format!("{error}; starting on this machine's saves"));
         return;
     }
-    if let Err(error) = store.set_waiting(game, true) {
+    if let Err(error) = store.save_pending(&choice) {
         note(format!("{error}; starting on this machine's saves"));
-        clear_pending(store, game);
+        if let Err(error) = store.set_waiting(game, false) {
+            note(error);
+        }
         return;
     }
     note(choice_line(game, &choice));

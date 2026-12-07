@@ -5,8 +5,10 @@ package org.saverelay
  * singleton): the native library holds one host (credentials and network) at a time, and the
  * newest successfully initialised instance owns it.
  *
- * Threading: every method may block on the network or the disk, so call all of them off the main
- * thread. The game-file methods are meant to be used from several threads at once: run
+ * Threading: every method may block on the network, disk, or a game lock, so call all of them
+ * off the main thread. Save-sync calls for one game serialize through a per-game lock (a second
+ * call waits up to 10 seconds, then answers [ERROR_BUSY]); calls for different games may run at
+ * once. The game-file methods are meant to be used from several threads at once: run
  * [gameFilesDownload] on one background thread (a foreground service for gigabytes) and call
  * [gameFilesProgress] and [gameFilesCancel] from others; they return at once. One download runs
  * at a time per process. See `include/save_relay.h` for the full contract (version 1).
@@ -82,6 +84,39 @@ class SaveRelay(
     fun status(manifestJson: String?, savesDir: String?): String =
         take(nativeStatus(manifestJson, savesDir))
 
+    /**
+     * Play anyway: `pull --anyway`, after [pull] answered `held` (another device has the game
+     * open; `data.held` names it). The saves come down past that device's open-elsewhere mark
+     * and this device writes its own. The envelope is [pull]'s.
+     */
+    fun pullAnyway(manifestJson: String?, savesDir: String?, resolve: String? = null): String =
+        take(nativePullAnyway(manifestJson, savesDir, resolve))
+
+    /** The server's history of [game] (a manifest id), newest first: the `history` envelope. */
+    fun history(game: String?): String = take(nativeHistory(game))
+
+    /**
+     * Brings back the history entry [entry] into [savesDir] as the newest revision: the `restore`
+     * envelope. Unsynced local changes are kept first as an entry (`data.backup`).
+     */
+    fun restore(manifestJson: String?, savesDir: String?, entry: String?): String =
+        take(nativeRestore(manifestJson, savesDir, entry))
+
+    /** Every game this device remembers, who has it open and the server's side: `where`. */
+    fun whereOpen(): String = take(nativeWhereOpen())
+
+    /**
+     * Signs this device out (`sign-out`): every credential of the setup goes through
+     * [SaveRelayHost.credentialDelete], then the setup is forgotten. Saves stay.
+     */
+    fun signOut(): String = take(nativeSignOut())
+
+    /**
+     * Whether this device is set up, for which service and account (`status` with no game:
+     * `data.configured`, `data.service`, `data.account`). Reads no credential and no network.
+     */
+    fun accountStatus(): String = take(nativeAccountStatus())
+
     fun setup(
         server: String?,
         user: String?,
@@ -119,6 +154,22 @@ class SaveRelay(
     // carries `error.class`
     // ("retryable", "not_yet_uploaded", "reauth_needed" or "fatal"). Contract version
     // [GAME_FILES_VERSION]; the header `include/save_relay.h` is the reference.
+    //
+    // Layout: `game-files/<appId>/android/manifest.json` with the payload under
+    // `game-files/<appId>/android/files/`; the `android` part is the library's own, never a
+    // manifest's. Without that manifest the flat folder of 1.0.0-rc.3 (`game-files/<appId>/`) is
+    // read in place. An app whose files sit in a legacy folder of its own uses
+    // [gameFilesPlanLegacy] and [gameFilesDownloadLegacy].
+    //
+    // Pause is cancel: there is no separate pause call and no "paused" state. A cancel stops
+    // the download after the chunk in flight is durable and keeps the checkpoint, and the next
+    // download call continues from it; only cleanup discards the checkpoint. One download runs at
+    // a time per process; a second answers "busy".
+    //
+    // Free space: a download that needs more bytes than the device has free answers error code
+    // `storage_full` (class `fatal` until space is freed) before the file is fetched; what was
+    // fetched is kept. The plan's `data.bytes_free` and `data.bytes_to_fetch` let the app ask
+    // the player first.
 
     /** The version of the game-file interface the loaded native library speaks (see [GAME_FILES_VERSION]). */
     fun gameFilesVersion(): Int = nativeGameFilesVersion()
@@ -154,6 +205,35 @@ class SaveRelay(
     fun gameFilesDownload(appId: String?, destDir: String?, stateDir: String?): String =
         trackedDownload("game-files-download") {
             take(nativeGameFilesDownload(appId, destDir, stateDir))
+        }
+
+    /**
+     * [gameFilesPlan] for an app whose files sit in a legacy folder (`legacyRoot`, for ACNH
+     * `acnh-universal-game/android`): the manifest is `<legacyRoot>/manifest.json` and the
+     * payload sits beside it. Read in place; nothing on the service is moved. `legacyRoot` is a
+     * plain relative path from the app's own code, never from a manifest.
+     */
+    fun gameFilesPlanLegacy(
+        appId: String?,
+        destDir: String?,
+        stateDir: String?,
+        legacyRoot: String?,
+    ): String = take(nativeGameFilesPlanLegacy(appId, destDir, stateDir, legacyRoot))
+
+    /**
+     * [gameFilesDownload] for an app whose files sit in a legacy folder (see
+     * [gameFilesPlanLegacy]), with the same rules: it blocks, one download runs at a time, a
+     * cancel keeps the checkpoint. A partial legacy folder installs the files that are there
+     * and ends in `not_yet_uploaded`; a later call continues.
+     */
+    fun gameFilesDownloadLegacy(
+        appId: String?,
+        destDir: String?,
+        stateDir: String?,
+        legacyRoot: String?,
+    ): String =
+        trackedDownload("game-files-download") {
+            take(nativeGameFilesDownloadLegacy(appId, destDir, stateDir, legacyRoot))
         }
 
     /**
@@ -292,6 +372,26 @@ class SaveRelay(
 
     private external fun nativeStatus(manifestJson: String?, savesDir: String?): Long
 
+    private external fun nativePullAnyway(
+        manifestJson: String?,
+        savesDir: String?,
+        resolve: String?,
+    ): Long
+
+    private external fun nativeHistory(game: String?): Long
+
+    private external fun nativeRestore(
+        manifestJson: String?,
+        savesDir: String?,
+        entry: String?,
+    ): Long
+
+    private external fun nativeWhereOpen(): Long
+
+    private external fun nativeSignOut(): Long
+
+    private external fun nativeAccountStatus(): Long
+
     private external fun nativeSetup(
         server: String?,
         user: String?,
@@ -321,6 +421,20 @@ class SaveRelay(
         stateDir: String?,
     ): Long
 
+    private external fun nativeGameFilesPlanLegacy(
+        appId: String?,
+        destDir: String?,
+        stateDir: String?,
+        legacyRoot: String?,
+    ): Long
+
+    private external fun nativeGameFilesDownloadLegacy(
+        appId: String?,
+        destDir: String?,
+        stateDir: String?,
+        legacyRoot: String?,
+    ): Long
+
     private external fun nativeGameFilesProgress(): Long
 
     private external fun nativeGameFilesCancel(): Long
@@ -338,7 +452,7 @@ class SaveRelay(
         const val INTERFACE_VERSION = 1
 
         /** The game-file interface version this wrapper was written against (`save_relay_game_files_version`). */
-        const val GAME_FILES_VERSION = 1
+        const val GAME_FILES_VERSION = 2
 
         /** The wait [pushBounded] uses by default: what a destroyed activity can spare. */
         const val FINAL_PUSH_TIMEOUT_MS = 3000
@@ -360,6 +474,12 @@ class SaveRelay(
          * name). A device that is only offline gets `server_unreachable` (class `retryable`).
          */
         const val ERROR_DOWNLOAD_HOST_BLOCKED = "download_host_blocked"
+
+        /**
+         * The `error.code` when another sync holds this game's lock past the 10-second wait, or
+         * another game-file download runs (`class` is `retryable`; retry after a short wait).
+         */
+        const val ERROR_BUSY = "busy"
 
         /** How often [close] repeats its cancel while it waits for a download to return. */
         private const val CANCEL_REPEAT_MS = 200L

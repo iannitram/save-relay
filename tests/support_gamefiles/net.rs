@@ -2,7 +2,7 @@
 //! transport that reaches it through the real `UreqTransport`.
 #![allow(dead_code)]
 
-use super::manifest;
+use super::{manifest, OS};
 use save_relay::clients::Client;
 use save_relay::creds::Secret;
 use save_relay::dropbox::{Dropbox, CONTENT};
@@ -82,11 +82,14 @@ impl RangeServer {
     }
     pub fn put_game(&self, app: &str, files: &[(&str, &[u8])]) {
         self.put(
-            &format!("game-files/{app}/manifest.json"),
+            &format!("game-files/{app}/{OS}/manifest.json"),
             manifest(app, files),
         );
         for (path, bytes) in files {
-            self.put(&format!("game-files/{app}/files/{path}"), bytes.to_vec());
+            self.put(
+                &format!("game-files/{app}/{OS}/files/{path}"),
+                bytes.to_vec(),
+            );
         }
     }
     pub fn set_rev(&self, path: &str, rev: &str) {

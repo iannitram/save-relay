@@ -16,6 +16,25 @@ mod net;
 #[allow(unused_imports)]
 pub use net::*;
 
+/// The `<os>` folder of the standard layout on the machine the tests run on
+/// (`save_relay::gamefiles::HostOs::current()`): fixtures live in `game-files/<app>/<OS>/`.
+pub const OS: &str = if cfg!(target_os = "android") {
+    "android"
+} else if cfg!(target_os = "ios") {
+    "ios"
+} else if cfg!(target_os = "linux") {
+    "linux"
+} else if cfg!(target_os = "macos") {
+    "macos"
+} else {
+    "windows"
+};
+
+/// `OS` as the engine's type.
+pub fn host_os() -> save_relay::gamefiles::HostOs {
+    save_relay::gamefiles::HostOs::from_token(OS).unwrap()
+}
+
 pub fn sha(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
@@ -95,15 +114,14 @@ impl MemorySource {
             probes: Mutex::new(0),
         };
         source.files.lock().unwrap().insert(
-            format!("game-files/{app}/manifest.json"),
+            format!("game-files/{app}/{OS}/manifest.json"),
             manifest(app, files),
         );
         for (path, bytes) in files {
-            source
-                .files
-                .lock()
-                .unwrap()
-                .insert(format!("game-files/{app}/files/{path}"), bytes.to_vec());
+            source.files.lock().unwrap().insert(
+                format!("game-files/{app}/{OS}/files/{path}"),
+                bytes.to_vec(),
+            );
         }
         Arc::new(source)
     }

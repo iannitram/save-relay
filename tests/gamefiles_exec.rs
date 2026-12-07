@@ -23,11 +23,10 @@ fn exec_entries_are_published_executable_and_others_are_not() {
         data.len(),
         sha(&data)
     );
-    source
-        .files
-        .lock()
-        .unwrap()
-        .insert(format!("game-files/{APP}/manifest.json"), json.into_bytes());
+    source.files.lock().unwrap().insert(
+        format!("game-files/{APP}/{OS}/manifest.json"),
+        json.into_bytes(),
+    );
     let root = folder("exec");
     let dest = root.join("game");
     let state = root.join("state");
@@ -72,11 +71,10 @@ fn adopted_exec_file_without_mode_bits_becomes_executable() {
         program.len(),
         sha(&program)
     );
-    source
-        .files
-        .lock()
-        .unwrap()
-        .insert(format!("game-files/{APP}/manifest.json"), json.into_bytes());
+    source.files.lock().unwrap().insert(
+        format!("game-files/{APP}/{OS}/manifest.json"),
+        json.into_bytes(),
+    );
     let root = folder("exec-adopt");
     let dest = root.join("game");
     fs::create_dir_all(dest.join("bin")).unwrap();
