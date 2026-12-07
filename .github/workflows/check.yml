@@ -62,7 +62,7 @@ jobs:
       # The home-network hub (#433): its own feature, so its lint and tests run here too.
       - run: cargo clippy --all-targets --features hub -- -D warnings
       - run: 'cargo test --features hub --lib hub::'
-      - run: cargo test --features hub --test hub_home_network --test hub_pair
+      - run: cargo test --features hub --test hub_home_network --test hub_pair --test hub_channel
 
   msrv:
     # `rust-version` in Cargo.toml is the oldest toolchain the crate builds with. This job reads
@@ -134,7 +134,7 @@ jobs:
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$bin/aarch64-linux-android24-clang"
           export CC_aarch64_linux_android="$bin/aarch64-linux-android24-clang"
           export AR_aarch64_linux_android="$bin/llvm-ar"
-          cargo build --locked --lib --target aarch64-linux-android --no-default-features --features ffi
+          cargo build --locked --lib --target aarch64-linux-android --no-default-features --features ffi,hub
       - name: Compile the JNI shim (Android)
         if: matrix.name == 'android'
         run: |

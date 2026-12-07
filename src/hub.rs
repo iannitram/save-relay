@@ -21,10 +21,14 @@
 //!   man in the middle gets one guess in a million), with the app's own magic and labels
 //!   (`PairWire`: an app that already shipped pairing passes its own values, a new one takes
 //!   `PairWire::for_app`).
+//! - `channel`: the sealed transfer channel (mutual HMAC-SHA256 handshake over fresh 256-bit
+//!   salts and target, then length-prefixed ChaCha20-Poly1305 frames with directional keys and
+//!   monotonic counter nonces), configured per app by `ChannelWire`.
 //!
 //! Failures are `Error::Hub`, or `Error::Pairing(PairFailure)` for a pairing that ended without
 //! a peer; both are code `hub`, and a message never carries a key or a file's bytes.
 
+pub mod channel;
 pub mod net;
 pub mod pair;
 pub mod peers;
@@ -32,6 +36,10 @@ pub mod session;
 pub mod stream;
 
 pub use crate::error::PairFailure;
+pub use channel::{
+    handshake, handshake_device_in, handshake_hub_in, handshake_peer, transfer_error, Channel,
+    ChannelWire, CHUNK_SIZE, SAVE_RELAY_CHANNEL_TAG,
+};
 pub use net::{is_home_network, local_home_address, local_tailnet_address, pick_listen_addresses};
 pub use pair::{
     pair_device_in, pair_failure, pair_hub_in, DeviceAttempt, PairWire, PAIR_VERSION,
