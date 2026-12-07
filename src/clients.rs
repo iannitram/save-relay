@@ -95,7 +95,7 @@ pub const DROPBOX_REDIRECT: &str = "http://127.0.0.1:53710/";
 
 // The backup redirect below is ported from iannitram/ACNH-Universal (MIT)
 // `crates/core/src/relay/loopback.rs` (`BACKUP_PORT`), commit
-// d088071a0c69674ad3d38ca55c1cb2a9a44c6b2e (ACNH #818).
+// d088071a0c69674ad3d38ca55c1cb2a9a44c6b2e, landed in ACNH commit 599b1dd0 (#818).
 
 /// The backup loopback redirect URI for Dropbox, tried when [`DROPBOX_REDIRECT`]'s port is busy
 /// (#489). Its port is below every desktop's dynamic port range (Windows and macOS 49152-65535,

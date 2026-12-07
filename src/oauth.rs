@@ -719,7 +719,7 @@ const DROPBOX_REDIRECTS: [(&str, u16); 2] = [
 /// keeps save-relay's `--no-browser` hint.
 // The fallback below is ported from iannitram/ACNH-Universal (MIT)
 // `crates/core/src/relay/loopback.rs` (`PORT`, `BACKUP_PORT`, `PORTS`, `Loopback::bind`,
-// `bind_first`, `bind_port`), commit d088071a0c69674ad3d38ca55c1cb2a9a44c6b2e (ACNH #818).
+// `bind_first`, `bind_port`), commit d088071a0c69674ad3d38ca55c1cb2a9a44c6b2e, landed in ACNH commit 599b1dd0 (#818).
 fn bind_dropbox_loopback() -> Result<(TcpListener, &'static str)> {
     for &(redirect, port) in &DROPBOX_REDIRECTS {
         if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) {
