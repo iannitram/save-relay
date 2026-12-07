@@ -474,6 +474,63 @@ JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeStatus(
   return (jlong)(intptr_t)line;
 }
 
+JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativePullAnyway(
+    JNIEnv *env, jobject thiz, jstring manifest, jstring saves,
+    jstring resolve) {
+  (void)thiz;
+  const char *manifest_text = ENTER_STRING(manifest);
+  const char *saves_text = ENTER_STRING(saves);
+  const char *resolve_text = ENTER_STRING(resolve);
+  char *line = save_relay_pull_anyway(manifest_text, saves_text, resolve_text);
+  LEAVE_STRING(manifest, manifest_text);
+  LEAVE_STRING(saves, saves_text);
+  LEAVE_STRING(resolve, resolve_text);
+  return (jlong)(intptr_t)line;
+}
+
+JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeHistory(
+    JNIEnv *env, jobject thiz, jstring game) {
+  (void)thiz;
+  const char *game_text = ENTER_STRING(game);
+  char *line = save_relay_history(game_text);
+  LEAVE_STRING(game, game_text);
+  return (jlong)(intptr_t)line;
+}
+
+JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeRestore(
+    JNIEnv *env, jobject thiz, jstring manifest, jstring saves, jstring entry) {
+  (void)thiz;
+  const char *manifest_text = ENTER_STRING(manifest);
+  const char *saves_text = ENTER_STRING(saves);
+  const char *entry_text = ENTER_STRING(entry);
+  char *line = save_relay_restore(manifest_text, saves_text, entry_text);
+  LEAVE_STRING(manifest, manifest_text);
+  LEAVE_STRING(saves, saves_text);
+  LEAVE_STRING(entry, entry_text);
+  return (jlong)(intptr_t)line;
+}
+
+JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeWhereOpen(
+    JNIEnv *env, jobject thiz) {
+  (void)env;
+  (void)thiz;
+  return (jlong)(intptr_t)save_relay_where_open();
+}
+
+JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeSignOut(
+    JNIEnv *env, jobject thiz) {
+  (void)env;
+  (void)thiz;
+  return (jlong)(intptr_t)save_relay_sign_out();
+}
+
+JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeAccountStatus(
+    JNIEnv *env, jobject thiz) {
+  (void)env;
+  (void)thiz;
+  return (jlong)(intptr_t)save_relay_account_status();
+}
+
 JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeSetup(
     JNIEnv *env, jobject thiz, jstring server, jstring user, jstring password,
     jstring device, jstring root) {

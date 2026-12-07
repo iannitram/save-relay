@@ -124,6 +124,38 @@ char *save_relay_checkpoint(const char *manifest_json, const char *saves_dir, co
 char *save_relay_push_bounded(const char *manifest_json, const char *saves_dir,
                               const char *resolve, uint32_t timeout_ms);
 
+/* The rest of what the desktop launcher answers (#373). Each runs the CLI command named and
+ * returns its `--json` envelope, byte for byte.
+ *
+ * Play anyway: `pull --anyway` (command "pull"), after save_relay_pull answered action "held"
+ * (another device has the game open: data.held names it and since when). The saves come down past
+ * the other device's open-elsewhere mark and this device writes its own. Arguments as
+ * save_relay_pull. */
+char *save_relay_pull_anyway(const char *manifest_json, const char *saves_dir,
+                             const char *resolve);
+
+/* `history <game>` (command "history"): the server's entries for `game` (a manifest id,
+ * "<id>-slot-<n>" for a slot), newest first. An entry name is what save_relay_restore takes. */
+char *save_relay_history(const char *game);
+
+/* `restore <game> <entry>` (command "restore"): the saves of history entry `entry` become the
+ * server's newest revision and are written into `saves_dir`; unsynced local changes are kept
+ * first as an entry (data.backup). */
+char *save_relay_restore(const char *manifest_json, const char *saves_dir, const char *entry);
+
+/* `where` (command "where"): every game this device remembers, with the device that has it open
+ * (data.games[].held, this device included) and the server's current side. */
+char *save_relay_where_open(void);
+
+/* `sign-out` (command "sign-out", empty data): every credential of the setup is removed through
+ * `cred_delete`, then the setup is forgotten; a browser sign-in waiting for
+ * save_relay_sign_in_finish is dropped. Saves and remembered games stay. */
+char *save_relay_sign_out(void);
+
+/* `status` with no game (command "status"): data.configured, data.service and data.account
+ * from the saved setup, without asking the credential store or the network. */
+char *save_relay_account_status(void);
+
 /* Nextcloud setup, once per machine. The password goes to `cred_set` only. `device` and `root`
  * may be NULL. */
 char *save_relay_setup(const char *server, const char *user, const char *password,

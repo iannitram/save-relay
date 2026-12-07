@@ -82,6 +82,39 @@ class SaveRelay(
     fun status(manifestJson: String?, savesDir: String?): String =
         take(nativeStatus(manifestJson, savesDir))
 
+    /**
+     * Play anyway: `pull --anyway`, after [pull] answered `held` (another device has the game
+     * open; `data.held` names it). The saves come down past that device's open-elsewhere mark
+     * and this device writes its own. The envelope is [pull]'s.
+     */
+    fun pullAnyway(manifestJson: String?, savesDir: String?, resolve: String? = null): String =
+        take(nativePullAnyway(manifestJson, savesDir, resolve))
+
+    /** The server's history of [game] (a manifest id), newest first: the `history` envelope. */
+    fun history(game: String?): String = take(nativeHistory(game))
+
+    /**
+     * Brings back the history entry [entry] into [savesDir] as the newest revision: the `restore`
+     * envelope. Unsynced local changes are kept first as an entry (`data.backup`).
+     */
+    fun restore(manifestJson: String?, savesDir: String?, entry: String?): String =
+        take(nativeRestore(manifestJson, savesDir, entry))
+
+    /** Every game this device remembers, who has it open and the server's side: `where`. */
+    fun whereOpen(): String = take(nativeWhereOpen())
+
+    /**
+     * Signs this device out (`sign-out`): every credential of the setup goes through
+     * [SaveRelayHost.credentialDelete], then the setup is forgotten. Saves stay.
+     */
+    fun signOut(): String = take(nativeSignOut())
+
+    /**
+     * Whether this device is set up, for which service and account (`status` with no game:
+     * `data.configured`, `data.service`, `data.account`). Reads no credential and no network.
+     */
+    fun accountStatus(): String = take(nativeAccountStatus())
+
     fun setup(
         server: String?,
         user: String?,
@@ -336,6 +369,26 @@ class SaveRelay(
     ): Long
 
     private external fun nativeStatus(manifestJson: String?, savesDir: String?): Long
+
+    private external fun nativePullAnyway(
+        manifestJson: String?,
+        savesDir: String?,
+        resolve: String?,
+    ): Long
+
+    private external fun nativeHistory(game: String?): Long
+
+    private external fun nativeRestore(
+        manifestJson: String?,
+        savesDir: String?,
+        entry: String?,
+    ): Long
+
+    private external fun nativeWhereOpen(): Long
+
+    private external fun nativeSignOut(): Long
+
+    private external fun nativeAccountStatus(): Long
 
     private external fun nativeSetup(
         server: String?,

@@ -1156,3 +1156,531 @@ fn bounded_push_reports_done_late_taken_and_inner_push_errors() {
         b"second"
     );
 }
+
+// ---- #373: the rest of the launcher's commands, envelope for envelope with the CLI ----------
+
+/// The app's credential map as the CLI sees it, so both doors read and write the same store.
+struct AppCreds(&'static Mutex<App>);
+
+impl save_relay::creds::CredentialStore for AppCreds {
+    fn get(&self, account: &str) -> save_relay::error::Result<Option<save_relay::creds::Secret>> {
+        let state = self.0.lock().unwrap();
+        Ok(state
+            .secrets
+            .get(account)
+            .map(|value| save_relay::creds::Secret::new(value.clone())))
+    }
+    fn set(
+        &self,
+        account: &str,
+        secret: &save_relay::creds::Secret,
+    ) -> save_relay::error::Result<()> {
+        let mut state = self.0.lock().unwrap();
+        state
+            .secrets
+            .insert(account.to_string(), secret.expose().to_string());
+        Ok(())
+    }
+    fn delete(&self, account: &str) -> save_relay::error::Result<()> {
+        self.0.lock().unwrap().secrets.remove(account);
+        Ok(())
+    }
+    fn kind(&self) -> &'static str {
+        "host-app"
+    }
+}
+
+/// A fixed clock for building a world, so two builds of it are the same byte for byte.
+const T0: u64 = 1_793_476_260;
+
+impl Device {
+    fn vars(&self) -> save_relay::platform::PathVars {
+        save_relay::platform::PathVars {
+            home: self.root.join("home"),
+            data: self.root.join("data"),
+            config: self.root.join("config"),
+            documents: None,
+        }
+    }
+
+    /// Where the C functions stage the manifest the CLI then reads (`--manifest`).
+    fn staged_manifest(&self) -> PathBuf {
+        save_relay::platform::AppDirs::from_vars(&self.vars())
+            .data
+            .join("ffi")
+            .join("ffi-game.manifest.json")
+    }
+
+    /// One `save-relay ... --json` run on this device's folders and credential map at `now`:
+    /// its envelope line.
+    fn cli(&self, remote: &MemoryRemote, args: &[&str], now: u64, stdin: &str) -> String {
+        let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+        let vars = self.vars();
+        let store =
+            save_relay::local::LocalStore::new(save_relay::platform::AppDirs::from_vars(&vars));
+        let mut input = std::io::Cursor::new(stdin.to_string());
+        let mut out = Vec::new();
+        save_relay::cli::run_with(
+            &args,
+            &mut input,
+            &mut out,
+            remote,
+            &AppCreds(self.state),
+            &store,
+            &vars,
+            now,
+        );
+        String::from_utf8(out).unwrap().trim_end().to_string()
+    }
+
+    /// The `pull`/`restore` arguments the C functions build for this device.
+    fn game_args(&self, command: &str) -> Vec<String> {
+        vec![
+            command.to_string(),
+            "ffi-game".into(),
+            "--manifest".into(),
+            self.staged_manifest().to_str().unwrap().into(),
+            "--saves-dir".into(),
+            self.saves().to_str().unwrap().into(),
+        ]
+    }
+}
+
+/// Write `bytes` to `path` with a fixed modification time.
+fn write_at(path: &Path, bytes: &[u8], time: u64) {
+    std::fs::write(path, bytes).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(time))
+        .unwrap();
+}
+
+fn ok(line: &str) -> Value {
+    let value: Value = serde_json::from_str(line).unwrap_or_else(|e| panic!("{e}: {line}"));
+    assert_eq!(value["ok"], true, "{line}");
+    value
+}
+
+/// The same world every time, on a fixed clock: a tablet set up, its saves pushed in two
+/// revisions, and the game open there (its mark is up: it went to the background with a
+/// checkpoint); a phone set up on the same account with no saves yet. The phone's folders are
+/// `phone` (wiped first); the C functions are not initialised.
+fn world(phone: &str) -> (Device, Arc<MemoryRemote>) {
+    let remote = Arc::new(MemoryRemote::new());
+    let tablet = Device::new(&format!("{phone}-tablet"));
+    let manifest = tablet.root.join("ffi-game.json");
+    std::fs::write(&manifest, MANIFEST).unwrap();
+    let (manifest, saves) = (
+        manifest.to_str().unwrap().to_string(),
+        tablet.saves().to_str().unwrap().to_string(),
+    );
+    let setup = [
+        "setup",
+        "--server",
+        "https://nc.example.org",
+        "--user",
+        "me",
+        "--root",
+        "save-relay",
+    ];
+    let game = ["ffi-game", "--manifest", &manifest, "--saves-dir", &saves];
+    let with = |head: &[&str], tail: &[&str]| -> Vec<String> {
+        head.iter()
+            .chain(game.iter())
+            .chain(tail.iter())
+            .map(|arg| arg.to_string())
+            .collect()
+    };
+    let run = |device: &Device, args: Vec<String>, now: u64, stdin: &str| {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        ok(&device.cli(&remote, &args, now, stdin))
+    };
+    let mut tablet_setup: Vec<String> = setup.iter().map(|arg| arg.to_string()).collect();
+    tablet_setup.extend(["--device".into(), "tablet".into(), "--json".into()]);
+    run(&tablet, tablet_setup, T0, &format!("{PASSWORD}\n"));
+    write_at(&tablet.saves().join("slot1.sav"), b"chapter one", T0 + 30);
+    let pulled = run(&tablet, with(&["pull"], &["--json"]), T0 + 60, "");
+    assert_eq!(pulled["data"]["action"], "pushed", "{pulled}");
+    write_at(&tablet.saves().join("slot1.sav"), b"chapter two", T0 + 90);
+    let saved = run(
+        &tablet,
+        with(&["push"], &["--checkpoint", "--json"]),
+        T0 + 120,
+        "",
+    );
+    assert_eq!(saved["data"]["action"], "pushed", "{saved}");
+
+    let phone = Device::new(phone);
+    let mut phone_setup: Vec<String> = setup.iter().map(|arg| arg.to_string()).collect();
+    phone_setup.extend(["--device".into(), "phone".into(), "--json".into()]);
+    run(&phone, phone_setup, T0 + 200, &format!("{PASSWORD}\n"));
+    std::fs::create_dir_all(phone.staged_manifest().parent().unwrap()).unwrap();
+    std::fs::write(phone.staged_manifest(), MANIFEST).unwrap();
+    (phone, remote)
+}
+
+/// Read and free a returned string, unparsed.
+fn line(pointer: *mut c_char) -> String {
+    assert!(!pointer.is_null());
+    let text = unsafe { CStr::from_ptr(pointer) }
+        .to_str()
+        .unwrap()
+        .to_string();
+    unsafe { save_relay_free(pointer) };
+    text
+}
+
+/// One row of the table: what is done to the world first (through the CLI, on the fixed clock),
+/// the C call, the CLI arguments that must answer the same line, and what that line must say.
+struct Row {
+    name: &'static str,
+    before: fn(&Device, &MemoryRemote),
+    call: fn(&Device) -> String,
+    args: fn(&Device) -> Vec<String>,
+    check: fn(&Device, &Value),
+}
+
+fn game_call(f: GameCall, device: &Device, third: Option<&str>) -> String {
+    let third = third.map(c);
+    line(unsafe {
+        f(
+            c(MANIFEST).as_ptr(),
+            c(device.saves().to_str().unwrap()).as_ptr(),
+            third.as_ref().map_or(std::ptr::null(), |t| t.as_ptr()),
+        )
+    })
+}
+
+/// The oldest history entry of the fixed world (the first revision, "chapter one").
+fn first_entry(device: &Device, remote: &MemoryRemote) -> String {
+    let history = ok(&device.cli(remote, &["history", "ffi-game", "--json"], T0 + 250, ""));
+    let entries = history["data"]["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2, "{history}");
+    entries.last().unwrap()["entry"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+static FIRST_ENTRY: Mutex<String> = Mutex::new(String::new());
+
+fn nothing(_: &Device, _: &MemoryRemote) {}
+
+/// The phone plays anyway on the fixed clock, so it remembers the game and holds its mark.
+fn played_anyway(device: &Device, remote: &MemoryRemote) {
+    let mut args = device.game_args("pull");
+    args.extend(["--anyway".into(), "--json".into()]);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    ok(&device.cli(remote, &args, T0 + 300, ""));
+}
+
+fn with_json(mut args: Vec<String>) -> Vec<String> {
+    args.push("--json".into());
+    args
+}
+
+fn rows() -> Vec<Row> {
+    vec![
+        Row {
+            name: "pull while the tablet has the game open: held",
+            before: nothing,
+            call: |d| game_call(save_relay_pull, d, None),
+            args: |d| with_json(d.game_args("pull")),
+            check: |d, v| {
+                assert_eq!(v["data"]["action"], "held", "{v}");
+                assert_eq!(v["data"]["held"]["device"], "tablet", "{v}");
+                assert!(
+                    !d.saves().join("slot1.sav").exists(),
+                    "held touches nothing"
+                );
+            },
+        },
+        Row {
+            name: "play anyway",
+            before: nothing,
+            call: |d| game_call(save_relay_pull_anyway, d, None),
+            args: |d| {
+                let mut args = d.game_args("pull");
+                args.push("--anyway".into());
+                with_json(args)
+            },
+            check: |d, v| {
+                assert_eq!(v["command"], "pull", "{v}");
+                assert_eq!(v["data"]["action"], "pulled", "{v}");
+                assert_eq!(
+                    std::fs::read(d.saves().join("slot1.sav")).unwrap(),
+                    b"chapter two"
+                );
+            },
+        },
+        Row {
+            name: "play anyway offline",
+            before: |_, remote| remote.set_reachable(false),
+            call: |d| game_call(save_relay_pull_anyway, d, None),
+            args: |d| {
+                let mut args = d.game_args("pull");
+                args.push("--anyway".into());
+                with_json(args)
+            },
+            check: |_, v| assert_eq!(v["data"]["action"], "offline", "{v}"),
+        },
+        Row {
+            name: "play anyway with a bad resolve",
+            before: nothing,
+            call: |d| game_call(save_relay_pull_anyway, d, Some("keep-both")),
+            args: |d| {
+                let mut args = d.game_args("pull");
+                args.extend(["--resolve".into(), "keep-both".into(), "--anyway".into()]);
+                with_json(args)
+            },
+            check: |_, v| assert_eq!(v["ok"], false, "{v}"),
+        },
+        Row {
+            name: "history",
+            before: nothing,
+            call: |_| line(unsafe { save_relay_history(c("ffi-game").as_ptr()) }),
+            args: |_| vec!["history".into(), "ffi-game".into(), "--json".into()],
+            check: |_, v| {
+                assert_eq!(v["command"], "history", "{v}");
+                assert_eq!(v["data"]["entries"].as_array().unwrap().len(), 2, "{v}");
+            },
+        },
+        Row {
+            name: "history of an invalid id",
+            before: nothing,
+            call: |_| line(unsafe { save_relay_history(c("Not A Game").as_ptr()) }),
+            args: |_| vec!["history".into(), "Not A Game".into(), "--json".into()],
+            check: |_, v| assert_eq!(v["error"]["code"], "usage", "{v}"),
+        },
+        Row {
+            name: "history of a game the server never had",
+            before: nothing,
+            call: |_| line(unsafe { save_relay_history(c("other-game").as_ptr()) }),
+            args: |_| vec!["history".into(), "other-game".into(), "--json".into()],
+            check: |_, _| {},
+        },
+        Row {
+            name: "restore the first revision",
+            before: |d, remote| {
+                *FIRST_ENTRY.lock().unwrap() = first_entry(d, remote);
+            },
+            call: |d| {
+                let entry = FIRST_ENTRY.lock().unwrap().clone();
+                game_call(save_relay_restore, d, Some(&entry))
+            },
+            args: |d| {
+                let mut args = d.game_args("restore");
+                args.insert(2, FIRST_ENTRY.lock().unwrap().clone());
+                with_json(args)
+            },
+            check: |d, v| {
+                assert_eq!(v["command"], "restore", "{v}");
+                assert_eq!(v["data"]["revision"], 3, "{v}");
+                assert_eq!(
+                    std::fs::read(d.saves().join("slot1.sav")).unwrap(),
+                    b"chapter one"
+                );
+            },
+        },
+        Row {
+            name: "restore an entry that is not there",
+            before: nothing,
+            call: |d| game_call(save_relay_restore, d, Some("no-such-entry")),
+            args: |d| {
+                let mut args = d.game_args("restore");
+                args.insert(2, "no-such-entry".into());
+                with_json(args)
+            },
+            check: |_, v| assert_eq!(v["ok"], false, "{v}"),
+        },
+        Row {
+            name: "where, after playing anyway",
+            before: played_anyway,
+            call: |_| line(save_relay_where_open()),
+            args: |_| vec!["where".into(), "--json".into()],
+            check: |_, v| {
+                assert_eq!(v["command"], "where", "{v}");
+                assert_eq!(v["data"]["games"][0]["game"], "ffi-game", "{v}");
+                assert_eq!(v["data"]["games"][0]["held"]["device"], "phone", "{v}");
+            },
+        },
+        Row {
+            name: "where, offline",
+            before: |d, remote| {
+                played_anyway(d, remote);
+                remote.set_reachable(false);
+            },
+            call: |_| line(save_relay_where_open()),
+            args: |_| vec!["where".into(), "--json".into()],
+            check: |_, v| assert_eq!(v["ok"], false, "{v}"),
+        },
+        Row {
+            name: "account status",
+            before: nothing,
+            call: |_| line(save_relay_account_status()),
+            args: |_| vec!["status".into(), "--json".into()],
+            check: |_, v| {
+                assert_eq!(v["command"], "status", "{v}");
+                assert_eq!(v["data"]["configured"], true, "{v}");
+                assert_eq!(v["data"]["service"], "nextcloud", "{v}");
+                assert_eq!(v["data"]["account"], "me", "{v}");
+            },
+        },
+        Row {
+            name: "sign-out",
+            before: nothing,
+            call: |_| line(save_relay_sign_out()),
+            args: |_| vec!["sign-out".into(), "--json".into()],
+            check: |d, v| {
+                assert_eq!(v["command"], "sign-out", "{v}");
+                assert!(
+                    d.state.lock().unwrap().secrets.is_empty(),
+                    "cred_delete ran"
+                );
+                let after = envelope(save_relay_account_status());
+                assert_eq!(after["data"]["configured"], false, "{after}");
+            },
+        },
+        Row {
+            name: "account status after sign-out",
+            before: |d, remote| {
+                ok(&d.cli(remote, &["sign-out", "--json"], T0 + 300, ""));
+            },
+            call: |_| line(save_relay_account_status()),
+            args: |_| vec!["status".into(), "--json".into()],
+            check: |_, v| assert_eq!(v["data"]["configured"], false, "{v}"),
+        },
+        Row {
+            name: "where after sign-out",
+            before: |d, remote| {
+                ok(&d.cli(remote, &["sign-out", "--json"], T0 + 300, ""));
+            },
+            call: |_| line(save_relay_where_open()),
+            args: |_| vec!["where".into(), "--json".into()],
+            check: |_, v| assert_eq!(v["error"]["code"], "not_set_up", "{v}"),
+        },
+    ]
+}
+
+/// #373: each new C call answers, byte for byte, the envelope the CLI prints with `--json` for
+/// the same state (the same world built twice on a fixed clock, the same folders and the same
+/// second), `held` and play-anyway included.
+#[test]
+fn each_new_call_answers_the_clis_json_envelope() {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for row in rows() {
+        let mut compared = false;
+        // A row whose C call straddles a second boundary is run again: the CLI gets the second
+        // the C call ran in, and a restore names its new entry by it.
+        for _ in 0..5 {
+            let (phone, remote) = world("table-phone");
+            (row.before)(&phone, &remote);
+            assert_eq!(phone.init(Some(remote.clone()))["ok"], true);
+            let second = save_relay::stamp::now();
+            let from_c = (row.call)(&phone);
+            if save_relay::stamp::now() != second {
+                continue;
+            }
+            let value: Value = serde_json::from_str(&from_c)
+                .unwrap_or_else(|e| panic!("{}: not JSON ({e}): {from_c}", row.name));
+            (row.check)(&phone, &value);
+
+            let (phone, remote) = world("table-phone");
+            (row.before)(&phone, &remote);
+            let args = (row.args)(&phone);
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let from_cli = phone.cli(&remote, &args, second, "");
+            assert_eq!(from_c, from_cli, "{}", row.name);
+            compared = true;
+            break;
+        }
+        assert!(compared, "{}: never ran within one second", row.name);
+    }
+}
+
+#[test]
+fn the_new_calls_refuse_null_arguments_with_their_own_command() {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let device = Device::new("bad-input-373");
+    device.init(Some(Arc::new(MemoryRemote::new())));
+    let null = std::ptr::null();
+    let dir = c(device.saves().to_str().unwrap());
+    for (result, command) in [
+        (
+            envelope(unsafe { save_relay_pull_anyway(null, dir.as_ptr(), null) }),
+            "pull",
+        ),
+        (envelope(unsafe { save_relay_history(null) }), "history"),
+        (
+            envelope(unsafe { save_relay_restore(c(MANIFEST).as_ptr(), dir.as_ptr(), null) }),
+            "restore",
+        ),
+        (
+            envelope(unsafe { save_relay_restore(null, dir.as_ptr(), c("e").as_ptr()) }),
+            "restore",
+        ),
+    ] {
+        assert_eq!(result["ok"], false, "{result}");
+        assert_eq!(result["command"], command, "{result}");
+        assert_eq!(result["error"]["code"], "usage", "{result}");
+    }
+    // Not set up: the CLI's own answers.
+    assert_eq!(
+        envelope(save_relay_account_status())["data"]["configured"],
+        false
+    );
+    let nowhere = envelope(save_relay_where_open());
+    assert_eq!(nowhere["error"]["code"], "not_set_up", "{nowhere}");
+    let signed_out = envelope(save_relay_sign_out());
+    assert_eq!(signed_out["ok"], true, "{signed_out}");
+    assert_eq!(signed_out["command"], "sign-out");
+}
+
+#[test]
+fn the_new_calls_refuse_flag_shaped_arguments_as_usage() {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (phone, remote) = world("flag-input-373");
+    assert_eq!(phone.init(Some(remote))["ok"], true);
+    let dir = c(phone.saves().to_str().unwrap());
+
+    for entry in [
+        "--manifest",
+        "--saves-dir",
+        "--slot",
+        "--json",
+        "--password",
+        "-x",
+    ] {
+        let result = envelope(unsafe {
+            save_relay_restore(c(MANIFEST).as_ptr(), dir.as_ptr(), c(entry).as_ptr())
+        });
+        assert_eq!(result["ok"], false, "{entry}: {result}");
+        assert_eq!(result["command"], "restore", "{entry}: {result}");
+        assert_eq!(result["error"]["code"], "usage", "{entry}: {result}");
+    }
+
+    for resolve in ["--json", "--password"] {
+        let result = envelope(unsafe {
+            save_relay_pull_anyway(c(MANIFEST).as_ptr(), dir.as_ptr(), c(resolve).as_ptr())
+        });
+        assert_eq!(result["ok"], false, "{resolve}: {result}");
+        assert_eq!(result["command"], "pull", "{resolve}: {result}");
+        assert_eq!(result["error"]["code"], "usage", "{resolve}: {result}");
+        assert!(
+            result["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(resolve),
+            "{resolve}: {result}"
+        );
+    }
+
+    for game in ["--json", "--slot", "-h"] {
+        let result = envelope(unsafe { save_relay_history(c(game).as_ptr()) });
+        assert_eq!(result["ok"], false, "{game}: {result}");
+        assert_eq!(result["command"], "history", "{game}: {result}");
+        assert_eq!(result["error"]["code"], "usage", "{game}: {result}");
+    }
+}
