@@ -465,7 +465,12 @@ fn old_folder_removal_error_is_not_silently_ignored() {
     let err = engine::cleanup(&game.state).expect_err("must surface remove_dir failure");
     assert!(matches!(err, Error::Io(_)), "{err:?}");
     drop(held);
-    fs::remove_dir(game.state.join("old")).unwrap();
+    engine::cleanup(&game.state).expect("retry after handle release must remove empty old/");
+    assert!(
+        !game.state.join("old").exists(),
+        "old/ must be removed on retry"
+    );
+    assert!(!game.state.join("update.json").exists());
 }
 
 #[test]
@@ -1007,9 +1012,13 @@ fn a_case_only_rename_with_changed_bytes_and_case_file_to_folder_update() {
     assert!(!state.join("update.json").exists());
     assert!(!state.join("old").exists());
 
-    // A player-edited `Foo.bin` is still a conflict when the new manifest renames it to `foo.bin`.
+    // A player-edited `Foo.bin` is a conflict on a case-insensitive volume when v2 renames it to
+    // `foo.bin`. On a case-sensitive volume `Foo.bin` and `foo.bin` are distinct files: the
+    // player-edited retired `Foo.bin` is left untouched while `foo.bin` and `data/inner.bin` are
+    // installed cleanly.
     let root = folder("update-case-edited");
     let (dest, state) = (root.join("game"), root.join("state"));
+    let case_insensitive = volume_is_case_insensitive(&root);
     engine::run(
         &*v1,
         APP,
@@ -1021,7 +1030,7 @@ fn a_case_only_rename_with_changed_bytes_and_case_file_to_folder_update() {
     )
     .unwrap();
     fs::write(dest.join("Foo.bin"), b"player mod").unwrap();
-    let err = engine::run(
+    let res = engine::run(
         &*v2,
         APP,
         &dest,
@@ -1029,8 +1038,364 @@ fn a_case_only_rename_with_changed_bytes_and_case_file_to_folder_update() {
         &options,
         &AtomicBool::new(false),
         &mut |_| {},
-    )
-    .unwrap_err();
-    assert!(matches!(err, Error::DestinationConflict(_)), "{err:?}");
+    );
+    if case_insensitive {
+        let err = res.unwrap_err();
+        assert!(matches!(err, Error::DestinationConflict(_)), "{err:?}");
+        let entries = dir_names(&dest);
+        assert!(entries.iter().any(|n| n == "Foo.bin"), "{entries:?}");
+        assert!(!entries.iter().any(|n| n == "foo.bin"), "{entries:?}");
+        assert_eq!(fs::read(dest.join("Data")).unwrap(), d1);
+        assert!(!state.join("update.json").exists());
+        assert!(!state.join("old").exists());
+    } else {
+        res.unwrap();
+        let entries = dir_names(&dest);
+        assert!(entries.iter().any(|n| n == "Foo.bin"), "{entries:?}");
+        assert!(entries.iter().any(|n| n == "foo.bin"), "{entries:?}");
+        assert!(!entries.iter().any(|n| n == "Data"), "{entries:?}");
+        assert_eq!(fs::read(dest.join("foo.bin")).unwrap(), a2);
+        assert_eq!(fs::read(dest.join("data/inner.bin")).unwrap(), d2);
+        assert!(!state.join("update.json").exists());
+        assert!(!state.join("old").exists());
+    }
     assert_eq!(fs::read(dest.join("Foo.bin")).unwrap(), b"player mod");
+}
+
+fn old_id(path: &str) -> String {
+    let digest = Sha256::digest(path.as_bytes());
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    hex[..32].to_string()
+}
+
+#[test]
+fn a_case_only_rename_never_moves_a_foreign_or_player_edited_file() {
+    let (keep, old_bytes, new_bytes) = (body(60, 400), body(61, 500), body(62, 500));
+    let options = Options {
+        chunk: 500,
+        sleep: Arc::new(|_| {}),
+        ..Options::default()
+    };
+
+    // Case 1: v1 owns only `keep.bin`; a foreign `Foo.bin` holds v2's `foo.bin` bytes.
+    // The foreign file must never be renamed to `foo.bin`.
+    let root = folder("update-case-foreign");
+    let (dest, state) = (root.join("game"), root.join("state"));
+    let case_insensitive = volume_is_case_insensitive(&root);
+    let v1 = MemorySource::new(APP, &[("keep.bin", &keep)]);
+    let v2 = MemorySource::new(APP, &[("keep.bin", &keep), ("foo.bin", &new_bytes)]);
+    engine::run(
+        &*v1,
+        APP,
+        &dest,
+        &state,
+        &options,
+        &AtomicBool::new(false),
+        &mut |_| {},
+    )
+    .unwrap();
+    fs::write(dest.join("Foo.bin"), &new_bytes).unwrap();
+    let res = engine::run(
+        &*v2,
+        APP,
+        &dest,
+        &state,
+        &options,
+        &AtomicBool::new(false),
+        &mut |_| {},
+    );
+    if case_insensitive {
+        let err = res.expect_err("foreign Foo.bin must conflict rather than rename");
+        assert!(matches!(err, Error::DestinationConflict(_)), "{err:?}");
+        let entries = dir_names(&dest);
+        assert!(entries.iter().any(|n| n == "Foo.bin"), "{entries:?}");
+        assert!(!entries.iter().any(|n| n == "foo.bin"), "{entries:?}");
+        assert!(!state.join("update.json").exists());
+        assert!(!state.join("old").exists());
+    } else {
+        res.unwrap();
+        let entries = dir_names(&dest);
+        assert!(entries.iter().any(|n| n == "Foo.bin"), "{entries:?}");
+        assert!(entries.iter().any(|n| n == "foo.bin"), "{entries:?}");
+        assert_eq!(fs::read(dest.join("foo.bin")).unwrap(), new_bytes);
+    }
+    assert_eq!(fs::read(dest.join("Foo.bin")).unwrap(), new_bytes);
+
+    // Case 2: v1 owns `Foo.bin` with `old_bytes`, then the player edits `Foo.bin` to `new_bytes`,
+    // and v2 requests `foo.bin` with `new_bytes`. The player-edited file must not be moved.
+    let root = folder("update-case-edited-to-new");
+    let (dest, state) = (root.join("game"), root.join("state"));
+    let v1 = MemorySource::new(APP, &[("keep.bin", &keep), ("Foo.bin", &old_bytes)]);
+    let v2 = MemorySource::new(APP, &[("keep.bin", &keep), ("foo.bin", &new_bytes)]);
+    engine::run(
+        &*v1,
+        APP,
+        &dest,
+        &state,
+        &options,
+        &AtomicBool::new(false),
+        &mut |_| {},
+    )
+    .unwrap();
+    fs::write(dest.join("Foo.bin"), &new_bytes).unwrap();
+    let res = engine::run(
+        &*v2,
+        APP,
+        &dest,
+        &state,
+        &options,
+        &AtomicBool::new(false),
+        &mut |_| {},
+    );
+    if case_insensitive {
+        let err = res.expect_err("player-edited Foo.bin must conflict rather than rename");
+        assert!(matches!(err, Error::DestinationConflict(_)), "{err:?}");
+        let entries = dir_names(&dest);
+        assert!(entries.iter().any(|n| n == "Foo.bin"), "{entries:?}");
+        assert!(!entries.iter().any(|n| n == "foo.bin"), "{entries:?}");
+        assert!(!state.join("update.json").exists());
+        assert!(!state.join("old").exists());
+    } else {
+        res.unwrap();
+        let entries = dir_names(&dest);
+        assert!(entries.iter().any(|n| n == "Foo.bin"), "{entries:?}");
+        assert!(entries.iter().any(|n| n == "foo.bin"), "{entries:?}");
+        assert_eq!(fs::read(dest.join("foo.bin")).unwrap(), new_bytes);
+    }
+    assert_eq!(fs::read(dest.join("Foo.bin")).unwrap(), new_bytes);
+}
+
+#[test]
+fn recovery_preserves_foreign_collision_at_rename_temp_slot() {
+    let (foo, keep) = (body(70, 600), body(71, 400));
+    let v1 = MemorySource::new(APP, &[("Foo.bin", &foo), ("keep.bin", &keep)]);
+    let v2 = MemorySource::new(APP, &[("foo.bin", &foo), ("keep.bin", &keep)]);
+    let options = Options {
+        chunk: 500,
+        sleep: Arc::new(|_| {}),
+        ..Options::default()
+    };
+    let foreign = b"foreign collision bytes";
+    let slot = old_id("Foo.bin");
+
+    for at in [Boundary::MovedIn, Boundary::Recorded, Boundary::OldRemoved] {
+        let root = folder(&format!("update-temp-collision-{at:?}"));
+        let (dest, state) = (root.join("game"), root.join("state"));
+        engine::run(
+            &*v1,
+            APP,
+            &dest,
+            &state,
+            &options,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(engine::run(
+            &*v2,
+            APP,
+            &dest,
+            &state,
+            &crash_at(&options, at, 1),
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .is_err());
+
+        fs::create_dir_all(state.join("old")).unwrap();
+        let slot_path = state.join("old").join(&slot);
+        fs::write(&slot_path, foreign).unwrap();
+
+        let err = engine::cleanup(&state)
+            .expect_err(&format!("{at:?}: cleanup must not delete foreign old/<id>"));
+        assert!(
+            matches!(err, Error::DestinationConflict(_)),
+            "{at:?}: {err:?}"
+        );
+        assert_eq!(
+            fs::read(&slot_path).unwrap(),
+            foreign,
+            "{at:?}: foreign bytes must be preserved after cleanup"
+        );
+        assert!(state.join("update.json").is_file(), "{at:?}");
+
+        let err = engine::run(
+            &*v2,
+            APP,
+            &dest,
+            &state,
+            &options,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .expect_err(&format!("{at:?}: rerun must not delete foreign old/<id>"));
+        assert!(
+            matches!(err, Error::DestinationConflict(_)),
+            "{at:?}: {err:?}"
+        );
+        assert_eq!(
+            fs::read(&slot_path).unwrap(),
+            foreign,
+            "{at:?}: foreign bytes must be preserved after rerun"
+        );
+        assert_eq!(fs::read(dest.join("foo.bin")).unwrap(), foo);
+    }
+}
+
+#[test]
+fn distinct_unicode_width_or_normalization_names_conflict_before_any_move() {
+    let (old_bytes, new_bytes, keep) = (body(80, 500), body(81, 600), body(82, 400));
+    let options = Options {
+        chunk: 500,
+        sleep: Arc::new(|_| {}),
+        ..Options::default()
+    };
+
+    // Case 1: fullwidth-F `Ｆoo.bin` (owned by v1) + foreign ASCII `Foo.bin` (same bytes as v1),
+    // v2 requests ASCII `Foo.bin` with new bytes. On volumes where these are distinct files
+    // (NTFS, ext4), staging must conflict before moving `Ｆoo.bin`.
+    let root = folder("update-unicode-fullwidth");
+    let (dest, state) = (root.join("game"), root.join("state"));
+    let fullwidth = "\u{ff26}oo.bin";
+    let ascii = "Foo.bin";
+    let v1 = MemorySource::new(APP, &[(fullwidth, &old_bytes), ("keep.bin", &keep)]);
+    let v2 = MemorySource::new(APP, &[(ascii, &new_bytes), ("keep.bin", &keep)]);
+    engine::run(
+        &*v1,
+        APP,
+        &dest,
+        &state,
+        &options,
+        &AtomicBool::new(false),
+        &mut |_| {},
+    )
+    .unwrap();
+    fs::write(dest.join(ascii), &old_bytes).unwrap();
+    let entries = dir_names(&dest);
+    if entries.iter().any(|n| n == fullwidth) && entries.iter().any(|n| n == ascii) {
+        let err = engine::run(
+            &*v2,
+            APP,
+            &dest,
+            &state,
+            &options,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .expect_err("distinct fullwidth and ASCII files must conflict before any move");
+        assert!(matches!(err, Error::DestinationConflict(_)), "{err:?}");
+        assert_eq!(fs::read(dest.join(fullwidth)).unwrap(), old_bytes);
+        assert_eq!(fs::read(dest.join(ascii)).unwrap(), old_bytes);
+        assert!(!state.join("update.json").exists());
+        assert!(!state.join("old").exists());
+    }
+
+    // Case 2: NFC `café.bin` (owned by v1) + foreign NFD `cafe\u{0301}.bin` (same bytes as v1),
+    // v2 requests NFD `cafe\u{0301}.bin` with new bytes. On non-normalizing volumes (NTFS, ext4),
+    // these are distinct files and must conflict before any move.
+    let root = folder("update-unicode-normalization");
+    let (dest, state) = (root.join("game"), root.join("state"));
+    let nfc = "caf\u{00e9}.bin";
+    let nfd = "cafe\u{0301}.bin";
+    let v1 = MemorySource::new(APP, &[(nfc, &old_bytes), ("keep.bin", &keep)]);
+    let v2 = MemorySource::new(APP, &[(nfd, &new_bytes), ("keep.bin", &keep)]);
+    engine::run(
+        &*v1,
+        APP,
+        &dest,
+        &state,
+        &options,
+        &AtomicBool::new(false),
+        &mut |_| {},
+    )
+    .unwrap();
+    fs::write(dest.join(nfd), &old_bytes).unwrap();
+    let entries = dir_names(&dest);
+    if entries.iter().any(|n| n == nfc) && entries.iter().any(|n| n == nfd) {
+        let err = engine::run(
+            &*v2,
+            APP,
+            &dest,
+            &state,
+            &options,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .expect_err("distinct NFC and NFD files must conflict before any move");
+        assert!(matches!(err, Error::DestinationConflict(_)), "{err:?}");
+        assert_eq!(fs::read(dest.join(nfc)).unwrap(), old_bytes);
+        assert_eq!(fs::read(dest.join(nfd)).unwrap(), old_bytes);
+        assert!(!state.join("update.json").exists());
+        assert!(!state.join("old").exists());
+    }
+
+    // Case 3: file-to-folder with distinct fullwidth `Ｆoo` (owned by v1) and foreign ASCII `Foo`,
+    // v2 requests `Foo/inner.bin`. Must conflict before moving `Ｆoo`.
+    let root = folder("update-unicode-f2d");
+    let (dest, state) = (root.join("game"), root.join("state"));
+    let fw_dir = "\u{ff26}oo";
+    let v1 = MemorySource::new(APP, &[(fw_dir, &old_bytes)]);
+    let v2 = MemorySource::new(APP, &[("Foo/inner.bin", &new_bytes)]);
+    engine::run(
+        &*v1,
+        APP,
+        &dest,
+        &state,
+        &options,
+        &AtomicBool::new(false),
+        &mut |_| {},
+    )
+    .unwrap();
+    fs::write(dest.join("Foo"), b"foreign").unwrap();
+    let entries = dir_names(&dest);
+    if entries.iter().any(|n| n == fw_dir) && entries.iter().any(|n| n == "Foo") {
+        let err = engine::run(
+            &*v2,
+            APP,
+            &dest,
+            &state,
+            &options,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .expect_err(
+            "foreign ASCII Foo blocking Foo/inner.bin must conflict before moving fullwidth",
+        );
+        assert!(matches!(err, Error::DestinationConflict(_)), "{err:?}");
+        assert_eq!(fs::read(dest.join(fw_dir)).unwrap(), old_bytes);
+        assert_eq!(fs::read(dest.join("Foo")).unwrap(), b"foreign");
+        assert!(!state.join("update.json").exists());
+        assert!(!state.join("old").exists());
+    }
+}
+
+#[test]
+fn empty_owned_old_folder_without_journal_is_removed_on_recovery() {
+    let game = installed_v1("update-orphaned-old");
+    game.run(&game.b.v2(), &game.options).unwrap();
+    game.assert_v2_and_clean();
+
+    // Simulate a kill between removing `update.json` and removing empty `old/`.
+    fs::create_dir(game.state.join("old")).unwrap();
+    assert!(!game.state.join("update.json").exists());
+    assert!(game.state.join("old").is_dir());
+
+    // Cleanup removes the empty owned `old/` folder.
+    engine::cleanup(&game.state).unwrap();
+    assert!(!game.state.join("old").exists());
+
+    // A same-manifest run also removes an empty owned `old/` folder.
+    fs::create_dir(game.state.join("old")).unwrap();
+    let done = game.run(&game.b.v2(), &game.options).unwrap();
+    assert_eq!(done.state, State::Complete);
+    assert!(!game.state.join("old").exists());
+
+    // A non-empty `old/` folder without a journal is never deleted.
+    fs::create_dir(game.state.join("old")).unwrap();
+    fs::write(game.state.join("old/unexpected.txt"), b"keep").unwrap();
+    engine::cleanup(&game.state).unwrap();
+    assert_eq!(
+        fs::read(game.state.join("old/unexpected.txt")).unwrap(),
+        b"keep"
+    );
 }

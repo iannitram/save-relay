@@ -76,29 +76,140 @@ impl Record {
         }
     }
 
-    pub(super) fn by_key(&self, case_insensitive: bool) -> HashMap<String, &Owned> {
-        self.files
-            .iter()
-            .map(|f| (match_key(&f.path, case_insensitive), f))
-            .collect()
+    pub(super) fn lookup(&self, case_insensitive: bool) -> OwnedLookup<'_> {
+        OwnedLookup::new(self, case_insensitive)
     }
 }
 
-/// Matching key for a manifest path: folded on a case-insensitive volume, exact otherwise.
-pub(super) fn match_key(path: &str, case_insensitive: bool) -> String {
-    if case_insensitive {
-        manifest::fold_path(path)
-    } else {
-        path.to_string()
+/// Ownership lookup against an earlier install's record: exact path first, and on a
+/// case-insensitive volume an alternate spelling only when `same_entry` proves the volume treats
+/// the two paths as the same filesystem entry.
+pub(super) struct OwnedLookup<'a> {
+    exact: HashMap<&'a str, &'a Owned>,
+    folded: HashMap<String, Vec<&'a Owned>>,
+}
+
+impl<'a> OwnedLookup<'a> {
+    fn new(record: &'a Record, case_insensitive: bool) -> Self {
+        let exact = record.files.iter().map(|f| (f.path.as_str(), f)).collect();
+        let mut folded: HashMap<String, Vec<&'a Owned>> = HashMap::new();
+        if case_insensitive {
+            for f in &record.files {
+                folded
+                    .entry(manifest::fold_path(&f.path))
+                    .or_default()
+                    .push(f);
+            }
+        }
+        Self { exact, folded }
+    }
+
+    pub(super) fn get(&self, dest: Option<&Dir>, path: &str) -> Result<Option<&'a Owned>> {
+        if let Some(&owned) = self.exact.get(path) {
+            return Ok(Some(owned));
+        }
+        let Some(dest) = dest else {
+            return Ok(None);
+        };
+        if let Some(candidates) = self.folded.get(&manifest::fold_path(path)) {
+            for &candidate in candidates {
+                if same_entry(dest, &candidate.path, path)? {
+                    return Ok(Some(candidate));
+                }
+            }
+        }
+        Ok(None)
     }
 }
 
-/// Whether `path` sits strictly beneath the folder `dir` (case-aware on case-insensitive volumes).
-pub(super) fn path_under(path: &str, dir: &str, case_insensitive: bool) -> bool {
-    let path = match_key(path, case_insensitive);
-    let dir = match_key(dir, case_insensitive);
-    path.strip_prefix(&dir)
+/// Whether `a` and `b` refer to the exact same existing filesystem entry under `dest` (same path,
+/// or component-by-component filesystem aliases such as case-only spellings on NTFS or
+/// normalization aliases on APFS). Two distinct directory entries—even if they share
+/// `manifest::fold_path` (like fullwidth `Ｆoo.bin` and ASCII `Foo.bin` on NTFS) or are hard
+/// links to the same inode—return `false`.
+pub(super) fn same_entry(dest: &Dir, a: &str, b: &str) -> Result<bool> {
+    if a == b {
+        return Ok(!matches!(probe(dest, a)?, Found::Missing));
+    }
+    let segs_a: Vec<&str> = a.split('/').collect();
+    let segs_b: Vec<&str> = b.split('/').collect();
+    if segs_a.len() != segs_b.len() {
+        return Ok(false);
+    }
+    let mut current = dest
+        .try_clone()
+        .map_err(|e| Error::Io(format!("cannot open the game folder: {e}")))?;
+    let last = segs_a.len() - 1;
+    for (i, (&sa, &sb)) in segs_a.iter().zip(segs_b.iter()).enumerate() {
+        if sa != sb {
+            if manifest::fold_segment(sa) != manifest::fold_segment(sb) {
+                return Ok(false);
+            }
+            let Some(id_a) = current
+                .file_id(sa)
+                .map_err(|e| io_in("cannot read", a, e))?
+            else {
+                return Ok(false);
+            };
+            let Some(id_b) = current
+                .file_id(sb)
+                .map_err(|e| io_in("cannot read", b, e))?
+            else {
+                return Ok(false);
+            };
+            if id_a != id_b {
+                return Ok(false);
+            }
+            // Two separate directory entries in the same folder (e.g. a hard link between
+            // distinct names) are not aliases of one directory entry.
+            let names = current.names().map_err(|e| io_in("cannot list", a, e))?;
+            if names.iter().any(|n| n == sa) && names.iter().any(|n| n == sb) {
+                return Ok(false);
+            }
+        }
+        if i < last {
+            match current.sub(sa, false) {
+                Ok(next) => current = next,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(e) if is_not_plain(&e) => return Ok(false),
+                Err(e) => return Err(io_in("cannot read", a, e)),
+            }
+        } else if sa == sb
+            && current
+                .file_id(sa)
+                .map_err(|e| io_in("cannot read", a, e))?
+                .is_none()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether `path` sits strictly beneath the folder `dir` on `dest` (exact prefix, or a real
+/// filesystem alias of `dir` on a case-insensitive volume).
+pub(super) fn path_under(
+    dest: &Dir,
+    path: &str,
+    dir: &str,
+    case_insensitive: bool,
+) -> Result<bool> {
+    if path
+        .strip_prefix(dir)
         .is_some_and(|rest| rest.starts_with('/'))
+    {
+        return Ok(true);
+    }
+    if !case_insensitive {
+        return Ok(false);
+    }
+    let dir_depth = dir.split('/').count();
+    let path_segs: Vec<&str> = path.split('/').collect();
+    if path_segs.len() <= dir_depth {
+        return Ok(false);
+    }
+    let prefix = path_segs[..dir_depth].join("/");
+    same_entry(dest, dir, &prefix)
 }
 
 /// Detect at run time whether the volume holding `state` treats names that differ only in letter
@@ -124,11 +235,18 @@ pub(super) fn is_case_insensitive(state: &Dir) -> bool {
     false
 }
 
-/// The leaf entry's real on-disk name inside `rel`'s parent folder, if present. On a
-/// case-insensitive volume, `rel = "foo.bin"` returns `Some("Foo.bin")` when the directory entry
-/// is spelled `Foo.bin`.
+/// The leaf entry's real on-disk name inside `rel`'s parent folder, if `rel` itself exists. On a
+/// case-insensitive volume, `rel = "foo.bin"` returns `Some("Foo.bin")` when `Foo.bin` is the
+/// same filesystem entry (`file_id` matches); names that merely share the stricter manifest fold
+/// (such as fullwidth `Ｆoo.bin` on NTFS) are distinct and never returned.
 pub(super) fn actual_leaf(dest: &Dir, rel: &str) -> Result<Option<String>> {
     let Some((parent, leaf)) = existing_parent(dest, rel) else {
+        return Ok(None);
+    };
+    let Some(target_id) = parent
+        .file_id(leaf)
+        .map_err(|e| io_in("cannot read", rel, e))?
+    else {
         return Ok(None);
     };
     let names = parent.names().map_err(|e| io_in("cannot list", rel, e))?;
@@ -136,9 +254,17 @@ pub(super) fn actual_leaf(dest: &Dir, rel: &str) -> Result<Option<String>> {
         return Ok(Some(exact.clone()));
     }
     let target = manifest::fold_segment(leaf);
-    Ok(names
-        .into_iter()
-        .find(|n| manifest::fold_segment(n) == target))
+    for name in names {
+        if manifest::fold_segment(&name) == target
+            && parent
+                .file_id(&name)
+                .map_err(|e| io_in("cannot read", rel, e))?
+                == Some(target_id)
+        {
+            return Ok(Some(name));
+        }
+    }
+    Ok(None)
 }
 
 /// Whether `rel`'s parent folder holds an entry with `rel`'s exact leaf spelling.
@@ -276,11 +402,13 @@ impl Swap<'_> {
     }
 
     /// Whether `journal` has an `Add` step under `dir` (a retired file becoming a folder).
-    fn has_child_add(&self, journal: &Journal, dir: &str) -> bool {
-        journal
-            .steps
-            .iter()
-            .any(|s| s.action == Action::Add && path_under(&s.path, dir, self.case_insensitive))
+    fn has_child_add(&self, journal: &Journal, dir: &str) -> Result<bool> {
+        for s in journal.steps.iter().filter(|s| s.action == Action::Add) {
+            if path_under(self.dest, &s.path, dir, self.case_insensitive)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Write the journal, then commit it.
@@ -361,10 +489,23 @@ impl Swap<'_> {
             }
         }
         if let Some(old) = self.old(false)? {
+            let mut to_remove = Vec::new();
             for step in journal.steps.iter().filter(|s| s.action != Action::Add) {
+                let want = step.old.as_ref().ok_or_else(|| bad_journal(&step.path))?;
                 let id = step.old_id();
-                old.remove(&id)
-                    .map_err(|e| io_in("cannot remove", &id, e))?;
+                match look_in(&old, &id)? {
+                    Look::Missing => {}
+                    kept if kept.is(want) => to_remove.push(id),
+                    _ => {
+                        return Err(conflict(
+                            step.old_path(),
+                            "the state folder holds an unexpected entry where the replaced file's backup belongs",
+                        ))
+                    }
+                }
+            }
+            for id in &to_remove {
+                old.remove(id).map_err(|e| io_in("cannot remove", id, e))?;
             }
             old.sync().map_err(|e| io_in("cannot sync", OLD, e))?;
             // Close the folder handle before `finish_journal` removes `old/`: Windows holds
@@ -384,7 +525,13 @@ impl Swap<'_> {
         if step.action == Action::Rename {
             let new = step.new.as_ref().ok_or_else(|| bad_journal(&step.path))?;
             if exact_leaf_present(self.dest, &step.path)? && look(self.dest, &step.path)?.is(new) {
-                return Ok(());
+                if kept == Look::Missing || kept.is(want) {
+                    return Ok(());
+                }
+                return Err(conflict(
+                    old_path,
+                    "the state folder holds an unexpected entry where the renamed file's backup belongs",
+                ));
             }
             let here = look(self.dest, old_path)?;
             return match (&here, &kept) {
@@ -427,15 +574,16 @@ impl Swap<'_> {
                     .and_then(|_| parent.sync())
                     .map_err(|e| io_in("cannot remove", old_path, e))
             }
-            // Already out, already replaced, or gone on its own.
-            (Look::Missing, _) => Ok(()),
-            _ if moved_in => Ok(()),
+            // Already out, already replaced, or gone on its own — only when `old/<id>` is empty
+            // or holds the expected old bytes.
+            (Look::Missing, _) if kept == Look::Missing || kept.is(want) => Ok(()),
+            _ if moved_in && (kept == Look::Missing || kept.is(want)) => Ok(()),
             // A retired file that became a folder: already moved out to `old/<id>`, and a child
             // `Add` step has already created the plain folder at `old_path`.
             (Look::Other, Look::File(_))
                 if step.action == Action::Retire
                     && kept.is(want)
-                    && self.has_child_add(journal, old_path)
+                    && self.has_child_add(journal, old_path)?
                     && matches!(
                         probe(self.dest, old_path)?,
                         Found::Entry(Meta {
@@ -457,16 +605,24 @@ impl Swap<'_> {
     fn move_in(&self, old: &Dir, step: &Step) -> Result<()> {
         let new = step.new.as_ref().ok_or_else(|| bad_journal(&step.path))?;
         if step.action == Action::Rename {
+            let want = step.old.as_ref().ok_or_else(|| bad_journal(&step.path))?;
             let id = step.old_id();
             let here = look(self.dest, &step.path)?;
             let kept = look_in(old, &id)?;
             if exact_leaf_present(self.dest, &step.path)? && here.is(new) {
-                if kept.is(new) {
+                if kept == Look::Missing {
+                    return Ok(());
+                }
+                if kept.is(want) {
                     old.remove(&id)
                         .and_then(|_| old.sync())
                         .map_err(|e| io_in("cannot remove", &id, e))?;
+                    return Ok(());
                 }
-                return Ok(());
+                return Err(conflict(
+                    &step.path,
+                    "the state folder holds an unexpected entry where the renamed file's backup belongs",
+                ));
             }
             return match (&here, kept.is(new)) {
                 (Look::Missing, true) => {
@@ -538,7 +694,7 @@ impl Swap<'_> {
             let root = retired.old_path();
             let min_depth = root.split('/').count();
             for added in journal.steps.iter().filter(|s| s.action == Action::Add) {
-                if !path_under(&added.path, root, self.case_insensitive) {
+                if !path_under(self.dest, &added.path, root, self.case_insensitive)? {
                     continue;
                 }
                 let parts: Vec<&str> = added.path.split('/').collect();
@@ -611,10 +767,17 @@ impl Swap<'_> {
                     let here_old = look(self.dest, old_path)?;
                     let kept = look_in(&old, &id)?;
                     if exact_leaf_present(self.dest, old_path)? && here_old.is(want) {
-                        if kept.is(want) {
+                        if kept == Look::Missing {
+                            // Already back and clean.
+                        } else if kept.is(want) {
                             old.remove(&id)
                                 .and_then(|_| old.sync())
                                 .map_err(|e| io_in("cannot remove", &id, e))?;
+                        } else {
+                            return Err(conflict(
+                                old_path,
+                                "undoing the update found an unexpected entry in the state folder's backup slot",
+                            ));
                         }
                     } else if here_old == Look::Missing && kept.is(want) {
                         let (parent, leaf) = parent_of(self.dest, old_path)?;
@@ -677,18 +840,36 @@ impl Swap<'_> {
         self.finish_journal()
     }
 
-    /// The journal goes, then the empty `old/` folder.
+    /// The empty `old/` folder goes first (so a transient removal error leaves the journal for
+    /// retry), then the journal itself.
     fn finish_journal(&self) -> Result<()> {
+        remove_empty_old(self.state)?;
         let sync = |e| io_in("cannot remove", JOURNAL, e);
         self.state.remove(JOURNAL).map_err(sync)?;
-        match self.state.remove_dir(OLD) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            // Only an empty folder goes; an unexpected entry in `old/` is kept rather than deleted.
-            Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
-            Err(e) => return Err(io_in("cannot remove", OLD, e)),
-        }
         self.state.sync().map_err(sync)
+    }
+}
+
+/// Remove `state/old` if it is a plain empty directory. Missing, non-empty, or non-directory
+/// entries are left untouched; any other OS error (such as a Windows sharing error) surfaces so
+/// the next recovery retries.
+fn remove_empty_old(state: &Dir) -> Result<()> {
+    match state.stat(OLD).map_err(|e| io_in("cannot read", OLD, e))? {
+        Some(Meta {
+            kind: Kind::Dir, ..
+        }) => match state.remove_dir(OLD) {
+            Ok(()) => state.sync().map_err(|e| io_in("cannot sync", OLD, e)),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+                ) =>
+            {
+                Ok(())
+            }
+            Err(e) => Err(io_in("cannot remove", OLD, e)),
+        },
+        _ => Ok(()),
     }
 }
 
@@ -699,11 +880,13 @@ fn bad_journal(path: &str) -> Error {
 }
 
 /// Finish or undo an update a kill interrupted. Runs before anything else in a run and in a
-/// cleanup; `app_id` is the run's (a cleanup has none). Nothing to do without a journal.
+/// cleanup; `app_id` is the run's (a cleanup has none). Without a journal, removes any leftover
+/// empty owned `old/` folder (for example after a kill between journal removal and `old/`
+/// removal).
 pub(super) fn recover(state: &Dir, app_id: Option<&str>, crash_at: &Hook) -> Result<()> {
     let bytes = match state.read_small(JOURNAL, LIST_MAX) {
         Ok(Some(bytes)) => bytes,
-        Ok(None) => return Ok(()),
+        Ok(None) => return remove_empty_old(state),
         Err(e) => return Err(io_in("cannot read", JOURNAL, e)),
     };
     let journal: Journal = serde_json::from_slice(&bytes)

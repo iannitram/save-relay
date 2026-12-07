@@ -585,13 +585,6 @@ fn segments(rel: &str) -> (Vec<&str>, &str) {
     (parts, leaf)
 }
 
-fn replace_leaf(rel: &str, new_leaf: &str) -> String {
-    match rel.rsplit_once('/') {
-        Some((dir, _)) => format!("{dir}/{new_leaf}"),
-        None => new_leaf.to_string(),
-    }
-}
-
 /// Look at `rel` under `dest` without creating or following anything.
 fn probe(dest: &Dir, rel: &str) -> Result<Found> {
     let (folders, leaf) = segments(rel);
@@ -922,26 +915,37 @@ pub fn plan(
         .as_ref()
         .and_then(|s| update::read_record(s, app_id, &dest_id))
         .filter(|r| r.manifest_sha256 != manifest.digest);
-    let recorded = earlier
-        .as_ref()
-        .map(|r| r.by_key(case_insensitive))
-        .unwrap_or_default();
-    let wanted_keys: HashSet<String> = manifest
-        .files
-        .iter()
-        .map(|e| update::match_key(&e.path, case_insensitive))
-        .collect();
-    let retired_paths: Vec<&str> = earlier
-        .as_ref()
-        .map(|r| {
-            r.files
-                .iter()
-                .filter(|f| !wanted_keys.contains(&update::match_key(&f.path, case_insensitive)))
-                .map(|f| f.path.as_str())
-                .collect()
-        })
-        .unwrap_or_default();
     let dest = open_existing(dest);
+    let recorded = earlier.as_ref().map(|r| r.lookup(case_insensitive));
+    let wanted_exact: HashSet<&str> = manifest.files.iter().map(|e| e.path.as_str()).collect();
+    let wanted_folded: HashMap<String, &Entry> = if case_insensitive {
+        manifest
+            .files
+            .iter()
+            .map(|e| (manifest::fold_path(&e.path), e))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    let mut retired_paths: Vec<&str> = Vec::new();
+    if let Some(r) = earlier.as_ref() {
+        for f in &r.files {
+            if wanted_exact.contains(f.path.as_str()) {
+                continue;
+            }
+            if case_insensitive {
+                if let (Some(dest), Some(next)) = (
+                    dest.as_ref(),
+                    wanted_folded.get(&manifest::fold_path(&f.path)),
+                ) {
+                    if update::same_entry(dest, &f.path, &next.path)? {
+                        continue;
+                    }
+                }
+            }
+            retired_paths.push(f.path.as_str());
+        }
+    }
     let parts = open_parts_readonly(state_dir);
     let mut plan = Plan {
         app_id: app_id.to_string(),
@@ -965,17 +969,26 @@ pub fn plan(
         }
     };
     for entry in &manifest.files {
-        let key = update::match_key(&entry.path, case_insensitive);
         let found = match &dest {
             Some(dest) => probe(dest, &entry.path)?,
             None => Found::Missing,
         };
-        let under_retired = retired_paths
-            .iter()
-            .any(|gone| update::path_under(&entry.path, gone, case_insensitive));
+        let mut under_retired = false;
+        if let Some(dest) = dest.as_ref() {
+            for &gone in &retired_paths {
+                if update::path_under(dest, &entry.path, gone, case_insensitive)? {
+                    under_retired = true;
+                    break;
+                }
+            }
+        }
         match found {
             Found::Entry(meta) if meta.kind == Kind::File => {
-                if let Some(old) = recorded.get(&key).copied() {
+                let rec = match &recorded {
+                    Some(lookup) => lookup.get(dest.as_ref(), &entry.path)?,
+                    None => None,
+                };
+                if let Some(old) = rec {
                     if old.sig.sha256 != entry.sha256 && old.sig.size == meta.len {
                         // Recorded file replaced by this update (same size or different size):
                         // count as to-fetch, not present and not a conflict.
@@ -1341,40 +1354,57 @@ impl Run<'_> {
         earlier: Option<&Record>,
         case_insensitive: bool,
     ) -> Result<u64> {
-        let recorded = earlier
-            .map(|r| r.by_key(case_insensitive))
-            .unwrap_or_default();
-        let wanted_keys: HashSet<String> = manifest
-            .files
-            .iter()
-            .map(|e| update::match_key(&e.path, case_insensitive))
-            .collect();
-        let retired_paths: Vec<&str> = earlier
-            .map(|r| {
-                r.files
-                    .iter()
-                    .filter(|f| {
-                        !wanted_keys.contains(&update::match_key(&f.path, case_insensitive))
-                    })
-                    .map(|f| f.path.as_str())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let recorded = earlier.map(|r| r.lookup(case_insensitive));
+        let wanted_exact: HashSet<&str> = manifest.files.iter().map(|e| e.path.as_str()).collect();
+        let wanted_folded: HashMap<String, &Entry> = if case_insensitive {
+            manifest
+                .files
+                .iter()
+                .map(|e| (manifest::fold_path(&e.path), e))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        let mut retired_paths: Vec<&str> = Vec::new();
+        if let Some(r) = earlier {
+            for f in &r.files {
+                if wanted_exact.contains(f.path.as_str()) {
+                    continue;
+                }
+                if case_insensitive {
+                    if let Some(next) = wanted_folded.get(&manifest::fold_path(&f.path)) {
+                        if update::same_entry(&self.dirs.dest, &f.path, &next.path)? {
+                            continue;
+                        }
+                    }
+                }
+                retired_paths.push(f.path.as_str());
+            }
+        }
         let mut need = 0u64;
         for entry in &manifest.files {
-            let key = update::match_key(&entry.path, case_insensitive);
             let fetch = match probe(&self.dirs.dest, &entry.path)? {
                 Found::Missing => true,
                 Found::Entry(meta) => {
+                    let rec = match &recorded {
+                        Some(lookup) => lookup.get(Some(&self.dirs.dest), &entry.path)?,
+                        None => None,
+                    };
                     earlier.is_some()
                         && (meta.len != entry.size
-                            || recorded
-                                .get(&key)
-                                .is_some_and(|old| old.sig.sha256 != entry.sha256))
+                            || rec.is_some_and(|old| old.sig.sha256 != entry.sha256))
                 }
-                Found::Blocked => retired_paths
-                    .iter()
-                    .any(|gone| update::path_under(&entry.path, gone, case_insensitive)),
+                Found::Blocked => {
+                    let mut under = false;
+                    for &gone in &retired_paths {
+                        if update::path_under(&self.dirs.dest, &entry.path, gone, case_insensitive)?
+                        {
+                            under = true;
+                            break;
+                        }
+                    }
+                    under
+                }
             };
             if fetch {
                 let have = resumable(Some(&self.dirs.parts), entry);
@@ -1696,25 +1726,31 @@ impl Run<'_> {
         earlier: &Record,
         case_insensitive: bool,
     ) -> Result<Progress> {
-        let owned = earlier.by_key(case_insensitive);
+        let owned = earlier.lookup(case_insensitive);
         // What the earlier install had and this manifest drops, while it is still ours. Found
         // first: a retired file may be the folder a new file goes in. On a case-insensitive
-        // volume, a file kept under another letter case is never retired (unless the volume
-        // itself treats the two spellings as distinct, such as full Unicode folds on NTFS).
-        let wanted: HashMap<String, &Entry> = manifest
-            .files
-            .iter()
-            .map(|e| (update::match_key(&e.path, case_insensitive), e))
-            .collect();
+        // volume, a file kept under another spelling is never retired only when the volume
+        // itself treats the two paths as the same filesystem entry.
+        let wanted_exact: HashSet<&str> = manifest.files.iter().map(|e| e.path.as_str()).collect();
+        let wanted_folded: HashMap<String, &Entry> = if case_insensitive {
+            manifest
+                .files
+                .iter()
+                .map(|e| (manifest::fold_path(&e.path), e))
+                .collect()
+        } else {
+            HashMap::new()
+        };
         let mut retired = Vec::new();
         for gone in &earlier.files {
-            let key = update::match_key(&gone.path, case_insensitive);
-            if let Some(next) = wanted.get(&key) {
-                if gone.path == next.path {
-                    continue;
-                }
-                if !matches!(probe(&self.dirs.dest, &next.path)?, Found::Missing) {
-                    continue;
+            if wanted_exact.contains(gone.path.as_str()) {
+                continue;
+            }
+            if case_insensitive {
+                if let Some(next) = wanted_folded.get(&manifest::fold_path(&gone.path)) {
+                    if update::same_entry(&self.dirs.dest, &gone.path, &next.path)? {
+                        continue;
+                    }
                 }
             }
             if self.near_saves(&gone.path)? {
@@ -1737,16 +1773,15 @@ impl Run<'_> {
                 return Ok(self.stopped());
             }
             // Under a folder that is a retired file now: it moves out before this moves in.
-            let under_retired = retiring
-                .iter()
-                .any(|gone| update::path_under(&entry.path, gone, case_insensitive));
-            let key = update::match_key(&entry.path, case_insensitive);
-            match self.stage(
-                entry,
-                owned.get(&key).copied(),
-                under_retired,
-                case_insensitive,
-            )? {
+            let mut under_retired = false;
+            for &gone in &retiring {
+                if update::path_under(&self.dirs.dest, &entry.path, gone, case_insensitive)? {
+                    under_retired = true;
+                    break;
+                }
+            }
+            let recorded = owned.get(Some(&self.dirs.dest), &entry.path)?;
+            match self.stage(entry, recorded, under_retired, case_insensitive)? {
                 Staged::Stopped => return Ok(self.stopped()),
                 Staged::Kept => {}
                 Staged::Step(step) => steps.push(step),
@@ -1787,30 +1822,42 @@ impl Run<'_> {
         let new = Sig::of(entry);
         let (action, old, old_path) = match update::look(&self.dirs.dest, &entry.path)? {
             Look::File(here) if here == new => {
-                if entry.exec {
-                    let (parent, leaf) = parent_of(&self.dirs.dest, &entry.path)?;
-                    let mark = |e| io_in("cannot mark executable", &entry.path, e);
-                    let file = parent.open_read(leaf).map_err(mark)?;
-                    manifest::make_executable(&file).map_err(mark)?;
-                }
                 if case_insensitive {
                     if let Some(on_disk) = update::actual_leaf(&self.dirs.dest, &entry.path)? {
                         if on_disk != segments(&entry.path).1 {
-                            let old_path = recorded
-                                .map(|r| r.path.clone())
-                                .filter(|p| segments(p).1 == on_disk)
-                                .unwrap_or_else(|| replace_leaf(&entry.path, &on_disk));
+                            let Some(rec) = recorded.filter(|r| {
+                                r.sig == here
+                                    && r.path != entry.path
+                                    && segments(&r.path).1 == on_disk
+                            }) else {
+                                return Err(conflict(
+                                    &entry.path,
+                                    "a file with another letter case is there, and not the one the earlier install left",
+                                ));
+                            };
+                            if entry.exec {
+                                let (parent, leaf) = parent_of(&self.dirs.dest, &entry.path)?;
+                                let mark = |e| io_in("cannot mark executable", &entry.path, e);
+                                let file = parent.open_read(leaf).map_err(mark)?;
+                                manifest::make_executable(&file).map_err(mark)?;
+                            }
                             self.skipped_files += 1;
                             self.finish(entry);
                             return Ok(Staged::Step(Step {
                                 path: entry.path.clone(),
-                                old_path: Some(old_path),
+                                old_path: Some(rec.path.clone()),
                                 action: Action::Rename,
                                 old: Some(here),
                                 new: Some(new),
                             }));
                         }
                     }
+                }
+                if entry.exec {
+                    let (parent, leaf) = parent_of(&self.dirs.dest, &entry.path)?;
+                    let mark = |e| io_in("cannot mark executable", &entry.path, e);
+                    let file = parent.open_read(leaf).map_err(mark)?;
+                    manifest::make_executable(&file).map_err(mark)?;
                 }
                 self.skipped_files += 1;
                 self.finish(entry);
