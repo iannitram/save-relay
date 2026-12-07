@@ -1435,15 +1435,27 @@ pub fn run_report(
     // folder is created: a game for another build or ABI is refused with nothing written.
     judge_roots(dest, state_dir, &options.layout, &options.protected)?;
     let mut watch = HostWatch::default();
-    let Some((manifest, place)) = load_manifest(source, app_id, &options, stop, &mut watch)? else {
-        let mut progress = Progress::new(app_id);
-        progress.state = State::Cancelled;
-        return Ok(Report {
-            progress,
-            downloaded_files: 0,
-            skipped_files: 0,
-            bytes_fetched: 0,
-        });
+    // The observer still hears how a run that ends at the manifest ends, as it did when the
+    // manifest was read inside the run: `error` for a failed read or a refusal, `cancelled`
+    // for a stop (a C host's progress would otherwise stay `running`, then read `error`).
+    let mut progress = Progress::new(app_id);
+    let (manifest, place) = match load_manifest(source, app_id, &options, stop, &mut watch) {
+        Ok(Some(found)) => found,
+        Ok(None) => {
+            progress.state = State::Cancelled;
+            observe(&progress);
+            return Ok(Report {
+                progress,
+                downloaded_files: 0,
+                skipped_files: 0,
+                bytes_fetched: 0,
+            });
+        }
+        Err(error) => {
+            progress.state = State::Error;
+            observe(&progress);
+            return Err(error);
+        }
     };
     let dirs = prepare(dest, state_dir, &options.layout, &options.protected)?;
     let _lock = acquire(&dirs.state)?;

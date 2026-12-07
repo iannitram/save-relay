@@ -95,6 +95,8 @@ pub struct MemorySource {
     pub hook: Mutex<Option<Hook>>,
     /// Fail the next n fetches with `Unreachable`.
     pub fail_next: Mutex<u32>,
+    /// Fail the next n whole-file reads (the manifest) with `Unreachable`.
+    pub fail_reads: Mutex<u32>,
     /// What `content_host` answers (`None`: one host serves everything).
     pub content_host: Mutex<Option<&'static str>>,
     /// What the API probe answers.
@@ -112,6 +114,7 @@ impl MemorySource {
             log: Mutex::new(Vec::new()),
             hook: Mutex::new(None),
             fail_next: Mutex::new(0),
+            fail_reads: Mutex::new(0),
             content_host: Mutex::new(None),
             api_up: Mutex::new(false),
             probes: Mutex::new(0),
@@ -159,6 +162,13 @@ impl GameSource for MemorySource {
     }
     fn read_bounded(&self, path: &str, max: usize) -> save_relay::Result<Vec<u8>> {
         self.reads.lock().unwrap().push(path.into());
+        {
+            let mut fail = self.fail_reads.lock().unwrap();
+            if *fail > 0 {
+                *fail -= 1;
+                return Err(Error::Unreachable("down".into()));
+            }
+        }
         let bytes = self
             .files
             .lock()

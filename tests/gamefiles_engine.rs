@@ -1028,3 +1028,49 @@ fn plan_reports_the_manifests_labels_or_null_when_absent() {
     assert_eq!(plan.build_id.as_deref(), Some("Build-ABC"));
     assert_eq!(plan.nx_game_abi.as_deref(), Some("abi-v1"));
 }
+
+/// The manifest is read before the run's folders are made (#486), but the observer still hears
+/// how a run that ends there ends: `error` for a refusal or a failed read, `cancelled` for a
+/// stop while waiting to retry the read (a C host's progress would otherwise stay `running`).
+#[test]
+fn a_run_that_ends_at_the_manifest_still_tells_the_observer() {
+    let s = setup("observe-refusal");
+    set_labels(&s, Some("OTHER_BUILD"), None);
+    let mut seen = Vec::new();
+    let error = engine::run(
+        &*s.source,
+        APP,
+        &s.dest,
+        &s.state,
+        &expectations(&s, &["THE_BUILD"], None),
+        &AtomicBool::new(false),
+        &mut |p| seen.push(p.state),
+    )
+    .unwrap_err();
+    assert_eq!(error.code(), "incompatible_game_files");
+    assert_eq!(seen.last(), Some(&State::Error), "{seen:?}");
+    assert_only_the_manifest_was_read(&s);
+
+    let s = setup("observe-stop");
+    *s.source.fail_reads.lock().unwrap() = 1;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopper = stop.clone();
+    let options = Options {
+        sleep: Arc::new(move |_| stopper.store(true, Ordering::SeqCst)),
+        ..s.options.clone()
+    };
+    let mut seen = Vec::new();
+    let done = engine::run(
+        &*s.source,
+        APP,
+        &s.dest,
+        &s.state,
+        &options,
+        &stop,
+        &mut |p| seen.push(p.state),
+    )
+    .unwrap();
+    assert_eq!(done.state, State::Cancelled);
+    assert_eq!(seen.last(), Some(&State::Cancelled), "{seen:?}");
+    assert!(s.source.fetches().is_empty());
+}
