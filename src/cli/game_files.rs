@@ -40,6 +40,8 @@ pub enum GameFilesCommand {
         dest: PathBuf,
         state: PathBuf,
         legacy_root: Option<String>,
+        expect_build_ids: Vec<String>,
+        expect_abi: Option<String>,
     },
     /// `game-files download <app-id> --dest <dir> --state <dir> [--chunk <bytes>]
     /// [--retries <n>] [--legacy-root <root>]`
@@ -50,6 +52,8 @@ pub enum GameFilesCommand {
         chunk: Option<u64>,
         retries: Option<u32>,
         legacy_root: Option<String>,
+        expect_build_ids: Vec<String>,
+        expect_abi: Option<String>,
     },
     /// `game-files cleanup --state <dir>`
     Cleanup { state: PathBuf },
@@ -86,20 +90,42 @@ pub(super) fn parse(args: &[&str]) -> Result<GameFilesCommand> {
     };
     match *sub {
         "plan" => {
-            let flags = super::split(rest, &["--dest", "--state", "--legacy-root"], &[])?;
+            let flags = super::split_with(
+                rest,
+                &[
+                    "--dest",
+                    "--state",
+                    "--legacy-root",
+                    "--expect-build-id",
+                    "--expect-abi",
+                ],
+                &[],
+                &["--expect-build-id"],
+            )?;
             super::require(&flags.positionals, 1, &["<app-id>"])?;
             Ok(GameFilesCommand::Plan {
                 app_id: app_id(flags.positionals[0])?,
                 dest: folder(&flags, "--dest")?,
                 state: folder(&flags, "--state")?,
                 legacy_root: legacy_root(&flags)?,
+                expect_build_ids: expect_build_ids(&flags)?,
+                expect_abi: expect_abi(&flags)?,
             })
         }
         "download" => {
-            let flags = super::split(
+            let flags = super::split_with(
                 rest,
-                &["--dest", "--state", "--chunk", "--retries", "--legacy-root"],
+                &[
+                    "--dest",
+                    "--state",
+                    "--chunk",
+                    "--retries",
+                    "--legacy-root",
+                    "--expect-build-id",
+                    "--expect-abi",
+                ],
                 &[],
+                &["--expect-build-id"],
             )?;
             super::require(&flags.positionals, 1, &["<app-id>"])?;
             let chunk = match flags.flag("--chunk") {
@@ -109,7 +135,7 @@ pub(super) fn parse(args: &[&str]) -> Result<GameFilesCommand> {
                     _ => {
                         return Err(Error::Usage(format!(
                             "--chunk must be a whole number of bytes from 1 to {MAX_CHUNK}"
-                        )))
+                        )));
                     }
                 },
             };
@@ -120,7 +146,7 @@ pub(super) fn parse(args: &[&str]) -> Result<GameFilesCommand> {
                     _ => {
                         return Err(Error::Usage(format!(
                             "--retries must be a whole number from 0 to {MAX_RETRIES}"
-                        )))
+                        )));
                     }
                 },
             };
@@ -131,6 +157,8 @@ pub(super) fn parse(args: &[&str]) -> Result<GameFilesCommand> {
                 chunk,
                 retries,
                 legacy_root: legacy_root(&flags)?,
+                expect_build_ids: expect_build_ids(&flags)?,
+                expect_abi: expect_abi(&flags)?,
             })
         }
         "cleanup" => {
@@ -172,6 +200,34 @@ fn legacy_root(flags: &super::Flags<'_>) -> Result<Option<String>> {
             manifest::check_remote_root(root)?;
             Ok(Some(root.to_string()))
         }
+    }
+}
+
+/// `--expect-build-id`, repeatable: the build ids this host accepts. Compared without regard
+/// to case by the engine.
+///
+/// Ported from ACNH-Universal (MIT), `crates/core/src/appgame.rs` (`Manifest::validate`'s
+/// `expected_build_ids`) and `android/java/io/github/acnhrecomp/GameDownload.java`
+/// (`checkStamp`), commit d088071a0c69674ad3d38ca55c1cb2a9a44c6b2e.
+fn expect_build_ids(flags: &super::Flags<'_>) -> Result<Vec<String>> {
+    flags
+        .all("--expect-build-id")
+        .into_iter()
+        .map(|id| {
+            if id.is_empty() {
+                Err(Error::Usage("--expect-build-id must not be empty".into()))
+            } else {
+                Ok(id.to_string())
+            }
+        })
+        .collect()
+}
+
+/// `--expect-abi`: the runtime ABI this host accepts, compared exactly. Empty skips the check.
+fn expect_abi(flags: &super::Flags<'_>) -> Result<Option<String>> {
+    match flags.flag("--expect-abi") {
+        None | Some("") => Ok(None),
+        Some(abi) => Ok(Some(abi.to_string())),
     }
 }
 
@@ -525,6 +581,8 @@ fn options(
     chunk: Option<u64>,
     retries: Option<u32>,
     legacy_root: &Option<String>,
+    expect_build_ids: Vec<String>,
+    expect_abi: Option<String>,
     protected: Vec<PathBuf>,
 ) -> Options {
     let defaults = Options::default();
@@ -536,6 +594,8 @@ fn options(
             Some(root) => Layout::Legacy { root: root.clone() },
             None => Layout::Standard,
         },
+        expect_build_ids,
+        expect_abi,
         ..defaults
     }
 }
@@ -573,6 +633,8 @@ pub(super) fn execute(
             dest,
             state,
             legacy_root,
+            expect_build_ids,
+            expect_abi,
         } => {
             super::load_config(cx)?;
             let protected = refuse_overlaps(Some(dest), state, cx.store, cx)?;
@@ -582,7 +644,14 @@ pub(super) fn execute(
                     app_id,
                     dest,
                     state,
-                    &options(None, None, legacy_root, protected),
+                    &options(
+                        None,
+                        None,
+                        legacy_root,
+                        expect_build_ids.clone(),
+                        expect_abi.clone(),
+                        protected,
+                    ),
                 )
             })?;
             let text = format!(
@@ -616,6 +685,8 @@ pub(super) fn execute(
             chunk,
             retries,
             legacy_root,
+            expect_build_ids,
+            expect_abi,
         } => {
             super::load_config(cx)?;
             let protected = refuse_overlaps(Some(dest), state, cx.store, cx)?;
@@ -632,7 +703,14 @@ pub(super) fn execute(
                     app_id,
                     dest,
                     state,
-                    &options(*chunk, *retries, legacy_root, protected),
+                    &options(
+                        *chunk,
+                        *retries,
+                        legacy_root,
+                        expect_build_ids.clone(),
+                        expect_abi.clone(),
+                        protected,
+                    ),
                     &INTERRUPT,
                     &mut |progress| {
                         if !json {

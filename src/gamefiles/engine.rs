@@ -92,6 +92,14 @@ pub struct Options {
     /// inside one (the configured save folders). The service or FFI layer fills this; an
     /// empty list checks nothing.
     pub protected: Vec<PathBuf>,
+    /// Build ids the host accepts in the manifest's `build_id`: compared without regard to
+    /// case, any one matching passes. An empty list skips the check; when it is not empty and
+    /// the manifest has no label, the manifest is refused.
+    pub expect_build_ids: Vec<String>,
+    /// The runtime ABI the host accepts in the manifest's `nx_game_abi`, compared exactly.
+    /// `None`, or an empty string, skips the check; when one is given and the manifest has no
+    /// label, the manifest is refused.
+    pub expect_abi: Option<String>,
     /// Test hook: when it returns true at a `Boundary`, the run stops there with an error and
     /// cleans nothing up, as a killed process would.
     pub crash_at: Option<Arc<dyn Fn(Boundary) -> bool + Send + Sync>>,
@@ -117,6 +125,8 @@ impl Default for Options {
             free_space: None,
             sleep: default_sleep().clone(),
             protected: Vec::new(),
+            expect_build_ids: Vec::new(),
+            expect_abi: None,
             crash_at: None,
         }
     }
@@ -744,6 +754,55 @@ fn read_manifest(
     })
 }
 
+/// Refuse a manifest the host cannot run: another build id than the host accepts (compared
+/// without regard to case; any one of the host's list passes) or another runtime ABI (compared
+/// exactly). An expectation the host left empty skips its check; one it gave against a manifest
+/// with no such label is refused the same way. The message names the expected values and the
+/// manifest's own, never the remote URL or credentials.
+///
+/// Adapted from ACNH-Universal (MIT), `crates/core/src/appgame.rs` (`Manifest::validate`, the
+/// `expected_build_ids` and `expected_abi` checks) and
+/// `android/java/io/github/acnhrecomp/GameDownload.java` (`checkStamp`), commit
+/// d088071a0c69674ad3d38ca55c1cb2a9a44c6b2e.
+fn check_expectations(manifest: &Manifest, options: &Options) -> Result<()> {
+    if !options.expect_build_ids.is_empty() {
+        let expected = options.expect_build_ids.join(", ");
+        match manifest.build_id.as_deref() {
+            Some(actual)
+                if options
+                    .expect_build_ids
+                    .iter()
+                    .any(|id| id.eq_ignore_ascii_case(actual)) => {}
+            Some(actual) => {
+                return Err(Error::IncompatibleGameFiles(format!(
+                    "the game files are for another build: this host accepts build id {expected}, the manifest has {actual}"
+                )));
+            }
+            None => {
+                return Err(Error::IncompatibleGameFiles(format!(
+                    "the game files carry no build id: this host accepts build id {expected}, the manifest has none"
+                )));
+            }
+        }
+    }
+    if let Some(expected) = options.expect_abi.as_deref().filter(|abi| !abi.is_empty()) {
+        match manifest.nx_game_abi.as_deref() {
+            Some(actual) if actual == expected => {}
+            Some(actual) => {
+                return Err(Error::IncompatibleGameFiles(format!(
+                    "the game files target another runtime ABI: this host accepts {expected}, the manifest has {actual}"
+                )));
+            }
+            None => {
+                return Err(Error::IncompatibleGameFiles(format!(
+                    "the game files carry no runtime ABI: this host accepts {expected}, the manifest has none"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Read and parse the manifest, and settle where this run reads from. `Layout::Standard` is
 /// the host's `<os>` folder; when that folder has no manifest, the flat folder of 1.0.0-rc.3
 /// (`game-files/<app-id>/`) is read in place instead. Which of the two is used follows from
@@ -769,6 +828,7 @@ fn load_manifest(
         Layout::Inline { manifest, prefix } => {
             // The caller supplied the manifest: no request, no retry.
             let parsed = options.layout.parse(manifest, app_id)?;
+            check_expectations(&parsed, options)?;
             return Ok(Some((parsed, Place::Inline(prefix.clone()))));
         }
         Layout::Standard => {
@@ -789,10 +849,9 @@ fn load_manifest(
             .expect("only an inline layout has no remote manifest");
         match read_manifest(source, &path, options, stop, watch) {
             Ok(Some(bytes)) => {
-                return options
-                    .layout
-                    .parse(&bytes, app_id)
-                    .map(|m| Some((m, place.clone())))
+                let parsed = options.layout.parse(&bytes, app_id)?;
+                check_expectations(&parsed, options)?;
+                return Ok(Some((parsed, place.clone())));
             }
             Ok(None) => return Ok(None),
             Err(Error::NotFound(_)) => continue,
@@ -870,6 +929,8 @@ pub fn plan(
     let mut plan = Plan {
         app_id: app_id.to_string(),
         remote_root: place.root(app_id),
+        build_id: manifest.build_id.clone(),
+        nx_game_abi: manifest.nx_game_abi.clone(),
         files_total: manifest.files.len() as u64,
         bytes_total: manifest.total_bytes,
         files_present: 0,
@@ -1063,7 +1124,7 @@ impl Run<'_> {
                         "{} is not in the service folder{}",
                         entry.path,
                         hidden_hint(source)
-                    )))
+                    )));
                 }
                 Err(other) => return Err(other),
             };
@@ -1156,7 +1217,7 @@ impl Run<'_> {
                 None => return Ok(Fetched::Stopped),
                 Some(Chunk::Answer(answer)) => answer,
                 Some(Chunk::Revised) => {
-                    return Err(self.restart(file, entry, "is a different version now"))
+                    return Err(self.restart(file, entry, "is a different version now"));
                 }
             };
             // Identity is bound before a byte is appended. An answer without one cannot be
@@ -1164,14 +1225,14 @@ impl Run<'_> {
             // bytes that never had one: both fail closed and restart the file.
             match (&answer.identity, &partial.rev) {
                 (Some(new), Some(old)) if new != old => {
-                    return Err(self.restart(file, entry, "is a different version now"))
+                    return Err(self.restart(file, entry, "is a different version now"));
                 }
                 (Some(_), None) if partial.durable > 0 => {
                     return Err(self.restart(
                         file,
                         entry,
                         "now reports a version, but the bytes already held have none",
-                    ))
+                    ));
                 }
                 (Some(new), _) => partial.rev = Some(new.clone()),
                 (None, Some(_)) => {
@@ -1179,7 +1240,7 @@ impl Run<'_> {
                         file,
                         entry,
                         "was answered without its version, which the bytes already held need",
-                    ))
+                    ));
                 }
                 (None, None) => {}
             }
@@ -1254,10 +1315,10 @@ impl Run<'_> {
                 return Err(conflict(
                     &entry.path,
                     "something that is not a file is there",
-                ))
+                ));
             }
             Some(md) if md.len != entry.size => {
-                return Err(conflict(&entry.path, "a file of another size is there"))
+                return Err(conflict(&entry.path, "a file of another size is there"));
             }
             Some(_) => {
                 self.notify(0);
@@ -1290,7 +1351,7 @@ impl Run<'_> {
                     return Err(Error::IntegrityFailed(format!(
                         "{} does not match the manifest's size and SHA-256",
                         entry.path
-                    )))
+                    )));
                 }
             }
         }
@@ -1370,6 +1431,20 @@ pub fn run_report(
     options.layout.validate()?;
     let mut options = options.clone();
     options.chunk = options.chunk.clamp(1, MAX_CHUNK);
+    // Judge the roots before any request, and read and check the manifest before either
+    // folder is created: a game for another build or ABI is refused with nothing written.
+    judge_roots(dest, state_dir, &options.layout, &options.protected)?;
+    let mut watch = HostWatch::default();
+    let Some((manifest, place)) = load_manifest(source, app_id, &options, stop, &mut watch)? else {
+        let mut progress = Progress::new(app_id);
+        progress.state = State::Cancelled;
+        return Ok(Report {
+            progress,
+            downloaded_files: 0,
+            skipped_files: 0,
+            bytes_fetched: 0,
+        });
+    };
     let dirs = prepare(dest, state_dir, &options.layout, &options.protected)?;
     let _lock = acquire(&dirs.state)?;
     let mut run = Run {
@@ -1377,8 +1452,7 @@ pub fn run_report(
         app_id,
         dirs,
         options: &options,
-        // Replaced as soon as the manifest is found.
-        place: Place::Flat,
+        place,
         stop,
         observe,
         progress: Progress::new(app_id),
@@ -1386,9 +1460,9 @@ pub fn run_report(
         downloaded_files: 0,
         skipped_files: 0,
         bytes_fetched: 0,
-        watch: HostWatch::default(),
+        watch,
     };
-    let outcome = run.go();
+    let outcome = run.go(manifest);
     match &outcome {
         Ok(progress) => (run.observe)(progress),
         Err(_) => {
@@ -1452,20 +1526,9 @@ pub fn local_status(manifest: &Manifest, dest: &Path, state_dir: &Path) -> Resul
 }
 
 impl Run<'_> {
-    fn go(&mut self) -> Result<Progress> {
+    fn go(&mut self, manifest: Manifest) -> Result<Progress> {
         self.progress.state = State::Running;
         (self.observe)(&self.progress);
-        let Some((manifest, place)) = load_manifest(
-            self.source,
-            self.app_id,
-            self.options,
-            self.stop,
-            &mut self.watch,
-        )?
-        else {
-            return Ok(self.stopped());
-        };
-        self.place = place;
         check_manifest_clear_of_saves(
             Path::new(&self.dirs.dest_id),
             &self.options.protected,

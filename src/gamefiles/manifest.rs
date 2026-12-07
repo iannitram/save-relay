@@ -273,7 +273,7 @@ pub fn parse_with(bytes: &[u8], app_id: &str, mode: Mode<'_>) -> Result<Manifest
     }
     match (&raw.app_id, mode) {
         (Some(id), _) if id != app_id => {
-            return Err(invalid("app_id is not the app that was asked for"))
+            return Err(invalid("app_id is not the app that was asked for"));
         }
         (None, Mode::Standard) => return Err(invalid("app_id is missing")),
         _ => {}

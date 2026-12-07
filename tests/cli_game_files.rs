@@ -1108,3 +1108,138 @@ fn a_download_the_drive_has_no_room_for_is_storage_full_exit_1() {
     let (code, text) = m.line(&m.with("download", ""));
     assert_eq!(code, 1, "{text}");
 }
+
+// ---------------------------------------------------------------------------------------
+// #486: --expect-build-id (repeatable) and --expect-abi on plan and download, also with a
+// legacy root. Ported from ACNH-Universal (MIT), `crates/core/tests/appgame_download.rs`
+// (`download_refuses_mismatched_build_id_or_abi`), commit
+// d088071a0c69674ad3d38ca55c1cb2a9a44c6b2e.
+// ---------------------------------------------------------------------------------------
+
+fn labeled_manifest(
+    app: &str,
+    files: &[(&str, &[u8])],
+    build_id: Option<&str>,
+    abi: Option<&str>,
+) -> Vec<u8> {
+    let mut value: Value = serde_json::from_slice(&manifest(app, files)).unwrap();
+    if let Some(build_id) = build_id {
+        value["build_id"] = Value::String(build_id.into());
+    }
+    if let Some(abi) = abi {
+        value["nx_game_abi"] = Value::String(abi.into());
+    }
+    serde_json::to_vec(&value).unwrap()
+}
+
+#[test]
+fn the_command_line_checks_the_expected_build_and_abi_and_reports_the_labels() {
+    let _turn = serial();
+    let (big, small) = two_files();
+    let m = Machine::signed_in(&[("data/big.bin", &big), ("small.bin", &small)]);
+    m.server.put(
+        &format!("game-files/{APP}/{OS}/manifest.json"),
+        labeled_manifest(
+            APP,
+            &[("data/big.bin", &big), ("small.bin", &small)],
+            Some("Build-ABC"),
+            Some("abi-v1"),
+        ),
+    );
+    // Build ids compare without regard to case, and any one of several passes.
+    let expect = "--expect-build-id other --expect-build-id bUILD-abc --expect-abi abi-v1";
+    let (code, e) = m.json(&m.with("plan", expect));
+    assert_eq!(code, 0, "{e}");
+    assert_eq!(e["data"]["build_id"], "Build-ABC");
+    assert_eq!(e["data"]["nx_game_abi"], "abi-v1");
+    let (code, e) = m.json(&m.with("download", &format!("{expect} --chunk {CHUNK}")));
+    assert_eq!(code, 0, "{e}");
+    assert_eq!(e["data"]["state"], "complete");
+    assert_eq!(fs::read(m.dir("game/data/big.bin")).unwrap(), big);
+
+    // A wrong build id is refused before anything is created or fetched.
+    let m = Machine::signed_in(&[("a.bin", b"abc")]);
+    m.server.put(
+        &format!("game-files/{APP}/{OS}/manifest.json"),
+        labeled_manifest(
+            APP,
+            &[("a.bin", b"abc")],
+            Some("OTHER_BUILD"),
+            Some("abi-v1"),
+        ),
+    );
+    let (code, e) = m.json(&m.with(
+        "download",
+        "--expect-build-id THE_BUILD --expect-abi abi-v1",
+    ));
+    assert_eq!(code, 1, "{e}");
+    assert_eq!(e["error"]["code"], "incompatible_game_files");
+    assert_eq!(e["error"]["class"], "fatal");
+    assert!(!m.dir("game").exists());
+    assert!(!m.dir("state").exists());
+    assert!(m.server.log().iter().all(|(_, range)| range.is_none()));
+
+    // A wrong runtime ABI through plan, and a missing label the host requires.
+    let (code, e) = m.json(&m.with("plan", "--expect-abi abi-v2"));
+    assert_eq!(code, 1, "{e}");
+    assert_eq!(e["error"]["code"], "incompatible_game_files");
+    assert!(!m.dir("game").exists());
+    assert!(!m.dir("state").exists());
+    m.server.put(
+        &format!("game-files/{APP}/{OS}/manifest.json"),
+        labeled_manifest(APP, &[("a.bin", b"abc")], None, Some("abi-v1")),
+    );
+    let (code, e) = m.json(&m.with("plan", "--expect-build-id THE_BUILD"));
+    assert_eq!(code, 1, "{e}");
+    assert_eq!(e["error"]["code"], "incompatible_game_files");
+}
+
+#[test]
+fn the_expected_build_and_abi_are_checked_through_a_legacy_root_too() {
+    let _turn = serial();
+    let m = Machine::bare();
+    m.sign_in();
+    let data = body(7, 500);
+    let root = "acnh-universal-game/android";
+    m.server.put(
+        &format!("{root}/manifest.json"),
+        labeled_manifest_single(
+            root,
+            "lib/game.bin",
+            &data,
+            Some("OTHER_BUILD"),
+            Some("abi-v1"),
+        ),
+    );
+    m.server.put(&format!("{root}/lib/game.bin"), data.clone());
+    let legacy = format!("--legacy-root {root}");
+    let (code, e) = m.json(&m.with(
+        "download",
+        &format!("{legacy} --expect-build-id THE_BUILD --expect-abi abi-v1"),
+    ));
+    assert_eq!(code, 1, "{e}");
+    assert_eq!(e["error"]["code"], "incompatible_game_files");
+    assert!(!m.dir("game").exists());
+    assert!(!m.dir("state").exists());
+    assert!(m.server.log().iter().all(|(_, range)| range.is_none()));
+}
+
+fn labeled_manifest_single(
+    _app: &str,
+    path: &str,
+    bytes: &[u8],
+    build_id: Option<&str>,
+    abi: Option<&str>,
+) -> Vec<u8> {
+    let mut value = serde_json::json!({
+        "version": 1,
+        "files": [{"path": path, "size": bytes.len(), "sha256": sha(bytes)}],
+    });
+    if let Some(build_id) = build_id {
+        value["build_id"] = Value::String(build_id.into());
+    }
+    if let Some(abi) = abi {
+        value["nx_game_abi"] = Value::String(abi.into());
+    }
+    serde_json::to_vec(&value).unwrap()
+}

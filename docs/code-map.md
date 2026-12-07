@@ -368,7 +368,7 @@ A `pull` answer:
 | Code | Meaning |
 |---|---|
 | 0 | done, including `offline` and `deferred` |
-| 1 | `io`, `integrity_failed`, `destination_conflict`, `storage_full`, `busy` |
+| 1 | `io`, `integrity_failed`, `destination_conflict`, `storage_full`, `incompatible_game_files`, `busy` |
 | 2 | `usage`, `manifest_invalid`, `game_unknown`, `no_such_entry`, `save_location_unclear`, `steam_not_found`, `steam_running`, `no_pending_choice` |
 | 3 | `conflict`: a choice is needed, nothing changed |
 | 4 | `not_set_up`, `auth_failed`, `credentials`, `reauth_needed`, `sign_in_failed`, `token_not_stored` |
@@ -383,6 +383,8 @@ On `main` before #331 (19, `Error::code` in `src/error.rs`): `usage` · `manifes
 Added by #331 (25 in all): `range_unsupported` · `remote_changed` (also a replaced revision, `RemoteRevised`) · `integrity_failed` · `destination_conflict` · `busy` · `not_yet_uploaded`. Added by K8 (#380, 26 in all): `token_not_stored` (the service rotated the refresh token and the credential store refused it; exit 4, class `fatal`). Added by #420 (27 in all): `download_host_blocked` (class `fatal`; carries the content host's name; raised by `gamefiles::engine`'s `HostWatch` after 3 content-host failures in a row while `GameSource::api_reachable` answers; Dropbox only, `GameSource::content_host` is `None` for Nextcloud and Drive). Classes (`error.class`): `retryable` (unreachable, rate limited, busy, a replaced revision, a retryable server status), `not_yet_uploaded`, `reauth_needed` (not set up, auth failed, reauth needed) and `fatal` (everything else).
 
 Added by #371 (29 in all): `storage_full` (game files: the device has too little free space for what is still to fetch, checked before a file is fetched, or a write hit a full volume; class `fatal` until space is freed) · `account_full` (any upload: the service said the account is full, which is Dropbox `insufficient_space`, a WebDAV 507 or Drive `storageQuotaExceeded`; class `fatal`). A full account a service reports another way is still `server_error`. The WebDAV client's value for a 507 stays `Error::Server("PUT <path>: 507")` (the locked `tests/webdav_write.rs` pins it); `Error::code` and its text read that shape as `account_full` (`error::webdav_full`).
+
+Added by #486 (30 in all): `incompatible_game_files` (game files: the manifest's `build_id` or `nx_game_abi` is not one the host accepts, checked right after the manifest is read and before any range request; the message names the expected values and the manifest's own; class `fatal`, exit 1).
 
 ### The launcher's flow
 

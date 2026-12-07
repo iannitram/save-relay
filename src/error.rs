@@ -107,6 +107,12 @@ pub enum Error {
     /// Game files: the manifest or a file it lists is not on the service (yet). The owner may
     /// still be uploading it.
     NotYetUploaded(String),
+    /// Game files: the manifest is for another build or runtime ABI than the host accepts, so
+    /// the game could not run here. Raised right after the manifest is read, before any range
+    /// request. The message names the expected values and the manifest's own, never the remote
+    /// URL or credentials. Class `fatal`: the same files stay incompatible until another build
+    /// is uploaded.
+    IncompatibleGameFiles(String),
     /// Game files: the service's content host failed three requests in a row while the same
     /// service's API host answered, so the network blocks that one host (a school or work
     /// Wi-Fi). Carries the host name only, never a URL. Class `fatal`: retrying on this network
@@ -173,6 +179,7 @@ impl Error {
             Error::AccountFull(_) => "account_full",
             Error::Busy(_) => "busy",
             Error::NotYetUploaded(_) => "not_yet_uploaded",
+            Error::IncompatibleGameFiles(_) => "incompatible_game_files",
             Error::DownloadHostBlocked(_) => "download_host_blocked",
         }
     }
@@ -294,13 +301,18 @@ impl fmt::Display for Error {
             Error::Io(m) => write!(f, "{m}"),
             Error::RangeUnsupported(m) => write!(f, "the service does not serve byte ranges: {m}"),
             Error::RemoteChanged(m) => write!(f, "the file changed on the server meanwhile: {m}"),
-            Error::RemoteRevised(m) => write!(f, "the file was replaced on the server meanwhile: {m}"),
-            Error::IntegrityFailed(m) => write!(f, "the downloaded file is not what the manifest lists: {m}"),
+            Error::RemoteRevised(m) => {
+                write!(f, "the file was replaced on the server meanwhile: {m}")
+            }
+            Error::IntegrityFailed(m) => {
+                write!(f, "the downloaded file is not what the manifest lists: {m}")
+            }
             Error::DestinationConflict(m) => write!(f, "{m}"),
             Error::StorageFull(m) => write!(f, "{m}"),
             Error::AccountFull(s) => write!(f, "{}", account_full_text(s)),
             Error::Busy(m) => write!(f, "{m}"),
             Error::NotYetUploaded(m) => write!(f, "not on the server yet: {m}"),
+            Error::IncompatibleGameFiles(m) => write!(f, "{m}"),
             Error::DownloadHostBlocked(host) => write!(
                 f,
                 "this network blocks the download host, though the service itself answers (try another network): {host}"
@@ -320,6 +332,13 @@ impl From<std::io::Error> for Error {
 #[cfg(test)]
 mod class_tests {
     use super::*;
+
+    #[test]
+    fn an_incompatible_game_files_error_is_fatal() {
+        let error = Error::IncompatibleGameFiles("another build".into());
+        assert_eq!(error.code(), "incompatible_game_files");
+        assert_eq!(error.class(), Class::Fatal);
+    }
 
     #[test]
     fn only_a_status_after_a_known_prefix_is_retryable() {
