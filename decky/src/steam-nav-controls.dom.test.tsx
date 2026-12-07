@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import where from "../../panel/src/fixtures/where.json";
 import status from "../../panel/src/fixtures/status-idle.json";
 import history from "../../panel/src/fixtures/history.json";
+import steamGames from "../../panel/src/fixtures/steam-games.json";
 import setup from "../../panel/src/fixtures/setup-gdrive.json";
 import type { GamepadEvent } from "@decky/ui";
 
@@ -152,6 +153,7 @@ beforeEach(() => {
   sim.run.mockImplementation(async (command: string, args: { game?: string }) => {
     const fixture = command === "where" ? where
       : command === "history" ? history
+      : command === "steam-games" ? steamGames
       : command === "setup" ? setup
       : { ...status, data: { ...status.data, game: args.game } };
     return JSON.stringify(fixture);
@@ -195,6 +197,12 @@ async function steamPress(button: number): Promise<GamepadEvent> {
     if (event.defaultPrevented) return;
 
     if (button === DIR_DOWN || button === DIR_UP || button === DIR_LEFT || button === DIR_RIGHT) {
+      // An unconsumed modal direction escapes spatially, regardless of DOM adjacency.
+      if (container.querySelector('[role="dialog"][aria-modal="true"]')) {
+        sim.focusNode(null);
+        headerBtn.focus();
+        return;
+      }
       const leaves = sim.orderedLeaves();
       const idx = leaves.indexOf(current);
       const next = button === DIR_DOWN || button === DIR_RIGHT ? leaves[idx + 1] : leaves[idx - 1];
@@ -216,6 +224,30 @@ async function steamPress(button: number): Promise<GamepadEvent> {
 
 const ringedFocusId = () => container.querySelector<HTMLElement>("[data-focused]")?.dataset.focus ?? null;
 const steamFocusId = () => sim.focused?.el.querySelector<HTMLElement>("[data-focus]")?.dataset.focus ?? null;
+
+async function checkModalDirections(cancel: string, confirm: string) {
+  const dialog = container.querySelector('[role="dialog"][aria-modal="true"]')!;
+  expect(dialog).not.toBeNull();
+  expect(steamFocusId()).toBe(cancel);
+  expect(sim.orderedLeaves().map((n) => n.el.querySelector<HTMLElement>("[data-focus]")?.dataset.focus))
+    .toEqual([cancel, confirm]);
+  // Exercise all four directions from both controls, including each clamped edge.
+  for (const start of [cancel, confirm]) {
+    for (const direction of [DIR_UP, DIR_LEFT, DIR_DOWN, DIR_RIGHT]) {
+      await steamPress(start === cancel ? DIR_LEFT : DIR_RIGHT);
+      expect(steamFocusId()).toBe(start);
+      const event = await steamPress(direction);
+      const expected = direction === DIR_UP || direction === DIR_LEFT ? cancel : confirm;
+      expect(event.defaultPrevented).toBe(true);
+      expect(event.cancelBubble).toBe(true);
+      expect(steamFocusId()).toBe(expected);
+      expect(ringedFocusId()).toBe(expected);
+      expect(document.activeElement).toBe(sim.focused!.el);
+      expect(dialog.contains(document.activeElement)).toBe(true);
+      expect(document.activeElement).not.toBe(headerBtn);
+    }
+  }
+}
 
 describe("Steam navigation tree drives every panel control directly (#475, Design b)", () => {
   it("does not steal focus from Decky's header on mount, then walks every control with zero lost presses", async () => {
@@ -321,30 +353,33 @@ describe("Steam navigation tree drives every panel control directly (#475, Desig
       "confirm",
     ]);
 
-    // Modal edges consume D-pad presses, while Steam still moves between the dialog controls.
-    const up = await steamPress(DIR_UP);
-    expect(up.defaultPrevented).toBe(true);
-    expect(up.cancelBubble).toBe(true);
-    expect(steamFocusId()).toBe("cancel");
-    expect(container.querySelector('[role="dialog"]')!.contains(document.activeElement)).toBe(true);
-
-    const right = await steamPress(DIR_RIGHT);
-    expect(right.defaultPrevented).toBe(false);
-    expect(steamFocusId()).toBe("confirm");
-    const down = await steamPress(DIR_DOWN);
-    expect(down.defaultPrevented).toBe(true);
-    expect(down.cancelBubble).toBe(true);
-    expect(steamFocusId()).toBe("confirm");
-    expect(container.querySelector('[role="dialog"]')!.contains(document.activeElement)).toBe(true);
-
-    const left = await steamPress(DIR_LEFT);
-    expect(left.defaultPrevented).toBe(false);
-    expect(steamFocusId()).toBe("cancel");
+    await checkModalDirections("cancel", "confirm");
 
     // Press B: dialog closes, Steam focus returns to the entry's Restore button.
     await steamPress(CANCEL);
     expect(container.querySelector('[role="dialog"]')).toBeNull();
     expect(steamFocusId()).toBe(`restore:${secondEntry}`);
+    expect(ringedFocusId()).toBe(`restore:${secondEntry}`);
+  });
+
+  it("contains every bulk confirmation direction and returns to Add all on B", async () => {
+    headerBtn.focus();
+    await act(async () => root.render(plugin().content!));
+    await settle();
+    for (let i = 0; i < 6; i++) await steamPress(DIR_DOWN);
+    expect(steamFocusId()).toBe("add-games");
+    await steamPress(OK);
+    expect(steamFocusId()).toBe("back");
+    await steamPress(DIR_DOWN);
+    expect(steamFocusId()).toBe("add-all");
+    await steamPress(OK);
+    await checkModalDirections("bulk-cancel", "bulk-confirm");
+
+    const back = await steamPress(CANCEL);
+    expect(back.defaultPrevented).toBe(true);
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+    expect(steamFocusId()).toBe("add-all");
+    expect(ringedFocusId()).toBe("add-all");
   });
 
   it("fires a pointer click on an inner button only once even when it bubbles to Focusable", async () => {

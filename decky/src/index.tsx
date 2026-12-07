@@ -96,6 +96,8 @@ function DeckyPanel({ run, picture }: {
   const steamNavActive = useRef(false);
   const withinPanel = useRef(false);
   const programmaticFocus = useRef(false);
+  const modalOpener = useRef<string | null>(null);
+  const returnToOpener = useRef(false);
   const userMoveListeners = useRef(new Set<() => void>()).current;
   // Bumped when a picture arrives, so the timeline draws it then (it does not wait for them).
   const [, setArrived] = useState(0);
@@ -176,13 +178,14 @@ function DeckyPanel({ run, picture }: {
     const container = root.current;
     if (!key || !container) return;
     if (key === "Escape") {
+      returnToOpener.current = container.querySelector('[role="dialog"][aria-modal="true"]') !== null;
       if (!pressKey("Escape")) return;
       event.preventDefault();
       event.stopPropagation();
       return;
     }
-    // When Steam's navigation tree owns the control nodes, leave D-pad movement and A (onActivate)
-    // to Steam so DOM focus never moves onto a plain <button> outside its nav tree (#475).
+    // Steam owns navigation outside dialogs and A (onActivate); modal D-pad movement stays
+    // within the dialog regardless of Steam's spatial layout (#475).
     if (hasSteamNav(container)) {
       const modal = container.querySelector<HTMLElement>('[role="dialog"][aria-modal="true"]');
       if (modal && key.startsWith("Arrow")) {
@@ -195,10 +198,18 @@ function DeckyPanel({ run, picture }: {
           return control === active || entry?.el === active;
         });
         const backwards = key === "ArrowUp" || key === "ArrowLeft";
-        // Steam owns moves within the dialog; an edge press must not reach Decky's header.
-        if (at < 0 || (backwards ? at === 0 : at === controls.length - 1)) {
-          event.preventDefault();
-          event.stopPropagation();
+        event.preventDefault();
+        event.stopPropagation();
+        const next = controls[Math.max(0, Math.min(controls.length - 1, at + (backwards ? -1 : 1)))];
+        const entry = next && navNodes.get(next);
+        if (entry) {
+          programmaticFocus.current = true;
+          try {
+            focusSteamNavNode(entry.el, entry.nav.current);
+            markFocus(next);
+          } finally {
+            programmaticFocus.current = false;
+          }
         }
       }
       return;
@@ -218,8 +229,12 @@ function DeckyPanel({ run, picture }: {
 
   const focusHost = useMemo<FocusHost>(() => ({
     focus(el) {
-      const entry = navNodes.get(el);
       const container = root.current;
+      if (returnToOpener.current && !container?.querySelector('[role="dialog"][aria-modal="true"]')) {
+        el = Array.from(container?.querySelectorAll<HTMLElement>("[data-focus]:not([disabled])") ?? [])
+          .find((control) => control.dataset.focus === modalOpener.current) ?? el;
+      }
+      const entry = navNodes.get(el);
       const active = steamNavActive.current
         || isSteamNavElement(entry?.el ?? null, entry?.nav.current ?? null)
         || (container !== null && isSteamNavElement(container, null));
@@ -281,6 +296,10 @@ function DeckyPanel({ run, picture }: {
             const btn = btnRef.current;
             if (!btn || !shouldActivateControl(e, btn)) return;
             withinPanel.current = true;
+            returnToOpener.current = false;
+            if (!root.current?.querySelector('[role="dialog"][aria-modal="true"]')) {
+              modalOpener.current = btn.dataset.focus ?? null;
+            }
             e.preventDefault?.();
             e.stopPropagation?.();
             btn.click();
@@ -290,6 +309,7 @@ function DeckyPanel({ run, picture }: {
             withinPanel.current = true;
             markFocus(btnRef.current);
             if (!programmaticFocus.current) {
+              returnToOpener.current = false;
               for (const listener of userMoveListeners) listener();
             }
           }}
