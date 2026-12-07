@@ -95,7 +95,13 @@ int save_relay_http_respond(SaveRelayHttpSink *sink, uint16_t status, const char
  * game-file download runs: then it answers error code "busy" and keeps the first. */
 char *save_relay_init(const SaveRelayHost *host);
 
-/* `resolve` is NULL, "keep-server" or "keep-local" (the answer to a `conflict`). Before a pull
+/* Save sync holds one OS file lock per game (<data>/locks/<game>.lock) for the length of
+ * save_relay_pull, save_relay_pull_anyway, save_relay_push, save_relay_push_bounded,
+ * save_relay_checkpoint and save_relay_restore. A second sync of the same game waits up to
+ * 10 seconds and then answers error code "busy" (class "retryable"; CLI exit code 1).
+ * Calls for different games never wait on each other. See THREADING below.
+ *
+ * `resolve` is NULL, "keep-server" or "keep-local" (the answer to a `conflict`). Before a pull
  * replaces or deletes a save it copies each such file into `<data>/save-relay/safety/<game>/<UTC
  * stamp>/`, where <data> is the data folder the host gives (the app's own data folder on a
  * phone, never the saves folder); `data.safety_copy` names that folder, or is null when nothing
@@ -230,15 +236,25 @@ char *save_relay_sign_in_finish(const char *redirect_url);
  * record that cannot be read refuses the call the same way. A saves folder the library was
  * never told about cannot be checked: never pass one.
  *
- * THREADING. Every function may block. save_relay_game_files_download blocks until the download
+ * THREADING. Every function may block (disk, credentials, network through `http`, or waiting
+ * on a game lock); call them from a worker thread (a foreground service on Android, a background
+ * queue or task on iOS), never from the UI thread.
+ * Save sync (save_relay_pull, save_relay_pull_anyway, save_relay_push, save_relay_push_bounded,
+ * save_relay_checkpoint, save_relay_restore): two calls for one game serialize through the
+ * per-game OS file lock (<data>/locks/<game>.lock); a second call waits up to 10 seconds and
+ * then answers error code "busy" (class "retryable"; CLI exit code 1). Calls for different
+ * games do not wait on each other and may run at once. Aside from save_relay_push_bounded
+ * (which spawns one worker thread so it can return within `timeout_ms`), save-sync calls run
+ * on the caller's thread.
+ * Game files: save_relay_game_files_download blocks until the download
  * finishes, fails or is cancelled (minutes to hours), and plan, download and the compatibility
  * download make network requests through the `http` callback: call them from a background
  * thread (a foreground service on Android, a background queue or task on iOS), never from the
  * UI thread. save_relay_game_files_progress and save_relay_game_files_cancel return at once and
  * are meant to be called from another thread while a download runs. Every function may be called
- * from any thread. The library never creates threads and never schedules work: the app owns
- * foreground and background execution, and decides when to call download again after the OS
- * stopped it.
+ * from any thread. The library never creates threads (except save_relay_push_bounded) and never
+ * schedules work: the app owns foreground and background execution, and decides when to call
+ * download again after the OS stopped it.
  *
  * ONE DOWNLOAD AT A TIME PER PROCESS. A second download (either download function) while one
  * runs answers error code "busy" (class "retryable") and leaves the running one untouched.

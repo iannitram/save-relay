@@ -151,6 +151,7 @@ fn sync(
     ending: Ending,
 ) -> Result<SyncReport> {
     let id = &game.manifest.id;
+    let _lock = crate::lock::acquire(&store.dirs().data, id)?;
     // #365: the flag goes up before an exit-side push reads or sends anything, so a process that
     // ends mid-push leaves it; only a sync that leaves the saves in step lowers it (below).
     let flag_note = match intent {
@@ -170,7 +171,7 @@ fn sync(
         Intent::Launch if reachable => launch_hold(s, id)?,
         _ => Hold::Free,
     };
-    let local = scan(
+    let (local, skipped_links) = crate::scan::scan_with_skipped_links(
         &game.saves_dir,
         &game.manifest.include,
         &game.manifest.exclude,
@@ -179,6 +180,12 @@ fn sync(
     let view = server_view(state.as_ref(), reachable);
     // The sidecar's place and picture for the cards, and a note for each part left out.
     let mut found = found_in(&game.saves_dir);
+    if !skipped_links.is_empty() {
+        found.notes.push(format!(
+            "symbolic links skipped: {}",
+            skipped_links.join(", ")
+        ));
+    }
     // S12: what the current revision holds that this manifest leaves out is kept, not dropped.
     let (local, left_out) = match state.as_ref() {
         Some(state) => carry_left_out(local, &transfer::without_reserved(&state.save_set()), game),
@@ -1052,7 +1059,7 @@ pub fn status(s: &Session, game: &Game, store: &LocalStore) -> Result<StatusData
     } else {
         Hold::Free
     };
-    let local = scan(
+    let (local, skipped_links) = crate::scan::scan_with_skipped_links(
         &game.saves_dir,
         &game.manifest.include,
         &game.manifest.exclude,
@@ -1079,10 +1086,17 @@ pub fn status(s: &Session, game: &Game, store: &LocalStore) -> Result<StatusData
         }
         _ => None,
     };
-    let message = match &held {
+    let mut message = match &held {
         Some(by) => held_message(by),
         None => status_message(would),
     };
+    if !skipped_links.is_empty() {
+        message = format!(
+            "{} Symbolic links skipped: {}.",
+            message,
+            skipped_links.join(", ")
+        );
+    }
     Ok(StatusData {
         game: id.clone(),
         // The service is the CLI's to name (it holds the config); `sync` does not know it.
@@ -1391,6 +1405,7 @@ fn complete_entry(s: &Session, game: &str, entry: &str) -> bool {
 /// retention and marker pruning run, best-effort, with the backup taking a slot as in `push`.
 pub fn restore(s: &Session, game: &Game, store: &LocalStore, entry: &str) -> Result<RestoreData> {
     let id = &game.manifest.id;
+    let _lock = crate::lock::acquire(&store.dirs().data, id)?;
     let (state, pre, reachable) = read_server(s, id)?;
     if !reachable {
         return Err(Error::Unreachable(format!(
