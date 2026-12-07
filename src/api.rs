@@ -94,7 +94,7 @@ pub struct SyncReport {
     #[serde(default)]
     pub local_card: Option<Card>,
     /// The folder holding the local files this pull replaced, as they were (K6:
-    /// `<data>/safety/<game>/<UTC stamp>/`); `null` when nothing was replaced.
+    /// `<data>/save-relay/safety/<game>/<UTC stamp>/`); `null` when nothing was replaced.
     #[serde(default)]
     pub safety_copy: Option<String>,
 }

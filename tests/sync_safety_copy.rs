@@ -1,5 +1,5 @@
 //! K6 (#437): a pull that replaces local saves first keeps a safety copy of them under
-//! `<data>/safety/<game>/<UTC stamp>/`, names it in the report, keeps the newest three, replaces
+//! `<data>/save-relay/safety/<game>/<UTC stamp>/`, names it in the report, keeps the newest three, replaces
 //! nothing when the copy fails, and stops, with nothing replaced, when the game writes a save
 //! between the scan and the replace. Against `MemoryRemote`; synthetic saves only.
 

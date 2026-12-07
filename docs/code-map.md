@@ -187,7 +187,7 @@ The JSON records `LocalStore` writes, and `steam/cloud.json` through the same wr
 | `src/fake.rs`, `src/fake/` | present | `FakeDropbox`, `FakeDrive` (with resumable uploads) as `Transport`s; compiled into every build, mobile included | tests |
 | `src/transfer.rs` | present | `upload_entry`, `stage_entry`, `commit_staged`, `commit_staged_guarded` and `download_entry_guarded` (K6, #437: a pull's safety copy into `Safety::root` and the check that no save it moves changed since the scan, before and after the copy and after the move aside, rolled back on a change), cards with entries; follows symlinks on download. K5: a save is uploaded from a reader (`Remote::put_file`) and downloaded straight into its part file (`Remote::get_to`, bounded by the recorded size), each hashed as it streams | `Remote`, `scan`, `card` |
 | `src/creds.rs` | present | `Secret` (prints `***`; wiped on drop with the `zeroize` crate, K8; `FileStore` wipes the logins it read), `CredentialStore`, `MemoryStore`, `KeyringStore` (feature `keyring`), `EnvPasswordStore`; `FileStore` (one private `0600` login file) and `MigratingStore` (a one-time move out of an older store) in `creds/file.rs`, for a host whose builds change code identity (#342); the CLI never picks them; `creds/wipe.rs`: crate-internal helpers that keep secrets out of freed memory (JSON written into one exact buffer, JSON strings unescaped without serde_json's scratch buffer, a lossy text and a line in one allocation, a reader whose outgrown buffers are wiped; K8) | `cli`, `service`, `ffi`, `oauth`, `http` |
-| `src/local.rs` | present | `LocalStore`: `Config`, `LastSynced`, `GameRecord`, `Session`, pending choices, `DriveClaimEvidence`, `clear_config`, `list_games`, `list_pending`, `set_waiting` / `is_waiting`, `PushWaiting` with `mark_push_waiting` / `push_waiting` / `clear_push_waiting` (#365), `safety_root` / `safety_copies` / `prune_safety` (`<data>/safety/<game>/`, K6) | `platform`, `state`, `manifest` |
+| `src/local.rs` | present | `LocalStore`: `Config`, `LastSynced`, `GameRecord`, `Session`, pending choices, `DriveClaimEvidence`, `clear_config`, `list_games`, `list_pending`, `set_waiting` / `is_waiting`, `PushWaiting` with `mark_push_waiting` / `push_waiting` / `clear_push_waiting` (#365), `safety_root` / `safety_copies` / `prune_safety` (`<data>/save-relay/safety/<game>/`, K6) | `platform`, `state`, `manifest` |
 | `src/sync.rs` | present | the engine: `pull` (keeps `SAFETY_KEEP` (3) safety copies per game and names the new one in `SyncReport::safety_copy`, K6), `push`, `checkpoint` (a push that keeps the mark and the session, #364), `status`, `history`, `restore`, `repair`, `where_open`, `picture`; `carry_left_out`; `check_strict_scope`. No lock between processes | everything above |
 | `src/api.rs` | present | the envelope, the typed `data` shapes, exit codes. Global `status` and `sign-out` data are built in `cli.rs`, not here | `cli`, `ffi`, `panel` |
 | `src/pending.rs` | present | `PendingChoice`, `answer`, `wait_for_answer` (120 s) | `local`, `wrap` |
@@ -360,7 +360,8 @@ A `pull` answer:
  "message":"Pulled revision 7 from strix-halo-tablet (2026-10-31T19:51:00Z).",
  "held":null,
  "server_card":{"format":1,"device":"strix-halo-tablet","time":"2026-10-31T19:51:00Z","playtime_secs":3120,"place":"Chapter 7: The Fortress","picture":".save-relay-picture.jpg"},
- "local_card":null}
+ "local_card":null,
+ "safety_copy":"/var/lib/save-relay/safety/uncharted-1/20261031T195200Z"}
 ```
 
 ### Exit codes
@@ -408,7 +409,7 @@ A wrapped game has no launcher: at `conflict` or `held`, `wrap` writes a pending
 | WebDAV | `webdav_urls`, `webdav_propfind`, `webdav_read`, `webdav_write`, `webdav_move`, `webdav_http_warning`; `webdav_live` (ignored); `cli_webdav` (CI `integration`) |
 | Dropbox, Drive | `dropbox_requests`, `dropbox_answers`, `dropbox_backend`, `fake_dropbox`, `gdrive_answers`, `gdrive_guard`, `drive_backend`, `fake_drive`, `account_full` (a full account on all three, #371); `live_services` (ignored, owner sign-in) |
 | OAuth, credentials | `oauth_pkce`, `oauth_urls`, `oauth_tokens`, `oauth_token_source`, `oauth_flows`, `oauth_platform`, `oauth_stray_request`, `creds`, `creds_file`, `service` |
-| Engine | `sync_pull_push`, `sync_history`, `sync_restore_validates`, `sync_mark`, `sync_where`, `sync_cards`, `sync_rev_marker`, `sync_same_second`, `sync_services`, `repair`, `shared_save_layout`, `local`, `pending`, `baton` |
+| Engine | `sync_pull_push`, `sync_history`, `sync_restore_validates`, `sync_mark`, `sync_where`, `sync_cards`, `sync_rev_marker`, `sync_same_second`, `sync_safety_copy`, `sync_services`, `repair`, `shared_save_layout`, `local`, `pending`, `baton` |
 | CLI | `cli_parse`, `cli_parse_baton`, `cli_parse_service`, `cli_run`, `cli_services`, `cli_game_id`, `cli_password_eq`, `cli_terminal_password`, `cli_finish_transient`, `non_utf8_args` |
 | Steam, wrap | `steam`, `steam_vdf`, `steam_launch`, `steam_cloud`, `steam_cloud_cache`, `steam_games_flow`, `cli_steam_games`, `cli_install_wrap_bulk`, `cli_launch_option`, `ludusavi_translate`, `ludusavi_cache`, `ludusavi_fresh_machine`, `wrap`, `wrap_flow`, `wrap_signal` |
 | Panel | `panel`, `panel_panic`; vitest in `panel/` and `decky/`; `decky/test_main.py` (not in CI) |

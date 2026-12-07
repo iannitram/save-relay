@@ -225,9 +225,8 @@ impl LocalStore {
         )
     }
 
-    /// Every game id with a `games/<game>.json`, sorted (`where`, the panel).
-    /// `<data>/safety/<game>`: the safety copies a pull keeps of the files it replaces (K6),
-    /// one folder per pull, named by its UTC time (`transfer::Safety`).
+    /// `<data>/save-relay/safety/<game>`: the safety copies a pull keeps of the files it
+    /// replaces (K6), one folder per pull, named by its UTC time (`transfer::Safety`).
     pub fn safety_root(&self, game: &str) -> PathBuf {
         self.dirs.data.join("safety").join(game)
     }
@@ -267,6 +266,7 @@ impl LocalStore {
         }
     }
 
+    /// Every game id with a `games/<game>.json`, sorted (`where`, the panel).
     pub fn list_games(&self) -> Result<Vec<String>> {
         let entries = match fs::read_dir(self.dirs.data.join("games")) {
             Ok(entries) => entries,

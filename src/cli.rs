@@ -2035,11 +2035,13 @@ fn where_command(cx: &Context) -> Result<Outcome> {
         let s = session(&config, remote, cx)?;
         sync::where_open(&s, &games)
     })?;
-    // K6: the safety copies are this machine's, so they are read here, not from the server.
+    // K6: the safety copies are this machine's, so they are read here, not from the server;
+    // best effort: an unreadable safety folder lists none.
     for row in &mut data.games {
         row.safety_copies = cx
             .store
-            .safety_copies(&row.game)?
+            .safety_copies(&row.game)
+            .unwrap_or_default()
             .iter()
             .map(|dir| dir.display().to_string())
             .collect();
