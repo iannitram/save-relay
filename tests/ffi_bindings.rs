@@ -198,6 +198,19 @@ fn the_blocked_download_host_code_is_mirrored_in_the_header_and_both_wrappers() 
     assert!(kotlin.contains(&format!("ERROR_DOWNLOAD_HOST_BLOCKED = {quoted}")));
 }
 
+/// The `busy` error code is mirrored across the engine, header and both wrappers.
+#[test]
+fn the_busy_error_code_is_mirrored_in_the_header_and_both_wrappers() {
+    let code = save_relay::Error::Busy("busy".into()).code();
+    assert_eq!(code, "busy");
+    let quoted = format!("\"{code}\"");
+    assert!(read("include/save_relay.h").contains(&quoted));
+    let swift = read("bindings/ios/SaveRelay.swift");
+    assert!(swift.contains(&format!("errorBusy = {quoted}")));
+    let kotlin = read("bindings/android/src/main/kotlin/org/saverelay/SaveRelay.kt");
+    assert!(kotlin.contains(&format!("ERROR_BUSY = {quoted}")));
+}
+
 /// Comments removed (outside string literals), so doc lines and `/* */` blocks never satisfy
 /// a wrapper or field check.
 fn without_comments(text: &str) -> String {

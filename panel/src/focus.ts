@@ -2,8 +2,17 @@
 // Escape. Every control carries `data-focus="<id>"`; one handler per view moves focus among
 // the visible, enabled ones in document order, and Escape goes back.
 
-import { useEffect, useRef } from "react";
+import { createContext, useContext, useEffect, useRef } from "react";
 import type { KeyboardEvent } from "react";
+
+export interface FocusHost {
+  /** Move host focus to `el` (true when the host owns focus, so the scope skips `el.focus()`). */
+  focus(el: HTMLElement): boolean;
+  /** Subscribe to user-driven host focus moves (e.g. Steam D-pad), so late renders do not pull focus back. */
+  onUserMove?(listener: () => void): () => void;
+}
+
+export const FocusHostContext = createContext<FocusHost | null>(null);
 
 export type FocusMove = { focus: string } | "back" | null;
 
@@ -43,7 +52,8 @@ function focusLost(doc: Document): boolean {
 let pointer = false;
 const ringDocs = new WeakSet<Document>();
 
-function mark(el: Element | null) {
+/** Mark `el` with the panel's yellow focus ring (`data-focused`) and clear any previous mark. */
+export function markFocus(el: Element | null) {
   if (!(el instanceof HTMLElement) || el.dataset.focus === undefined) return;
   // A page without window focus moves activeElement but fires no focusout: clear old marks.
   for (const other of el.ownerDocument.querySelectorAll<HTMLElement>("[data-focused]")) {
@@ -56,7 +66,7 @@ function mark(el: Element | null) {
 function focusControl(el: HTMLElement | undefined) {
   if (!el) return;
   el.focus();
-  if (!pointer && el.ownerDocument.activeElement === el) mark(el);
+  if (!pointer && el.ownerDocument.activeElement === el) markFocus(el);
 }
 
 function installRing(doc: Document) {
@@ -67,11 +77,11 @@ function installRing(doc: Document) {
     "keydown",
     () => {
       pointer = false;
-      mark(doc.activeElement);
+      markFocus(doc.activeElement);
     },
     true,
   );
-  doc.addEventListener("focusin", (e) => !pointer && mark(e.target as Element), true);
+  doc.addEventListener("focusin", (e) => !pointer && markFocus(e.target as Element), true);
   doc.addEventListener(
     "focusout",
     (e) => e.target instanceof HTMLElement && delete e.target.dataset.focused,
@@ -106,13 +116,22 @@ function installFallback(doc: Document) {
  */
 export function useFocusScope(onBack: (() => void) | null, initial?: string) {
   const ref = useRef<HTMLElement>(null);
+  const host = useContext(FocusHostContext);
+  const hostRef = useRef(host);
+  hostRef.current = host;
   const latest = useRef({ onBack, initial });
   latest.current = { onBack, initial };
   const userMoved = useRef(false);
 
+  const focus = (el: HTMLElement | undefined) => {
+    if (!el) return;
+    if (hostRef.current?.focus(el)) return;
+    focusControl(el);
+  };
+
   const enter = (root: HTMLElement) => {
     const all = controls(root);
-    focusControl(all.find((el) => el.dataset.focus === latest.current.initial) ?? all[0]);
+    focus(all.find((el) => el.dataset.focus === latest.current.initial) ?? all[0]);
   };
 
   /** Handles `key` for this view; true when it did something. */
@@ -134,7 +153,7 @@ export function useFocusScope(onBack: (() => void) | null, initial?: string) {
     }
     userMoved.current = true;
     if (move === "back") latest.current.onBack?.();
-    else focusControl(all.find((el) => el.dataset.focus === move.focus));
+    else focus(all.find((el) => el.dataset.focus === move.focus));
     return true;
   };
   const keyRef = useRef(key);
@@ -175,6 +194,12 @@ export function useFocusScope(onBack: (() => void) | null, initial?: string) {
     };
   }, []);
 
+  useEffect(() => {
+    return host?.onUserMove?.(() => {
+      userMoved.current = true;
+    });
+  }, [host]);
+
   // When the view appears, or `initial` changes: focus goes in.
   useEffect(() => {
     userMoved.current = false;
@@ -201,10 +226,10 @@ export function useFocusScope(onBack: (() => void) | null, initial?: string) {
           const idx = at ? modalControls.indexOf(at) : -1;
           if (event.shiftKey) {
             const nextIdx = idx <= 0 ? modalControls.length - 1 : idx - 1;
-            focusControl(modalControls[nextIdx]);
+            focus(modalControls[nextIdx]);
           } else {
             const nextIdx = idx === -1 || idx >= modalControls.length - 1 ? 0 : idx + 1;
-            focusControl(modalControls[nextIdx]);
+            focus(modalControls[nextIdx]);
           }
           return;
         }

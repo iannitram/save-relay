@@ -95,6 +95,13 @@ it("shows backend errors in the shared games view", async () => {
   expect(container.querySelector('[role="alert"]')?.textContent).toBe("save-relay binary not found");
 });
 
+it("sizes the plugin icon like Decky's own icons (#476)", async () => {
+  await act(async () => root.render(plugin().icon!));
+  const icon = container.querySelector('svg[aria-label="Save Relay"]')!;
+  expect(icon.getAttribute("width")).toBe("1em");
+  expect(icon.getAttribute("height")).toBe("1em");
+});
+
 it("locks Game Mode style floors at >= 14px font size and >= 40px min-height (#202: the Quick Access scale)", async () => {
   await act(async () => root.render(plugin().content!));
   const scopedCss = container.querySelector("style")?.textContent ?? "";
