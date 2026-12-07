@@ -42,6 +42,11 @@ machine does not scan can still be in the revision another machine pushed:
 Keep the `include` and `exclude` lists the same on every machine that shares a game, so no file
 is ever left out of a push.
 
+Symbolic links inside the saves folder are never followed or uploaded. `push` and `status` report
+each skipped link in the `message` field (for example, `Symbolic links skipped: profile-link.`).
+The saves folder itself may be a symbolic link. A pull refuses with an `io` error naming the
+linked path if any component below that folder is a link; it does not replace local saves.
+
 ## Placeholders
 
 The following placeholders are supported:
