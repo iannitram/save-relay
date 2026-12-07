@@ -165,6 +165,7 @@ afterEach(() => {
   act(() => root.unmount());
   container.remove();
   headerBtn.remove();
+  vi.unstubAllGlobals();
   vi.clearAllMocks();
 });
 
@@ -380,6 +381,91 @@ describe("Steam navigation tree drives every panel control directly (#475, Desig
     expect(container.querySelector('[role="dialog"]')).toBeNull();
     expect(steamFocusId()).toBe("add-all");
     expect(ringedFocusId()).toBe("add-all");
+  });
+
+  it("activates Restore dialog Cancel and Confirm with A after D-pad moves, preserving focus through a late picture", async () => {
+    let finishPicture: (url: string) => void = () => {};
+    sim.picture.mockReturnValue(new Promise<string>((resolve) => { finishPicture = resolve; }));
+    headerBtn.focus();
+    await act(async () => root.render(plugin().content!));
+    await settle();
+    await steamPress(DIR_DOWN);
+    await steamPress(DIR_DOWN);
+    await steamPress(OK);
+    await steamPress(DIR_DOWN);
+    const opener = steamFocusId();
+    await steamPress(OK);
+    await steamPress(DIR_RIGHT);
+    await steamPress(DIR_LEFT);
+    expect(steamFocusId()).toBe("cancel");
+    await steamPress(OK);
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+    expect(sim.run.mock.calls.filter(([cmd]) => cmd === "restore")).toHaveLength(0);
+    expect(steamFocusId()).toBe(opener);
+    expect(ringedFocusId()).toBe(opener);
+    expect(document.activeElement).toBe(sim.focused!.el);
+
+    await steamPress(OK);
+    await steamPress(DIR_RIGHT);
+    expect(steamFocusId()).toBe("confirm");
+    await act(async () => finishPicture("data:image/png;base64,aW1hZ2U="));
+    await settle();
+    expect(container.querySelector("img")).not.toBeNull();
+    expect(steamFocusId()).toBe("confirm");
+    expect(ringedFocusId()).toBe("confirm");
+    expect(document.activeElement).toBe(sim.focused!.el);
+    await steamPress(OK);
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+    expect(sim.run.mock.calls.filter(([cmd]) => cmd === "restore")).toHaveLength(1);
+    expect(steamFocusId()).toBe(opener);
+    expect(ringedFocusId()).toBe(opener);
+    expect(document.activeElement).toBe(sim.focused!.el);
+  });
+
+  it("activates bulk dialog Cancel and Confirm with A after D-pad moves, running the bridge command once", async () => {
+    let launchOption = "";
+    const setLaunchOption = vi.fn((_appId: number, value: string) => { launchOption = value; });
+    vi.stubGlobal("SteamClient", { Apps: {
+      RegisterForAppDetails: (_appId: number, callback: (details: { strLaunchOptions: string }) => void) => {
+        callback({ strLaunchOptions: launchOption });
+        return { unregister() {} };
+      },
+      SetAppLaunchOptions: setLaunchOption,
+    } });
+    sim.run.mockImplementation(async (command: string) => JSON.stringify(
+      command === "where" ? where : command === "steam-games" ? steamGames
+        : { ok: true, command, data: { after: "save-relay wrap -- %command%" } },
+    ));
+    headerBtn.focus();
+    await act(async () => root.render(plugin().content!));
+    await settle();
+    for (let i = 0; i < 6; i++) await steamPress(DIR_DOWN);
+    await steamPress(OK);
+    await steamPress(DIR_DOWN);
+    await steamPress(OK);
+    await steamPress(DIR_RIGHT);
+    await steamPress(DIR_LEFT);
+    expect(steamFocusId()).toBe("bulk-cancel");
+    await steamPress(OK);
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+    expect(sim.run.mock.calls.filter(([cmd]) => cmd === "launch-option")).toHaveLength(0);
+    expect(setLaunchOption).toHaveBeenCalledTimes(0);
+    expect(steamFocusId()).toBe("back");
+    expect(ringedFocusId()).toBe("back");
+    expect(document.activeElement).toBe(sim.focused!.el);
+
+    await steamPress(DIR_DOWN);
+    await steamPress(OK);
+    await steamPress(DIR_RIGHT);
+    expect(steamFocusId()).toBe("bulk-confirm");
+    expect(ringedFocusId()).toBe("bulk-confirm");
+    await steamPress(OK);
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+    expect(sim.run.mock.calls.filter(([cmd]) => cmd === "launch-option")).toHaveLength(1);
+    expect(setLaunchOption).toHaveBeenCalledTimes(1);
+    expect(steamFocusId()).toBe("back");
+    expect(ringedFocusId()).toBe("back");
+    expect(document.activeElement).toBe(sim.focused!.el);
   });
 
   it("fires a pointer click on an inner button only once even when it bubbles to Focusable", async () => {

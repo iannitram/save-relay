@@ -203,13 +203,9 @@ function DeckyPanel({ run, picture }: {
         const next = controls[Math.max(0, Math.min(controls.length - 1, at + (backwards ? -1 : 1)))];
         const entry = next && navNodes.get(next);
         if (entry) {
-          programmaticFocus.current = true;
-          try {
-            focusSteamNavNode(entry.el, entry.nav.current);
-            markFocus(next);
-          } finally {
-            programmaticFocus.current = false;
-          }
+          // Explicit modal navigation is a user move, just like Steam's spatial navigation.
+          focusSteamNavNode(entry.el, entry.nav.current);
+          markFocus(next);
         }
       }
       return;
