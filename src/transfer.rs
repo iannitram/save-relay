@@ -54,6 +54,58 @@ fn io_err(path: &Path, err: std::io::Error) -> Error {
     Error::Io(format!("{}: {err}", path.display()))
 }
 
+/// Refuse any symlink below the saves root on the path to a save. The root itself may be a
+/// symlink because players can move their saves folder.
+fn check_no_link(saves_dir: &Path, target: &Path) -> Result<()> {
+    check_no_link_with(saves_dir, target, |path| {
+        fs::symlink_metadata(path).map(|metadata| metadata.file_type().is_symlink())
+    })
+}
+
+fn check_no_link_with(
+    saves_dir: &Path,
+    target: &Path,
+    mut is_link: impl FnMut(&Path) -> std::io::Result<bool>,
+) -> Result<()> {
+    let relative = target
+        .strip_prefix(saves_dir)
+        .map_err(|_| Error::StateInvalid(format!("unsafe save path: {}", target.display())))?;
+    let mut current = saves_dir.to_path_buf();
+    for component in relative.components() {
+        current.push(component.as_os_str());
+        match is_link(&current) {
+            Ok(true) => {
+                return Err(Error::Io(format!(
+                    "{}: symbolic link in save path",
+                    current.display()
+                )))
+            }
+            Ok(false) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io_err(&current, error)),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod symlink_path_tests {
+    use super::*;
+
+    #[test]
+    fn path_check_probes_components_and_stops_at_a_link() {
+        let root = Path::new("saves");
+        let target = root.join("folder").join("file");
+        let mut probed = Vec::new();
+        let result = check_no_link_with(root, &target, |path| {
+            probed.push(path.to_path_buf());
+            Ok(path == root.join("folder"))
+        });
+        assert!(matches!(result, Err(Error::Io(message)) if message.contains("folder")));
+        assert_eq!(probed, vec![root.join("folder")]);
+    }
+}
+
 /// `set` without the reserved names (`card::is_reserved`): a sidecar or a part file is never a
 /// save, so an upload leaves it out, and a download neither fetches, replaces nor deletes it.
 pub fn without_reserved(set: &SaveSet) -> SaveSet {
@@ -145,6 +197,7 @@ fn stage_downloads(
             continue;
         }
         let target = local_path(saves_dir, &file.path);
+        check_no_link(saves_dir, &target)?;
         let mut part_name = target.as_os_str().to_os_string();
         part_name.push(PART);
         let part = PathBuf::from(part_name);
@@ -436,6 +489,10 @@ pub fn commit_staged(mut staged: Staged) -> Result<Counts> {
     }
     to_move.extend(parts.iter().map(|(_, target)| target.clone()));
     for path in &to_move {
+        if let Err(err) = check_no_link(saves_dir, path) {
+            rollback(&[], &parts, &moved);
+            return Err(err);
+        }
         if let Err(err) = set_aside(path, &mut moved) {
             rollback(&[], &parts, &moved);
             return Err(err);
@@ -444,6 +501,10 @@ pub fn commit_staged(mut staged: Staged) -> Result<Counts> {
     // Place: rename each part over its target (which is free now).
     let mut placed: Vec<PathBuf> = Vec::new();
     for (part, target) in &parts {
+        if let Err(err) = check_no_link(saves_dir, target) {
+            rollback(&placed, &parts, &moved);
+            return Err(err);
+        }
         if let Err(e) = rename(part, target) {
             rollback(&placed, &parts, &moved);
             return Err(io_err(target, e));
