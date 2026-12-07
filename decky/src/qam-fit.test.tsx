@@ -152,7 +152,7 @@ describe("Decky overrides that must stay, and the desktop panel stays as it is",
       createHash("sha256")
         .update(readFileSync(new URL(rel, import.meta.url), "utf8").replace(/\r\n/g, "\n"))
         .digest("hex");
-    expect(sha("../../panel/src/app.css")).toBe("a6824bdb435df1693612563f8b403fd1cd70655350e057b01f4de31ed469e50c");
+    expect(sha("../../panel/src/app.css")).toBe("76b64e6b5a0d0261c29fe08a19a63ff5318218e5c6d97b92a49bf9860ad17ee2");
     expect(sha("../../panel/src/tokens.css")).toBe("86de0e9afdbd2678f926c684c466dd94c28f69c0a9e1effc36c2a112377e344d");
   });
 });

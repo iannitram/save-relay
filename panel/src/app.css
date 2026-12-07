@@ -83,6 +83,12 @@ p {
   border-radius: 14px;
   cursor: pointer;
 }
+.btn:disabled {
+  color: var(--ink-muted);
+  background: var(--surface);
+  border-color: var(--border-subtle);
+  cursor: default;
+}
 .icon {
   width: 28px;
   height: 28px;
