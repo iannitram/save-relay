@@ -173,7 +173,9 @@ export function AddGamesView(props: {
     >
       <ErrorBanner message={props.error} />
       {props.notice && <Banner tone="success">{props.notice}</Banner>}
-      {props.loading && <p className="meta">Loading installed games…</p>}
+      {props.loading && (
+        <p className="meta">Checking Steam Store and save data for your games. The first time can take a minute or two.</p>
+      )}
       {props.games && (
         <>
           <ul className="list" {...(confirming ? { inert: "" } : {})}>
