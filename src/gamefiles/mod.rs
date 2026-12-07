@@ -89,9 +89,9 @@ pub enum Layout {
     Inline { manifest: Vec<u8>, prefix: String },
 }
 
-/// The operating system a host runs on, as the allowlisted legacy layout names it. The value
-/// comes from the host's own code (`HostOs::current`, or a token its code validated), never
-/// from a remote manifest.
+/// The operating system a host runs on: the standard layout's `<os>` folder and the OS the
+/// allowlisted legacy layout names. The value comes from the host's own code (`HostOs::current`,
+/// or a token its code validated), never from a remote manifest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostOs {
     Android,

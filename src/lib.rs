@@ -21,6 +21,7 @@ pub mod glob;
 pub mod http;
 pub mod layout;
 pub mod local;
+pub mod lock;
 pub mod ludusavi;
 pub mod manifest;
 pub mod oauth;
