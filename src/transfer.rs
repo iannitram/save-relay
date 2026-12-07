@@ -516,15 +516,17 @@ fn safety_copy(safety: Safety<'_>, saves_dir: &Path, paths: &[PathBuf]) -> Resul
     }
     for path in present {
         // A path outside the saves folder is refused; joined as it is, it would be copied onto
-        // itself. The copy is flushed through a writable handle (Windows refuses a read-only one).
+        // itself. The bytes go into a new file of our own (`fs::copy` would carry a read-only
+        // save's permissions), flushed through that writable handle.
         let copied = path
             .strip_prefix(saves_dir)
             .map_err(std::io::Error::other)
             .and_then(|relative| {
                 let to = dir.join(relative);
                 to.parent().map_or(Ok(()), fs::create_dir_all)?;
-                fs::copy(path, &to)?;
-                fs::OpenOptions::new().write(true).open(&to)?.sync_all()
+                let mut out = fs::File::create(&to)?;
+                std::io::copy(&mut fs::File::open(path)?, &mut out)?;
+                out.sync_all()
             });
         if let Err(error) = copied {
             let _ = fs::remove_dir_all(&dir);
@@ -535,11 +537,19 @@ fn safety_copy(safety: Safety<'_>, saves_dir: &Path, paths: &[PathBuf]) -> Resul
     Ok(Some(dir))
 }
 
-/// Remove a safety copy whose pull was rolled back, only when `whole`: the files it holds are
-/// back in place. After an incomplete rollback the copy is kept.
-fn drop_copy(copy: &Option<PathBuf>, whole: bool) {
-    if let (Some(dir), true) = (copy, whole) {
-        let _ = fs::remove_dir_all(dir);
+/// After a rollback, the pull's `error`. When `whole`, the files a safety copy holds are back
+/// in place and the copy is removed; otherwise it is kept and the error names its folder.
+fn drop_copy(copy: &Option<PathBuf>, whole: bool, error: Error) -> Error {
+    match (copy, error) {
+        (Some(dir), Error::Io(m)) if !whole => Error::Io(format!(
+            "{m}; the saves as they were are kept in {}",
+            dir.display()
+        )),
+        (Some(dir), error) if whole => {
+            let _ = fs::remove_dir_all(dir);
+            error
+        }
+        (_, error) => error,
     }
 }
 
@@ -604,8 +614,7 @@ fn commit(mut staged: Staged, safety: Option<Safety<'_>>) -> Result<(Counts, Opt
     }
     for path in &to_move {
         if let Err(err) = set_aside(path, &mut moved) {
-            drop_copy(&copy, rollback(&[], &parts, &moved));
-            return Err(err);
+            return Err(drop_copy(&copy, rollback(&[], &parts, &moved), err));
         }
     }
     guard_point("moved");
@@ -624,16 +633,15 @@ fn commit(mut staged: Staged, safety: Option<Safety<'_>>) -> Result<(Counts, Opt
             })
             .collect();
         if let Err(err) = check_unwritten(&aside) {
-            drop_copy(&copy, rollback(&[], &parts, &moved));
-            return Err(err);
+            return Err(drop_copy(&copy, rollback(&[], &parts, &moved), err));
         }
     }
     // Place: rename each part over its target (which is free now).
     let mut placed: Vec<PathBuf> = Vec::new();
     for (part, target) in &parts {
         if let Err(e) = rename(part, target) {
-            drop_copy(&copy, rollback(&placed, &parts, &moved));
-            return Err(io_err(target, e));
+            let whole = rollback(&placed, &parts, &moved);
+            return Err(drop_copy(&copy, whole, io_err(target, e)));
         }
         placed.push(target.clone());
     }
@@ -877,11 +885,26 @@ mod tests {
         renames: Option<usize>,
         hook: impl Fn(&str, &Path) + 'static,
     ) -> (Result<(Counts, Option<PathBuf>)>, PathBuf, PathBuf) {
+        guarded_pull_with(tag, renames, false, hook)
+    }
+
+    /// `guarded_pull`, with `a.sav` made read-only before the scan when `read_only`.
+    fn guarded_pull_with(
+        tag: &str,
+        renames: Option<usize>,
+        read_only: bool,
+        hook: impl Fn(&str, &Path) + 'static,
+    ) -> (Result<(Counts, Option<PathBuf>)>, PathBuf, PathBuf) {
         let remote = MemoryRemote::new();
         let (entry, wanted) = publish(&remote, tag, &[("a.sav", b"new-a"), ("b.sav", b"new-b")]);
         let saves = folder(&format!("{tag}-saves"));
         fs::write(saves.join("a.sav"), b"old-a").unwrap();
         fs::write(saves.join("b.sav"), b"old-b").unwrap();
+        if read_only {
+            let mut permissions = fs::metadata(saves.join("a.sav")).unwrap().permissions();
+            permissions.set_readonly(true);
+            fs::set_permissions(saves.join("a.sav"), permissions).unwrap();
+        }
         let local = scan(&saves, &["**".to_string()], &[]).unwrap();
         let root = folder(&format!("{tag}-safety"));
         let dir = saves.clone();
@@ -978,9 +1001,12 @@ mod tests {
                 fs::write(saves.join("a.sav").join("x"), b"x").unwrap();
             }
         });
-        assert!(result.is_err());
         let copies = names(&root);
         assert_eq!(copies.len(), 1, "the copy is kept");
+        match result {
+            Err(Error::Io(message)) => assert!(message.contains(&copies[0]), "{message}"),
+            other => panic!("{other:?}"),
+        }
         assert_eq!(
             fs::read(root.join(&copies[0]).join("a.sav")).unwrap(),
             b"old-a"
@@ -989,6 +1015,22 @@ mod tests {
             fs::read(root.join(&copies[0]).join("b.sav")).unwrap(),
             b"old-b"
         );
+    }
+
+    /// K6: a read-only save (0444 on Unix, the read-only attribute on Windows) is still
+    /// replaced, and its safety copy is a file of our own that can be written (`fs::copy` would
+    /// carry the read-only permission and the flush would be refused).
+    #[test]
+    fn a_read_only_save_is_kept_and_replaced() {
+        let (result, saves, root) = guarded_pull_with("read-only", None, true, |_, _| {});
+        let (_, copy) = result.unwrap();
+        let copy = copy.expect("a copy is named");
+        assert!(copy.starts_with(&root));
+        assert_eq!(fs::read(copy.join("a.sav")).unwrap(), b"old-a");
+        let kept = fs::metadata(copy.join("a.sav")).unwrap();
+        assert!(!kept.permissions().readonly(), "the copy is our own file");
+        assert_eq!(fs::read(saves.join("a.sav")).unwrap(), b"new-a");
+        assert_eq!(fs::read(saves.join("b.sav")).unwrap(), b"new-b");
     }
 
     /// S11: on a case-folding file system `Save.sav` and `save.sav` are one file. The download
