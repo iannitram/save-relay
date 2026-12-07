@@ -160,11 +160,11 @@ impl Drop for Derived {
     }
 }
 
-/// HMAC-SHA256 for the exchange's fixed 32-byte keys (RFC 2104). Keep the pads, inner digest
+/// HMAC-SHA256 for the hub's fixed 32-byte keys (RFC 2104). Keep the pads, inner digest
 /// and output in wiping buffers, and enable SHA-256's zeroize feature for its keyed state.
 /// The locked HMAC implementation's zeroize feature alone does not wipe its temporary pads
 /// or inner digest; HKDF likewise leaves its PRK and expand blocks in ordinary arrays (K8).
-fn hmac32(key: &[u8; 32], parts: &[&[u8]]) -> Zeroizing<[u8; 32]> {
+pub(crate) fn hmac32(key: &[u8; 32], parts: &[&[u8]]) -> Zeroizing<[u8; 32]> {
     let mut pad = Zeroizing::new([0u8; 64]);
     pad[..32].copy_from_slice(key);
     for byte in pad.iter_mut() {
@@ -186,6 +186,11 @@ fn hmac32(key: &[u8; 32], parts: &[&[u8]]) -> Zeroizing<[u8; 32]> {
     let mut output = Zeroizing::new([0u8; 32]);
     outer.finalize_into((&mut *output).into());
     output
+}
+
+/// Constant-time equality for 32-byte MACs; both temporary `CtOutput` copies wipe on drop (K8).
+pub(crate) fn ct_eq32(expected: &[u8; 32], received: &[u8; 32]) -> bool {
+    CtOutput::<Sha256>::new((*expected).into()) == CtOutput::<Sha256>::new((*received).into())
 }
 
 fn derive_pairing(
@@ -253,9 +258,7 @@ impl Derived {
 
     fn accepted(&self, label: &[u8], answer: &[u8; ANSWER_LEN]) -> bool {
         let received: [u8; 32] = answer[1..].try_into().expect("answer has a 32-byte MAC");
-        answer[0] == ACCEPT
-            && CtOutput::<Sha256>::new((*self.mac(label)).into())
-                == CtOutput::<Sha256>::new(received.into())
+        answer[0] == ACCEPT && ct_eq32(&self.mac(label), &received)
     }
 }
 
