@@ -417,3 +417,620 @@ fn the_journal_and_old_files_never_land_in_the_game_folder() {
     );
     assert!(Path::new(&game.state.join("update.json")).is_file());
 }
+
+fn dir_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Detect at run time whether the test directory sits on a case-insensitive volume.
+fn volume_is_case_insensitive(dir: &Path) -> bool {
+    let lower = dir.join(".case-probe");
+    let upper = dir.join(".CASE-PROBE");
+    fs::write(&lower, b"x").unwrap();
+    let seen = upper.exists();
+    let names = dir_names(dir);
+    let _ = fs::remove_file(&lower);
+    seen && !(names.iter().any(|n| n == ".case-probe") && names.iter().any(|n| n == ".CASE-PROBE"))
+}
+
+#[cfg(windows)]
+#[test]
+fn old_folder_removal_error_is_not_silently_ignored() {
+    use std::os::windows::fs::OpenOptionsExt;
+    // FILE_FLAG_BACKUP_SEMANTICS without FILE_SHARE_DELETE: mirrors how `fsx::Dir` holds a
+    // directory handle open on Windows.
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_SHARE_READ_WRITE: u32 = 0x0000_0001 | 0x0000_0002;
+
+    let game = installed_v1("update-old-locked");
+    assert!(game
+        .run(
+            &game.b.v2(),
+            &crash_at(&game.options, Boundary::OldRemoved, 1)
+        )
+        .is_err());
+    assert!(game.state.join("old").is_dir());
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(game.state.join("old"))
+        .unwrap();
+    let err = engine::cleanup(&game.state).expect_err("must surface remove_dir failure");
+    assert!(matches!(err, Error::Io(_)), "{err:?}");
+    drop(held);
+    fs::remove_dir(game.state.join("old")).unwrap();
+}
+
+#[test]
+fn recovery_after_step_4_only_cleans_old_and_never_rolls_back_an_edited_file() {
+    // Case 1: cleanup after kill at Boundary::Recorded when the player/game already edited a
+    // new file. Recovery must only delete leftovers in `old/`, never roll back.
+    let game = installed_v1("update-after-step4-cleanup");
+    assert!(game
+        .run(
+            &game.b.v2(),
+            &crash_at(&game.options, Boundary::Recorded, 1)
+        )
+        .is_err());
+    assert!(game.state.join("update.json").is_file());
+    assert!(game.state.join("old").is_dir());
+    fs::write(game.dest.join("change.bin"), b"edited after launch").unwrap();
+
+    engine::cleanup(&game.state).unwrap();
+    assert_eq!(
+        game.read("change.bin"),
+        Some(b"edited after launch".to_vec())
+    );
+    assert_eq!(game.read("dir/change2.bin"), Some(game.b.deep2.clone()));
+    assert_eq!(game.read("add/new.bin"), Some(game.b.added.clone()));
+    assert_eq!(game.read("drop.bin"), None);
+    assert!(!game.state.join("update.json").exists());
+    assert!(!game.state.join("old").exists());
+    let record = fs::read_to_string(game.state.join("installed.json")).unwrap();
+    assert!(record.contains("add/new.bin") && !record.contains("drop.bin"));
+    game.assert_player_untouched();
+
+    // Case 2: rerun after kill at Boundary::Recorded with an edited new file. Recovery finishes
+    // step 5 without rolling back, and then the run stops with destination_conflict on the edit.
+    let game = installed_v1("update-after-step4-run");
+    assert!(game
+        .run(
+            &game.b.v2(),
+            &crash_at(&game.options, Boundary::Recorded, 1)
+        )
+        .is_err());
+    fs::write(game.dest.join("change.bin"), b"edited after launch").unwrap();
+
+    let err = game.run(&game.b.v2(), &game.options).unwrap_err();
+    assert!(matches!(err, Error::DestinationConflict(_)), "{err:?}");
+    assert_eq!(
+        game.read("change.bin"),
+        Some(b"edited after launch".to_vec())
+    );
+    assert_eq!(game.read("dir/change2.bin"), Some(game.b.deep2.clone()));
+    assert_eq!(game.read("add/new.bin"), Some(game.b.added.clone()));
+    assert_eq!(game.read("drop.bin"), None);
+    assert!(!game.state.join("update.json").exists());
+    assert!(!game.state.join("old").exists());
+    game.assert_player_untouched();
+
+    // Case 3: kill at Boundary::OldRemoved with an edited new file -> cleanup finishes cleanly.
+    let game = installed_v1("update-after-old-removed");
+    assert!(game
+        .run(
+            &game.b.v2(),
+            &crash_at(&game.options, Boundary::OldRemoved, 1)
+        )
+        .is_err());
+    fs::write(game.dest.join("change.bin"), b"edited after old removed").unwrap();
+    engine::cleanup(&game.state).unwrap();
+    assert_eq!(
+        game.read("change.bin"),
+        Some(b"edited after old removed".to_vec())
+    );
+    assert!(!game.state.join("update.json").exists());
+    assert!(!game.state.join("old").exists());
+}
+
+#[test]
+fn a_file_to_folder_update_recovers_from_a_kill_at_every_boundary() {
+    let boundaries = [
+        Boundary::Staged,
+        Boundary::JournalWritten,
+        Boundary::MovedOut,
+        Boundary::MovedIn,
+        Boundary::Recorded,
+        Boundary::OldRemoved,
+    ];
+    let (old_data, old_pack, keep) = (body(10, 400), body(11, 350), body(12, 300));
+    let (inner, deep, leaf, other) = (body(13, 600), body(14, 700), body(15, 500), body(16, 450));
+    let v1 = MemorySource::new(
+        APP,
+        &[
+            ("data", &old_data),
+            ("nested/pack", &old_pack),
+            ("keep.bin", &keep),
+        ],
+    );
+    let v2 = MemorySource::new(
+        APP,
+        &[
+            ("data/inner.bin", &inner),
+            ("data/sub/deep.bin", &deep),
+            ("nested/pack/leaf.bin", &leaf),
+            ("other.bin", &other),
+            ("keep.bin", &keep),
+        ],
+    );
+    let base_options = Options {
+        chunk: 500,
+        sleep: Arc::new(|_| {}),
+        ..Options::default()
+    };
+    let mut kills = 0;
+    for at in boundaries {
+        for n in 1.. {
+            let root = folder(&format!("update-f2d-{at:?}-{n}"));
+            let (dest, state) = (root.join("game"), root.join("state"));
+            engine::run(
+                &*v1,
+                APP,
+                &dest,
+                &state,
+                &base_options,
+                &AtomicBool::new(false),
+                &mut |_| {},
+            )
+            .unwrap();
+            let result = engine::run(
+                &*v2,
+                APP,
+                &dest,
+                &state,
+                &crash_at(&base_options, at, n),
+                &AtomicBool::new(false),
+                &mut |_| {},
+            );
+            match result {
+                Err(Error::Io(m)) if m.contains("crash injected") => kills += 1,
+                Ok(_) => break,
+                Err(e) => panic!("{at:?} #{n}: {e:?}"),
+            }
+            let done = engine::run(
+                &*v2,
+                APP,
+                &dest,
+                &state,
+                &base_options,
+                &AtomicBool::new(false),
+                &mut |_| {},
+            )
+            .unwrap_or_else(|e| panic!("recovery after {at:?} #{n} failed: {e:?}"));
+            assert_eq!(done.state, State::Complete);
+            assert_eq!(fs::read(dest.join("data/inner.bin")).unwrap(), inner);
+            assert_eq!(fs::read(dest.join("data/sub/deep.bin")).unwrap(), deep);
+            assert_eq!(fs::read(dest.join("nested/pack/leaf.bin")).unwrap(), leaf);
+            assert_eq!(fs::read(dest.join("other.bin")).unwrap(), other);
+            assert_eq!(fs::read(dest.join("keep.bin")).unwrap(), keep);
+            assert!(!state.join("update.json").exists());
+            assert!(!state.join("old").exists());
+        }
+    }
+    // Staged, journal, 2 out, 4 in, recorded, old removed.
+    assert_eq!(kills, 10);
+}
+
+#[test]
+fn a_file_to_folder_update_rolls_back_cleanly_when_a_staged_file_is_lost() {
+    let root = folder("update-f2d-undo");
+    let (dest, state) = (root.join("game"), root.join("state"));
+    let options = Options {
+        chunk: 500,
+        sleep: Arc::new(|_| {}),
+        ..Options::default()
+    };
+    let (old_data, old_pack) = (body(20, 400), body(21, 350));
+    let (inner, deep, leaf, other) = (body(22, 600), body(23, 700), body(24, 500), body(25, 450));
+    let v1 = MemorySource::new(APP, &[("data", &old_data), ("nested/pack", &old_pack)]);
+    let v2 = MemorySource::new(
+        APP,
+        &[
+            ("data/inner.bin", &inner),
+            ("data/sub/deep.bin", &deep),
+            ("nested/pack/leaf.bin", &leaf),
+            ("other.bin", &other),
+        ],
+    );
+    let run = |source: &MemorySource, opts: &Options| {
+        engine::run(
+            source,
+            APP,
+            &dest,
+            &state,
+            opts,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+    };
+    run(&v1, &options).unwrap();
+    // Killed after `data/inner.bin`, `data/sub/deep.bin`, and `nested/pack/leaf.bin` moved in
+    // (creating `data/`, `data/sub/`, and `nested/pack/`), while `other.bin` is still in `parts/`.
+    assert!(run(&v2, &crash_at(&options, Boundary::MovedIn, 3)).is_err());
+    assert!(dest.join("data").is_dir());
+    assert!(dest.join("nested/pack").is_dir());
+    fs::remove_file(state.join("parts").join(part_name("other.bin"))).unwrap();
+
+    // Recovery rolls back, removing the empty directories it created and restoring both files.
+    assert!(run(&v2, &crash_at(&options, Boundary::Staged, 1)).is_err());
+    assert!(dest.join("data").is_file());
+    assert_eq!(fs::read(dest.join("data")).unwrap(), old_data);
+    assert!(dest.join("nested/pack").is_file());
+    assert_eq!(fs::read(dest.join("nested/pack")).unwrap(), old_pack);
+    assert!(!state.join("update.json").exists());
+    assert!(!state.join("old").exists());
+
+    // And the next run commits the update cleanly.
+    run(&v2, &options).unwrap();
+    assert_eq!(fs::read(dest.join("data/inner.bin")).unwrap(), inner);
+    assert_eq!(fs::read(dest.join("data/sub/deep.bin")).unwrap(), deep);
+    assert_eq!(fs::read(dest.join("nested/pack/leaf.bin")).unwrap(), leaf);
+    assert_eq!(fs::read(dest.join("other.bin")).unwrap(), other);
+    assert!(!state.join("update.json").exists());
+    assert!(!state.join("old").exists());
+}
+
+#[test]
+fn a_case_only_rename_with_unchanged_bytes_recovers_from_a_kill_at_every_boundary() {
+    let boundaries = [
+        Boundary::Staged,
+        Boundary::JournalWritten,
+        Boundary::MovedOut,
+        Boundary::MovedIn,
+        Boundary::Recorded,
+        Boundary::OldRemoved,
+    ];
+    let (foo, bar, keep, dropped, added) = (
+        body(30, 800),
+        body(31, 600),
+        body(32, 400),
+        body(33, 500),
+        body(34, 700),
+    );
+    let v1 = MemorySource::new(
+        APP,
+        &[
+            ("Foo.bin", &foo),
+            ("sub/Bar.bin", &bar),
+            ("keep.bin", &keep),
+            ("drop.bin", &dropped),
+        ],
+    );
+    let v2 = MemorySource::new(
+        APP,
+        &[
+            ("foo.bin", &foo),
+            ("sub/bar.bin", &bar),
+            ("keep.bin", &keep),
+            ("add.bin", &added),
+        ],
+    );
+    let options = Options {
+        chunk: 500,
+        sleep: Arc::new(|_| {}),
+        ..Options::default()
+    };
+
+    // First verify the plain update, exact on-disk casing, and zero re-fetch on case-insensitive
+    // volumes.
+    let plain_root = folder("update-case-plain");
+    let (plain_dest, plain_state) = (plain_root.join("game"), plain_root.join("state"));
+    let case_insensitive = volume_is_case_insensitive(&plain_root);
+    engine::run(
+        &*v1,
+        APP,
+        &plain_dest,
+        &plain_state,
+        &options,
+        &AtomicBool::new(false),
+        &mut |_| {},
+    )
+    .unwrap();
+    let v2_plain = MemorySource::new(
+        APP,
+        &[
+            ("foo.bin", &foo),
+            ("sub/bar.bin", &bar),
+            ("keep.bin", &keep),
+            ("add.bin", &added),
+        ],
+    );
+    engine::run(
+        &*v2_plain,
+        APP,
+        &plain_dest,
+        &plain_state,
+        &options,
+        &AtomicBool::new(false),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(fs::read(plain_dest.join("foo.bin")).unwrap(), foo);
+    assert_eq!(fs::read(plain_dest.join("sub/bar.bin")).unwrap(), bar);
+    assert_eq!(fs::read(plain_dest.join("keep.bin")).unwrap(), keep);
+    assert_eq!(fs::read(plain_dest.join("add.bin")).unwrap(), added);
+    assert!(!plain_dest.join("drop.bin").exists());
+    let root_entries = dir_names(&plain_dest);
+    assert!(
+        root_entries.iter().any(|n| n == "foo.bin"),
+        "{root_entries:?}"
+    );
+    assert!(
+        !root_entries.iter().any(|n| n == "Foo.bin"),
+        "{root_entries:?}"
+    );
+    let sub_entries = dir_names(&plain_dest.join("sub"));
+    assert!(
+        sub_entries.iter().any(|n| n == "bar.bin"),
+        "{sub_entries:?}"
+    );
+    assert!(
+        !sub_entries.iter().any(|n| n == "Bar.bin"),
+        "{sub_entries:?}"
+    );
+    if case_insensitive {
+        assert!(
+            v2_plain
+                .fetches()
+                .iter()
+                .all(|f| !f.0.ends_with("foo.bin") && !f.0.ends_with("bar.bin")),
+            "case-only rename with unchanged bytes must not re-fetch: {:?}",
+            v2_plain.fetches()
+        );
+    }
+
+    // Now kill at every boundary and check nothing is lost and the rerun finishes cleanly.
+    let mut kills = 0;
+    for at in boundaries {
+        for n in 1.. {
+            let root = folder(&format!("update-case-kill-{at:?}-{n}"));
+            let (dest, state) = (root.join("game"), root.join("state"));
+            engine::run(
+                &*v1,
+                APP,
+                &dest,
+                &state,
+                &options,
+                &AtomicBool::new(false),
+                &mut |_| {},
+            )
+            .unwrap();
+            let result = engine::run(
+                &*v2,
+                APP,
+                &dest,
+                &state,
+                &crash_at(&options, at, n),
+                &AtomicBool::new(false),
+                &mut |_| {},
+            );
+            match result {
+                Err(Error::Io(m)) if m.contains("crash injected") => kills += 1,
+                Ok(_) => break,
+                Err(e) => panic!("{at:?} #{n}: {e:?}"),
+            }
+            // Neither renamed file is ever missing from both `dest` and `state/old/`.
+            let old_copies: Vec<Vec<u8>> = match fs::read_dir(state.join("old")) {
+                Ok(entries) => entries
+                    .flatten()
+                    .map(|e| fs::read(e.path()).unwrap())
+                    .collect(),
+                Err(_) => Vec::new(),
+            };
+            let foo_here = fs::read(dest.join("foo.bin"))
+                .ok()
+                .or_else(|| fs::read(dest.join("Foo.bin")).ok());
+            assert!(
+                foo_here.as_ref() == Some(&foo) || old_copies.contains(&foo),
+                "{at:?} #{n}: Foo.bin/foo.bin lost"
+            );
+            let bar_here = fs::read(dest.join("sub/bar.bin"))
+                .ok()
+                .or_else(|| fs::read(dest.join("sub/Bar.bin")).ok());
+            assert!(
+                bar_here.as_ref() == Some(&bar) || old_copies.contains(&bar),
+                "{at:?} #{n}: sub/Bar.bin/sub/bar.bin lost"
+            );
+            let done = engine::run(
+                &*v2,
+                APP,
+                &dest,
+                &state,
+                &options,
+                &AtomicBool::new(false),
+                &mut |_| {},
+            )
+            .unwrap_or_else(|e| panic!("recovery after {at:?} #{n} failed: {e:?}"));
+            assert_eq!(done.state, State::Complete);
+            let root_entries = dir_names(&dest);
+            assert!(
+                root_entries.iter().any(|n| n == "foo.bin"),
+                "{root_entries:?}"
+            );
+            assert!(
+                !root_entries.iter().any(|n| n == "Foo.bin"),
+                "{root_entries:?}"
+            );
+            let sub_entries = dir_names(&dest.join("sub"));
+            assert!(
+                sub_entries.iter().any(|n| n == "bar.bin"),
+                "{sub_entries:?}"
+            );
+            assert!(
+                !sub_entries.iter().any(|n| n == "Bar.bin"),
+                "{sub_entries:?}"
+            );
+            assert_eq!(fs::read(dest.join("foo.bin")).unwrap(), foo);
+            assert_eq!(fs::read(dest.join("sub/bar.bin")).unwrap(), bar);
+            assert_eq!(fs::read(dest.join("add.bin")).unwrap(), added);
+            assert!(!dest.join("drop.bin").exists());
+            assert!(!state.join("update.json").exists());
+            assert!(!state.join("old").exists());
+        }
+    }
+    // Staged, journal, 3 out (Foo, Bar, drop), 3 in (foo, bar, add), recorded, old removed.
+    assert_eq!(kills, 10);
+}
+
+#[test]
+fn a_case_only_rename_rolls_back_without_losing_the_file_when_a_part_is_lost() {
+    let (foo, c1, c2) = (body(40, 600), body(41, 700), body(42, 900));
+    let v1 = MemorySource::new(APP, &[("Foo.bin", &foo), ("change.bin", &c1)]);
+    let v2 = MemorySource::new(APP, &[("foo.bin", &foo), ("change.bin", &c2)]);
+    let options = Options {
+        chunk: 500,
+        sleep: Arc::new(|_| {}),
+        ..Options::default()
+    };
+
+    for (label, at) in [
+        ("update-case-undo-out", Boundary::MovedOut),
+        ("update-case-undo-in", Boundary::MovedIn),
+    ] {
+        let root = folder(label);
+        let (dest, state) = (root.join("game"), root.join("state"));
+        let run = |source: &MemorySource, opts: &Options| {
+            engine::run(
+                source,
+                APP,
+                &dest,
+                &state,
+                opts,
+                &AtomicBool::new(false),
+                &mut |_| {},
+            )
+        };
+        run(&v1, &options).unwrap();
+        assert!(run(&v2, &crash_at(&options, at, 1)).is_err());
+        fs::remove_file(state.join("parts").join(part_name("change.bin"))).unwrap();
+
+        // Rollback restores original casing `Foo.bin` and original `change.bin` without losing
+        // `Foo.bin`'s only copy.
+        assert!(run(&v2, &crash_at(&options, Boundary::Staged, 1)).is_err());
+        let entries = dir_names(&dest);
+        assert!(
+            entries.iter().any(|n| n == "Foo.bin"),
+            "{label}: {entries:?}"
+        );
+        assert!(
+            !entries.iter().any(|n| n == "foo.bin"),
+            "{label}: {entries:?}"
+        );
+        assert_eq!(fs::read(dest.join("Foo.bin")).unwrap(), foo);
+        assert_eq!(fs::read(dest.join("change.bin")).unwrap(), c1);
+        assert!(!state.join("update.json").exists());
+        assert!(!state.join("old").exists());
+
+        // Next run commits cleanly to `foo.bin`.
+        run(&v2, &options).unwrap();
+        let entries = dir_names(&dest);
+        assert!(
+            entries.iter().any(|n| n == "foo.bin"),
+            "{label}: {entries:?}"
+        );
+        assert_eq!(fs::read(dest.join("foo.bin")).unwrap(), foo);
+        assert_eq!(fs::read(dest.join("change.bin")).unwrap(), c2);
+        assert!(!state.join("update.json").exists());
+        assert!(!state.join("old").exists());
+    }
+}
+
+#[test]
+fn a_case_only_rename_with_changed_bytes_and_case_file_to_folder_update() {
+    let (a1, a2, d1, d2) = (body(50, 400), body(51, 900), body(52, 350), body(53, 600));
+    let v1 = MemorySource::new(APP, &[("Foo.bin", &a1), ("Data", &d1)]);
+    let v2 = MemorySource::new(APP, &[("foo.bin", &a2), ("data/inner.bin", &d2)]);
+    let options = Options {
+        chunk: 500,
+        sleep: Arc::new(|_| {}),
+        ..Options::default()
+    };
+
+    let root = folder("update-case-changed-and-f2d");
+    let (dest, state) = (root.join("game"), root.join("state"));
+    engine::run(
+        &*v1,
+        APP,
+        &dest,
+        &state,
+        &options,
+        &AtomicBool::new(false),
+        &mut |_| {},
+    )
+    .unwrap();
+    let plan = engine::plan(&*v2, APP, &dest, &state, &options).unwrap();
+    assert_eq!(plan.conflict_count, 0, "{:?}", plan.conflicts);
+
+    // Kill mid-commit after `foo.bin` moved in, then recover.
+    assert!(engine::run(
+        &*v2,
+        APP,
+        &dest,
+        &state,
+        &crash_at(&options, Boundary::MovedIn, 1),
+        &AtomicBool::new(false),
+        &mut |_| {},
+    )
+    .is_err());
+    engine::run(
+        &*v2,
+        APP,
+        &dest,
+        &state,
+        &options,
+        &AtomicBool::new(false),
+        &mut |_| {},
+    )
+    .unwrap();
+    let entries = dir_names(&dest);
+    assert!(entries.iter().any(|n| n == "foo.bin"), "{entries:?}");
+    assert!(!entries.iter().any(|n| n == "Foo.bin"), "{entries:?}");
+    assert!(entries.iter().any(|n| n == "data"), "{entries:?}");
+    assert_eq!(fs::read(dest.join("foo.bin")).unwrap(), a2);
+    assert_eq!(fs::read(dest.join("data/inner.bin")).unwrap(), d2);
+    assert!(!state.join("update.json").exists());
+    assert!(!state.join("old").exists());
+
+    // A player-edited `Foo.bin` is still a conflict when the new manifest renames it to `foo.bin`.
+    let root = folder("update-case-edited");
+    let (dest, state) = (root.join("game"), root.join("state"));
+    engine::run(
+        &*v1,
+        APP,
+        &dest,
+        &state,
+        &options,
+        &AtomicBool::new(false),
+        &mut |_| {},
+    )
+    .unwrap();
+    fs::write(dest.join("Foo.bin"), b"player mod").unwrap();
+    let err = engine::run(
+        &*v2,
+        APP,
+        &dest,
+        &state,
+        &options,
+        &AtomicBool::new(false),
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::DestinationConflict(_)), "{err:?}");
+    assert_eq!(fs::read(dest.join("Foo.bin")).unwrap(), b"player mod");
+}

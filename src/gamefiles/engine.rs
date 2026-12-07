@@ -308,15 +308,26 @@ pub(crate) fn is_part_name(name: &str) -> bool {
     let Some((id, ext)) = name.split_once('.') else {
         return false;
     };
-    id.len() == 32
-        && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        && matches!(ext, "part" | "json" | "json.tmp")
+    is_old_name(id) && matches!(ext, "part" | "json" | "json.tmp")
+}
+
+/// `<32 hex>`: what the library moves under `old/` during an update.
+pub(crate) fn is_old_name(name: &str) -> bool {
+    name.len() == 32 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Names a state folder made before the `.save-relay-state` marker existed could hold.
+/// Anything added later (`installed.json`, `update.json`, `old/`) is always written beside
+/// the marker, so a marker-less folder holding any of them is foreign and never adopted.
+fn is_legacy_state_name(name: &str) -> bool {
+    matches!(name, "lock" | "parts" | "session.json" | "session.json.tmp")
 }
 
 /// Whether the library owns this state folder. A marker says so; so does an empty folder, and
-/// a folder that holds nothing but this library's names (`lock`, `parts`, `session.json`)
-/// with a valid session or only this library's part names under `parts` (folders made before
-/// the marker existed). `claim` writes the marker; nothing else is ever adopted.
+/// a folder that holds nothing but pre-marker legacy names (`lock`, `parts`, `session.json`,
+/// `session.json.tmp`) with a valid session or only this library's part names under `parts`
+/// (folders made before the marker existed). `claim` writes the marker; nothing else is ever
+/// adopted.
 fn owned(state: &Dir) -> Result<bool> {
     match state
         .stat(MARKER)
@@ -334,7 +345,7 @@ fn owned(state: &Dir) -> Result<bool> {
     if names.is_empty() {
         return Ok(true);
     }
-    if !names.iter().all(|n| is_state_name(n)) {
+    if !names.iter().all(|n| is_legacy_state_name(n)) {
         return Ok(false);
     }
     // Only this library's names are here. A valid session proves it; so does a folder whose
@@ -572,6 +583,13 @@ fn segments(rel: &str) -> (Vec<&str>, &str) {
     let mut parts: Vec<&str> = rel.split('/').collect();
     let leaf = parts.pop().unwrap_or(rel);
     (parts, leaf)
+}
+
+fn replace_leaf(rel: &str, new_leaf: &str) -> String {
+    match rel.rsplit_once('/') {
+        Some((dir, _)) => format!("{dir}/{new_leaf}"),
+        None => new_leaf.to_string(),
+    }
 }
 
 /// Look at `rel` under `dest` without creating or following anything.
@@ -894,14 +912,35 @@ pub fn plan(
     let bytes_free = free_bytes(options, state_dir);
     check_manifest_clear_of_saves(dest, &options.protected, &manifest)?;
     // An earlier complete install of another manifest: its recorded files are an update's to
-    // replace, not conflicts (judged by size here; a plan does not hash).
+    // replace, not conflicts (judged by size and recorded digest here; a plan does not hash).
     let dest_id = std::fs::canonicalize(dest)
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let earlier = open_existing(state_dir)
-        .and_then(|state| update::read_record(&state, app_id, &dest_id))
+    let state = open_existing(state_dir);
+    let case_insensitive = state.as_ref().is_some_and(update::is_case_insensitive);
+    let earlier = state
+        .as_ref()
+        .and_then(|s| update::read_record(s, app_id, &dest_id))
         .filter(|r| r.manifest_sha256 != manifest.digest);
-    let recorded = earlier.as_ref().map(Record::by_path).unwrap_or_default();
+    let recorded = earlier
+        .as_ref()
+        .map(|r| r.by_key(case_insensitive))
+        .unwrap_or_default();
+    let wanted_keys: HashSet<String> = manifest
+        .files
+        .iter()
+        .map(|e| update::match_key(&e.path, case_insensitive))
+        .collect();
+    let retired_paths: Vec<&str> = earlier
+        .as_ref()
+        .map(|r| {
+            r.files
+                .iter()
+                .filter(|f| !wanted_keys.contains(&update::match_key(&f.path, case_insensitive)))
+                .map(|f| f.path.as_str())
+                .collect()
+        })
+        .unwrap_or_default();
     let dest = open_existing(dest);
     let parts = open_parts_readonly(state_dir);
     let mut plan = Plan {
@@ -926,21 +965,38 @@ pub fn plan(
         }
     };
     for entry in &manifest.files {
+        let key = update::match_key(&entry.path, case_insensitive);
         let found = match &dest {
             Some(dest) => probe(dest, &entry.path)?,
             None => Found::Missing,
         };
+        let under_retired = retired_paths
+            .iter()
+            .any(|gone| update::path_under(&entry.path, gone, case_insensitive));
         match found {
-            Found::Entry(meta) if meta.kind == Kind::File && meta.len == entry.size => {
-                plan.files_present += 1;
-                plan.bytes_present += entry.size;
-                continue;
+            Found::Entry(meta) if meta.kind == Kind::File => {
+                if let Some(old) = recorded.get(&key).copied() {
+                    if old.sig.sha256 != entry.sha256 && old.sig.size == meta.len {
+                        // Recorded file replaced by this update (same size or different size):
+                        // count as to-fetch, not present and not a conflict.
+                    } else if meta.len == entry.size {
+                        plan.files_present += 1;
+                        plan.bytes_present += entry.size;
+                        continue;
+                    } else {
+                        note_conflict(&mut plan, &entry.path);
+                        continue;
+                    }
+                } else if meta.len == entry.size {
+                    plan.files_present += 1;
+                    plan.bytes_present += entry.size;
+                    continue;
+                } else {
+                    note_conflict(&mut plan, &entry.path);
+                    continue;
+                }
             }
-            Found::Entry(meta)
-                if meta.kind == Kind::File
-                    && recorded
-                        .get(entry.path.as_str())
-                        .is_some_and(|old| old.size == meta.len) => {}
+            Found::Blocked if under_retired => {}
             Found::Entry(_) | Found::Blocked => {
                 note_conflict(&mut plan, &entry.path);
                 continue;
@@ -1277,15 +1333,48 @@ impl Run<'_> {
     }
 
     /// The bytes this run still has to fetch: every file not in the game folder yet, less what
-    /// its checkpoint already holds. In an update, a file of another size is fetched too (one
-    /// of the same size is caught by the check before each file).
-    fn bytes_to_fetch(&self, manifest: &Manifest, updating: bool) -> Result<u64> {
+    /// its checkpoint already holds. In an update, every added or replaced file (including one
+    /// replaced at the same size, or placed under a retired file) is counted too.
+    fn bytes_to_fetch(
+        &self,
+        manifest: &Manifest,
+        earlier: Option<&Record>,
+        case_insensitive: bool,
+    ) -> Result<u64> {
+        let recorded = earlier
+            .map(|r| r.by_key(case_insensitive))
+            .unwrap_or_default();
+        let wanted_keys: HashSet<String> = manifest
+            .files
+            .iter()
+            .map(|e| update::match_key(&e.path, case_insensitive))
+            .collect();
+        let retired_paths: Vec<&str> = earlier
+            .map(|r| {
+                r.files
+                    .iter()
+                    .filter(|f| {
+                        !wanted_keys.contains(&update::match_key(&f.path, case_insensitive))
+                    })
+                    .map(|f| f.path.as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
         let mut need = 0u64;
         for entry in &manifest.files {
+            let key = update::match_key(&entry.path, case_insensitive);
             let fetch = match probe(&self.dirs.dest, &entry.path)? {
                 Found::Missing => true,
-                Found::Entry(meta) => updating && meta.len != entry.size,
-                Found::Blocked => false,
+                Found::Entry(meta) => {
+                    earlier.is_some()
+                        && (meta.len != entry.size
+                            || recorded
+                                .get(&key)
+                                .is_some_and(|old| old.sig.sha256 != entry.sha256))
+                }
+                Found::Blocked => retired_paths
+                    .iter()
+                    .any(|gone| update::path_under(&entry.path, gone, case_insensitive)),
             };
             if fetch {
                 let have = resumable(Some(&self.dirs.parts), entry);
@@ -1556,13 +1645,14 @@ impl Run<'_> {
         // An earlier complete run's record for another manifest makes this run an update.
         let earlier = update::read_record(&self.dirs.state, self.app_id, &self.dirs.dest_id)
             .filter(|r| r.manifest_sha256 != manifest.digest);
+        let case_insensitive = update::is_case_insensitive(&self.dirs.state);
         // Before the first byte: the whole of what is still to fetch must fit.
         self.require_space(
-            self.bytes_to_fetch(&manifest, earlier.is_some())?,
+            self.bytes_to_fetch(&manifest, earlier.as_ref(), case_insensitive)?,
             "the download",
         )?;
         if let Some(earlier) = earlier {
-            return self.update(&manifest, &earlier);
+            return self.update(&manifest, &earlier, case_insensitive);
         }
         for entry in &manifest.files {
             if self.stop.load(Ordering::SeqCst) || !self.install(entry)? {
@@ -1600,46 +1690,62 @@ impl Run<'_> {
 
     /// An update over the install `earlier` recorded: stage every new or changed file, then
     /// commit them all under a journal (docs/assets.md "Updates over an earlier install").
-    fn update(&mut self, manifest: &Manifest, earlier: &Record) -> Result<Progress> {
-        let owned = earlier.by_path();
+    fn update(
+        &mut self,
+        manifest: &Manifest,
+        earlier: &Record,
+        case_insensitive: bool,
+    ) -> Result<Progress> {
+        let owned = earlier.by_key(case_insensitive);
         // What the earlier install had and this manifest drops, while it is still ours. Found
-        // first: a retired file may be the folder a new file goes in.
-        let wanted: HashSet<&str> = manifest.files.iter().map(|e| e.path.as_str()).collect();
-        let mut retired = Vec::new();
-        for gone in earlier
+        // first: a retired file may be the folder a new file goes in. On a case-insensitive
+        // volume, a file kept under another letter case is never retired (unless the volume
+        // itself treats the two spellings as distinct, such as full Unicode folds on NTFS).
+        let wanted: HashMap<String, &Entry> = manifest
             .files
             .iter()
-            .filter(|f| !wanted.contains(f.path.as_str()))
-        {
+            .map(|e| (update::match_key(&e.path, case_insensitive), e))
+            .collect();
+        let mut retired = Vec::new();
+        for gone in &earlier.files {
+            let key = update::match_key(&gone.path, case_insensitive);
+            if let Some(next) = wanted.get(&key) {
+                if gone.path == next.path {
+                    continue;
+                }
+                if !matches!(probe(&self.dirs.dest, &next.path)?, Found::Missing) {
+                    continue;
+                }
+            }
             if self.near_saves(&gone.path)? {
                 continue;
             }
             if update::look(&self.dirs.dest, &gone.path)? == Look::File(gone.sig.clone()) {
                 retired.push(Step {
                     path: gone.path.clone(),
+                    old_path: None,
                     action: Action::Retire,
                     old: Some(gone.sig.clone()),
                     new: None,
                 });
             }
         }
-        let retiring: HashSet<&str> = retired.iter().map(|s| s.path.as_str()).collect();
+        let retiring: Vec<&str> = retired.iter().map(|s| s.path.as_str()).collect();
         let mut steps = Vec::new();
         for entry in &manifest.files {
             if self.stop.load(Ordering::SeqCst) {
                 return Ok(self.stopped());
             }
             // Under a folder that is a retired file now: it moves out before this moves in.
-            let under_retired = retiring.iter().any(|gone| {
-                entry
-                    .path
-                    .strip_prefix(gone)
-                    .is_some_and(|rest| rest.starts_with('/'))
-            });
+            let under_retired = retiring
+                .iter()
+                .any(|gone| update::path_under(&entry.path, gone, case_insensitive));
+            let key = update::match_key(&entry.path, case_insensitive);
             match self.stage(
                 entry,
-                owned.get(entry.path.as_str()).copied(),
+                owned.get(&key).copied(),
                 under_retired,
+                case_insensitive,
             )? {
                 Staged::Stopped => return Ok(self.stopped()),
                 Staged::Kept => {}
@@ -1660,23 +1766,26 @@ impl Run<'_> {
             state: &self.dirs.state,
             parts: &self.dirs.parts,
             crash_at: &self.options.crash_at,
+            case_insensitive,
         }
         .commit(&journal)?;
         Ok(self.completed())
     }
 
-    /// One file of an update: kept as it is, or fetched and staged (verified, executable when
-    /// the manifest says so, and checkpointed as complete) for the commit.
+    /// One file of an update: kept as it is, queued as a case-only rename, or fetched and staged
+    /// (verified, executable when the manifest says so, and checkpointed as complete) for the
+    /// commit.
     fn stage(
         &mut self,
         entry: &Entry,
-        recorded: Option<&Sig>,
+        recorded: Option<&update::Owned>,
         under_retired: bool,
+        case_insensitive: bool,
     ) -> Result<Staged> {
         self.progress.current = Some(entry.path.clone());
         self.notify(0);
         let new = Sig::of(entry);
-        let (action, old) = match update::look(&self.dirs.dest, &entry.path)? {
+        let (action, old, old_path) = match update::look(&self.dirs.dest, &entry.path)? {
             Look::File(here) if here == new => {
                 if entry.exec {
                     let (parent, leaf) = parent_of(&self.dirs.dest, &entry.path)?;
@@ -1684,13 +1793,37 @@ impl Run<'_> {
                     let file = parent.open_read(leaf).map_err(mark)?;
                     manifest::make_executable(&file).map_err(mark)?;
                 }
+                if case_insensitive {
+                    if let Some(on_disk) = update::actual_leaf(&self.dirs.dest, &entry.path)? {
+                        if on_disk != segments(&entry.path).1 {
+                            let old_path = recorded
+                                .map(|r| r.path.clone())
+                                .filter(|p| segments(p).1 == on_disk)
+                                .unwrap_or_else(|| replace_leaf(&entry.path, &on_disk));
+                            self.skipped_files += 1;
+                            self.finish(entry);
+                            return Ok(Staged::Step(Step {
+                                path: entry.path.clone(),
+                                old_path: Some(old_path),
+                                action: Action::Rename,
+                                old: Some(here),
+                                new: Some(new),
+                            }));
+                        }
+                    }
+                }
                 self.skipped_files += 1;
                 self.finish(entry);
                 return Ok(Staged::Kept);
             }
-            Look::File(here) if recorded == Some(&here) => (Action::Replace, Some(here)),
-            Look::Missing => (Action::Add, None),
-            Look::Other if under_retired => (Action::Add, None),
+            Look::File(here) if recorded.is_some_and(|r| r.sig == here) => {
+                let old_path = recorded
+                    .filter(|r| r.path != entry.path)
+                    .map(|r| r.path.clone());
+                (Action::Replace, Some(here), old_path)
+            }
+            Look::Missing => (Action::Add, None, None),
+            Look::Other if under_retired => (Action::Add, None, None),
             Look::File(_) => {
                 return Err(conflict(
                     &entry.path,
@@ -1738,6 +1871,7 @@ impl Run<'_> {
         self.notify(0);
         Ok(Staged::Step(Step {
             path: entry.path.clone(),
+            old_path,
             action,
             old,
             new: Some(new),

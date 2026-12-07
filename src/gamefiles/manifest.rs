@@ -182,7 +182,7 @@ pub(crate) fn fold_segment(segment: &str) -> String {
         .collect()
 }
 
-fn fold_path(path: &str) -> String {
+pub(crate) fn fold_path(path: &str) -> String {
     path.split('/')
         .map(fold_segment)
         .collect::<Vec<_>>()

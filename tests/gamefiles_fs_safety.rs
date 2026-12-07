@@ -694,3 +694,43 @@ fn the_saves_folder_check_ignores_letter_case_where_the_file_system_does() {
     .expect_err("must refuse");
     assert_eq!(error.code(), "destination_conflict", "{error}");
 }
+
+#[test]
+fn a_markerless_folder_holding_old_or_update_files_is_not_adopted() {
+    // A foreign folder holding an unrelated `old/` subfolder (empty or with files) or a file
+    // named `installed.json` / `update.json` (or `.tmp`) without `.save-relay-state` must never
+    // be adopted as a legacy state folder.
+    type Plant = fn(&Path);
+    let cases: [(&str, Plant); 6] = [
+        ("old-empty", |s| fs::create_dir_all(s.join("old")).unwrap()),
+        ("old-hex", |s| {
+            fs::create_dir_all(s.join("old")).unwrap();
+            fs::write(s.join("old").join("a".repeat(32)), b"keep").unwrap();
+        }),
+        ("installed", |s| {
+            fs::write(s.join("installed.json"), b"{}").unwrap()
+        }),
+        ("installed-tmp", |s| {
+            fs::write(s.join("installed.json.tmp"), b"{}").unwrap()
+        }),
+        ("update", |s| {
+            fs::write(s.join("update.json"), b"{}").unwrap()
+        }),
+        ("update-tmp", |s| {
+            fs::write(s.join("update.json.tmp"), b"{}").unwrap()
+        }),
+    ];
+    for (label, plant) in cases {
+        let s = setup(&format!("markerless-foreign-{label}"));
+        fs::create_dir_all(&s.state).unwrap();
+        plant(&s.state);
+        let error = s.run().expect_err("must refuse");
+        assert_eq!(error.code(), "destination_conflict", "{label}: {error}");
+        let error = engine::cleanup(&s.state).expect_err("cleanup must refuse too");
+        assert_eq!(error.code(), "destination_conflict", "{label}: {error}");
+        assert!(
+            !s.state.join(".save-relay-state").exists(),
+            "{label}: marker must not be written"
+        );
+    }
+}
