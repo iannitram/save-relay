@@ -26,6 +26,42 @@ Used in src/dropbox/upload.rs: the Dropbox upload session and content hash,
 ported from crates/core/src/relay/cloud_stream.rs at commit
 398266b50832eeed077a14756e1aa2743080a176.
 
+Used in src/hub.rs, src/hub/net.rs and src/hub/stream.rs (the home-network hub, #433):
+the home-network check, this device's home and tailnet addresses, the listen
+addresses, and the hub's byte streams (renamed from `Transport` to `Stream`), ported
+from crates/core/src/hub.rs and crates/core/src/hub/host.rs at commit
+5d403cb8482ff1f558d18790abf856a815b4292d;
+tests/hub_home_network.rs from crates/core/tests/hub_home_network.rs.
+Parts of that hub code were adapted there from totk-universal (below).
+
+totk-universal (https://github.com/iannitram/totk-universal), MIT licence
+Copyright (c) 2026 iannitram
+The home-network hub's discovery and transport, used in src/hub/ through
+ACNH-Universal's port of crates/core/src/hub.rs (lines 27-285 there) at commit
+80148e16e60b5ca5d34ca87d3ef3360567490352. Its licence:
+
+MIT License
+
+Copyright (c) 2026 iannitram
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
 Cloudpoint (https://github.com/dwalker109/cloudpoint), MIT licence
 Copyright (c) 2026 dwalker109
 Used in 3ds/ (the 3DS console app's platform layer, #405), adapted from commit

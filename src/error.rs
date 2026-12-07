@@ -112,6 +112,10 @@ pub enum Error {
     /// Wi-Fi). Carries the host name only, never a URL. Class `fatal`: retrying on this network
     /// fails the same way; the player needs another network.
     DownloadHostBlocked(String),
+    /// The home-network hub (#433, feature `hub`): a peer outside the home network, or a hub
+    /// protocol failure. The string never carries a key or a file's bytes. Code `hub`, exit 1,
+    /// class `fatal`.
+    Hub(String),
 }
 
 /// What a caller should do about a failure (the `class` of a game-files error):
@@ -174,6 +178,7 @@ impl Error {
             Error::Busy(_) => "busy",
             Error::NotYetUploaded(_) => "not_yet_uploaded",
             Error::DownloadHostBlocked(_) => "download_host_blocked",
+            Error::Hub(_) => "hub",
         }
     }
 
@@ -305,6 +310,7 @@ impl fmt::Display for Error {
                 f,
                 "this network blocks the download host, though the service itself answers (try another network): {host}"
             ),
+            Error::Hub(m) => write!(f, "{m}"),
         }
     }
 }
