@@ -11,6 +11,11 @@ use quick_xml::name::ResolveResult;
 use quick_xml::reader::NsReader;
 use zeroize::Zeroizing;
 
+mod upload;
+pub use upload::{
+    upload_folder, Uploaded, MAX_CHUNK, MAX_CHUNKS, MIN_CHUNK, PLAIN_PUT_MAX, UPLOAD_CHUNK,
+};
+
 /// The WebDAV files URL for `user` on the Nextcloud at `server`, ending in `/`:
 /// `files_url("https://cloud.example.org/", "me")` ->
 /// `"https://cloud.example.org/remote.php/dav/files/me/"`. `server` may carry a path
@@ -289,6 +294,9 @@ pub struct WebDav {
     transport: std::sync::Arc<dyn crate::http::Transport>,
     /// `Remote::put_file` streams a file larger than this (`Transport::send_streaming`).
     stream_threshold: u64,
+    /// `upload_large` sends at most this many bytes in one `PUT` to a server without chunked
+    /// upload (`PLAIN_PUT_MAX`).
+    plain_put_max: u64,
 }
 
 impl WebDav {
@@ -315,6 +323,7 @@ impl WebDav {
             auth,
             transport,
             stream_threshold: crate::remote::STREAM_THRESHOLD,
+            plain_put_max: PLAIN_PUT_MAX,
         }
     }
 
@@ -322,6 +331,13 @@ impl WebDav {
     /// it in memory; tests pass a few bytes.
     pub fn with_stream_threshold(mut self, threshold: u64) -> WebDav {
         self.stream_threshold = threshold;
+        self
+    }
+
+    /// `upload_large` refuses a file over `max` bytes on a server without chunked upload
+    /// instead of `PLAIN_PUT_MAX`; tests pass a few bytes.
+    pub fn with_plain_put_max(mut self, max: u64) -> WebDav {
+        self.plain_put_max = max;
         self
     }
 

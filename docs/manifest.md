@@ -42,10 +42,12 @@ machine does not scan can still be in the revision another machine pushed:
 Keep the `include` and `exclude` lists the same on every machine that shares a game, so no file
 is ever left out of a push.
 
-Symbolic links inside the saves folder are never followed or uploaded. `push` and `status` report
-each skipped link in the `message` field (for example, `Symbolic links skipped: profile-link.`).
-The saves folder itself may be a symbolic link. A pull refuses with an `io` error naming the
-linked path if any component below that folder is a link; it does not replace local saves.
+Symbolic links in the saves folder are never followed or uploaded; `push` and `status` name each one
+skipped in `message` (`Symbolic links skipped: profile-link.`). The saves folder may itself be a link,
+but a pull refuses (`io`, naming the path) if anything below it is one. Before a pull replaces or
+deletes saves it copies them, paths kept, into `<data>/save-relay/safety/<game>/<UTC stamp>/` (in an
+app, the host's data folder): `safety_copy` in the report names it, `save-relay where` lists the newest
+three kept (K6). A failed copy, or a save the game wrote since the scan, stops it with nothing replaced.
 
 ## Placeholders
 

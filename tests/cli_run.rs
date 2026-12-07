@@ -379,6 +379,7 @@ fn push_pull_status_history_restore_envelopes() {
         "held",
         "server_card",
         "local_card",
+        "safety_copy",
     ]);
     let side_keys = set(&["device", "time", "revision"]);
     let count_keys = set(&["uploaded", "downloaded", "deleted"]);
@@ -821,6 +822,7 @@ fn pull_anyway_with_json_returns_the_pull_envelope() {
             "held",
             "server_card",
             "local_card",
+            "safety_copy",
         ])
     );
     assert_eq!(data["game"], GAME);
