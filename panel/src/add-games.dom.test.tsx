@@ -40,6 +40,33 @@ async function openAddGames(call: Bridge["call"]) {
 }
 
 describe("Add Games", () => {
+  it("says why the first load is slow and keeps Back usable while loading", () => {
+    let backed = false;
+    act(() => root.render(
+      <AddGamesView
+        games={null}
+        added={{}}
+        loading={true}
+        busy={false}
+        busyAppId={null}
+        error={null}
+        notice={null}
+        onRefresh={() => {}}
+        onAdd={() => {}}
+        onRemove={() => {}}
+        onAddMany={() => {}}
+        onBack={() => { backed = true; }}
+      />,
+    ));
+    expect(host.textContent).toContain(
+      "Checking Steam Store and save data for your games. The first time can take a minute or two.",
+    );
+    const back = host.querySelector<HTMLElement>('[data-focus="back"]');
+    expect(back).not.toBeNull();
+    act(() => back!.click());
+    expect(backed).toBe(true);
+  });
+
   it("keeps D-pad focus in order and Escape cancels the confirmation", () => {
     let backed = false;
     const onBack = () => { backed = true; };
