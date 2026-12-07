@@ -5,8 +5,10 @@ package org.saverelay
  * singleton): the native library holds one host (credentials and network) at a time, and the
  * newest successfully initialised instance owns it.
  *
- * Threading: every method may block on the network or the disk, so call all of them off the main
- * thread. The game-file methods are meant to be used from several threads at once: run
+ * Threading: every method may block on the network, disk, or a game lock, so call all of them
+ * off the main thread. Save-sync calls for one game serialize through a per-game lock (a second
+ * call waits up to 10 seconds, then answers [ERROR_BUSY]); calls for different games may run at
+ * once. The game-file methods are meant to be used from several threads at once: run
  * [gameFilesDownload] on one background thread (a foreground service for gigabytes) and call
  * [gameFilesProgress] and [gameFilesCancel] from others; they return at once. One download runs
  * at a time per process. See `include/save_relay.h` for the full contract (version 1).
@@ -472,6 +474,12 @@ class SaveRelay(
          * name). A device that is only offline gets `server_unreachable` (class `retryable`).
          */
         const val ERROR_DOWNLOAD_HOST_BLOCKED = "download_host_blocked"
+
+        /**
+         * The `error.code` when another sync holds this game's lock past the 10-second wait, or
+         * another game-file download runs (`class` is `retryable`; retry after a short wait).
+         */
+        const val ERROR_BUSY = "busy"
 
         /** How often [close] repeats its cancel while it waits for a download to return. */
         private const val CANCEL_REPEAT_MS = 200L

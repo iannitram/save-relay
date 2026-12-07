@@ -148,6 +148,7 @@ fn sync(
     ending: Ending,
 ) -> Result<SyncReport> {
     let id = &game.manifest.id;
+    let _lock = crate::lock::acquire(&store.dirs().data, id)?;
     // #365: the flag goes up before an exit-side push reads or sends anything, so a process that
     // ends mid-push leaves it; only a sync that leaves the saves in step lowers it (below).
     let flag_note = match intent {
@@ -1388,6 +1389,7 @@ fn complete_entry(s: &Session, game: &str, entry: &str) -> bool {
 /// retention and marker pruning run, best-effort, with the backup taking a slot as in `push`.
 pub fn restore(s: &Session, game: &Game, store: &LocalStore, entry: &str) -> Result<RestoreData> {
     let id = &game.manifest.id;
+    let _lock = crate::lock::acquire(&store.dirs().data, id)?;
     let (state, pre, reachable) = read_server(s, id)?;
     if !reachable {
         return Err(Error::Unreachable(format!(
