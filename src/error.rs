@@ -102,7 +102,8 @@ pub enum Error {
     /// same code and text, but stays the `Server("PUT <path>: 507")` its locked tests pin
     /// (`webdav_full`).
     AccountFull(String),
-    /// Game files: another download already holds this destination.
+    /// Game files or save sync: another download holds this destination, or another sync holds
+    /// this game.
     Busy(String),
     /// Game files: the manifest or a file it lists is not on the service (yet). The owner may
     /// still be uploading it.

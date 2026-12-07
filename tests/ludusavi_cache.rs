@@ -548,3 +548,85 @@ fn which_uses_the_players_own_manifest_before_the_data() {
     );
     assert_eq!(envelope["data"]["include"][0], "**/*.sav");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn which_for_proton_game_explains_without_steam_compat_data_path_and_resolves_with_it() {
+    let root = scratch("which-proton");
+    let vars = PathVars {
+        home: root.join("home"),
+        data: root.join("data"),
+        config: root.join("config"),
+        documents: None,
+    };
+    let library = root.join("library");
+    let steamapps = vars.home.join(".local/share/Steam/steamapps");
+    fs::create_dir_all(&steamapps).unwrap();
+    fs::write(
+        steamapps.join("libraryfolders.vdf"),
+        format!(
+            "\"libraryfolders\"\n{{\n\t\"0\"\n\t{{\n\t\t\"path\"\t\t\"{}\"\n\t\t\"apps\"\n\t\t{{\n\t\t\t\"1000002\"\t\t\"1\"\n\t\t}}\n\t}}\n}}\n",
+            library.display()
+        ),
+    )
+    .unwrap();
+    let yaml = "\
+Proton Quest:
+  files:
+    <winDocuments>/ProtonQuest/*.sav:
+      tags: [save]
+      when:
+        - os: windows
+  steam:
+    id: 1000002
+";
+    let store = LocalStore::new(AppDirs::from_vars(&vars));
+    let remote = MemoryRemote::new();
+    let creds = MemoryStore::new();
+    let mut stdin = std::io::empty();
+    let fake = Fake::new(vec![body(yaml, "\"v1\"")]);
+
+    let previous = std::env::var_os("STEAM_COMPAT_DATA_PATH");
+    std::env::remove_var("STEAM_COMPAT_DATA_PATH");
+    let mut out = Vec::new();
+    let code = run_which(
+        &args(&["which", "1000002"]),
+        &mut stdin,
+        &mut out,
+        &remote,
+        &creds,
+        &store,
+        &vars,
+        NOW,
+        fake,
+    );
+    let text = String::from_utf8_lossy(&out);
+    assert_eq!(code, 2, "{text}");
+    assert_eq!(text.trim_end().lines().count(), 1, "{text}");
+    assert!(!text.contains("folders tried:"), "{text}");
+    assert!(text.contains("Steam"), "{text}");
+    assert!(text.contains("STEAM_COMPAT_DATA_PATH"), "{text}");
+
+    let prefix = library.join("steamapps/compatdata/1000002");
+    std::env::set_var("STEAM_COMPAT_DATA_PATH", &prefix);
+    let mut out = Vec::new();
+    let code = run_which(
+        &args(&["which", "1000002"]),
+        &mut stdin,
+        &mut out,
+        &remote,
+        &creds,
+        &store,
+        &vars,
+        NOW + 60,
+        Fake::new(Vec::new()),
+    );
+    match previous {
+        Some(val) => std::env::set_var("STEAM_COMPAT_DATA_PATH", val),
+        None => std::env::remove_var("STEAM_COMPAT_DATA_PATH"),
+    }
+    let text = String::from_utf8_lossy(&out);
+    assert_eq!(code, 0, "{text}");
+    let want = prefix.join("pfx/drive_c/users/steamuser/Documents/ProtonQuest");
+    assert!(text.contains(&*want.to_string_lossy()), "{text}");
+}
