@@ -752,7 +752,13 @@ impl Drive {
         progress: &mut dyn FnMut(&DriveUploadCursor),
     ) -> Result<(DriveFile, Option<u64>, Option<Checksums>)> {
         let mut sums = verify.then(Checksums::default);
-        let mut resume = resume.filter(|cursor| cursor.total == len && cursor.offset <= len);
+        // A kept cursor comes from outside (a file on disk), so its session URL is held to `UPLOAD`
+        // like a fresh one: the token is never sent to another host.
+        let mut resume = resume.filter(|cursor| {
+            cursor.total == len
+                && cursor.offset <= len
+                && cursor.session.starts_with(&format!("{UPLOAD}/"))
+        });
         let mut restarts = 0u32;
         'sessions: loop {
             let mut session = match resume.take() {

@@ -305,3 +305,23 @@ fn a_commit_without_sha256_is_read_back_and_hashed() {
         .any(|line| line.starts_with("GET ") && line.contains("alt=media")));
     assert_eq!(sha256_hex(&bytes).len(), 64);
 }
+
+#[test]
+fn a_saved_cursor_for_another_host_is_not_used_and_gets_no_token() {
+    let fake = Arc::new(FakeDrive::new());
+    let drive = drive(&fake);
+    folder(&drive, "save-relay/game");
+    let bytes = data(23);
+    let cursor = DriveUploadCursor {
+        session: "https://evil.example/upload?upload_id=1".into(),
+        total: 23,
+        offset: 10,
+    };
+    let (result, _) = upload(&drive, "save-relay/game/h.bin", &bytes, 5, Some(cursor));
+    assert_eq!(result.unwrap().md5, md5_hex(&bytes));
+    assert_eq!(opens(&fake), 1, "a new session was opened instead");
+    assert!(fake
+        .requests()
+        .iter()
+        .all(|line| !line.contains("evil.example")));
+}
