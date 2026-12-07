@@ -426,3 +426,346 @@ fn legacy_universal_layout_is_allowlisted_by_host_os() {
     }
     assert!(HostOs::current().is_some());
 }
+
+// ---- #485 manifest writer: ported from ACNH-Universal (MIT) ----
+
+mod writer {
+    use save_relay::gamefiles::manifest::{parse, parse_with, Entry, Manifest, Mode};
+    use save_relay::Error;
+    use sha2::{Digest, Sha256};
+    use std::collections::HashMap;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "sr-manifest-writer-{label}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    #[test]
+    fn scan_and_write_make_a_manifest_with_real_size_hash_and_exec() {
+        let dir = TempDir::new("scan");
+        let root = &dir.0;
+        fs::create_dir_all(root.join("fonts")).unwrap();
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::create_dir_all(root.join("logs")).unwrap();
+        fs::create_dir_all(root.join("sub/logs")).unwrap();
+
+        let romfs = b"romfs decoy";
+        let font = b"font";
+        let elf = b"\x7fELF\x02\x01\x01\x00";
+        let macho_thin_le = b"\xcf\xfa\xed\xfe\x07\x00\x00\x01";
+        let macho_thin_be = b"\xfe\xed\xfa\xce\x00\x00\x00\x0c";
+        let macho_fat = b"\xca\xfe\xba\xbe\x00\x00\x00\x02";
+        let shebang = b"#!/bin/sh\necho hi\n";
+        let nested_log = b"kept nested log";
+
+        fs::write(root.join("romfs.pak"), romfs).unwrap();
+        fs::write(root.join("fonts/a b\u{e9}.ttf"), font).unwrap();
+        fs::write(root.join("bin/game-elf"), elf).unwrap();
+        fs::write(root.join("bin/game-macho-le"), macho_thin_le).unwrap();
+        fs::write(root.join("bin/game-macho-be"), macho_thin_be).unwrap();
+        fs::write(root.join("bin/game-macho-fat"), macho_fat).unwrap();
+        fs::write(root.join("bin/run.sh"), shebang).unwrap();
+        fs::write(root.join("sub/game.log"), nested_log).unwrap();
+        fs::write(root.join("sub/logs/keep.txt"), b"nested logs dir").unwrap();
+
+        // Clutter and top-level hub logs left out.
+        fs::write(root.join(".DS_Store"), b"junk").unwrap();
+        fs::write(root.join("fonts/.ds_store"), b"junk").unwrap();
+        fs::write(root.join("desktop.ini"), b"junk").unwrap();
+        fs::write(root.join("bin/Desktop.INI"), b"junk").unwrap();
+        fs::write(root.join("manifest.json"), b"old").unwrap();
+        fs::write(root.join("manifest.json.bak"), b"old").unwrap();
+        fs::write(root.join("logs/run.log"), b"log").unwrap();
+        fs::write(root.join("nx.log"), b"log").unwrap();
+        fs::write(root.join("nx.log.prev"), b"prev").unwrap();
+
+        let manifest = Manifest::scan(root, "acnh", Some("build-1"), Some("nx-1")).unwrap();
+        manifest.write_to(root).unwrap();
+
+        let raw = fs::read(root.join("manifest.json")).unwrap();
+        let parsed = parse(&raw, "acnh").unwrap();
+        assert_eq!(parsed, manifest);
+        assert_eq!(parsed.build_id.as_deref(), Some("build-1"));
+        assert_eq!(parsed.nx_game_abi.as_deref(), Some("nx-1"));
+
+        let paths: Vec<_> = parsed.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "bin/game-elf",
+                "bin/game-macho-be",
+                "bin/game-macho-fat",
+                "bin/game-macho-le",
+                "bin/run.sh",
+                "fonts/a b\u{e9}.ttf",
+                "romfs.pak",
+                "sub/game.log",
+                "sub/logs/keep.txt",
+            ]
+        );
+        let entry = |p: &str| parsed.files.iter().find(|f| f.path == p).unwrap();
+        assert_eq!(entry("romfs.pak").size, 11);
+        assert_eq!(entry("romfs.pak").sha256, sha256_hex(romfs));
+        assert!(!entry("romfs.pak").exec);
+        assert!(!entry("fonts/a b\u{e9}.ttf").exec);
+        assert!(entry("bin/game-elf").exec);
+        assert!(entry("bin/game-macho-le").exec);
+        assert!(entry("bin/game-macho-be").exec);
+        assert!(entry("bin/game-macho-fat").exec);
+        assert!(entry("bin/run.sh").exec);
+        assert!(!root.join("manifest.json.tmp").exists());
+    }
+
+    #[test]
+    fn scan_with_digests_reuses_known_digests_and_still_detects_exec() {
+        let dir = TempDir::new("known");
+        let root = &dir.0;
+        let script = b"#!/bin/sh\n";
+        let known_hex = sha256_hex(b"precomputed");
+        fs::write(root.join("run.sh"), script).unwrap();
+        let mut known = HashMap::new();
+        known.insert("run.sh".into(), known_hex.clone());
+        let manifest = Manifest::scan_with_digests(root, "app", None, None, &known).unwrap();
+        assert_eq!(manifest.files[0].sha256, known_hex);
+        assert!(manifest.files[0].exec);
+    }
+
+    #[test]
+    fn empty_folder_and_invalid_labels_are_refused() {
+        let dir = TempDir::new("empty");
+        fs::write(dir.0.join("romfs.pak"), b"x").unwrap();
+        assert!(matches!(
+            Manifest::scan(&dir.0, "app", Some(""), None),
+            Err(Error::ManifestInvalid(_))
+        ));
+        assert!(matches!(
+            Manifest::scan(&dir.0, "app", None, Some("a\nb")),
+            Err(Error::ManifestInvalid(_))
+        ));
+        assert!(Manifest::scan(&dir.0, "app", None, None).is_ok());
+
+        let empty = TempDir::new("empty-dir");
+        fs::write(empty.0.join(".DS_Store"), b"junk").unwrap();
+        assert!(matches!(
+            Manifest::scan(&empty.0, "app", None, None),
+            Err(Error::ManifestInvalid(_))
+        ));
+        assert!(!empty.0.join("manifest.json").exists());
+        assert!(!empty.0.join("manifest.json.tmp").exists());
+    }
+
+    #[test]
+    fn write_refuses_a_manifest_that_does_not_match_the_files_and_leaves_no_tmp() {
+        let dir = TempDir::new("mismatch");
+        fs::write(dir.0.join("romfs.pak"), b"abc").unwrap();
+        let mut manifest = Manifest::scan(&dir.0, "app", None, None).unwrap();
+        manifest.files[0].size = 99;
+        assert!(manifest.write_to(&dir.0).is_err());
+        assert!(!dir.0.join("manifest.json").exists());
+        assert!(!dir.0.join("manifest.json.tmp").exists());
+
+        // Even if total_bytes also matches the forged size, the disk check refuses it.
+        manifest.total_bytes = 99;
+        assert!(manifest.write_to(&dir.0).is_err());
+        assert!(!dir.0.join("manifest.json").exists());
+        assert!(!dir.0.join("manifest.json.tmp").exists());
+    }
+
+    #[test]
+    fn read_only_existing_manifest_is_replaced_cleanly() {
+        let dir = TempDir::new("readonly");
+        fs::write(dir.0.join("a.bin"), b"one").unwrap();
+        let manifest_path = dir.0.join("manifest.json");
+        fs::write(&manifest_path, b"old").unwrap();
+        let mut perms = fs::metadata(&manifest_path).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&manifest_path, perms).unwrap();
+
+        let manifest = Manifest::scan(&dir.0, "app", None, None).unwrap();
+        manifest.write_to(&dir.0).unwrap();
+        assert!(!dir.0.join("manifest.json.tmp").exists());
+        let parsed = parse(&fs::read(&manifest_path).unwrap(), "app").unwrap();
+        assert_eq!(parsed, manifest);
+    }
+
+    #[test]
+    fn device_owned_metadata_reserved_names_and_collisions_are_refused_before_writing() {
+        for (label, rel) in [
+            ("user", "user/save.dat"),
+            ("root-cfg", "root/config.ini"),
+            ("meta-file", ".save-relay-state"),
+            ("meta-dir", ".save-relay-state/lock"),
+        ] {
+            let dir = TempDir::new(label);
+            let target = dir.0.join(rel);
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            fs::write(&target, b"x").unwrap();
+            fs::write(dir.0.join("a.bin"), b"ok").unwrap();
+            let err = Manifest::scan(&dir.0, "app", None, None).unwrap_err();
+            assert!(matches!(err, Error::ManifestInvalid(_)), "{label}: {err}");
+            assert!(!dir.0.join("manifest.json").exists());
+            assert!(!dir.0.join("manifest.json.tmp").exists());
+        }
+
+        // Empty .save-relay* directory is also refused by path_problem.
+        let empty_meta = TempDir::new("empty-meta-dir");
+        fs::create_dir_all(empty_meta.0.join(".save-relay-state")).unwrap();
+        fs::write(empty_meta.0.join("a.bin"), b"ok").unwrap();
+        let err = Manifest::scan(&empty_meta.0, "app", None, None).unwrap_err();
+        assert!(matches!(err, Error::ManifestInvalid(_)), "{err}");
+
+        // Reserved Windows names and case collisions are refused before writing on every OS.
+        let dir = TempDir::new("rules");
+        fs::write(dir.0.join("a.bin"), b"abc").unwrap();
+        let digest = sha256_hex(b"abc");
+        let bad_reserved = Manifest::new(
+            "app",
+            None,
+            None,
+            vec![Entry {
+                path: "CON.txt".into(),
+                size: 3,
+                sha256: digest.clone(),
+                exec: false,
+            }],
+        );
+        assert!(matches!(bad_reserved, Err(Error::ManifestInvalid(_))));
+
+        let bad_collision = Manifest::new(
+            "app",
+            None,
+            None,
+            vec![
+                Entry {
+                    path: "Data/A.bin".into(),
+                    size: 3,
+                    sha256: digest.clone(),
+                    exec: false,
+                },
+                Entry {
+                    path: "data/a.BIN".into(),
+                    size: 3,
+                    sha256: digest,
+                    exec: false,
+                },
+            ],
+        );
+        assert!(matches!(bad_collision, Err(Error::ManifestInvalid(_))));
+        assert!(!dir.0.join("manifest.json").exists());
+    }
+
+    #[test]
+    fn logs_folder_is_skipped_in_standard_mode_and_refused_in_legacy_mode() {
+        let dir = TempDir::new("logs-mode");
+        fs::create_dir_all(dir.0.join("logs")).unwrap();
+        fs::write(dir.0.join("a.bin"), b"abc").unwrap();
+        fs::write(dir.0.join("logs/x"), b"log").unwrap();
+
+        let standard = Manifest::scan(&dir.0, "acnh", None, None).unwrap();
+        assert_eq!(standard.files.len(), 1);
+        assert_eq!(standard.files[0].path, "a.bin");
+
+        let legacy = Mode::Legacy {
+            root: "acnh-universal-game/android",
+        };
+        let err =
+            Manifest::scan_with(&dir.0, "acnh", None, None, legacy, &HashMap::new()).unwrap_err();
+        assert!(matches!(err, Error::ManifestInvalid(_)), "{err}");
+
+        // Without logs/, legacy scan and write_to_with succeed and always write app_id.
+        fs::remove_dir_all(dir.0.join("logs")).unwrap();
+        let m = Manifest::scan_with(&dir.0, "acnh", None, None, legacy, &HashMap::new()).unwrap();
+        m.write_to_with(&dir.0, legacy).unwrap();
+        let raw = fs::read(dir.0.join("manifest.json")).unwrap();
+        assert_eq!(parse(&raw, "acnh").unwrap().app_id, "acnh");
+        assert_eq!(parse_with(&raw, "acnh", legacy).unwrap(), m);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_and_link_loops_are_refused() {
+        let dir = TempDir::new("symlink");
+        fs::write(dir.0.join("a.bin"), b"abc").unwrap();
+        std::os::unix::fs::symlink(dir.0.join("a.bin"), dir.0.join("link.bin")).unwrap();
+        assert!(matches!(
+            Manifest::scan(&dir.0, "app", None, None),
+            Err(Error::ManifestInvalid(_))
+        ));
+        fs::remove_file(dir.0.join("link.bin")).unwrap();
+        std::os::unix::fs::symlink(&dir.0, dir.0.join("loop")).unwrap();
+        assert!(matches!(
+            Manifest::scan(&dir.0, "app", None, None),
+            Err(Error::ManifestInvalid(_))
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_reparse_points_are_refused() {
+        let dir = TempDir::new("junction");
+        let target = TempDir::new("junction-target");
+        fs::write(target.0.join("x.bin"), b"abc").unwrap();
+        fs::write(dir.0.join("a.bin"), b"abc").unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(dir.0.join("junc"))
+            .arg(&target.0)
+            .output()
+            .unwrap();
+        if !made.status.success() {
+            eprintln!("cannot make a junction here; skipped");
+            return;
+        }
+        assert!(matches!(
+            Manifest::scan(&dir.0, "app", None, None),
+            Err(Error::ManifestInvalid(_))
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_disk_scan_refuses_reserved_windows_names_and_case_collisions() {
+        let reserved = TempDir::new("win-reserved");
+        fs::write(reserved.0.join("CON.txt"), b"x").unwrap();
+        assert!(matches!(
+            Manifest::scan(&reserved.0, "app", None, None),
+            Err(Error::ManifestInvalid(_))
+        ));
+
+        let collision = TempDir::new("case-collision");
+        fs::write(collision.0.join("Foo.bin"), b"1").unwrap();
+        fs::write(collision.0.join("foo.bin"), b"2").unwrap();
+        assert!(matches!(
+            Manifest::scan(&collision.0, "app", None, None),
+            Err(Error::ManifestInvalid(_))
+        ));
+    }
+}
