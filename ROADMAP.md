@@ -2,7 +2,7 @@
 
 From `SPEC.md` to `v1.0.0`. Save Relay does two jobs for the owner's game ports: it syncs saves between machines through the service chosen at setup (Nextcloud, Google Drive or Dropbox), and it supplies resumable private game-file chunks that thin apps pull, verify and install. It is not an app store. How the code is laid out: `docs/code-map.md`.
 
-Updated: 2026-12-05
+Updated: 2026-12-07
 
 features:
 - sync-engine: The sync engine, WebDAV client, CLI and launcher contract (F01-F23, F25, F69, #302, #311) (release: 1.0)
@@ -14,7 +14,7 @@ features:
 - mac-build: The supported macOS build, the CLI on Apple Silicon only, and Apple signing (F88, F91) (release: 1.0)
 - mobile-bindings: The iOS library, the Android bindings with a release asset, and the iOS verify-and-publish entry point (F70, F89, F92, F93, #306) (release: 1.0; iOS is after 1.0 by the owner ruling of 2026-12-05)
 - save-slots: Follow the selected save slot (#240, #301, #313) (release: 1.0)
-- thin-app-install: Shared resumable game-file installation through Dropbox, Nextcloud and Google Drive, with the desktop `save-relay game-files` command (#305, #309, #310, #325) (release: 1.0)
+- thin-app-install: Shared resumable game-file installation through Dropbox, Nextcloud and Google Drive, with the desktop `save-relay game-files` command, and the home-network hub that sends a prepared game from the build computer (#305, #309, #310, #325; hub #433 and its children, listed on #433; engine entry #483) (release: 1.0)
 - publisher: Chunked resumable uploads of prepared game files, so Google Drive installs work with `drive.file` (#328, #349, #384, #385, #386) (release: 1.0)
 - threeds-bridge: 3DS saves between a New 3DS XL (Wi-Fi app, Dropbox) and Azahar on Android through the Azahar-Universal fork (#300, #341, #393, #394, #396, #399; bridge fallback #319; after 1.0: #395, #397, #398) (release: 1.0)
 - launcher-reuse: craft-launcher starts the Decky plugin from this repo's `decky/` (#292) (release: after-1.0)
@@ -40,7 +40,11 @@ A green fake-backed test, a published archive, a source inspection or a sentence
 
 Owner rulings that shape this roadmap, newest first. The eleven rulings of 2026-11-25 answer the roadmap's former owner questions Q1-Q11 (#308); the Q number is kept so earlier references still resolve.
 
-- **Owner rulings 2026-12-05, grilling session with the Project Manager** (newest; they refine the lines below):
+- **Owner rulings 2026-12-07** (newest):
+  - **The home-network hub is in 1.0.** Asked whether the hub (find the build computer, pair once, send the prepared game over the home network) should be part of save-relay's 1.0, the owner answered "Make it part of 1.0". It was After 1.0 earlier the same day. #433 moved to milestone 1.0 and became a parent; its children are run order N below.
+  - **Who owns what:** "Save relay is the save sync and install backend. Hangar is the install frontend. Universal-libs is everything else." Install screens, launcher UI and app-store flows are Hangar's (craft-launcher); game-specific code never moves here.
+  - **Port ACNH's working code:** "In general we want to pull as much working code for the bits that are relevant from ACNH into the save-relay hub, given ACNH is working." The ports filed that day are run order N below.
+- **Owner rulings 2026-12-05, grilling session with the Project Manager** (they refine the lines below):
   - **"Install" means both:** save-relay installs easily everywhere (games bundle it; plain downloads for Windows, Mac and Linux; the Game Mode/Decky plugin; no app stores, no one-click installers) and it installs game files. #374 (plain downloads in the release), #381 (install and remove per platform), #383 (uninstall).
   - **3DS console:** "Wi-Fi app only". The homebrew app goes straight to Dropbox (#341); there is no SD-card route; #319's paired bridge stays a fallback.
   - **3DS emulators for 1.0:** "Azahar on Android only", through our own Azahar fork: "Fork Azahar 1.0" (`iannitram/Azahar-Universal`, GPL-3.0; ADR 0006). Desktop Azahar (#397), other forks (#395) and Nextcloud or Drive on the console (#398) are after 1.0. Service rule: all three services through phone and computer, Dropbox only on the console.
@@ -235,6 +239,24 @@ Installing Save Relay itself and removing it on each desktop: #381 (README) and 
 | Android (a Must, ruling Q2; `SPEC.md` M20) | CI `mobile` and `bindings`; the Android asset check (#375) | G4, G6, G10 |
 | M21 3DS (ruling 2026-12-05) | synthetic fixture tests (#394) | G12 |
 
+### N: ACNH ports and the home-network hub (in 1.0 since 2026-12-07)
+
+Ported from ACNH-Universal at `d088071a` (MIT, like save-relay), adapted, backend only. Each issue names its ACNH sources, and each ported file keeps an "Adapted from" header (NOTICE carries the ACNH and totk-universal blocks).
+
+| Step | Issue | What | Blocker |
+|---|---|---|---|
+| N1 | #433: #482 (PR #472), #498 (PR #527), #509, #499 (PR #474), #510, #516, #511, #512, #517, #520 | the hub: home-network check and streams, mDNS discovery under `_save-relay._tcp.local.`, `hub find`, peer records (keys in the credential store), the numeric-comparison pairing exchange, the sealed channel, request routing, `hub pair` | agent; in order |
+| N2 | #433: #500, #521, #523, #524, #525 | `hub publish`, the hub serving a published game-files tree, the pull into the engine's stage, `hub pull`, reuse of installed files | #485, #483, #353 |
+| N3 | #433: #522, #526, #528, #529 | the running hub, `hub serve`, picking the paired hub | N1, N2 |
+| N4 | #433: #532, #534, #535 | the hub in the C interface and the Kotlin binding (no Swift hub calls: ACNH has no iOS hub client) | N3, #488 |
+| N5 | #533, #536 (with the harness #484) | agent-run device checks: hubs on the RTX 3090 Ti desktop and the Strix Halo tablet, the AMD handheld and the Galaxy Tab S12+ as devices | N3, N4 |
+| N6 | #485, #483 | the manifest writer (`game-files manifest`, also used by #386); the engine's external publish (also the core of #370) | #353 for #483 |
+| N7 | #486, #501; #487, #502 | refuse a manifest for another build or ABI before any payload byte; an offline "installed?" check after recovery; each with its C interface and wrappers | #353 for #487 |
+| N8 | #488, #503, #513, #518 | Android: the wrapper loads an app's own library; a download worker, job and service from ACNH's runner, with a device check recorded on #391 | #484 for #518 |
+| N9 | #489 | Dropbox sign-in falls back to port 28710 (root cause of #435; the owner's Dropbox console step is already owed from ACNH) | - |
+| N10 | #490, #504; #491, #505, #514, #519 | the checkpoint's conditional mark write-back and retry; the play-session controller for phones, its C interface and Kotlin `SaveRelaySession` | #438 |
+| N11 | #493, #506 | turn save sync off but keep the sign-in for game-file installs | - |
+
 ### H: housekeeping for the Project Manager
 
 | Step | What |
@@ -344,6 +366,7 @@ Statements removed from the earlier roadmap because no evidence backs them: "Dro
 | A14 | The panel's views on Android and iOS; moving saves between services; more services (OneDrive, S3); upload only changed files; Nextcloud chunked upload (overlaps the publisher, P13); `save-relay forget <game>`; pruning old conflict backups; registry saves for wrapped games; launchers other than Steam | no issue yet |
 | A15 | iOS (owner ruling 2026-12-05, "Move iOS to after 1.0"): the iOS verify-and-publish entry point, the iPhone round trip, iPhone sign-in, iOS installer acceptance, the Keychain store | #370, #289, #401, #402, #343 |
 | A16 | The save manager app: save-relay's own small Android app for games without built-in sync, later part of Hangar | #403 |
+| A17 | ACNH ports kept for after 1.0 (2026-12-07): hub fleet reports (#530) and a size and mtime index (#531); the iOS lifecycle helper (#494); a public callback transport (#495); a Java twin of the Kotlin wrapper (#507); a safety copy before a game-file update (#496); an optional read-only install (#497); publishing into a locally synced folder (#508) | #530, #531, #494, #495, #507, #496, #497, #508 |
 
 Closed and not pending: #240 (save slots, released in rc.1) and #295 (local writes use `craft-atomic`).
 
