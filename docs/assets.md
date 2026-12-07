@@ -42,6 +42,39 @@ Store each partial in the same filesystem as its eventual final file, in an inst
 
 Once all bytes are present, stream SHA-256 over the whole part and compare exact size and digest. Fsync the part; publish using an atomic **no-replace** operation on the same filesystem, fsync the parent directory, then durably mark completion. If power fails after publication but before checkpoint, recovery verifies the final file before marking complete. Never remove or replace an unrelated final file. Keep partials on recoverable failures and on cancel (which is the pause); only an explicit cleanup removes session-owned staging, and it leaves completed files. Recheck existing completed files on every restart; a mismatch is a conflict, not an invitation to overwrite.
 
+## Updates over an earlier install (#353)
+
+Design, written before the code. It ports the idea of ACNH-Universal's `bundle::install` and `recover_install` (MIT, same owner; read at `d088071a`): the player's data is in exactly one place at every moment, the state on disk says which step a kill interrupted, and the next call finishes or undoes that step. Nothing found in an unexpected state is deleted. ACNH swaps the whole install folder with two renames and moves the device-owned entries across. That does not fit here. The destination is the caller's folder, and it holds the player's own paths (`user/`, `root/user/`, `root/config.ini`, and `Options::protected`) beside the installed files, so the folder itself is never renamed. The swap is per file instead, under a durable journal, using the engine's no-follow handles and no-replace moves. It also closes ACNH's gaps: every step is synced, nothing is followed through a link, and recovery runs at the start of every run and every cleanup, not only from one command.
+
+**Ownership record.** When a run completes, the state folder gets `installed.json`, written atomically next to `session.json`'s `ready`: app id, destination, manifest digest, and each file's path, size and SHA-256. A file is *installer-owned* only while it hashes to its recorded entry. A file the player edited, or one the record does not name, is not ours, and an update never moves or deletes it. An install completed by 1.0.0-rc.3 or earlier has no record. Its next complete run against the same manifest adopts every file by hash, as today, and writes one. If the service's manifest changed before that run, the changed files are still `destination_conflict` (named in the message), because nothing proves they are ours.
+
+**What an update is.** A run is an update when `installed.json` exists and names another manifest digest. Each file of the new manifest is then:
+- *kept* when the destination already holds its bytes (adopted by hash, as today);
+- *added* when the destination has nothing at its path;
+- *replaced* when the destination holds the recorded, unmodified old file;
+- otherwise a `destination_conflict` that changes nothing (the player's edit, or a file the record does not name).
+
+Each file of the old record that the new manifest drops, and that still hashes to its record, is *retired*. One the player changed is left where it is. A path the manifest rules call device-owned is never in a manifest, so it is never in a record or a journal either. A recorded path that is now in or above an `Options::protected` folder is left alone.
+
+**Staging, then commit.** During an update nothing is published while files download. Every added or replaced file is fetched into its `.part` as today, verified by size and SHA-256, and given its execute bit. Its checkpoint then records it as complete, so a stop or kill after that keeps it. Free space counts every added and replaced file. Once every file is staged:
+
+1. `update.json` is written atomically and synced: from and to digests, and for each step its path, action (`add`, `replace`, `retire`), and the old and new size and SHA-256.
+2. *Out*: every replaced and retired file moves from the destination to `old/<id>` in the state folder (same volume, no-replace, both folders synced).
+3. *In*: every added and replaced file moves from `parts/<id>.part` to its path. Missing parent folders are created without following links.
+4. `installed.json` is rewritten for the new manifest, and `session.json` says `ready`.
+5. The files in `old/` are deleted, then `update.json`, then the empty `old/` folder.
+
+**Recovery.** Every run, after taking the lock and before reading the service, and every `cleanup`, first looks for `update.json`. For each step it reads what is at the path, in `old/<id>` and in `parts/<id>.part`, by size and SHA-256 (never through a link). It goes *forward* (steps 2 to 5 for whatever is not done yet) when every new file is still in its part or already at its path. Otherwise, for example after a part was lost, it goes *back*: each new file already moved in is removed (it is the manifest's own bytes and can be fetched again), each old file returns from `old/<id>` to its path, and `update.json` goes. `installed.json` still names the old manifest, so the run then stages and commits again. A name found under both its old and its new place with the same bytes (the hard-link fallback of a no-replace move, killed between link and unlink) loses its extra name. Anything else at a path the journal needs (another file, a folder, a link) stops with `destination_conflict` naming the path. Nothing is touched, and the journal stays for the next run.
+
+A kill leaves:
+- *before step 1*: the old install, untouched, plus staged parts. The next run re-checks the parts and commits.
+- *in step 2 or 3*: each old file either at its path or in `old/<id>`, each new file either in its part or at its path. Recovery finishes the update.
+- *after step 4*: the new install complete and recorded. Recovery only deletes the leftovers in `old/`.
+
+The player's own paths are never in a step, so no step moves them. The game folder holds a whole old set or a whole new set only when `session.json` says `ready`. A host must not launch the game while a download it started is unfinished, as today.
+
+**Tests.** New `Boundary` points cover all staged before the journal, the journal written, after each move out, after each move in, the record written, and the old files deleted. A test kills the run at every one in turn and checks, after the kill and after the rerun, that each old or new file is in exactly one place, that the player's `user/` and `root/config.ini` and a protected folder are byte-for-byte unchanged, and that the rerun ends with the new set and no `old/` or `update.json`. Further tests cover a lost part (going back, then a clean second commit), a player-edited file (conflict, untouched), a retired file and an edited obsolete file (kept), a file that becomes a folder, and a pre-record install. No game data is used.
+
 ## Control and ABI plan
 
 The portable Rust core runs one download at a time and reports app ID, state, completed/total files, durable/total bytes and current relative path. States are `running`, `complete`, `cancelled` and `error` (`ready` is the engine's state before its first step and is never left in the C progress). Network interruption is retryable without discarding the checkpoint. Errors are told apart by code (`reauth_needed`, `auth_failed` for a Nextcloud 401/403, `server_unreachable` for a dropped connection, `range_unsupported`, `remote_changed`, `integrity_failed`, `manifest_invalid`, `destination_conflict`, `storage_full`, `io`, `busy`) and by `error.class`; tokens and private content are never logged.
