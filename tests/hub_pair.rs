@@ -16,7 +16,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -139,6 +139,80 @@ const DEVICE_KEY: usize = 8;
 const DEVICE_NONCE: usize = 40;
 const DEVICE_ANSWER: usize = 72;
 
+/// Pause the hub just after it receives the MAC'd Accept, before it acts on the owner.
+/// Tests can queue Back or a late owner answer without depending on thread scheduling.
+struct PauseAfterAccept {
+    inner: MemoryHubStream,
+    read: usize,
+    paused: Option<mpsc::Sender<()>>,
+    pause_on_timeout: bool,
+    resume: mpsc::Receiver<()>,
+}
+
+impl Read for PauseAfterAccept {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let result = self.inner.read(buf);
+        if let Ok(read) = &result {
+            self.read += read;
+        }
+        let at_accept = result.as_ref().is_ok_and(|read| *read != 0);
+        let at_timeout = result.as_ref().is_err_and(|error| {
+            matches!(
+                error.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            )
+        });
+        if self.read == DEVICE_ANSWER + 33
+            && if self.pause_on_timeout {
+                at_timeout
+            } else {
+                at_accept
+            }
+        {
+            if let Some(paused) = self.paused.take() {
+                paused.send(()).unwrap();
+                self.resume.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+        }
+        result
+    }
+}
+
+impl Write for PauseAfterAccept {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl Stream for PauseAfterAccept {
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        self.inner.set_read_timeout(timeout)
+    }
+}
+
+fn pause_after_accept(
+    inner: MemoryHubStream,
+    pause_on_timeout: bool,
+) -> (PauseAfterAccept, mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (paused, wait) = mpsc::channel();
+    let (resume, continued) = mpsc::channel();
+    (
+        PauseAfterAccept {
+            inner,
+            read: 0,
+            paused: Some(paused),
+            pause_on_timeout,
+            resume: continued,
+        },
+        wait,
+        resume,
+    )
+}
+
 fn flip(at: usize) -> impl FnMut(usize, u8) -> u8 + Send + 'static {
     move |offset, byte| if offset == at { byte ^ 1 } else { byte }
 }
@@ -251,6 +325,29 @@ fn both_screens_show_the_same_six_digits_and_both_record_the_same_key() {
 }
 
 #[test]
+fn successful_pairing_keeps_the_existing_message_layout() {
+    let folders = Folders::new();
+    let (device, hub) = (folders.dirs("device"), folders.dirs("hub"));
+    let session = Mutex::new(PairingSession::new());
+    let (left, right) = MemoryHubStream::pair();
+    let mut left = Rewrite::new(left, unchanged);
+    let mut right = Rewrite::new(right, unchanged);
+    let outcome = attempt(
+        &session,
+        &device,
+        &hub,
+        &mut left,
+        &mut right,
+        true,
+        Some(true),
+    );
+    outcome.device.unwrap();
+    outcome.hub.unwrap();
+    assert_eq!(left.sent.lock().unwrap().len(), DEVICE_ANSWER + 33);
+    assert_eq!(right.sent.lock().unwrap().len(), HUB_NONCE + 32 + 33);
+}
+
+#[test]
 fn pairing_again_replaces_the_remembered_key_with_fresh_digits() {
     let folders = Folders::new();
     let (device, hub) = (folders.dirs("device"), folders.dirs("hub"));
@@ -333,6 +430,47 @@ fn back_on_the_device_ends_the_attempt_on_both_sides_without_writing() {
 }
 
 #[test]
+fn back_after_device_accept_prevents_recording_even_when_the_owner_then_accepts() {
+    // Also cancel just after an idle read timed out, before the owner answers.
+    for pause_on_timeout in [false, true] {
+        let folders = Folders::new();
+        let (device, hub) = (folders.dirs("device"), folders.dirs("hub"));
+        let session = Mutex::new(PairingSession::new());
+        let (mut left, right) = MemoryHubStream::pair();
+        let (mut right, paused, resume) = pause_after_accept(right, pause_on_timeout);
+        let cancel = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let hub_side = scope.spawn(|| pair_hub_in(&mut right, &WIRE, &session, "client", &hub));
+            let attempt = DeviceAttempt::begin(&mut left, &WIRE).unwrap();
+            let device_side = scope.spawn(|| {
+                attempt.finish(&mut left, true, "hub", &device, &|| {
+                    cancel.load(Ordering::SeqCst)
+                })
+            });
+            paused.recv_timeout(Duration::from_secs(5)).unwrap();
+            let waiting = session.lock().unwrap().waiting().unwrap();
+            nothing_written(&device, &hub);
+            cancel.store(true, Ordering::SeqCst);
+            assert_eq!(
+                device_side.join().unwrap().unwrap_err(),
+                failed(PairFailure::Cancelled)
+            );
+            // Keep the stream alive: the refusal, rather than EOF, must stop the hub. Queue the
+            // owner's Accept before letting the hub proceed, so it must prefer the cancellation.
+            assert!(session.lock().unwrap().answer(waiting.id, true));
+            resume.send(()).unwrap();
+            assert_eq!(
+                hub_side.join().unwrap().unwrap_err(),
+                failed(PairFailure::Mismatch)
+            );
+        });
+        nothing_written(&device, &hub);
+        assert!(session.lock().unwrap().waiting().is_none());
+        assert!(both_accept(&session, &device, &hub).hub.is_ok());
+    }
+}
+
+#[test]
 fn not_mine_on_the_hub_ends_the_attempt_on_both_sides_without_writing() {
     let folders = Folders::new();
     let (device, hub) = (folders.dirs("device"), folders.dirs("hub"));
@@ -380,6 +518,38 @@ fn an_attempt_without_both_accepts_times_out_after_two_minutes() {
         );
     });
     nothing_written(&device, &hub);
+}
+
+#[test]
+fn an_owner_accept_after_the_deadline_cannot_record_an_expired_attempt() {
+    // Both exactly at the deadline and after it, Accept arrives between hub polls.
+    for late in [Duration::ZERO, Duration::from_secs(1)] {
+        let folders = Folders::new();
+        let (device, hub) = (folders.dirs("device"), folders.dirs("hub"));
+        let clock = FakeClock::new();
+        let session = Mutex::new(PairingSession::with_clock(clock.clone()));
+        let (mut left, right) = MemoryHubStream::pair();
+        let (mut right, paused, resume) = pause_after_accept(right, false);
+        thread::scope(|scope| {
+            let hub_side = scope.spawn(|| pair_hub_in(&mut right, &WIRE, &session, "client", &hub));
+            let device_side =
+                scope.spawn(|| pair_device_in(&mut left, &WIRE, "hub", &device, &mut |_| true));
+            paused.recv_timeout(Duration::from_secs(5)).unwrap();
+            let waiting = session.lock().unwrap().waiting().unwrap();
+            clock.advance(PAIR_WAIT + late);
+            assert!(session.lock().unwrap().answer(waiting.id, true));
+            resume.send(()).unwrap();
+            assert_eq!(
+                hub_side.join().unwrap().unwrap_err(),
+                failed(PairFailure::TimedOut)
+            );
+            assert_eq!(
+                device_side.join().unwrap().unwrap_err(),
+                failed(PairFailure::Mismatch)
+            );
+        });
+        nothing_written(&device, &hub);
+    }
 }
 
 #[test]

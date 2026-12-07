@@ -23,6 +23,8 @@
 //! 6. hub -> device: after its own owner's Accept and the device's, a MAC'd answer; otherwise a
 //!    refusal. The hub records the device only then, and the device records the hub only after
 //!    checking that answer.
+//!    While waiting for the owner, the hub reads for a device refusal or close. Back after the
+//!    device's Accept sends the same all-zero refusal; an exchange without Back is unchanged.
 //!
 //! The hub commits to its key before it sees the device's, so a man in the middle cannot try
 //! keys until the two screens' digits agree: one guess in a million per attempt, and every
@@ -33,8 +35,7 @@ use super::session::{Clock, PairingSession, Refused, SystemClock, PAIR_WAIT};
 use super::stream::Stream;
 use crate::error::{Error, PairFailure, Result};
 use curve25519_dalek::montgomery::MontgomeryPoint;
-use hkdf::Hkdf;
-use hmac::{Hmac, KeyInit, Mac};
+use hmac::digest::CtOutput;
 use sha2_hub::{Digest, Sha256};
 use std::io;
 use std::path::Path;
@@ -148,6 +149,34 @@ impl Drop for Derived {
     }
 }
 
+/// HMAC-SHA256 for the exchange's fixed 32-byte keys (RFC 2104). Keep the pads, inner digest
+/// and output in wiping buffers, and enable SHA-256's zeroize feature for its keyed state.
+/// The locked HMAC implementation's zeroize feature alone does not wipe its temporary pads
+/// or inner digest; HKDF likewise leaves its PRK and expand blocks in ordinary arrays (K8).
+fn hmac32(key: &[u8; 32], parts: &[&[u8]]) -> Zeroizing<[u8; 32]> {
+    let mut pad = Zeroizing::new([0u8; 64]);
+    pad[..32].copy_from_slice(key);
+    for byte in pad.iter_mut() {
+        *byte ^= 0x36;
+    }
+    let mut inner = Sha256::new();
+    inner.update(&pad[..]);
+    for part in parts {
+        inner.update(part);
+    }
+    let mut inner_hash = Zeroizing::new([0u8; 32]);
+    inner.finalize_into((&mut *inner_hash).into());
+    for byte in pad.iter_mut() {
+        *byte ^= 0x36 ^ 0x5c;
+    }
+    let mut outer = Sha256::new();
+    outer.update(&pad[..]);
+    outer.update(&inner_hash[..]);
+    let mut output = Zeroizing::new([0u8; 32]);
+    outer.finalize_into((&mut *output).into());
+    output
+}
+
 fn derive_pairing(
     wire: &PairWire,
     context: &[u8],
@@ -177,7 +206,9 @@ fn derive_pairing(
     let mut first = [0u8; 8];
     first.copy_from_slice(&digits[..8]);
     let value = u64::from_be_bytes(first);
-    let keys = Hkdf::<Sha256>::new(Some(&transcript), shared.as_bytes());
+    // RFC 5869: Extract, then one Expand block per 32-byte key (info || counter = 1).
+    // All intermediate keys, including the inner HMAC digests, are wiped on every exit.
+    let prk = hmac32(&transcript, &[shared.as_bytes()]);
     let mut derived = Derived {
         wire: wire.clone(),
         digits: format!("{:06}", value % 1_000_000),
@@ -185,31 +216,35 @@ fn derive_pairing(
         confirm_key: [0; 32],
         transcript,
     };
-    keys.expand(&wire.named("peer-key"), &mut derived.peer_key)
-        .and_then(|()| keys.expand(&wire.named("confirm-key"), &mut derived.confirm_key))
-        .map_err(|_| Error::Hub("could not derive the pairing key".into()))?;
+    derived
+        .peer_key
+        .copy_from_slice(&hmac32(&prk, &[&wire.named("peer-key"), &[1]])[..]);
+    derived
+        .confirm_key
+        .copy_from_slice(&hmac32(&prk, &[&wire.named("confirm-key"), &[1]])[..]);
     Ok(derived)
 }
 
 impl Derived {
-    fn mac(&self, label: &[u8]) -> Hmac<Sha256> {
-        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&self.confirm_key)
-            .expect("HMAC takes a key of any length");
-        mac.update(&self.wire.named(""));
-        mac.update(label);
-        mac.update(&self.transcript);
-        mac
+    fn mac(&self, label: &[u8]) -> Zeroizing<[u8; 32]> {
+        hmac32(
+            &self.confirm_key,
+            &[&self.wire.named(""), label, &self.transcript],
+        )
     }
 
     fn accept(&self, label: &[u8]) -> [u8; ANSWER_LEN] {
         let mut answer = [0; ANSWER_LEN];
         answer[0] = ACCEPT;
-        answer[1..].copy_from_slice(&self.mac(label).finalize().into_bytes());
+        answer[1..].copy_from_slice(&self.mac(label)[..]);
         answer
     }
 
     fn accepted(&self, label: &[u8], answer: &[u8; ANSWER_LEN]) -> bool {
-        answer[0] == ACCEPT && self.mac(label).verify_slice(&answer[1..]).is_ok()
+        let received: [u8; 32] = answer[1..].try_into().expect("answer has a 32-byte MAC");
+        answer[0] == ACCEPT
+            && CtOutput::<Sha256>::new((*self.mac(label)).into())
+                == CtOutput::<Sha256>::new(received.into())
     }
 }
 
@@ -397,7 +432,15 @@ impl<C: Clock> DeviceAttempt<C> {
             } else {
                 None
             }
-        })?;
+        });
+        let complete = match complete {
+            Ok(complete) => complete,
+            Err(error) => {
+                // Back or expiry after our Accept must also end the hub's waiting attempt.
+                refuse(t);
+                return Err(error);
+            }
+        };
         if !complete || !self.derived.accepted(b"hub-accept", &answer) {
             return Err(fail(PairFailure::Mismatch));
         }
@@ -514,14 +557,12 @@ fn hub_exchange<'a, C: Clock + 'a>(
     };
     // Wait for the device's answer and the owner's, in either order.
     let mut answer = [0; ANSWER_LEN];
-    let mut owner = None;
     let read = read_waiting(t, &mut answer, &mut || {
         let (decided, now) = state();
-        owner = decided;
-        if decided == Some(false) {
-            Some(fail(PairFailure::Mismatch))
-        } else if now >= deadline {
+        if now >= deadline {
             Some(fail(PairFailure::TimedOut))
+        } else if decided == Some(false) {
+            Some(fail(PairFailure::Mismatch))
         } else {
             None
         }
@@ -539,19 +580,42 @@ fn hub_exchange<'a, C: Clock + 'a>(
         refuse(t);
         return Err(fail(PairFailure::Mismatch));
     }
-    while owner != Some(true) {
+    loop {
         let (decided, now) = state();
-        owner = decided;
+        // Expiry wins even if the owner's late Accept arrived between polls.
+        if now >= deadline {
+            refuse(t);
+            return Err(fail(PairFailure::TimedOut));
+        }
         if decided == Some(false) {
             refuse(t);
             return Err(fail(PairFailure::Mismatch));
         }
-        if decided.is_none() {
-            if now >= deadline {
+        // Read after observing the owner's answer, including when it was already Accept.
+        // Any further device byte is a refusal/protocol violation; EOF is cancellation too.
+        // In particular, a refusal sent before the owner's Accept must be read before saving.
+        // This adds no message to successful exchanges.
+        let mut cancelled = [0; 1];
+        match t.read(&mut cancelled) {
+            Ok(_) => {
                 refuse(t);
-                return Err(fail(PairFailure::TimedOut));
+                return Err(fail(PairFailure::Mismatch));
             }
-            std::thread::sleep(POLL);
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) => {}
+            Err(error) => return Err(error.into()),
+        }
+        // The read itself may have crossed the deadline.
+        if state().1 >= deadline {
+            refuse(t);
+            return Err(fail(PairFailure::TimedOut));
+        }
+        if decided == Some(true) {
+            break;
         }
     }
     let peer = remember(hub_dir, device, &derived.peer_key)?;
@@ -563,6 +627,53 @@ fn hub_exchange<'a, C: Clock + 'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wiping_hmac_matches_the_locked_crate_for_fixed_size_keys() {
+        use hmac::{Hmac, KeyInit, Mac};
+
+        // Guard the feature that wipes SHA-256's keyed state and its block buffer.
+        fn wipes_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        wipes_on_drop::<Sha256>();
+        for key in [[0; 32], [0x0b; 32], [0xff; 32]] {
+            for message in [&b""[..], &b"Hi There"[..], &[0xaa; 200][..]] {
+                let mut reference = <Hmac<Sha256> as KeyInit>::new_from_slice(&key).unwrap();
+                reference.update(message);
+                let split = message.len() / 2;
+                let actual = hmac32(&key, &[&message[..split], &message[split..]]);
+                assert_eq!(&actual[..], reference.finalize().as_bytes().as_slice());
+            }
+        }
+    }
+
+    #[test]
+    fn wiping_hkdf_keeps_the_existing_keys_and_confirmation_bytes() {
+        use hkdf::Hkdf;
+        use hmac::{Hmac, KeyInit, Mac};
+
+        let (derived, _) = derive(b"c", [7; 32], [9; 32]);
+        let shared = Zeroizing::new(
+            MontgomeryPoint(MontgomeryPoint::mul_base_clamped([9; 32]).to_bytes())
+                .mul_clamped([7; 32]),
+        );
+        let keys = Hkdf::<Sha256>::new(Some(&derived.transcript), shared.as_bytes());
+        let mut peer_key = Zeroizing::new([0; 32]);
+        let mut confirm_key = Zeroizing::new([0; 32]);
+        keys.expand(&wire().named("peer-key"), &mut *peer_key)
+            .unwrap();
+        keys.expand(&wire().named("confirm-key"), &mut *confirm_key)
+            .unwrap();
+        assert_eq!(derived.peer_key, *peer_key);
+        assert_eq!(derived.confirm_key, *confirm_key);
+        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&*confirm_key).unwrap();
+        mac.update(&wire().named(""));
+        mac.update(b"device-accept");
+        mac.update(&derived.transcript);
+        assert_eq!(
+            &derived.accept(b"device-accept")[1..],
+            mac.finalize().as_bytes().as_slice()
+        );
+    }
 
     fn wire() -> PairWire {
         PairWire::new(*b"TESTPAR", "test/hub/pair/v2")
