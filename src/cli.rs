@@ -2370,7 +2370,7 @@ fn sign_in_client(
 fn sign_in_message(service: Service, pending: &Pending) -> String {
     match (service, &pending.user_code) {
         (Service::Gdrive, Some(code)) => format!(
-            "On a phone or computer, open {} and enter {code}. Then run setup --service gdrive --finish.",
+            "On a phone or computer, open {} and enter {code}. Then the panel finishes sign-in by itself; on the command line, run save-relay setup --service gdrive --finish.",
             pending.url
         ),
         _ => format!(
