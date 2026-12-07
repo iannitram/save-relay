@@ -107,6 +107,48 @@ describe("the Dropbox sign-in view", () => {
 });
 
 describe("App: finishing a sign-in", () => {
+  it("does not finish a late prompt after leaving Sign in", async () => {
+    let answer!: (envelope: Envelope<SignInPrompt>) => void;
+    const finish = vi.fn();
+    const inner = fixtureBridge();
+    const bridge: Bridge = {
+      call<T>(command: ApiCommand, args: ApiArgs) {
+        if (command === "setup" && args.finish) finish();
+        if (command === "setup" && args["no-browser"]) {
+          return new Promise<Envelope<T>>((resolve) => (answer = resolve as typeof answer));
+        }
+        return inner.call<T>(command, args);
+      },
+    };
+    await openSignIn(bridge, "gdrive");
+    press(document.activeElement!, "Escape");
+    await act(async () => answer({ ok: true, command: "setup", data: { ...dropbox, service: "gdrive" } }));
+    expect(finish).not.toHaveBeenCalled();
+    expect(control("signin")).not.toBeNull();
+  });
+
+  it.each([false, true])("drops a late initial sign-in response (error: %s)", async (fails) => {
+    let answer!: (envelope: Envelope<SignInPrompt>) => void;
+    const inner = fixtureBridge();
+    const bridge: Bridge = {
+      call<T>(command: ApiCommand, args: ApiArgs) {
+        if (command === "setup" && args.service === "gdrive" && args["no-browser"]) {
+          return new Promise<Envelope<T>>((resolve) => (answer = resolve as typeof answer));
+        }
+        return inner.call<T>(command, args);
+      },
+    };
+    await openSignIn(bridge, "gdrive");
+    await act(async () => control("dropbox")!.click());
+    expect(control("signin-code")).not.toBeNull();
+    await act(async () => answer(fails
+      ? { ok: false, command: "setup", error: { code: "io", message: "old attempt failed" } }
+      : { ok: true, command: "setup", data: { ...dropbox, service: "gdrive" } }));
+    expect(control("signin-code")).not.toBeNull();
+    expect(host.textContent).not.toContain("old attempt failed");
+    expect(host.textContent).not.toContain("Google Drive");
+  });
+
   it("Dropbox: the typed code goes to setup --finish, then the panel says it is signed in", async () => {
     const { bridge, calls } = recording(async () => ({ ok: true, command: "setup", data: done }));
     await openSignIn(bridge, "dropbox");

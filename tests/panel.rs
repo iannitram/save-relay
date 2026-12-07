@@ -508,6 +508,28 @@ fn setup_finishes_a_sign_in_and_dropbox_code_goes_to_standard_input() {
     let call = api_call("setup", br#"{"service":"dropbox","no-browser":true}"#).expect("start");
     assert!(call.stdin.is_empty());
 
+    // Match Decky's UTF-8 byte limit and Rust's Unicode White_Space trimming.
+    for (code, expected) in [
+        ("x".repeat(512), "x".repeat(512)),
+        ("\u{e9}".repeat(256), "\u{e9}".repeat(256)),
+        ("\u{2003}abc\u{3000}".into(), "abc".into()),
+        ("\u{1c}abc\u{1f}".into(), "\u{1c}abc\u{1f}".into()),
+    ] {
+        let body = serde_json::json!({"service":"dropbox","finish":true,"code":code});
+        let call = api_call("setup", body.to_string().as_bytes()).expect("valid code");
+        assert_eq!(&call.stdin[..], format!("{expected}\n").as_bytes());
+        assert_eq!(
+            call.argv,
+            ["setup", "--service", "dropbox", "--finish", "--json"]
+        );
+    }
+    for code in ["\u{e9}".repeat(257), "\u{1f600}".repeat(129)] {
+        refused(
+            "setup",
+            &serde_json::json!({"service":"dropbox","finish":true,"code":code}).to_string(),
+        );
+    }
+
     refused("setup", r#"{"service":"dropbox","finish":true,"code":""}"#);
     refused(
         "setup",

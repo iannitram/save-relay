@@ -386,6 +386,7 @@ function SignIn(props: { bridge: Bridge; onBack: () => void }) {
   const [done, setDone] = useState<SetupData | null>(null);
   // Each sign-in shown is one session; an answer for a session the person has left is dropped.
   const session = useRef(0);
+  useEffect(() => () => { session.current += 1; }, []);
   const finish = useCallback(
     (shown: SignInPrompt, code?: string) => {
       const mine = session.current;
@@ -413,9 +414,14 @@ function SignIn(props: { bridge: Bridge; onBack: () => void }) {
       error={error}
       finishing={finishing}
       done={done}
-      onPick={(service) =>
-        signIn(props.bridge, service).then(show, (e) => setError(message(e)))
-      }
+      onPick={(service) => {
+        const mine = ++session.current;
+        setError(null);
+        signIn(props.bridge, service).then(
+          (next) => mine === session.current && show(next),
+          (e) => mine === session.current && setError(message(e)),
+        );
+      }}
       onFinish={(code) => prompt && finish(prompt, code)}
       onBack={() => (prompt ? show(null) : props.onBack())}
     />

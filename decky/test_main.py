@@ -115,7 +115,7 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
              ["42", "--remove", "--current=-novid %command%"]),
             ("setup", {"service": "gdrive", "no-browser": True, "finish": False},
              ["--service", "gdrive", "--no-browser"]),
-            ("setup", {"service": "dropbox", "finish": True, "device": "d", "root": "r"},
+            ("setup", {"service": "dropbox", "finish": True, "device": "d", "root": "r", "code": "abc"},
              ["--service", "dropbox", "--device", "d", "--root", "r", "--finish"]),
             ("setup", {"service": "nextcloud", "server": "https://example.invalid", "user": "u"},
              ["--service", "nextcloud", "--server", "https://example.invalid", "--user", "u"]),
@@ -192,6 +192,8 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.spawn.call_args.kwargs["stdin"], asyncio.subprocess.PIPE)
         self.process.communicate.assert_awaited_with(b"abc-123\n")
         for args in [
+            {"service": "dropbox", "finish": True},
+            {"service": "dropbox", "finish": True, "no-browser": True, "code": "abc"},
             {"service": "dropbox", "finish": True, "code": ""},
             {"service": "dropbox", "finish": True, "code": "a\nb"},
             {"service": "dropbox", "finish": True, "code": 7},
@@ -223,6 +225,18 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
             self.process.returncode = None
             self.process.kill.side_effect = finished.set
             self.assert_error(await self.plugin.run("setup", {"service": "gdrive", "finish": True}), "io")
+
+    async def test_dropbox_code_validation_matches_rust_unicode_and_byte_limits(self):
+        for code in ["x" * 512, "é" * 256, "\u2003abc\u3000", "\x1cabc\x1f"]:
+            with self.subTest(code=repr(code)):
+                _, stdin = backend.sign_in_code("setup", {"service": "dropbox", "finish": True, "code": code})
+                expected = "abc" if code.startswith("\u2003") else code
+                self.assertEqual(stdin, (expected + "\n").encode("utf-8"))
+        for code in ["é" * 257, "😀" * 129, "a\rb", "a\nb", "a\0b", "\u2003"]:
+            with self.subTest(code=repr(code)):
+                self.spawn.reset_mock()
+                self.assert_error(await self.plugin.run("setup", {"service": "dropbox", "finish": True, "code": code}), "usage")
+                self.spawn.assert_not_awaited()
 
     async def test_launch_option_preserves_empty_current_and_app_ids_are_numeric(self):
         for command, args, expected in [

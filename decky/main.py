@@ -38,17 +38,20 @@ def failure(command, code, message):
 def sign_in_code(command, args):
     """Mirror panel::api_call: a Dropbox `setup` with `finish` takes the typed `code`, which goes
     to standard input (one line), never into the arguments. Returns (args without it, stdin)."""
+    if command == "setup" and args.get("service") == "dropbox" and args.get("finish") is True and "code" not in args:
+        raise ValueError("finishing a Dropbox sign-in needs the code Dropbox shows")
     if command != "setup" or "code" not in args:
-        # Without a code the command line reads an empty first line and answers `usage`.
+        # Commands without a typed code have empty standard input.
         return args, None
     rest = {key: value for key, value in args.items() if key != "code"}
     code = args["code"]
-    if rest.get("finish") is not True or rest.get("service") != "dropbox":
+    if rest.get("finish") is not True or rest.get("service") != "dropbox" or rest.get("no-browser") is True:
         raise ValueError("code is only for finishing a Dropbox sign-in")
     if not isinstance(code, str):
         raise ValueError("code must be text")
-    code = code.strip()
-    if not code or len(code) > MAX_CODE or any(c in code for c in "\n\r\0"):
+    # Rust str::trim uses Unicode White_Space; Python also strips U+001C..U+001F.
+    code = code.strip(" \t\n\r\v\f\u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000")
+    if not code or len(code.encode("utf-8")) > MAX_CODE or any(c in code for c in "\n\r\0"):
         raise ValueError("code must be the one-line code Dropbox shows")
     return rest, (code + "\n").encode("utf-8")
 
