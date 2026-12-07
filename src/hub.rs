@@ -17,15 +17,34 @@
 //!   keys wiped from memory once used).
 //! - `session`: a hub's pairing window (`PairingSession`: open five minutes, one attempt at a
 //!   time, closed by a success or three failures) and the owner's answer.
+//! - `pair`: the pairing exchange by numeric comparison (X25519, HKDF-SHA256, a commitment so a
+//!   man in the middle gets one guess in a million), with the app's own magic and labels
+//!   (`PairWire`: an app that already shipped pairing passes its own values, a new one takes
+//!   `PairWire::for_app`).
+//! - `channel`: the sealed transfer channel (mutual HMAC-SHA256 handshake over fresh 256-bit
+//!   salts and target, then length-prefixed ChaCha20-Poly1305 frames with directional keys and
+//!   monotonic counter nonces), configured per app by `ChannelWire`.
 //!
-//! Failures are `Error::Hub`, code `hub`; the message never carries a key or a file's bytes.
+//! Failures are `Error::Hub`, or `Error::Pairing(PairFailure)` for a pairing that ended without
+//! a peer; both are code `hub`, and a message never carries a key or a file's bytes.
 
+pub mod channel;
 pub mod net;
+pub mod pair;
 pub mod peers;
 pub mod session;
 pub mod stream;
 
+pub use crate::error::PairFailure;
+pub use channel::{
+    handshake, handshake_device_in, handshake_hub_in, handshake_peer, transfer_error, Channel,
+    ChannelWire, CHUNK_SIZE, SAVE_RELAY_CHANNEL_TAG,
+};
 pub use net::{is_home_network, local_home_address, local_tailnet_address, pick_listen_addresses};
+pub use pair::{
+    pair_device_in, pair_failure, pair_hub_in, DeviceAttempt, PairWire, PAIR_VERSION,
+    SAVE_RELAY_MAGIC,
+};
 pub use peers::{add_peer, find_peer, peers_path, read_peers, remove_peer, Peer, PEERS_FILE};
 pub use session::{
     Clock, PairingSession, Refused, SystemClock, WaitingDevice, CODE_LIFETIME, MAX_FAILED_ATTEMPTS,

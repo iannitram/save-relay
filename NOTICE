@@ -34,15 +34,21 @@ from crates/core/src/hub.rs and crates/core/src/hub/host.rs at commit
 tests/hub_home_network.rs from crates/core/tests/hub_home_network.rs.
 Used in src/hub/peers.rs (the paired-devices file, from crates/core/src/hub.rs) and
 src/hub/session.rs (the hub's pairing window, from crates/core/src/hub/pair.rs, ACNH
-#822), at the same commit.
+#822), at the same commit. Used in src/hub/pair.rs: the pairing exchange by numeric
+comparison, from crates/core/src/hub/pair.rs (ACNH #822, its own code); and in
+tests/hub_pair.rs, from crates/core/tests/hub_pair.rs (its peers-file cases adapted
+there from totk-universal). Used in src/hub/channel.rs: the sealed transfer channel
+(HMAC-SHA256 handshake and ChaCha20-Poly1305 frames), from crates/core/src/hub.rs
+lines 461-640 at commit 5d403cb8 (identical to d088071a in the hub); and in
+tests/hub_channel.rs, adapted from crates/core/tests/hub_transfer.rs.
 Parts of that hub code were adapted there from totk-universal (below).
 
 totk-universal (https://github.com/iannitram/totk-universal), MIT licence
 Copyright (c) 2026 iannitram
-The home-network hub's discovery and transport, and src/hub/peers.rs's
-peers-file handling, adapted through ACNH-Universal's port of
-crates/core/src/hub.rs (lines 27-285 there) at commit
-80148e16e60b5ca5d34ca87d3ef3360567490352. Its licence:
+The home-network hub's discovery and transport, src/hub/peers.rs's
+peers-file handling, and src/hub/channel.rs's sealed transfer channel, adapted
+through ACNH-Universal's port of crates/core/src/hub.rs (lines 27-285 and
+546-1136 there) at commit 80148e16e60b5ca5d34ca87d3ef3360567490352. Its licence:
 
 MIT License
 
