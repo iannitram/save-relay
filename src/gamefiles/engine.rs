@@ -12,6 +12,8 @@
 //! parts/<id>.part    a file's bytes so far (<id> = the first 32 hex of SHA-256 of its path)
 //! parts/<id>.json    size, SHA-256, service identity (Dropbox rev, Nextcloud strong ETag,
 //!                    Drive `<id>:<version>`) and the last durable offset
+//! installed.json     what a complete run installed (`update`)
+//! update.json, old/  an update being committed (`update`)
 //! ```
 //!
 //! The library deletes inside a state folder only when it carries the ownership marker (or is
@@ -19,12 +21,14 @@
 //! names it creates. The `.part` bytes beyond the checkpoint's durable offset are never trusted:
 //! a restart cuts them off. A file is fetched only when it is not already in the destination; a
 //! file that is there must hash to the manifest's SHA-256 (it is then adopted) or the run stops
-//! with `destination_conflict`, and nothing in the destination is ever overwritten.
+//! with `destination_conflict`, and nothing in the destination is ever overwritten. The one
+//! exception is an update (`update`, #353): a file the record says an earlier complete run
+//! installed, and that still hashes to it, is swapped for the new manifest's under a journal.
 //!
 //! Every destination and state path is traversed, created, opened and published through
 //! directory handles that never follow a link (`fsx` lists what each platform guarantees and
 //! the one residual Windows risk). Other limits (docs/assets.md): every file is fetched one at
-//! a time; updating a file this library installed earlier is a conflict.
+//! a time.
 //!
 //! Free space: before the first byte of a run, and again before each file is fetched, the bytes
 //! still to fetch are compared with the free space of the volume. Too little is `storage_full`
@@ -48,6 +52,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+mod update;
+use update::{Action, Look, Record, Sig, Step};
+
 /// A point in a run where a crash is simulated by a test (`Options::crash_at`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Boundary {
@@ -63,6 +70,18 @@ pub enum Boundary {
     Published,
     /// Every file is published; `session.json` does not say `ready` yet.
     BeforeReady,
+    /// An update: every new file is staged and verified; the journal is not written yet.
+    Staged,
+    /// An update: the journal is durable; no file has moved.
+    JournalWritten,
+    /// An update: one more installed file has moved out to `old/`.
+    MovedOut,
+    /// An update: one more staged file has moved in to its path.
+    MovedIn,
+    /// An update: the new record and `ready` are written; `old/` still holds the old files.
+    Recorded,
+    /// An update: the old files are deleted; the journal is not.
+    OldRemoved,
 }
 
 /// How a run behaves; `Options::default()` is what the C interface uses.
@@ -271,7 +290,16 @@ const MARKER_TEXT: &[u8] =
 pub(crate) fn is_state_name(name: &str) -> bool {
     matches!(
         name,
-        "lock" | "parts" | "session.json" | "session.json.tmp" | MARKER
+        "lock"
+            | "parts"
+            | "session.json"
+            | "session.json.tmp"
+            | MARKER
+            | update::RECORD
+            | "installed.json.tmp"
+            | update::JOURNAL
+            | "update.json.tmp"
+            | update::OLD
     )
 }
 
@@ -865,6 +893,15 @@ pub fn plan(
             .ok_or_else(|| Error::Io("stopped".into()))?;
     let bytes_free = free_bytes(options, state_dir);
     check_manifest_clear_of_saves(dest, &options.protected, &manifest)?;
+    // An earlier complete install of another manifest: its recorded files are an update's to
+    // replace, not conflicts (judged by size here; a plan does not hash).
+    let dest_id = std::fs::canonicalize(dest)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let earlier = open_existing(state_dir)
+        .and_then(|state| update::read_record(&state, app_id, &dest_id))
+        .filter(|r| r.manifest_sha256 != manifest.digest);
+    let recorded = earlier.as_ref().map(Record::by_path).unwrap_or_default();
     let dest = open_existing(dest);
     let parts = open_parts_readonly(state_dir);
     let mut plan = Plan {
@@ -899,6 +936,11 @@ pub fn plan(
                 plan.bytes_present += entry.size;
                 continue;
             }
+            Found::Entry(meta)
+                if meta.kind == Kind::File
+                    && recorded
+                        .get(entry.path.as_str())
+                        .is_some_and(|old| old.size == meta.len) => {}
             Found::Entry(_) | Found::Blocked => {
                 note_conflict(&mut plan, &entry.path);
                 continue;
@@ -920,7 +962,8 @@ pub fn plan(
 /// Remove this library's staging for a state folder (the `.part` files and checkpoints), never
 /// anything in the game folder and never in a folder the library does not own (one without its
 /// ownership marker is refused with `destination_conflict`). The next run starts every
-/// unfinished file again.
+/// unfinished file again. An update a kill interrupted is finished or undone first; the
+/// ownership record (`installed.json`) stays.
 pub fn cleanup(state_dir: &Path) -> Result<()> {
     let Ok(canonical) = std::fs::canonicalize(state_dir) else {
         return Ok(());
@@ -930,6 +973,8 @@ pub fn cleanup(state_dir: &Path) -> Result<()> {
         return Err(not_owned());
     }
     let _lock = acquire(&state)?;
+    // An update a kill interrupted is finished (or undone) before its staged files go.
+    update::recover(&state, None, &None)?;
     match state.sub("parts", false) {
         Ok(parts) => {
             let names = parts
@@ -1232,11 +1277,17 @@ impl Run<'_> {
     }
 
     /// The bytes this run still has to fetch: every file not in the game folder yet, less what
-    /// its checkpoint already holds.
-    fn bytes_to_fetch(&self, manifest: &Manifest) -> Result<u64> {
+    /// its checkpoint already holds. In an update, a file of another size is fetched too (one
+    /// of the same size is caught by the check before each file).
+    fn bytes_to_fetch(&self, manifest: &Manifest, updating: bool) -> Result<u64> {
         let mut need = 0u64;
         for entry in &manifest.files {
-            if matches!(probe(&self.dirs.dest, &entry.path)?, Found::Missing) {
+            let fetch = match probe(&self.dirs.dest, &entry.path)? {
+                Found::Missing => true,
+                Found::Entry(meta) => updating && meta.len != entry.size,
+                Found::Blocked => false,
+            };
+            if fetch {
                 let have = resumable(Some(&self.dirs.parts), entry);
                 need = need.saturating_add(entry.size - have);
             }
@@ -1455,6 +1506,8 @@ impl Run<'_> {
     fn go(&mut self) -> Result<Progress> {
         self.progress.state = State::Running;
         (self.observe)(&self.progress);
+        // A commit a kill interrupted is finished or undone first: it needs no network.
+        update::recover(&self.dirs.state, Some(self.app_id), &self.options.crash_at)?;
         let Some((manifest, place)) = load_manifest(
             self.source,
             self.app_id,
@@ -1500,8 +1553,17 @@ impl Run<'_> {
         };
         write_json(&self.dirs.state, "session.json", &session)?;
         self.notify(0);
+        // An earlier complete run's record for another manifest makes this run an update.
+        let earlier = update::read_record(&self.dirs.state, self.app_id, &self.dirs.dest_id)
+            .filter(|r| r.manifest_sha256 != manifest.digest);
         // Before the first byte: the whole of what is still to fetch must fit.
-        self.require_space(self.bytes_to_fetch(&manifest)?, "the download")?;
+        self.require_space(
+            self.bytes_to_fetch(&manifest, earlier.is_some())?,
+            "the download",
+        )?;
+        if let Some(earlier) = earlier {
+            return self.update(&manifest, &earlier);
+        }
         for entry in &manifest.files {
             if self.stop.load(Ordering::SeqCst) || !self.install(entry)? {
                 return Ok(self.stopped());
@@ -1510,22 +1572,207 @@ impl Run<'_> {
         self.boundary(Boundary::BeforeReady)?;
         write_json(
             &self.dirs.state,
+            update::RECORD,
+            &Record::of(self.app_id, &self.dirs.dest_id, &manifest),
+        )?;
+        write_json(
+            &self.dirs.state,
             "session.json",
             &Session {
                 ready: true,
                 ..session
             },
         )?;
-        self.progress.state = State::Complete;
-        self.progress.current = None;
-        self.notify(0);
-        Ok(self.progress.clone())
+        Ok(self.completed())
     }
 
     fn stopped(&mut self) -> Progress {
         self.progress.state = State::Cancelled;
         self.progress.clone()
     }
+
+    fn completed(&mut self) -> Progress {
+        self.progress.state = State::Complete;
+        self.progress.current = None;
+        self.notify(0);
+        self.progress.clone()
+    }
+
+    /// An update over the install `earlier` recorded: stage every new or changed file, then
+    /// commit them all under a journal (docs/assets.md "Updates over an earlier install").
+    fn update(&mut self, manifest: &Manifest, earlier: &Record) -> Result<Progress> {
+        let owned = earlier.by_path();
+        // What the earlier install had and this manifest drops, while it is still ours. Found
+        // first: a retired file may be the folder a new file goes in.
+        let wanted: HashSet<&str> = manifest.files.iter().map(|e| e.path.as_str()).collect();
+        let mut retired = Vec::new();
+        for gone in earlier
+            .files
+            .iter()
+            .filter(|f| !wanted.contains(f.path.as_str()))
+        {
+            if self.near_saves(&gone.path)? {
+                continue;
+            }
+            if update::look(&self.dirs.dest, &gone.path)? == Look::File(gone.sig.clone()) {
+                retired.push(Step {
+                    path: gone.path.clone(),
+                    action: Action::Retire,
+                    old: Some(gone.sig.clone()),
+                    new: None,
+                });
+            }
+        }
+        let retiring: HashSet<&str> = retired.iter().map(|s| s.path.as_str()).collect();
+        let mut steps = Vec::new();
+        for entry in &manifest.files {
+            if self.stop.load(Ordering::SeqCst) {
+                return Ok(self.stopped());
+            }
+            // Under a folder that is a retired file now: it moves out before this moves in.
+            let under_retired = retiring.iter().any(|gone| {
+                entry
+                    .path
+                    .strip_prefix(gone)
+                    .is_some_and(|rest| rest.starts_with('/'))
+            });
+            match self.stage(
+                entry,
+                owned.get(entry.path.as_str()).copied(),
+                under_retired,
+            )? {
+                Staged::Stopped => return Ok(self.stopped()),
+                Staged::Kept => {}
+                Staged::Step(step) => steps.push(step),
+            }
+        }
+        steps.extend(retired);
+        self.boundary(Boundary::Staged)?;
+        let journal = update::Journal {
+            version: 1,
+            app_id: self.app_id.to_string(),
+            from: earlier.manifest_sha256.clone(),
+            to: Record::of(self.app_id, &self.dirs.dest_id, manifest),
+            steps,
+        };
+        update::Swap {
+            dest: &self.dirs.dest,
+            state: &self.dirs.state,
+            parts: &self.dirs.parts,
+            crash_at: &self.options.crash_at,
+        }
+        .commit(&journal)?;
+        Ok(self.completed())
+    }
+
+    /// One file of an update: kept as it is, or fetched and staged (verified, executable when
+    /// the manifest says so, and checkpointed as complete) for the commit.
+    fn stage(
+        &mut self,
+        entry: &Entry,
+        recorded: Option<&Sig>,
+        under_retired: bool,
+    ) -> Result<Staged> {
+        self.progress.current = Some(entry.path.clone());
+        self.notify(0);
+        let new = Sig::of(entry);
+        let (action, old) = match update::look(&self.dirs.dest, &entry.path)? {
+            Look::File(here) if here == new => {
+                if entry.exec {
+                    let (parent, leaf) = parent_of(&self.dirs.dest, &entry.path)?;
+                    let mark = |e| io_in("cannot mark executable", &entry.path, e);
+                    let file = parent.open_read(leaf).map_err(mark)?;
+                    manifest::make_executable(&file).map_err(mark)?;
+                }
+                self.skipped_files += 1;
+                self.finish(entry);
+                return Ok(Staged::Kept);
+            }
+            Look::File(here) if recorded == Some(&here) => (Action::Replace, Some(here)),
+            Look::Missing => (Action::Add, None),
+            Look::Other if under_retired => (Action::Add, None),
+            Look::File(_) => {
+                return Err(conflict(
+                    &entry.path,
+                    "a different file is there, and not the one the earlier install left",
+                ))
+            }
+            Look::Other => {
+                return Err(conflict(
+                    &entry.path,
+                    "something that is not a file is there",
+                ))
+            }
+        };
+        for attempt in 0..2 {
+            match self.download(entry)? {
+                Fetched::Stopped => return Ok(Staged::Stopped),
+                Fetched::Verified => break,
+                Fetched::Corrupt(true) if attempt == 0 => continue,
+                Fetched::Corrupt(_) => {
+                    return Err(Error::IntegrityFailed(format!(
+                        "{} does not match the manifest's size and SHA-256",
+                        entry.path
+                    )))
+                }
+            }
+        }
+        let part = part_name(&entry.path);
+        if entry.exec {
+            let mark = |e| io_in("cannot mark executable", &entry.path, e);
+            let file = self.dirs.parts.open_read(&part).map_err(mark)?;
+            manifest::make_executable(&file).map_err(mark)?;
+        }
+        // Complete: a stop or a kill before the commit keeps it, and the next run re-hashes it.
+        write_json(
+            &self.dirs.parts,
+            &json_name(&entry.path),
+            &Partial {
+                durable: entry.size,
+                ..Partial::fresh(entry)
+            },
+        )?;
+        self.downloaded_files += 1;
+        self.done_bytes += entry.size;
+        self.progress.files_done += 1;
+        self.notify(0);
+        Ok(Staged::Step(Step {
+            path: entry.path.clone(),
+            action,
+            old,
+            new: Some(new),
+        }))
+    }
+
+    /// Whether `rel` is in or above a protected (saves) folder: an update never moves it.
+    fn near_saves(&self, rel: &str) -> Result<bool> {
+        let probe = Manifest {
+            app_id: self.app_id.to_string(),
+            files: vec![Entry {
+                path: rel.to_string(),
+                size: 0,
+                sha256: String::new(),
+                exec: false,
+            }],
+            build_id: None,
+            nx_game_abi: None,
+            total_bytes: 0,
+            digest: String::new(),
+        };
+        Ok(check_manifest_clear_of_saves(
+            Path::new(&self.dirs.dest_id),
+            &self.options.protected,
+            &probe,
+        )
+        .is_err())
+    }
+}
+
+/// What `stage` did with one file.
+enum Staged {
+    Kept,
+    Step(Step),
+    Stopped,
 }
 
 #[cfg(test)]
