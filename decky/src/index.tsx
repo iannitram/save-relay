@@ -183,7 +183,26 @@ function DeckyPanel({ run, picture }: {
     }
     // When Steam's navigation tree owns the control nodes, leave D-pad movement and A (onActivate)
     // to Steam so DOM focus never moves onto a plain <button> outside its nav tree (#475).
-    if (hasSteamNav(container)) return;
+    if (hasSteamNav(container)) {
+      const modal = container.querySelector<HTMLElement>('[role="dialog"][aria-modal="true"]');
+      if (modal && key.startsWith("Arrow")) {
+        const controls = Array.from(modal.querySelectorAll<HTMLElement>(
+          "[data-focus]:not([hidden]):not([disabled]):not([aria-hidden=true])",
+        ));
+        const active = container.ownerDocument.activeElement;
+        const at = controls.findIndex((control) => {
+          const entry = navNodes.get(control);
+          return control === active || entry?.el === active;
+        });
+        const backwards = key === "ArrowUp" || key === "ArrowLeft";
+        // Steam owns moves within the dialog; an edge press must not reach Decky's header.
+        if (at < 0 || (backwards ? at === 0 : at === controls.length - 1)) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+      }
+      return;
+    }
     if (key === "Enter") {
       const active = container.ownerDocument.activeElement;
       const target = active instanceof HTMLElement && container.contains(active) && active.dataset.focus

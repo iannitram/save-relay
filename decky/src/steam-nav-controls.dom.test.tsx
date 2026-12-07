@@ -135,7 +135,7 @@ import plugin from "./index.tsx";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const OK = 1, CANCEL = 2, DIR_UP = 9, DIR_DOWN = 10;
+const OK = 1, CANCEL = 2, DIR_UP = 9, DIR_DOWN = 10, DIR_LEFT = 11, DIR_RIGHT = 12;
 
 let container: HTMLElement;
 let headerBtn: HTMLButtonElement;
@@ -194,10 +194,10 @@ async function steamPress(button: number): Promise<GamepadEvent> {
     }
     if (event.defaultPrevented) return;
 
-    if (button === DIR_DOWN || button === DIR_UP) {
+    if (button === DIR_DOWN || button === DIR_UP || button === DIR_LEFT || button === DIR_RIGHT) {
       const leaves = sim.orderedLeaves();
       const idx = leaves.indexOf(current);
-      const next = button === DIR_DOWN ? leaves[idx + 1] : leaves[idx - 1];
+      const next = button === DIR_DOWN || button === DIR_RIGHT ? leaves[idx + 1] : leaves[idx - 1];
       if (next) {
         sim.focusNode(next);
       } else if (button === DIR_UP) {
@@ -320,6 +320,26 @@ describe("Steam navigation tree drives every panel control directly (#475, Desig
       "cancel",
       "confirm",
     ]);
+
+    // Modal edges consume D-pad presses, while Steam still moves between the dialog controls.
+    const up = await steamPress(DIR_UP);
+    expect(up.defaultPrevented).toBe(true);
+    expect(up.cancelBubble).toBe(true);
+    expect(steamFocusId()).toBe("cancel");
+    expect(container.querySelector('[role="dialog"]')!.contains(document.activeElement)).toBe(true);
+
+    const right = await steamPress(DIR_RIGHT);
+    expect(right.defaultPrevented).toBe(false);
+    expect(steamFocusId()).toBe("confirm");
+    const down = await steamPress(DIR_DOWN);
+    expect(down.defaultPrevented).toBe(true);
+    expect(down.cancelBubble).toBe(true);
+    expect(steamFocusId()).toBe("confirm");
+    expect(container.querySelector('[role="dialog"]')!.contains(document.activeElement)).toBe(true);
+
+    const left = await steamPress(DIR_LEFT);
+    expect(left.defaultPrevented).toBe(false);
+    expect(steamFocusId()).toBe("cancel");
 
     // Press B: dialog closes, Steam focus returns to the entry's Restore button.
     await steamPress(CANCEL);
