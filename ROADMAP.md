@@ -274,7 +274,7 @@ Installing Save Relay itself and removing it on each desktop: #381 (README) and 
 | M17 (CLI on Apple Silicon, ruling Q5) | CI macOS | G1, G2 |
 | M18 (after 1.0, ruling 2026-12-05) | `tests/ffi*.rs` | G3, #401, #402, P2a (all after 1.0) |
 | M19 installer (ruling Q1; `SPEC.md` M19) | P1's and P13's tests | G6 |
-| Android (a Must, ruling Q2; `SPEC.md` M20) | CI `mobile` and `bindings`; the Android asset check (#375) | G4, G6, G10 |
+| Android (a Must, ruling Q2; `SPEC.md` M20) | CI `bindings`; the Android asset check (#375) | G4, G6, G10 |
 | M21 3DS (ruling 2026-12-05) | synthetic fixture tests (#394) | G12 |
 
 ### N: ACNH ports and the home-network hub (in 1.0 since 2026-12-07)
