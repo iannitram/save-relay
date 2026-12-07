@@ -825,6 +825,116 @@ fn install_reads_every_file_before_it_writes_any() {
     assert_eq!(fs::read_dir(first.parent().unwrap()).unwrap().count(), 1);
 }
 
+/// The permission bits of `path` (`mode & 0o777`) on Unix.
+#[cfg(unix)]
+fn mode_of(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+#[cfg(unix)]
+#[test]
+fn install_and_remove_keep_the_file_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    for mode in [0o755, 0o600] {
+        let root = temp_root();
+        let file = add_user(&root, "42", LOCALCONFIG);
+        fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+
+        let data = install(
+            &root,
+            &[480],
+            Path::new(BIN),
+            false,
+            false,
+            Platform::Linux,
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(mode_of(&file), mode, "install, {mode:o}");
+        assert_eq!(data.backups.len(), 1);
+        assert_eq!(
+            mode_of(Path::new(&data.backups[0])),
+            mode,
+            "install backup, {mode:o}"
+        );
+
+        let data = install(
+            &root,
+            &[480],
+            Path::new(BIN),
+            true,
+            false,
+            Platform::Linux,
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(mode_of(&file), mode, "remove, {mode:o}");
+        assert_eq!(data.backups.len(), 1);
+        assert_eq!(
+            mode_of(Path::new(&data.backups[0])),
+            mode,
+            "remove backup, {mode:o}"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn install_and_remove_keep_the_read_only_attribute() {
+    let root = temp_root();
+    let file = add_user(&root, "42", LOCALCONFIG);
+    let mut permissions = fs::metadata(&file).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&file, permissions).unwrap();
+
+    let data = install(
+        &root,
+        &[480],
+        Path::new(BIN),
+        false,
+        false,
+        Platform::Windows,
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        fs::metadata(&file).unwrap().permissions().readonly(),
+        "install"
+    );
+    assert_eq!(data.backups.len(), 1);
+    assert!(
+        fs::metadata(&data.backups[0])
+            .unwrap()
+            .permissions()
+            .readonly(),
+        "install backup"
+    );
+
+    let data = install(
+        &root,
+        &[480],
+        Path::new(BIN),
+        true,
+        false,
+        Platform::Windows,
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        fs::metadata(&file).unwrap().permissions().readonly(),
+        "remove"
+    );
+    assert_eq!(data.backups.len(), 1);
+    assert!(
+        fs::metadata(&data.backups[0])
+            .unwrap()
+            .permissions()
+            .readonly(),
+        "remove backup"
+    );
+}
+
 /// A fake `/proc`: a folder per `(pid, comm)`, each with a `comm` file. Returns its path.
 fn fake_proc(processes: &[(&str, &str)]) -> PathBuf {
     let proc_root = temp_root();

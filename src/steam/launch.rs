@@ -241,7 +241,7 @@ pub fn install(
     let mut changed = Vec::new();
     let mut skipped = Vec::new();
     let mut backups = Vec::new();
-    let mut pending: Vec<(PathBuf, Vec<u8>, Vdf)> = Vec::new();
+    let mut pending: Vec<(PathBuf, Vec<u8>, fs::Permissions, Vdf)> = Vec::new();
     for user_id in &users {
         let path = root
             .join("userdata")
@@ -262,6 +262,9 @@ pub fn install(
             }
             Err(error) => return Err(error.into()),
         };
+        // The rewritten file and its backup keep the original's permission bits on Unix and its
+        // read-only attribute on Windows.
+        let permissions = fs::metadata(&path)?.permissions();
         let text = String::from_utf8(bytes.clone())
             .map_err(|_| Error::Io(format!("{}: not UTF-8", path.display())))?;
         let mut config =
@@ -284,16 +287,20 @@ pub fn install(
             file_changed = true;
         }
         if file_changed {
-            pending.push((path, bytes, config));
+            pending.push((path, bytes, permissions, config));
         }
     }
     // Every file is read and parsed before the first write, so a file that cannot be read or
     // parsed leaves the others as they were. A write that fails part way can still leave the
     // files before it rewritten; their backups are listed in the result.
     if !dry_run {
-        for (path, bytes, config) in &pending {
-            backups.push(write_backup(path, bytes, now)?.display().to_string());
-            write_config(path, config)?;
+        for (path, bytes, permissions, config) in &pending {
+            backups.push(
+                write_backup(path, bytes, permissions, now)?
+                    .display()
+                    .to_string(),
+            );
+            write_config(path, config, permissions)?;
         }
     }
     let count = changed.len();
@@ -631,8 +638,15 @@ fn read_pid(path: &Path) -> Result<Option<u32>> {
 }
 
 /// Write the original bytes to a new backup file beside `path`, named with `now`; a name
-/// already taken (two runs in one second) moves on to the next second. Refuses to overwrite.
-fn write_backup(path: &Path, bytes: &[u8], now: u64) -> Result<PathBuf> {
+/// already taken (two runs in one second) moves on to the next second. The backup keeps
+/// `permissions`, the original file's (permission bits on Unix, read-only attribute on
+/// Windows). Refuses to overwrite.
+fn write_backup(
+    path: &Path,
+    bytes: &[u8],
+    permissions: &fs::Permissions,
+    now: u64,
+) -> Result<PathBuf> {
     let file_name = file_name_of(path);
     for step in 0..100 {
         let backup = path.with_file_name(backup_name(&file_name, now + step));
@@ -645,6 +659,8 @@ fn write_backup(path: &Path, bytes: &[u8], now: u64) -> Result<PathBuf> {
                 file.write_all(bytes)?;
                 // On disk before the rewrite of the file it backs up.
                 file.sync_all()?;
+                drop(file);
+                fs::set_permissions(&backup, permissions.clone())?;
                 return Ok(backup);
             }
             Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
@@ -657,14 +673,28 @@ fn write_backup(path: &Path, bytes: &[u8], now: u64) -> Result<PathBuf> {
     )))
 }
 
-/// Write `config` to `path` through a temp file beside it and a rename. The temp file is flushed
-/// to disk and closed before the rename, so a power cut cannot leave `path` empty.
-fn write_config(path: &Path, config: &Vdf) -> Result<()> {
+/// Write `config` to `path` through a temp file beside it and a rename, keeping the original's
+/// `permissions` (permission bits on Unix, read-only attribute on Windows). The temp file is
+/// flushed to disk and closed before the rename, so a power cut cannot leave `path` empty.
+fn write_config(path: &Path, config: &Vdf, permissions: &fs::Permissions) -> Result<()> {
     let temp = path.with_file_name(format!("{}.save-relay-tmp", file_name_of(path)));
     {
         let mut file = fs::File::create(&temp)?;
         file.write_all(vdf::to_text(config).as_bytes())?;
         file.sync_all()?;
+    }
+    fs::set_permissions(&temp, permissions.clone())?;
+    // A read-only file cannot be replaced by a rename on Windows: make the destination
+    // writable first. The temp file above already carries the wanted read-only attribute, so
+    // the rewritten file gets it from the rename.
+    #[cfg(windows)]
+    #[allow(clippy::permissions_set_readonly_false)]
+    if permissions.readonly() {
+        if let Ok(metadata) = fs::metadata(path) {
+            let mut writable = metadata.permissions();
+            writable.set_readonly(false);
+            let _ = fs::set_permissions(path, writable);
+        }
     }
     crate::transfer::rename_retrying(&temp, path)?;
     Ok(())
