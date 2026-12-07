@@ -12,7 +12,7 @@ use save_relay::remote::{MemoryRemote, Precondition, Remote, RemoteEntry};
 use save_relay::scan::{scan, SaveSet};
 use save_relay::stamp;
 use save_relay::state::{LastSynced, ServerState};
-use save_relay::sync::{pull, Game, Session, SAFETY_KEEP};
+use save_relay::sync::{pull, restore, Game, Session, SAFETY_KEEP};
 use save_relay::transfer::upload_entry;
 use save_relay::{Error, Result};
 use std::fs;
@@ -57,6 +57,13 @@ fn write_saves(dir: &Path, tag: &str) -> SaveSet {
             .unwrap();
     }
     scan_all(dir)
+}
+
+/// Make `path` read-only: the read-only attribute on Windows, no write bits (0o444) on Unix.
+fn make_read_only(path: &Path) {
+    let mut permissions = fs::metadata(path).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(path, permissions).unwrap();
 }
 
 impl Fixture {
@@ -132,6 +139,16 @@ impl Fixture {
             now,
         };
         pull(&session, &self.game, &self.store, None, false)
+    }
+
+    fn restore_over(&self, entry: &str, now: u64) -> Result<save_relay::api::RestoreData> {
+        let session = Session {
+            remote: &self.remote,
+            layout: layout(),
+            device: "this-device".into(),
+            now,
+        };
+        restore(&session, &self.game, &self.store, entry)
     }
 
     fn read(&self, name: &str) -> String {
@@ -382,4 +399,42 @@ fn a_save_written_during_the_pull_stops_it_with_nothing_replaced() {
         "no copy is kept of a pull that did not happen"
     );
     assert_eq!(fixture.store.load_last(GAME).unwrap().unwrap().revision, 1);
+}
+
+/// A read-only save is pulled over twice and restored over once: every commit moves the
+/// read-only save aside, and the moved-aside file (read-only too on Windows) must be made
+/// writable and deleted, or it blocks every later pull. No `.save-relay-prev-*` is left behind.
+#[test]
+fn a_read_only_save_is_pulled_twice_and_restored_with_no_aside_left() {
+    let fixture = Fixture::new();
+    fixture.ready(2, "old", "new");
+
+    // Pull one replaces the read-only save; its moved-aside file is read-only too.
+    make_read_only(&fixture.game.saves_dir.join("a.sav"));
+    fixture.pull_with(&fixture.remote, NOW).unwrap();
+    assert_eq!(fixture.read("a.sav"), "a.sav new");
+
+    // Pull two replaces the save again, made read-only once more.
+    fixture.ready(3, "new", "newer");
+    make_read_only(&fixture.game.saves_dir.join("a.sav"));
+    fixture.pull_with(&fixture.remote, NOW + 60).unwrap();
+    assert_eq!(fixture.read("a.sav"), "a.sav newer");
+
+    // Restore goes through the same commit; run it over a read-only save too.
+    make_read_only(&fixture.game.saves_dir.join("a.sav"));
+    let old_entry = entry_name(&stamp::entry_stamp(NOW - 800 + 2), "other-device");
+    fixture.restore_over(&old_entry, NOW + 120).unwrap();
+    assert_eq!(fixture.read("a.sav"), "a.sav new");
+
+    let left: Vec<String> = fixture
+        .saves_folder_files()
+        .into_iter()
+        .filter(|name| name.contains(".save-relay-prev-"))
+        .collect();
+    assert!(left.is_empty(), "no moved-aside file is left: {left:?}");
+    assert_eq!(
+        fixture.saves_folder_files(),
+        ["a.sav", "slot/b.sav"],
+        "no part or aside file is left"
+    );
 }

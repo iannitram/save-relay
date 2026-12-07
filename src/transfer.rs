@@ -315,9 +315,60 @@ fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
 
 /// Where `path` goes while it is set aside: the same folder, under an `ASIDE` name.
 fn aside_path(path: &Path) -> PathBuf {
+    aside_named(path, "")
+}
+
+/// An `ASIDE` name with `suffix` after the file name, which steps around a leftover that will
+/// not go (`-1`, `-2`, ...).
+fn aside_named(path: &Path, suffix: &str) -> PathBuf {
     let mut name = std::ffi::OsString::from(ASIDE);
     name.push(path.file_name().unwrap_or(std::ffi::OsStr::new("")));
+    name.push(suffix);
     path.with_file_name(name)
+}
+
+/// Remove `path`, clearing a read-only attribute first: Windows refuses to delete a read-only
+/// file, so a read-only save moved aside would otherwise leave a read-only `.save-relay-prev-*`
+/// behind and block every later pull. On Unix a read-only file in a writable folder is removed on
+/// the first try (deleting needs no write bit on the file), so nothing is changed. The error is
+/// returned, never ignored.
+// The one `set_readonly(false)` here only compiles on Windows, where it clears the read-only
+// attribute; the Unix "world writable" caveat the lint names cannot apply to it.
+#[allow(clippy::permissions_set_readonly_false)]
+fn remove_clearing_read_only(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        // Windows refuses a read-only file with `PermissionDenied`; make it writable and retry.
+        // On Unix this arm is never needed: a refused unlink is a folder permission, which
+        // clearing the file's write bit would not fix (and `set_readonly(false)` would make it
+        // world writable).
+        #[cfg(windows)]
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            let mut permissions = fs::symlink_metadata(path)?.permissions();
+            permissions.set_readonly(false);
+            fs::set_permissions(path, permissions)?;
+            fs::remove_file(path)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The name `path` is set aside under. A file already at the `ASIDE` name is a leftover from an
+/// earlier run: it is cleared (made writable first when it is read-only) so one failed cleanup
+/// never blocks this pull. When it will not go, a numbered `ASIDE` name is used instead, stepping
+/// around it.
+fn free_aside_path(path: &Path) -> PathBuf {
+    let aside = aside_path(path);
+    if aside.symlink_metadata().is_err() {
+        return aside;
+    }
+    if remove_clearing_read_only(&aside).is_ok() {
+        return aside;
+    }
+    (1..100)
+        .map(|n| aside_named(path, &format!("-{n}")))
+        .find(|candidate| candidate.symlink_metadata().is_err())
+        .unwrap_or(aside)
 }
 
 /// Move `path` aside if a file is there (a name already moved, by a case-only twin, is nothing
@@ -326,8 +377,7 @@ fn set_aside(path: &Path, moved: &mut Vec<(PathBuf, PathBuf)>) -> Result<()> {
     if path.symlink_metadata().is_err() {
         return Ok(());
     }
-    let aside = aside_path(path);
-    let _ = fs::remove_file(&aside);
+    let aside = free_aside_path(path);
     rename(path, &aside).map_err(|e| io_err(path, e))?;
     moved.push((path.to_path_buf(), aside));
     Ok(())
@@ -645,9 +695,16 @@ fn commit(mut staged: Staged, safety: Option<Safety<'_>>) -> Result<(Counts, Opt
         }
         placed.push(target.clone());
     }
-    // Commit: the old files are gone for good, then their emptied folders go.
+    // Commit: the old files are gone for good, then their emptied folders go. A read-only save
+    // moved aside is read-only too, so it is made writable before the delete; a delete that
+    // still fails is reported, not ignored (its leftover is cleared by the next commit).
+    let mut cleanup_error = None;
     for (_, aside) in &moved {
-        let _ = fs::remove_file(aside);
+        if let Err(error) = remove_clearing_read_only(aside) {
+            if cleanup_error.is_none() {
+                cleanup_error = Some(io_err(aside, error));
+            }
+        }
     }
     for path in &removed {
         let mut folder = path.parent().map(Path::to_path_buf);
@@ -657,6 +714,9 @@ fn commit(mut staged: Staged, safety: Option<Safety<'_>>) -> Result<(Counts, Opt
             }
             folder = dir.parent().map(Path::to_path_buf);
         }
+    }
+    if let Some(error) = cleanup_error {
+        return Err(error);
     }
     Ok((
         Counts {
@@ -1056,5 +1116,34 @@ mod tests {
         assert_eq!(counts.deleted, 0);
         assert_eq!(fs::read(saves.join("save.sav")).unwrap(), b"new");
         assert_eq!(names(&saves), ["save.sav"]);
+    }
+
+    /// A read-only leftover `.save-relay-prev-*` from an earlier failed cleanup is cleared
+    /// (made writable first on Windows) at the start of the commit, so it never blocks a pull.
+    #[test]
+    fn a_leftover_read_only_aside_does_not_block_a_download() {
+        let remote = MemoryRemote::new();
+        let (entry, wanted) = publish(&remote, "leftover", &[("a.sav", b"new-a")]);
+        let saves = folder("leftover-saves");
+        fs::write(saves.join("a.sav"), b"old-a").unwrap();
+        let leftover = aside_path(&saves.join("a.sav"));
+        fs::write(&leftover, b"stale").unwrap();
+        let mut permissions = fs::metadata(&leftover).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&leftover, permissions).unwrap();
+        // The leftover is reserved, so the scan leaves it out of the local set.
+        let local = scan(&saves, &["**".to_string()], &[]).unwrap();
+        download_entry(
+            &remote,
+            &Layout::new("root").unwrap(),
+            GAME,
+            &entry,
+            &wanted,
+            &saves,
+            &local,
+        )
+        .unwrap();
+        assert_eq!(fs::read(saves.join("a.sav")).unwrap(), b"new-a");
+        assert_eq!(names(&saves), ["a.sav"]);
     }
 }
