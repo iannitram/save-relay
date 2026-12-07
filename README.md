@@ -34,7 +34,7 @@ Remove: close Steam, run `./save-relay uninstall` from its folder (`save-relay u
 
 ### SteamOS Game Mode (Decky)
 
-Install: download `save-relay-decky-<version>.zip` and check its SHA-256 against `SHA256SUMS`. In Decky Loader's settings, turn on Developer mode, then choose **Developer → Install Plugin from ZIP File** and select the zip. It carries its own Linux binary; see [`docs/panel.md`](docs/panel.md).
+Install: download `save-relay-decky-<version>.zip` and check its SHA-256 against `SHA256SUMS`. Install it with Decky Loader's option to install a plugin from a zip file (the menu names depend on your Decky Loader version and are not recorded in this repo). It carries its own Linux binary; see [`docs/panel.md`](docs/panel.md).
 
 Remove: switch to Desktop Mode, close Steam, and run the plugin's `bin/save-relay uninstall` in a terminal (use the full path to that copy). Then return to Game Mode, press the three-dots quick access button, open Decky, its settings gear, **Plugins**, and uninstall **Save Relay**. `uninstall` prints those Decky removal directions; Decky removes the plugin itself.
 
