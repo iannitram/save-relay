@@ -482,7 +482,7 @@ export function TimelineView(props: {
           <div className="dialog" role="dialog" aria-modal="true" aria-label="Restore these saves?">
             <h2>Restore these saves?</h2>
             <p className="dialog-entry" style={{ fontWeight: 700 }}>
-              {entry?.card?.place ?? confirm} · {entry ? when(entry.time) : ""}
+              {entry?.card?.place ?? "No place recorded"} · {entry ? when(entry.time) : ""}
             </p>
             <p className="muted">
               Your saves on the server become a copy of this entry. Unsynced changes on this machine
