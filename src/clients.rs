@@ -93,6 +93,17 @@ pub fn registered(client: Client, label: &str) -> Result<Client> {
 /// `http://127.0.0.1:<port>` and need no registered URI; Dropbox needs this exact one.
 pub const DROPBOX_REDIRECT: &str = "http://127.0.0.1:53710/";
 
+// The backup redirect below is ported from iannitram/ACNH-Universal (MIT)
+// `crates/core/src/relay/loopback.rs` (`BACKUP_PORT`), commit
+// d088071a0c69674ad3d38ca55c1cb2a9a44c6b2e (ACNH #818).
+
+/// The backup loopback redirect URI for Dropbox, tried when [`DROPBOX_REDIRECT`]'s port is busy
+/// (#489). Its port is below every desktop's dynamic port range (Windows and macOS 49152-65535,
+/// Linux 32768-60999), so the system never hands it to another program, and outside the
+/// Hyper-V/WinNAT reserved ranges. Dropbox accepts it only once the save-relay app's Redirect
+/// URIs list it; until then, a sign-in that falls back stops on Dropbox's page.
+pub const DROPBOX_BACKUP_REDIRECT: &str = "http://127.0.0.1:28710/";
+
 #[cfg(test)]
 mod tests {
     use super::*;
