@@ -2,18 +2,18 @@
 
 One Rust crate (`save-relay`: a library and a command-line tool), a C interface over it for Android and iOS apps, thin Kotlin, JNI and Swift wrappers, the panel's front end (`panel/`) and its Game Mode shell (`decky/`). It does two jobs: save sync through one of three services (Nextcloud over WebDAV, Google Drive, Dropbox), and resumable downloads of prepared game files for thin apps. The plan and the order of work: `ROADMAP.md`.
 
-**Audited main: `b0ce9dc` (2026-11-25); the game-file rows and this line re-checked at `bc3a7b1`.** Released tags: `v1.0.0-rc.1`, `v1.0.0-rc.2` (`961513c`). `main` (`bc3a7b1`, after #331) is 35 commits past rc.2 and still versioned `1.0.0-rc.2`. Status words are the ones defined in `ROADMAP.md` § Status terms: implemented, tested, released, device-verified, in review (#PR), planned (#issue). In the Modules table the Status column is the pipeline's `present` (implemented on `main`) or `planned`; no row is in review. The game-file rows (#309, #310) describe `bc3a7b1`, where #331 merged on 2026-11-25: they describe the installer as implemented and tested, not released. **Nothing here is device-verified:** no issue holds owner-run output from a device or a live Dropbox or Google Drive account.
+**Re-checked at main `0b1fec5` (2026-12-07).** Released tags: `v1.0.0-rc.1`, `v1.0.0-rc.2` (`961513c`), `v1.0.0-rc.3` (2026-11-26). `main` is 113 commits past rc.3 and versioned `1.0.0-rc.3`. Status words are the ones defined in `ROADMAP.md` § Status terms: implemented, tested, released, device-verified, in review (#PR), planned (#issue). In the Modules table the Status column is the pipeline's `present` (implemented on `main`) or `planned`. What open PRs add is listed in § In review on 2026-12-07, not in the tables. **Nothing here is device-verified by the owner yet.** Two agent device checks ran on 2026-12-07 (install-wrap through Proton on the AMD handheld, #72; 3DS save sync through the Azahar-Universal fork on the Android tablet, Azahar-Universal #4); `ROADMAP.md` § Where it stands has them.
 
 ## Capabilities
 
 | Capability | implemented | tested | released | device-verified |
 |---|---|---|---|---|
-| Save sync engine and CLI | `src/sync.rs`, `src/plan.rs`, `src/transfer.rs`, `src/cli.rs` | `tests/sync_*.rs`, `tests/plan*.rs`, `tests/cli_run.rs`, `tests/remote_contract.rs`; CI `rust` | rc.2 | none (#26) |
-| Nextcloud | `src/webdav.rs` | `tests/webdav_*.rs`; CI `integration` (`tests/cli_webdav.rs`): real Nextcloud on Linux, rclone on Windows and macOS | rc.2 | none (#26, #287) |
-| Dropbox | `src/dropbox.rs` | `tests/dropbox_*.rs`, `tests/sync_services.rs` over `FakeDropbox`; `tests/live_services.rs` ignored, no recorded run | rc.2 | none (#47) |
-| Google Drive | `src/gdrive.rs`, `src/gdrive/guard.rs` | `tests/drive_backend.rs`, `tests/gdrive_*.rs`, `tests/sync_services.rs` over `FakeDrive` | rc.2; a source build has no Google client secrets and cannot sign in | none (#47) |
-| Mark, wrap, cards | `src/presence.rs`, `src/wrap.rs`, `src/card.rs`, `src/steam/` | `tests/baton.rs`, `tests/wrap*.rs`, `tests/sync_cards.rs`, `tests/steam_*.rs` | rc.2 | none (#72) |
-| Panel, Decky, Add games | `src/panel.rs`, `panel/`, `decky/` | `tests/panel*.rs`, vitest suites (CI `frontend`), `tests/steam_games_flow.rs`; `decky/test_main.py` not in CI | rc.2 | none (#72, #73, #212) |
+| Save sync engine and CLI | `src/sync.rs`, `src/plan.rs`, `src/transfer.rs`, `src/cli.rs` | `tests/sync_*.rs`, `tests/plan*.rs`, `tests/cli_run.rs`, `tests/remote_contract.rs`; CI `rust` | rc.3 | none (#26) |
+| Nextcloud | `src/webdav.rs` | `tests/webdav_*.rs`; CI `integration` (`tests/cli_webdav.rs`): real Nextcloud on Linux, rclone on Windows and macOS | rc.2, rc.3 | none (#26, #287) |
+| Dropbox | `src/dropbox.rs` | `tests/dropbox_*.rs`, `tests/sync_services.rs` over `FakeDropbox`; `tests/live_services.rs` ignored, no recorded run | rc.2, rc.3 | none (#47) |
+| Google Drive | `src/gdrive.rs`, `src/gdrive/guard.rs` | `tests/drive_backend.rs`, `tests/gdrive_*.rs`, `tests/sync_services.rs` over `FakeDrive` | rc.2, rc.3; a source build has no Google client secrets and cannot sign in | none (#47) |
+| Mark, wrap, cards | `src/presence.rs`, `src/wrap.rs`, `src/card.rs`, `src/steam/` | `tests/baton.rs`, `tests/wrap*.rs`, `tests/sync_cards.rs`, `tests/steam_*.rs` | rc.2, rc.3 | none (#72) |
+| Panel, Decky, Add games | `src/panel.rs`, `panel/`, `decky/` | `tests/panel*.rs`, vitest suites (CI `frontend`), `tests/steam_games_flow.rs`; `decky/test_main.py` not in CI | rc.2, rc.3 | none (#72, #73, #212) |
 | Launcher contract: global `status`, `sign-out`, positional `setup` (#302) | `src/cli.rs` | `tests/cli_services.rs` | no | none |
 | Shared saves folders: manifest format 2, `strict_scope` (#303) | `src/manifest.rs`, `src/sync.rs` | `tests/shared_save_layout.rs` | no; rc.2 and older reject format 2 | none |
 | Compatibility rule (#377) | `docs/adr/0007-compatibility-rule.md`; `save_relay_interface_version()` in `src/ffi.rs`, the header and both wrappers | `tests/rc2_tree.rs`, `tests/ffi_interface_version.rs` | no | none |
@@ -22,7 +22,30 @@ One Rust crate (`save-relay`: a library and a command-line tool), a C interface 
 | Wrappers | `bindings/android/`, `bindings/ios/` | CI `bindings` compiles and type-checks; no run | Swift file and header inside the iOS zip (rc.2); Kotlin `classes.jar`, JNI `.so` and sources inside the Android `.aar` (#375) | none |
 | Game files, interim (#324), now compatibility wrappers | `src/game_files.rs`: `save_relay_download_game_files` and `save_relay_game_files_status`, deprecated wrappers over the new engine (`Layout::Inline`); Kotlin and Swift wrap both; no CLI. Owner ruling 2026-11-25: they stay until after 1.0, then are removed | `tests/gamefiles_layouts.rs` (no inline unit test remains) | no | none |
 | Game files, three services (#309, #310, #371) | `src/gamefiles/` (`mod`, `engine`, `manifest`, `fsx`); `save-relay game-files plan\|download\|cleanup` (`src/cli/game_files.rs`); `save_relay_game_files_*` in `src/ffi.rs` and `include/save_relay.h` (interface version 2 since #371: the `<os>` layout, the `_legacy` calls, `storage_full`); Kotlin and Swift calls; `GameSource` for Dropbox, Nextcloud (WebDAV) and Drive, each with bounded range reads | `tests/gamefiles_*.rs`, `tests/cli_game_files.rs`, `tests/ffi_game_files.rs` over fakes and local servers; `tests/gamefiles_nextcloud_live.rs` is ignored and is a Linux `integration` step in CI (new, not yet run there). No real Dropbox or Drive run | no | none |
+| Save-sync hardening: bounded reads (K5), rotated token stored (K8), symlinks the same both ways (K4), one lock per game (K7) | `src/transfer.rs`, `src/remote.rs` and the backends (K5); `src/creds.rs`, `src/oauth.rs` (K8); `src/scan.rs`, `src/transfer.rs` (K4); `src/lock.rs`, `src/sync.rs`, `src/ffi.rs` (K7) | per-item tests in `tests/`; CI `rust` x3 | no (after rc.3) | none |
+| Release gates and the Android asset (#374, #375) | `.github/workflows/release.yml`; the `.aar` with the C interface and Kotlin wrapper | release dry runs on pull requests | the `.aar` ships from rc.4 | none |
 | macOS signing | `scripts/macos-sign.sh`, `release.yml` | never run with a certificate: no Apple secret is set | rc.1 and rc.2 Mac binaries are unsigned | none (#287) |
+
+## In review on 2026-12-07
+
+Files the open PRs add or change. Each row moves into the tables above, in the same PR, when it merges.
+
+| PR (issue) | Adds or changes |
+|---|---|
+| #453 (#437, K6) | `src/transfer.rs` commit: a local safety copy before a pull replaces saves, no pull while the game writes, `drop_copy` on every refusal; envelope `safety_copy` and `safety_copies`; header, panel fixtures, `docs/manifest.md` |
+| #473 (#464) | `src/transfer.rs`: read-only `.save-relay-prev-*` leftovers cleared at the start of the next commit (stacked on #453) |
+| #462 (#353) | `src/gamefiles/engine/update.rs`: per-file swap under a durable journal (`update.json`, `state/old/`), ownership record `installed.json`, recovery at the start of every run, case-aware renames on case-insensitive volumes |
+| #445 (#385) | `src/webdav/upload.rs`: Nextcloud chunked upload v2 (resumable, size and SHA-256 read-back), plain-WebDAV fallback up to 4 GiB |
+| #452 (#384) | `src/gdrive.rs`: Google Drive resumable upload session for the publisher |
+| #455 (#439) | `src/webdav.rs` on quick-xml 0.42: the parser resolves `Event::GeneralRef` itself |
+| #432 (#379) | `decky/main.py`: the backend allows only the commands and flags the panel uses |
+| #447 (#440), #515 (#477), #541 (#475), #450, #451, #454, #481, #492 | `panel/`, `decky/src/`, `src/panel.rs`: sign-in finishes in the panel (code to stdin, never argv); disabled-control styling; every control a Steam navigation node; design-pass fixes |
+| #468 (#460), #469 (#461) | `src/steam/`: `localconfig.vdf` keeps its mode and read-only attribute; `which` explains a Proton game outside a Steam launch |
+| #431 (#376) | `.github/workflows/`: CI on main, coverage, `cargo deny` audit, `decky/test_main.py`; `deny.toml` |
+| #423 (#393), #428 (#394) | `src/threeds/`, `docs/3ds-layouts.md`: one save-set contract for the console and the emulators; synthetic fixture generator and a no-game-data check |
+| #472, #527, #474, #537, #540 (#482, #498, #499, #511, #512) | `src/hub/` behind the `hub` feature: `net.rs` and `stream.rs` (home-network check, TCP and memory streams, `Error::Hub`), `discover.rs` (mDNS under `_save-relay._tcp.local.`, app id in TXT), `peers.rs` (paired-device records and the pairing window), `pair.rs` (numeric-comparison exchange, per-app `PairWire`), the sealed channel (HMAC handshake, ChaCha20-Poly1305 frames). Ported from ACNH-Universal, with credits in `NOTICE` |
+| #466 (#381 part B), #448, #449, #470 | docs: slot ids, glossary, ADRs, the iOS guide and the header doc test; CHANGELOG; code-map rows |
+| #444 (#435), #479 (#471), #539 (#480) | tests only: load-tolerant Dropbox setup, Windows console and panel tests |
 
 ## Platforms (R04)
 
@@ -109,7 +132,7 @@ Edges the picture leaves out for room: `sync` reads `steam` and `platform` for t
 1. Entry: `cli::run` (process arguments) or a C function, which builds the same arguments and calls `cli::run_with_net` with the app's store and transport. One code path, one envelope shape.
 2. `cli` loads the manifest (`manifest`, expanded by `platform`), the machine's config and last-synced record (`local`), the credential (`creds`), and opens the backend (`service::open` -> `webdav` | `dropbox` | `gdrive`, the latter two with an `oauth::TokenSource`).
 3. `sync::pull` or `push`: `scan` hashes the local save set; `Remote::get` reads `state.json` and `playing.json`; `plan::decide_with_mark` (pure) returns Noop, Adopt, Pull, Push, Conflict, Offline or Held.
-4. Pull: `transfer::stage_entry` downloads changed files to part files, checks every hash, then `commit_staged` sets old files aside and renames the parts in, rolling back on failure. Push: `transfer::upload_entry` writes to `incoming/`, moves it into `history/`, then `state.json` is written with a precondition (the backend's guard: `rev/<n>` claim on WebDAV, `rev` on Dropbox, claim files on Drive). `retention` prunes to 10.
+4. Pull: `transfer::stage_entry` checks for links below the saves folder, downloads changed files to part files, checks every hash, then `commit_staged` checks again, sets old files aside and renames the parts in, rolling back on failure. Push: `scan` reports links it skipped in the `message`; `transfer::upload_entry` writes to `incoming/`, moves it into `history/`, then `state.json` is written with a precondition (the backend's guard: `rev/<n>` claim on WebDAV, `rev` on Dropbox, claim files on Drive). `retention` prunes to 10.
 5. `local` records the new last-synced set; `api` prints one envelope line; the exit code comes from the action or the error.
 
 ### Data flow: game-file install
@@ -153,6 +176,7 @@ On each machine, with no password or token in any of them:
 | `<data>/save-relay/pending/<game>.json` | a pending choice a wrapped game waits on |
 | `<data>/save-relay/waiting/<game>` | the "wait" answer to a held choice |
 | `<data>/save-relay/drive-claim-evidence/<game>.json` | evidence for Drive claim recovery in `repair` |
+| `<data>/save-relay/locks/<game>.lock` | per-game OS file lock held across `pull`, `push`, `checkpoint` and `restore` |
 | `<data>/save-relay/ludusavi/` | cached ludusavi data, its ETag, `steam-index.json` |
 | `<data>/save-relay/steam/cloud.json`, `cloud.lock` | cached Steam Cloud answers |
 | `<data>/save-relay/ffi/<id>.manifest.json` | the manifest a C call passed as text |
@@ -188,7 +212,8 @@ The JSON records `LocalStore` writes, and `steam/cloud.json` through the same wr
 | `src/transfer.rs` | present | `upload_entry`, `stage_entry`, `commit_staged`, cards with entries; follows symlinks on download. K5: a save is uploaded from a reader (`Remote::put_file`) and downloaded straight into its part file (`Remote::get_to`, bounded by the recorded size), each hashed as it streams | `Remote`, `scan`, `card` |
 | `src/creds.rs` | present | `Secret` (prints `***`; wiped on drop with the `zeroize` crate, K8; `FileStore` wipes the logins it read), `CredentialStore`, `MemoryStore`, `KeyringStore` (feature `keyring`), `EnvPasswordStore`; `FileStore` (one private `0600` login file) and `MigratingStore` (a one-time move out of an older store) in `creds/file.rs`, for a host whose builds change code identity (#342); the CLI never picks them; `creds/wipe.rs`: crate-internal helpers that keep secrets out of freed memory (JSON written into one exact buffer, JSON strings unescaped without serde_json's scratch buffer, a lossy text and a line in one allocation, a reader whose outgrown buffers are wiped; K8) | `cli`, `service`, `ffi`, `oauth`, `http` |
 | `src/local.rs` | present | `LocalStore`: `Config`, `LastSynced`, `GameRecord`, `Session`, pending choices, `DriveClaimEvidence`, `clear_config`, `list_games`, `list_pending`, `set_waiting` / `is_waiting`, `PushWaiting` with `mark_push_waiting` / `push_waiting` / `clear_push_waiting` (#365) | `platform`, `state`, `manifest` |
-| `src/sync.rs` | present | the engine: `pull`, `push`, `checkpoint` (a push that keeps the mark and the session, #364), `status`, `history`, `restore`, `repair`, `where_open`, `picture`; `carry_left_out`; `check_strict_scope`. No lock between processes | everything above |
+| `src/lock.rs` | present | `GameLock`, `acquire` / `acquire_with_wait`, `DEFAULT_WAIT` (10 s): OS file lock (`File::try_lock`) on `<data>/locks/<game>.lock`, returning `Error::Busy` past the wait | `error` |
+| `src/sync.rs` | present | the engine: `pull`, `push`, `checkpoint` (a push that keeps the mark and the session, #364), `status`, `history`, `restore`, `repair`, `where_open`, `picture`; `carry_left_out`; `check_strict_scope`. Per-game lock via `lock` | everything above |
 | `src/api.rs` | present | the envelope, the typed `data` shapes, exit codes. Global `status` and `sign-out` data are built in `cli.rs`, not here | `cli`, `ffi`, `panel` |
 | `src/pending.rs` | present | `PendingChoice`, `answer`, `wait_for_answer` (120 s) | `local`, `wrap` |
 | `src/steam.rs` | present | Steam root per OS, libraries, app names, Proton prefix, users, screenshots, `game_id` | `steam::vdf`, `platform` |
@@ -410,7 +435,7 @@ A wrapped game has no launcher: at `conflict` or `held`, `wrap` writes a pending
 | WebDAV | `webdav_urls`, `webdav_propfind`, `webdav_read`, `webdav_write`, `webdav_move`, `webdav_http_warning`; `webdav_live` (ignored); `cli_webdav` (CI `integration`) |
 | Dropbox, Drive | `dropbox_requests`, `dropbox_answers`, `dropbox_backend`, `fake_dropbox`, `gdrive_answers`, `gdrive_guard`, `drive_backend`, `fake_drive`, `account_full` (a full account on all three, #371); `live_services` (ignored, owner sign-in) |
 | OAuth, credentials | `oauth_pkce`, `oauth_urls`, `oauth_tokens`, `oauth_token_source`, `oauth_flows`, `oauth_platform`, `oauth_stray_request`, `creds`, `creds_file`, `service` |
-| Engine | `sync_pull_push`, `sync_history`, `sync_restore_validates`, `sync_mark`, `sync_where`, `sync_cards`, `sync_rev_marker`, `sync_same_second`, `sync_services`, `repair`, `shared_save_layout`, `local`, `pending`, `baton` |
+| Engine | `sync_pull_push`, `sync_history`, `sync_restore_validates`, `sync_mark`, `sync_where`, `sync_cards`, `sync_rev_marker`, `sync_same_second`, `sync_services`, `game_lock`, `repair`, `shared_save_layout`, `local`, `pending`, `baton` |
 | CLI | `cli_parse`, `cli_parse_baton`, `cli_parse_service`, `cli_run`, `cli_services`, `cli_game_id`, `cli_password_eq`, `cli_terminal_password`, `cli_finish_transient`, `non_utf8_args` |
 | Steam, wrap | `steam`, `steam_vdf`, `steam_launch`, `steam_cloud`, `steam_cloud_cache`, `steam_games_flow`, `cli_steam_games`, `cli_install_wrap_bulk`, `cli_launch_option`, `ludusavi_translate`, `ludusavi_cache`, `ludusavi_fresh_machine`, `wrap`, `wrap_flow`, `wrap_signal` |
 | Panel | `panel`, `panel_panic`; vitest in `panel/` and `decky/`; `decky/test_main.py` (not in CI) |

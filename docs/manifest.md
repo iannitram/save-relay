@@ -42,6 +42,11 @@ machine does not scan can still be in the revision another machine pushed:
 Keep the `include` and `exclude` lists the same on every machine that shares a game, so no file
 is ever left out of a push.
 
+Symbolic links inside the saves folder are never followed or uploaded. `push` and `status` report
+each skipped link in the `message` field (for example, `Symbolic links skipped: profile-link.`).
+The saves folder itself may be a symbolic link. A pull refuses with an `io` error naming the
+linked path if any component below that folder is a link; it does not replace local saves.
+
 ## Placeholders
 
 The following placeholders are supported:
@@ -122,6 +127,7 @@ scanned set. With `strict_scope`, sync and restore refuse a current revision or 
 entry containing any path outside the patterns before transferring or publishing changes. They do
 not silently discard those paths. Inspect and migrate any existing broad or shared history first.
 Use the same patterns on every machine and keep the game ids and slot ids distinct.
+Each game id (`<id>` or `<id>-slot-<n>`) holds one OS file lock (`<data>/locks/<game>.lock`) across `pull`, `push`, `checkpoint` and `restore`: different games (and different slots) never wait on each other, while a second sync of the same game waits up to 10 seconds and then fails with `busy` (exit code `1`, class `retryable`).
 
 **Version requirement:** format 2 requires a build containing this feature on every client.
 Version `v1.0.0-rc.2` and earlier reject format 2 in manifest files. Remembered format 2 records
