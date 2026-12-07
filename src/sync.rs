@@ -256,7 +256,7 @@ fn sync(
                 // K6: the replaced files are kept first, and a save the game writes meanwhile
                 // stops the pull with nothing replaced.
                 let root = store.safety_root(id);
-                let (counts, copy) = transfer::download_entry_guarded(
+                let (counts, copy, leftovers) = transfer::download_entry_guarded(
                     s.remote,
                     &s.layout,
                     id,
@@ -273,6 +273,7 @@ fn sync(
                     store.prune_safety(id, SAFETY_KEEP);
                 }
                 safety_copy = copy.map(|dir| dir.display().to_string());
+                found.notes.extend(leftovers);
                 data.counts.downloaded = counts.downloaded;
                 data.counts.deleted = counts.deleted;
                 data.action = Action::Pulled;
@@ -1466,9 +1467,10 @@ pub fn restore(s: &Session, game: &Game, store: &LocalStore, entry: &str) -> Res
         files: wanted.files.clone(),
     };
     write_state(s, Some(store), id, revision, &new_entry, &next, &pre)?;
-    let downloaded = transfer::commit_staged(staged)?;
+    let (downloaded, leftovers) = transfer::commit_staged(staged)?;
     counts.downloaded = downloaded.downloaded;
     counts.deleted = downloaded.deleted;
+    notes.extend(leftovers);
     record_sync(s, store, id, revision, &wanted, &game.saves_dir)?;
     prune_after_publish(s, id, backup.as_deref(), &new_entry, revision);
     let mut message = format!("Restored {entry} as revision {revision}.");

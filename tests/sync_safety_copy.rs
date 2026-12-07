@@ -438,3 +438,34 @@ fn a_read_only_save_is_pulled_twice_and_restored_with_no_aside_left() {
         "no part or aside file is left"
     );
 }
+
+/// Windows: a leftover another program holds open cannot be deleted. The pull still succeeds and
+/// replaces the save, its message names the leftover, and the next pull (the holder gone) clears it.
+#[cfg(windows)]
+#[test]
+fn a_leftover_held_open_is_named_by_the_pull_and_cleared_by_the_next_one() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let fixture = Fixture::new();
+    fixture.ready(2, "old", "new");
+    let leftover = fixture.game.saves_dir.join(".save-relay-prev-a.sav");
+    fs::write(&leftover, b"stale").unwrap();
+    // FILE_SHARE_READ only: no delete sharing, so the delete is refused while this handle is open.
+    let holder = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&leftover)
+        .unwrap();
+    let report = fixture.pull_with(&fixture.remote, NOW).unwrap();
+    assert_eq!(fixture.read("a.sav"), "a.sav new");
+    assert!(
+        report.sync.message.contains(".save-relay-prev-a.sav"),
+        "the message names the leftover: {}",
+        report.sync.message
+    );
+    drop(holder);
+
+    fixture.ready(3, "new", "newer");
+    fixture.pull_with(&fixture.remote, NOW + 60).unwrap();
+    assert_eq!(fixture.read("a.sav"), "a.sav newer");
+    assert!(!leftover.exists(), "the next pull cleared the leftover");
+}
