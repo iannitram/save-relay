@@ -492,7 +492,7 @@ pub fn exit_code_for(action: Action) -> i32 {
 /// `range_unsupported`, `remote_changed`, `not_yet_uploaded`, `download_host_blocked`,
 /// `account_full`;
 /// 1 anything else (`io`, `integrity_failed`, `destination_conflict`, `storage_full`, `busy`,
-/// `incompatible_game_files`).
+/// `incompatible_game_files`, `hub`).
 pub fn exit_code(error: &Error) -> i32 {
     match error {
         Error::Usage(_)
@@ -529,6 +529,7 @@ pub fn exit_code(error: &Error) -> i32 {
         | Error::IntegrityFailed(_)
         | Error::DestinationConflict(_)
         | Error::IncompatibleGameFiles(_)
-        | Error::Busy(_) => 1,
+        | Error::Busy(_)
+        | Error::Hub(_) => 1,
     }
 }
