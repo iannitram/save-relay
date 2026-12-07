@@ -49,6 +49,8 @@ serde_json = { version = "1", features = ["raw_value"] }
 # The ludusavi data reader (`ludusavi::parse`): pure Rust, MIT OR Apache-2.0 (docs/adr/0003).
 serde-saphyr = "2.0"
 sha2 = "0.10"
+# Drive's `md5Checksum` on the publisher's resumable upload (#384), RustCrypto like `sha2`.
+md-5 = "0.10"
 # Case folding and Unicode normalization for installer manifest path collisions (#309).
 caseless = "0.2"
 unicode-normalization = "0.1"
