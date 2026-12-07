@@ -617,3 +617,20 @@ fn a_literal_c_drive_is_left_alone_without_proton() {
         vec!["C:/ProgramData/Hades/Saves".to_string()]
     );
 }
+
+#[test]
+fn proton_game_outside_steam_launch_explains_without_empty_folders_tried() {
+    let entry = entry(json!({
+        "<winDocuments>/Saved Games/Hades/*.sav": {"tags": ["save"], "when": [{"os": "windows"}]}
+    }));
+    let linux = facts(Platform::Linux);
+    let message = unclear(locate(&entry, &linux, &[], &[]));
+    assert!(!message.contains("folders tried:"), "{message}");
+    assert!(message.contains("Steam"), "{message}");
+    assert!(message.contains("STEAM_COMPAT_DATA_PATH"), "{message}");
+
+    let mut proton = linux;
+    proton.proton = true;
+    let located = locate(&entry, &proton, &[], &[]).unwrap();
+    assert_eq!(located.saves_dir, Path::new(PREFIX_SAVES));
+}
