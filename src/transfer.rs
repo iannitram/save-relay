@@ -8,10 +8,10 @@
 //! and before `state.json` (`put_card`): a crash in between leaves an entry with no card,
 //! which reads as `card: null`, never a broken revision.
 
-use crate::card::{CARD_FILE, Card, PictureKind, is_reserved};
+use crate::card::{is_reserved, Card, PictureKind, CARD_FILE};
 use crate::error::{Error, Result};
 use crate::layout::Layout;
-use crate::remote::{Precondition, Remote, ensure_dir};
+use crate::remote::{ensure_dir, Precondition, Remote};
 use crate::scan::{FileEntry, HashingReader, HashingWriter, SaveSet};
 use serde::{Deserialize, Serialize};
 use std::fs;

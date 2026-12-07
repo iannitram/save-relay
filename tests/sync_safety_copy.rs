@@ -4,15 +4,15 @@
 //! between the scan and the replace. Against `MemoryRemote`; synthetic saves only.
 
 use save_relay::api::Action;
-use save_relay::layout::{Layout, entry_name};
+use save_relay::layout::{entry_name, Layout};
 use save_relay::local::LocalStore;
 use save_relay::manifest::Manifest;
 use save_relay::platform::AppDirs;
 use save_relay::remote::{MemoryRemote, Precondition, Remote, RemoteEntry};
-use save_relay::scan::{SaveSet, scan};
+use save_relay::scan::{scan, SaveSet};
 use save_relay::stamp;
 use save_relay::state::{LastSynced, ServerState};
-use save_relay::sync::{Game, SAFETY_KEEP, Session, pull, restore};
+use save_relay::sync::{pull, restore, Game, Session, SAFETY_KEEP};
 use save_relay::transfer::upload_entry;
 use save_relay::{Error, Result};
 use std::fs;
