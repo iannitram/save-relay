@@ -887,8 +887,17 @@ mod tests {
         );
         let events = thread::spawn(move || {
             wait_for(&dir.join("started"));
-            let began = Instant::now();
-            let first = thread::spawn(move || unsafe { console::on_event(event) });
+            let armed_dir = dir.clone();
+            let first = thread::spawn(move || {
+                // The moment the handler is armed: what the cleanup budget covers. Recorded
+                // from inside the handler's own thread so a loaded runner's start-up delay
+                // does not count against the deadline.
+                fs::write(armed_dir.join("armed"), "").unwrap();
+                let began = Instant::now();
+                // SAFETY: emulate the console calling its handler on a thread of its own.
+                let result = unsafe { console::on_event(event) };
+                (result, began.elapsed())
+            });
             while console::received().is_none() {
                 thread::sleep(Duration::from_millis(10));
             }
@@ -898,14 +907,17 @@ mod tests {
             }
             if mode == "second" {
                 wait_for(&dir.join("pushing"));
+                // The moment the second handler is armed: it must exit at once from here.
+                fs::write(dir.join("second-armed"), "").unwrap();
                 // SAFETY: emulate a second console handler thread during the exit push.
                 unsafe {
                     console::on_event(event);
                 }
                 panic!("a second event must not return");
             }
-            assert_eq!(first.join().unwrap(), 1);
-            assert!(began.elapsed() < console::CLEANUP_BUDGET);
+            let (result, elapsed) = first.join().unwrap();
+            assert_eq!(result, 1);
+            assert!(elapsed < console::CLEANUP_BUDGET);
             if mode == "running" {
                 assert!(!dir.join("pushing").exists());
                 assert!(dir.join("playing.json").exists());
@@ -960,6 +972,13 @@ mod tests {
             .unwrap();
         let began = Instant::now();
         wait_for(&dir.join("started"));
+        // Time the deadline from the moment the handler is armed, not from the game start:
+        // a loaded runner can spend seconds between the game starting and the event.
+        match mode {
+            "second" => wait_for(&dir.join("second-armed")),
+            "timeout" => wait_for(&dir.join("armed")),
+            _ => {}
+        }
         let started = Instant::now();
         let status = loop {
             if let Some(status) = host.try_wait().unwrap() {
