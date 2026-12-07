@@ -388,12 +388,10 @@ fn sign_in_browser_dropbox_port_in_use() {
         Ok(())
     };
 
-    // A race for the backup port after the probe is a skip, not a failure.
-    let tokens = match sign_in_browser(&DROPBOX, DROPBOX_CLIENT, &transport, &open, || 1000) {
-        Ok(tokens) => tokens,
-        Err(Error::SignInFailed(msg)) if msg.contains("are in use") => return,
-        Err(err) => panic!("{err}"),
-    };
+    // The probe above found 28710 free, so a failure here (including "ports ... are in use")
+    // means the fallback did not bind it: that must fail, not skip.
+    let tokens = sign_in_browser(&DROPBOX, DROPBOX_CLIENT, &transport, &open, || 1000)
+        .expect("with 53710 held, the sign-in binds the backup port 28710");
     assert_eq!(tokens.access.expose(), "dbx-backup-access");
     assert_eq!(tokens.refresh.unwrap().expose(), "dbx-backup-refresh");
 
