@@ -60,13 +60,13 @@ class TransferProgressTests(unittest.IsolatedAsyncioTestCase):
             self.addCleanup(patcher.stop)
 
     async def test_transfer_still_making_progress_is_not_timed_out(self):
-        envelope = json.loads(await backend.Plugin().run("push", {"game": "progress"}))
+        envelope = json.loads(await backend.Plugin().run("pull", {"game": "progress"}))
         self.assertTrue(envelope["ok"], envelope)
 
     async def test_stalled_transfer_is_stopped_and_reaped(self):
         loop = asyncio.get_running_loop()
         started = loop.time()
-        envelope = json.loads(await backend.Plugin().run("push", {"game": "stall"}))
+        envelope = json.loads(await backend.Plugin().run("pull", {"game": "stall"}))
         self.assertEqual(envelope["error"]["message"], "save-relay timed out")
         self.assertLess(loop.time() - started, 10)
         pid = int((Path(self.folder) / "pid").read_text())
@@ -100,25 +100,18 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
     async def test_arguments_for_every_command_and_json_last(self):
         cases = [
             ("where", {}, []),
-            ("status", {"game": "g", "manifest": "m", "saves-dir": "s"},
-             ["g", "--manifest", "m", "--saves-dir", "s"]),
+            ("status", {"game": "g"}, ["g"]),
             ("history", {"game": "g"}, ["g"]),
-            ("restore", {"game": "g", "entry": "e", "manifest": "m"}, ["g", "e", "--manifest", "m"]),
-            ("pull", {"game": "g; echo unsafe", "resolve": "keep-server", "anyway": True},
-             ["g; echo unsafe", "--resolve", "keep-server", "--anyway"]),
-            ("push", {"game": "g", "resolve": "keep-local"}, ["g", "--resolve", "keep-local"]),
+            ("restore", {"game": "g", "entry": "e"}, ["g", "e"]),
+            ("pull", {"game": "g", "anyway": True}, ["g", "--anyway"]),
+            ("pull", {"game": "g", "anyway": False}, ["g"]),
             ("answer", {"game": "g", "answer": "play-anyway"}, ["g", "play-anyway"]),
-            ("which", {"appid": 42}, ["42"]),
-            ("steam-games", {"no-steam-cloud": True, "refresh": True}, ["--no-steam-cloud", "--refresh"]),
-            ("install-wrap", {"app-ids": [42, 43], "dry-run": True}, ["42", "43", "--dry-run"]),
+            ("steam-games", {"refresh": True}, ["--refresh"]),
+            ("install-wrap", {"app-ids": [42, 43], "remove": True}, ["42", "43", "--remove"]),
             ("launch-option", {"appid": 42, "remove": True, "current": "-novid %command%"},
              ["42", "--remove", "--current=-novid %command%"]),
-            ("setup", {"service": "gdrive", "no-browser": True, "finish": False},
-             ["--service", "gdrive", "--no-browser"]),
-            ("setup", {"service": "dropbox", "finish": True, "device": "d", "root": "r"},
-             ["--service", "dropbox", "--device", "d", "--root", "r", "--finish"]),
-            ("setup", {"service": "nextcloud", "server": "https://example.invalid", "user": "u"},
-             ["--service", "nextcloud", "--server", "https://example.invalid", "--user", "u"]),
+            ("setup", {"service": "gdrive", "no-browser": True}, ["--service", "gdrive", "--no-browser"]),
+            ("setup", {"service": "dropbox", "no-browser": True}, ["--service", "dropbox", "--no-browser"]),
             ("picture", {"game": "g", "entry": "e"}, ["g", "e", "--out", "owned-output"]),
         ]
         for command, args, expected in cases:
@@ -176,10 +169,39 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_invalid_input_never_spawns(self):
         for command, args in [("wrap", {}), ("status", {}), ("where", {"game": "g"}),
-                              ("push", {"game": "g", "anyway": True}),
+                              ("pull", {"game": "g; echo unsafe"}), ("status", {"game": "Hades"}),
+                              ("status", {"game": "con"}), ("status", {"game": "x" * 65}),
                               ("pull", {"game": "g", "anyway": "yes"}),
                               ("status", {"game": "--json"}), ("setup", {}),
                               ("status", {"game": "g\0"}), ("where", [])]:
+            with self.subTest(command=command, args=args):
+                self.assert_error(await self.plugin.run(command, args), "usage")
+        self.spawn.assert_not_awaited()
+
+    async def test_commands_and_flags_the_panel_does_not_use_are_refused(self):
+        """K10: the backend allows only what src/panel.rs `fields_of` allows."""
+        refused = [
+            # Commands the panel never sends, and picture outside Plugin.picture.
+            ("push", {"game": "g"}), ("which", {"appid": 42}), ("picture", {"game": "g", "entry": "e"}),
+            ("repair", {"game": "g"}), ("sign-out", {}), ("panel", {}),
+            # Flags the panel audit removed.
+            ("status", {"game": "g", "manifest": "m"}), ("status", {"game": "g", "saves-dir": "s"}),
+            ("restore", {"game": "g", "entry": "e", "manifest": "m"}),
+            ("restore", {"game": "g", "entry": "e", "saves-dir": "s"}),
+            ("pull", {"game": "g", "manifest": "m"}), ("pull", {"game": "g", "saves-dir": "s"}),
+            ("pull", {"game": "g", "resolve": "keep-server"}),
+            ("setup", {"service": "gdrive", "no-browser": True, "finish": True}),
+            ("setup", {"service": "gdrive", "no-browser": True, "finish": False}),
+            ("setup", {"service": "gdrive", "no-browser": True, "root": "r"}),
+            ("setup", {"service": "gdrive", "no-browser": True, "device": "d"}),
+            ("setup", {"service": "nextcloud", "no-browser": True, "server": "https://example.invalid", "user": "u"}),
+            ("setup", {"service": "nextcloud", "no-browser": True}),
+            ("setup", {"service": "gdrive"}), ("setup", {"service": "gdrive", "no-browser": False}),
+            ("steam-games", {"no-steam-cloud": True}), ("install-wrap", {"app-ids": [42], "no-steam-cloud": True}),
+            ("install-wrap", {"app-ids": [42], "dry-run": True}),
+            ("launch-option", {"appid": 0}), ("launch-option", {"appid": "42"}),
+        ]
+        for command, args in refused:
             with self.subTest(command=command, args=args):
                 self.assert_error(await self.plugin.run(command, args), "usage")
         self.spawn.assert_not_awaited()
@@ -192,7 +214,8 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
             self.process.communicate.return_value = (json.dumps({"ok": True, "command": command, "data": {}}).encode(), None)
             await self.plugin._run(command, args, "owned-output")
             self.assertEqual(self.spawn.call_args.args[1:], (command, *expected, "--json"))
-        for args in [{"appid": 42, "current": "two\nlines"}, {"app-ids": ["42"]}]:
+        for args in [{"appid": 42, "current": "two\nlines"}, {"app-ids": ["42"]},
+                     {"app-ids": None}, {"app-ids": 42}, {"app-ids": [4294967296]}]:
             self.assert_error(await self.plugin.run("launch-option" if "appid" in args else "install-wrap", args), "usage")
 
     async def test_picture_data_url_owned_output_and_cleanup(self):
