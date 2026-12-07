@@ -78,7 +78,7 @@ fn check_no_link_with(
                 return Err(Error::Io(format!(
                     "{}: symbolic link in save path",
                     current.display()
-                )))
+                )));
             }
             Ok(false) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -299,6 +299,8 @@ const ASIDE: &str = ".save-relay-prev-";
 thread_local! {
     /// Test hook: how many renames may still succeed before one fails (`None`: no injection).
     static RENAMES_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// Test hook: while set, every delete of a leftover is refused, as a held file is on Windows.
+    static DELETES_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether the test hook makes this rename fail.
@@ -368,9 +370,80 @@ fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
 
 /// Where `path` goes while it is set aside: the same folder, under an `ASIDE` name.
 fn aside_path(path: &Path) -> PathBuf {
+    aside_named(path, "")
+}
+
+/// An `ASIDE` name with `suffix` after the file name, which steps around a leftover that will
+/// not go (`-1`, `-2`, ...).
+fn aside_named(path: &Path, suffix: &str) -> PathBuf {
     let mut name = std::ffi::OsString::from(ASIDE);
     name.push(path.file_name().unwrap_or(std::ffi::OsStr::new("")));
+    name.push(suffix);
     path.with_file_name(name)
+}
+
+/// Remove `path`, clearing a read-only attribute first: Windows refuses to delete a read-only
+/// file, so a read-only save moved aside would otherwise leave a read-only `.save-relay-prev-*`
+/// behind and block every later pull. On Unix a read-only file in a writable folder is removed on
+/// the first try (deleting needs no write bit on the file), so nothing is changed. The error is
+/// returned, never ignored.
+// The one `set_readonly(false)` here only compiles on Windows, where it clears the read-only
+// attribute; the Unix "world writable" caveat the lint names cannot apply to it.
+#[allow(clippy::permissions_set_readonly_false)]
+fn remove_clearing_read_only(path: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if DELETES_REFUSED.with(|cell| cell.get()) {
+        return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+    }
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        // Windows refuses a read-only file with `PermissionDenied`; make it writable and retry.
+        // On Unix this arm is never needed: a refused unlink is a folder permission, which
+        // clearing the file's write bit would not fix (and `set_readonly(false)` would make it
+        // world writable).
+        #[cfg(windows)]
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            let mut permissions = fs::symlink_metadata(path)?.permissions();
+            permissions.set_readonly(false);
+            fs::set_permissions(path, permissions)?;
+            fs::remove_file(path)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Clear every `ASIDE` leftover in `dir` (a read-only one made writable first). Run at the start
+/// of a commit, before anything is set aside, so every name here is an earlier run's. A leftover
+/// that will not go is named in `notes`; `free_aside_path` then steps around it.
+fn clear_leftovers(dir: &Path, notes: &mut Vec<String>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_name().to_string_lossy().starts_with(ASIDE) {
+            continue;
+        }
+        let path = entry.path();
+        if let Err(error) = remove_clearing_read_only(&path) {
+            notes.push(format!(
+                "{} could not be removed ({error}); the next save clears it",
+                path.display()
+            ));
+        }
+    }
+}
+
+/// The name `path` is set aside under: the `ASIDE` name, or the first free numbered one when a
+/// leftover still holds that name (`clear_leftovers` has already tried it).
+fn free_aside_path(path: &Path) -> PathBuf {
+    let aside = aside_path(path);
+    if aside.symlink_metadata().is_err() {
+        return aside;
+    }
+    (1..100)
+        .map(|n| aside_named(path, &format!("-{n}")))
+        .find(|candidate| candidate.symlink_metadata().is_err())
+        .unwrap_or(aside)
 }
 
 /// Move `path` aside if a file is there (a name already moved, by a case-only twin, is nothing
@@ -379,8 +452,7 @@ fn set_aside(path: &Path, moved: &mut Vec<(PathBuf, PathBuf)>) -> Result<()> {
     if path.symlink_metadata().is_err() {
         return Ok(());
     }
-    let aside = aside_path(path);
-    let _ = fs::remove_file(&aside);
+    let aside = free_aside_path(path);
     rename(path, &aside).map_err(|e| io_err(path, e))?;
     moved.push((path.to_path_buf(), aside));
     Ok(())
@@ -488,8 +560,9 @@ fn stage(
 /// parts are renamed into place, then the aside files are removed. A failure at any point puts
 /// the pre-pull files back and leaves no part file (S10). Files whose names differ only by case
 /// count as the same name on a case-folding file system (S11). Creates folders as needed.
-pub fn commit_staged(staged: Staged) -> Result<Counts> {
-    commit(staged, None).map(|(counts, _)| counts)
+/// The notes name any leftover that could not be removed (the save is replaced regardless).
+pub fn commit_staged(staged: Staged) -> Result<(Counts, Vec<String>)> {
+    commit(staged, None).map(|(counts, _, leftovers)| (counts, leftovers))
 }
 
 /// Where a guarded commit keeps the files it replaces (K6): `root` is
@@ -506,11 +579,9 @@ pub struct Safety<'a> {
 /// `safety.root`, and every old save it moves must still have the size and modification time
 /// the scan saw (checked before and after the copy). A failed copy, or a save the game wrote
 /// meanwhile, is `Error::Io` with nothing replaced (the part files and the partial copy are
-/// removed). Returns the counts and the copy's folder, `None` when nothing was replaced.
-pub fn commit_staged_guarded(
-    staged: Staged,
-    safety: Safety<'_>,
-) -> Result<(Counts, Option<PathBuf>)> {
+/// removed). Returns the counts, the copy's folder (`None` when nothing was replaced) and the
+/// leftover notes.
+pub fn commit_staged_guarded(staged: Staged, safety: Safety<'_>) -> Result<Committed> {
     commit(staged, Some(safety))
 }
 
@@ -606,7 +677,11 @@ fn drop_copy(copy: &Option<PathBuf>, whole: bool, error: Error) -> Error {
     }
 }
 
-fn commit(mut staged: Staged, safety: Option<Safety<'_>>) -> Result<(Counts, Option<PathBuf>)> {
+/// The commit's result: the counts, the safety copy (if any), and the notes for leftovers that
+/// could not be removed (a leftover does not fail a commit that replaced the save).
+type Committed = (Counts, Option<PathBuf>, Vec<String>);
+
+fn commit(mut staged: Staged, safety: Option<Safety<'_>>) -> Result<Committed> {
     let parts = std::mem::take(&mut staged.parts);
     let (local, wanted) = (&staged.local, &staged.wanted);
     let saves_dir: &Path = &staged.saves_dir;
@@ -672,6 +747,22 @@ fn commit(mut staged: Staged, safety: Option<Safety<'_>>) -> Result<(Counts, Opt
             }
         }
     }
+    // Leftovers of earlier runs go first, in every folder this commit touches (nothing is set aside
+    // yet, so each name found is an earlier run's).
+    let mut leftovers = Vec::new();
+    let mut folders: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+    for path in local
+        .files
+        .iter()
+        .map(|entry| local_path(saves_dir, &entry.path))
+        .chain(to_move.iter().cloned())
+    {
+        folders.extend(path.parent().map(Path::to_path_buf));
+    }
+    folders.insert(saves_dir.to_path_buf());
+    for dir in &folders {
+        clear_leftovers(dir, &mut leftovers);
+    }
     for path in &to_move {
         if let Err(err) = check_no_link(saves_dir, path) {
             return Err(drop_copy(&copy, rollback(&[], &parts, &moved), err));
@@ -712,9 +803,16 @@ fn commit(mut staged: Staged, safety: Option<Safety<'_>>) -> Result<(Counts, Opt
         }
         placed.push(target.clone());
     }
-    // Commit: the old files are gone for good, then their emptied folders go.
+    // Commit: the old files are gone for good, then their emptied folders go. The save is replaced
+    // already, so a delete that fails does not fail the pull: the leftover is named in the notes
+    // and the next commit's start-up clears it.
     for (_, aside) in &moved {
-        let _ = fs::remove_file(aside);
+        if let Err(error) = remove_clearing_read_only(aside) {
+            leftovers.push(format!(
+                "{} could not be removed ({error}); the next save clears it",
+                aside.display()
+            ));
+        }
     }
     for path in &removed {
         let mut folder = path.parent().map(Path::to_path_buf);
@@ -732,6 +830,7 @@ fn commit(mut staged: Staged, safety: Option<Safety<'_>>) -> Result<(Counts, Opt
             ..Counts::default()
         },
         copy,
+        leftovers,
     ))
 }
 
@@ -762,7 +861,7 @@ pub fn download_entry_guarded(
     saves_dir: &Path,
     local: &SaveSet,
     safety: Safety<'_>,
-) -> Result<(Counts, Option<PathBuf>)> {
+) -> Result<Committed> {
     commit_staged_guarded(
         stage(
             remote, layout, game, entry, wanted, saves_dir, local, FOLD_CASE,
@@ -786,6 +885,7 @@ fn download(
     commit_staged(stage(
         remote, layout, game, entry, wanted, saves_dir, local, fold,
     )?)
+    .map(|(counts, _)| counts)
 }
 
 /// The file list of history entry `entry` (its `RECORD`). Missing: `Error::NotFound`;
@@ -951,7 +1051,7 @@ mod tests {
         tag: &str,
         renames: Option<usize>,
         hook: impl Fn(&str, &Path) + 'static,
-    ) -> (Result<(Counts, Option<PathBuf>)>, PathBuf, PathBuf) {
+    ) -> (Result<Committed>, PathBuf, PathBuf) {
         guarded_pull_with(tag, renames, false, hook)
     }
 
@@ -961,7 +1061,7 @@ mod tests {
         renames: Option<usize>,
         read_only: bool,
         hook: impl Fn(&str, &Path) + 'static,
-    ) -> (Result<(Counts, Option<PathBuf>)>, PathBuf, PathBuf) {
+    ) -> (Result<Committed>, PathBuf, PathBuf) {
         let remote = MemoryRemote::new();
         let (entry, wanted) = publish(&remote, tag, &[("a.sav", b"new-a"), ("b.sav", b"new-b")]);
         let saves = folder(&format!("{tag}-saves"));
@@ -1001,7 +1101,7 @@ mod tests {
         std::io::Write::write_all(&mut file, b"+progress").unwrap();
     }
 
-    fn assert_changed_error(result: Result<(Counts, Option<PathBuf>)>) {
+    fn assert_changed_error(result: Result<Committed>) {
         match result {
             Err(Error::Io(message)) => assert!(
                 message.contains("a.sav changed during the pull"),
@@ -1090,7 +1190,7 @@ mod tests {
     #[test]
     fn a_read_only_save_is_kept_and_replaced() {
         let (result, saves, root) = guarded_pull_with("read-only", None, true, |_, _| {});
-        let (_, copy) = result.unwrap();
+        let (_, copy, _) = result.unwrap();
         let copy = copy.expect("a copy is named");
         assert!(copy.starts_with(&root));
         assert_eq!(fs::read(copy.join("a.sav")).unwrap(), b"old-a");
@@ -1123,6 +1223,75 @@ mod tests {
         assert_eq!(counts.deleted, 0);
         assert_eq!(fs::read(saves.join("save.sav")).unwrap(), b"new");
         assert_eq!(names(&saves), ["save.sav"]);
+    }
+
+    /// A read-only leftover `.save-relay-prev-*` from an earlier failed cleanup is cleared
+    /// (made writable first on Windows) at the start of the commit, so it never blocks a pull.
+    #[test]
+    fn a_leftover_read_only_aside_does_not_block_a_download() {
+        let remote = MemoryRemote::new();
+        let (entry, wanted) = publish(&remote, "leftover", &[("a.sav", b"new-a")]);
+        let saves = folder("leftover-saves");
+        fs::write(saves.join("a.sav"), b"old-a").unwrap();
+        let leftover = aside_path(&saves.join("a.sav"));
+        fs::write(&leftover, b"stale").unwrap();
+        let mut permissions = fs::metadata(&leftover).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&leftover, permissions).unwrap();
+        // The leftover is reserved, so the scan leaves it out of the local set.
+        let local = scan(&saves, &["**".to_string()], &[]).unwrap();
+        download_entry(
+            &remote,
+            &Layout::new("root").unwrap(),
+            GAME,
+            &entry,
+            &wanted,
+            &saves,
+            &local,
+        )
+        .unwrap();
+        assert_eq!(fs::read(saves.join("a.sav")).unwrap(), b"new-a");
+        assert_eq!(names(&saves), ["a.sav"]);
+    }
+
+    /// A moved-aside file that cannot be deleted does not fail the commit: the save is replaced
+    /// and the note names the leftover. The next commit's start-up clears every aside leftover,
+    /// the numbered ones included.
+    #[test]
+    fn a_leftover_that_will_not_go_is_noted_and_the_next_commit_clears_it() {
+        let remote = MemoryRemote::new();
+        let (entry, wanted) = publish(&remote, "lingering", &[("a.sav", b"new-a")]);
+        let saves = folder("lingering-saves");
+        fs::write(saves.join("a.sav"), b"old-a").unwrap();
+        // Two earlier leftovers hold the first names, so the save is set aside under `-2`.
+        fs::write(saves.join(".save-relay-prev-a.sav"), b"stale").unwrap();
+        fs::write(saves.join(".save-relay-prev-a.sav-1"), b"stale").unwrap();
+        let layout = Layout::new("root").unwrap();
+        let local = scan(&saves, &["**".to_string()], &[]).unwrap();
+        DELETES_REFUSED.with(|cell| cell.set(true));
+        let (_, leftovers) = commit_staged(
+            stage(
+                &remote, &layout, GAME, &entry, &wanted, &saves, &local, false,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        DELETES_REFUSED.with(|cell| cell.set(false));
+        assert_eq!(fs::read(saves.join("a.sav")).unwrap(), b"new-a");
+        assert_eq!(leftovers.len(), 3, "{leftovers:?}");
+        assert!(leftovers[0].contains(".save-relay-prev-a.sav"));
+        assert_eq!(names(&saves).len(), 4, "three leftovers and the save");
+
+        let local = scan(&saves, &["**".to_string()], &[]).unwrap();
+        let (_, leftovers) = commit_staged(
+            stage(
+                &remote, &layout, GAME, &entry, &wanted, &saves, &local, false,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        assert_eq!(names(&saves), ["a.sav"]);
     }
 
     /// K4 + K6: a symlink appearing after the safety copy (before set_aside) stops the pull,
