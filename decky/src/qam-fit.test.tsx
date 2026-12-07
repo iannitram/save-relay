@@ -147,12 +147,12 @@ describe("Decky overrides that must stay, and the desktop panel stays as it is",
     expect(value(".cards", "grid-template-columns")).toBe("1fr");
   });
 
-  it("panel/src/app.css and tokens.css are byte-identical to main 68babb8 (line endings ignored)", () => {
+  it("panel/src/app.css and tokens.css are byte-identical to the locked copy, last changed by #442 (line endings ignored)", () => {
     const sha = (rel: string) =>
       createHash("sha256")
         .update(readFileSync(new URL(rel, import.meta.url), "utf8").replace(/\r\n/g, "\n"))
         .digest("hex");
-    expect(sha("../../panel/src/app.css")).toBe("ee4e8931afafe0a2134f68c6651bbd45288cba2afd65db3bc9cef68d730f6266");
+    expect(sha("../../panel/src/app.css")).toBe("c17186fdf396061e04cbf7ef55da08d591ed0ced8a7d95e8f63be9f774d0917a");
     expect(sha("../../panel/src/tokens.css")).toBe("86de0e9afdbd2678f926c684c466dd94c28f69c0a9e1effc36c2a112377e344d");
   });
 });
