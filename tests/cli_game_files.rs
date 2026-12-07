@@ -950,6 +950,7 @@ fn help_lists_the_game_files_commands() {
         "game-files plan",
         "game-files download",
         "game-files cleanup",
+        "game-files manifest",
     ] {
         assert!(text.contains(needle), "{needle}: {text}");
     }
@@ -1107,4 +1108,138 @@ fn a_download_the_drive_has_no_room_for_is_storage_full_exit_1() {
     assert!(!m.dir("game/small.bin").exists());
     let (code, text) = m.line(&m.with("download", ""));
     assert_eq!(code, 1, "{text}");
+}
+
+// ---------------------------------------------------------------------------------------
+// #485: `save-relay game-files manifest`
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn manifest_command_writes_parseable_manifest_without_setup() {
+    let m = Machine::bare();
+    let folder = m.dir("prepared");
+    fs::create_dir_all(folder.join("bin")).unwrap();
+    fs::create_dir_all(folder.join("logs")).unwrap();
+    fs::write(folder.join("bin/game"), b"\x7fELF\x02\x01\x01\x00").unwrap();
+    fs::write(folder.join("data.bin"), b"payload").unwrap();
+    fs::write(folder.join(".DS_Store"), b"junk").unwrap();
+    fs::write(folder.join("desktop.ini"), b"junk").unwrap();
+    fs::write(folder.join("nx.log"), b"log").unwrap();
+    fs::write(folder.join("logs/x"), b"log").unwrap();
+    fs::write(folder.join("manifest.json"), b"old").unwrap();
+
+    let (code, e) = m.json(&format!(
+        "game-files manifest {APP} --folder {} --build-id b1 --abi nx-1",
+        folder.display()
+    ));
+    assert_eq!(code, 0, "{e}");
+    assert_eq!(e["ok"], true);
+    assert_eq!(e["command"], "game-files-manifest");
+    assert_eq!(e["data"]["app_id"], APP);
+    assert_eq!(e["data"]["files_total"], 2);
+    assert_eq!(e["data"]["bytes_total"], 15);
+    assert_eq!(e["data"]["build_id"], "b1");
+    assert_eq!(e["data"]["nx_game_abi"], "nx-1");
+    assert!(!folder.join("manifest.json.tmp").exists());
+
+    let written = fs::read(folder.join("manifest.json")).unwrap();
+    let parsed = save_relay::gamefiles::manifest::parse(&written, APP).unwrap();
+    assert_eq!(parsed.digest, e["data"]["digest"].as_str().unwrap());
+    assert_eq!(parsed.files[0].path, "bin/game");
+    assert!(parsed.files[0].exec);
+    assert_eq!(parsed.files[1].path, "data.bin");
+    assert!(!parsed.files[1].exec);
+
+    // Optional labels may be omitted, and text mode prints a summary line.
+    let (code, text) = m.line(&format!(
+        "game-files manifest {APP} --folder {}",
+        folder.display()
+    ));
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains(APP), "{text}");
+    assert!(text.contains("2 files"), "{text}");
+}
+
+#[test]
+fn manifest_command_legacy_root_refuses_logs_and_checks_usage() {
+    let m = Machine::bare();
+    let folder = m.dir("prepared");
+    fs::create_dir_all(folder.join("logs")).unwrap();
+    fs::write(folder.join("data.bin"), b"payload").unwrap();
+    fs::write(folder.join("logs/x"), b"log").unwrap();
+
+    let (code, e) = m.json(&format!(
+        "game-files manifest {APP} --folder {} --legacy-root acnh-universal-game/android",
+        folder.display()
+    ));
+    assert_eq!(code, 2, "{e}");
+    assert_eq!(e["command"], "game-files-manifest");
+    assert_eq!(e["error"]["code"], "manifest_invalid");
+    assert!(!folder.join("manifest.json").exists());
+    assert!(!folder.join("manifest.json.tmp").exists());
+
+    // Without logs/, legacy mode succeeds and writes app_id.
+    fs::remove_dir_all(folder.join("logs")).unwrap();
+    let (code, e) = m.json(&format!(
+        "game-files manifest {APP} --folder {} --legacy-root acnh-universal-game/android",
+        folder.display()
+    ));
+    assert_eq!(code, 0, "{e}");
+    let written = fs::read(folder.join("manifest.json")).unwrap();
+    assert_eq!(
+        save_relay::gamefiles::manifest::parse(&written, APP)
+            .unwrap()
+            .app_id,
+        APP
+    );
+
+    // Usage errors return exit 2 with command "game-files-manifest".
+    for line in [
+        "game-files manifest".to_string(),
+        format!("game-files manifest {APP}"),
+        format!("game-files manifest Bad_ID --folder {}", folder.display()),
+        format!(
+            "game-files manifest {APP} --folder {} --build-id",
+            folder.display()
+        ),
+        format!(
+            "game-files manifest {APP} --folder {} --abi a\nb",
+            folder.display()
+        ),
+        format!(
+            "game-files manifest {APP} --folder {} --legacy-root /abs",
+            folder.display()
+        ),
+        format!(
+            "game-files manifest {APP} --folder {} --bogus",
+            folder.display()
+        ),
+    ] {
+        let args: Vec<String> = line.split(' ').map(String::from).collect();
+        let (code, out) = m.args(&[args.as_slice(), &["--json".to_string()]].concat());
+        let e: Value = serde_json::from_str(out.trim_end()).unwrap();
+        assert_eq!(code, 2, "{line}: {e}");
+        assert_eq!(e["command"], "game-files-manifest", "{line}: {e}");
+        assert_eq!(e["error"]["code"], "usage", "{line}: {e}");
+    }
+}
+
+#[test]
+fn manifest_command_refuses_device_owned_and_install_metadata_before_writing() {
+    for rel in ["user/save.dat", "root/config.ini", ".save-relay-state"] {
+        let m = Machine::bare();
+        let folder = m.dir("prepared");
+        let target = folder.join(rel);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, b"x").unwrap();
+        fs::write(folder.join("data.bin"), b"ok").unwrap();
+        let (code, e) = m.json(&format!(
+            "game-files manifest {APP} --folder {}",
+            folder.display()
+        ));
+        assert_eq!(code, 2, "{rel}: {e}");
+        assert_eq!(e["error"]["code"], "manifest_invalid", "{rel}: {e}");
+        assert!(!folder.join("manifest.json").exists());
+        assert!(!folder.join("manifest.json.tmp").exists());
+    }
 }
