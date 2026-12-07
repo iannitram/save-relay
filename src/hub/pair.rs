@@ -23,8 +23,19 @@
 //! 6. hub -> device: after its own owner's Accept and the device's, a MAC'd answer; otherwise a
 //!    refusal. The hub records the device only then, and the device records the hub only after
 //!    checking that answer.
-//!    While waiting for the owner, the hub reads for a device refusal or close. Back after the
-//!    device's Accept sends the same all-zero refusal; an exchange without Back is unchanged.
+//!
+//! A person can still leave before step 5: Reject, Back or an expired wait before the device's
+//! Accept sends the all-zero refusal, and the hub records nothing. After its Accept the device
+//! sends nothing more, and once the hub has read that Accept it reads nothing more either: it
+//! waits only for its owner and the two-minute deadline, then records and answers. A read there
+//! would wait for a byte a successful exchange never sends, and on a stream that cannot time
+//! out (`Stream::set_read_timeout` left as its default) it would never return.
+//!
+//! So this order has one limit: if the owner accepts on the hub and the device's Back comes
+//! after its Accept, the hub may record a device that did not record the hub. That record is
+//! harmless: the device holds no key for the hub, so it cannot open a channel without pairing
+//! again, and the owner's `hub forget` (`remove_peer`) removes it. Sending the device's Accept
+//! last would close this, at the cost of a wire change; it is not this version.
 //!
 //! The hub commits to its key before it sees the device's, so a man in the middle cannot try
 //! keys until the two screens' digits agree: one guess in a million per attempt, and every
@@ -403,7 +414,8 @@ impl<C: Clock> DeviceAttempt<C> {
 
     /// Send the person's answer and, on Accept, wait for the hub's. The hub is recorded as
     /// `hub_name` in `hub_dir` only after its MAC'd answer checks out. `cancel` ends the wait
-    /// (Back) with nothing recorded.
+    /// (Back) with nothing recorded; before the Accept it sends the refusal, after it nothing
+    /// (the hub reads nothing more, so it may still record this device; see the module doc).
     pub fn finish(
         self,
         t: &mut dyn Stream,
@@ -435,15 +447,7 @@ impl<C: Clock> DeviceAttempt<C> {
             } else {
                 None
             }
-        });
-        let complete = match complete {
-            Ok(complete) => complete,
-            Err(error) => {
-                // Back or expiry after our Accept must also end the hub's waiting attempt.
-                refuse(t);
-                return Err(error);
-            }
-        };
+        })?;
         if !complete || !self.derived.accepted(b"hub-accept", &answer) {
             return Err(fail(PairFailure::Mismatch));
         }
@@ -583,6 +587,7 @@ fn hub_exchange<'a, C: Clock + 'a>(
         refuse(t);
         return Err(fail(PairFailure::Mismatch));
     }
+    // Wait for the owner only: the device sends nothing after its Accept (see the module doc).
     loop {
         let (decided, now) = state();
         // Expiry wins even if the owner's late Accept arrived between polls.
@@ -590,35 +595,13 @@ fn hub_exchange<'a, C: Clock + 'a>(
             refuse(t);
             return Err(fail(PairFailure::TimedOut));
         }
-        if decided == Some(false) {
-            refuse(t);
-            return Err(fail(PairFailure::Mismatch));
-        }
-        // Read after observing the owner's answer, including when it was already Accept.
-        // Any further device byte is a refusal/protocol violation; EOF is cancellation too.
-        // In particular, a refusal sent before the owner's Accept must be read before saving.
-        // This adds no message to successful exchanges.
-        let mut cancelled = [0; 1];
-        match t.read(&mut cancelled) {
-            Ok(_) => {
+        match decided {
+            Some(true) => break,
+            Some(false) => {
                 refuse(t);
                 return Err(fail(PairFailure::Mismatch));
             }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) => {}
-            Err(error) => return Err(error.into()),
-        }
-        // The read itself may have crossed the deadline.
-        if state().1 >= deadline {
-            refuse(t);
-            return Err(fail(PairFailure::TimedOut));
-        }
-        if decided == Some(true) {
-            break;
+            None => std::thread::sleep(POLL),
         }
     }
     let peer = remember(hub_dir, device, &derived.peer_key)?;
