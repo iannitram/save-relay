@@ -65,7 +65,16 @@ typedef struct SaveRelayHost {
   /* Write the secret for `account` into `buf` (at most `cap` bytes) and its length into `*len`.
    * Return 0 when found, 1 when there is none, anything else for a failure. */
   int (*cred_get)(void *user_data, const char *account, uint8_t *buf, size_t cap, size_t *len);
-  /* Store (or replace) `secret` under `account`. Return 0 on success. */
+  /* Store (or replace) `secret` under `account`. Return 0 on success. Copy the secret: its bytes
+   * are wiped as soon as this returns.
+   *
+   * ROTATED TOKENS. Not only setup calls this: Google Drive and Dropbox may answer a token
+   * refresh, in the middle of pull, push, status or a game-file call, with a new refresh token
+   * that replaces the old one. The library hands it to cred_set at once, before using the access
+   * token that came with it. A nonzero return stops that call with error code
+   * "token_not_stored" (class "fatal"; the CLI's exit group 4) and a message that never holds
+   * the token: make the store writable and call again; if the service has withdrawn the old
+   * token, the next call answers "reauth_needed" and the person signs in again. */
   int (*cred_set)(void *user_data, const char *account, const char *secret);
   /* Remove `account`; a missing one is success. Return 0 on success. */
   int (*cred_delete)(void *user_data, const char *account);
@@ -86,7 +95,10 @@ int save_relay_http_respond(SaveRelayHttpSink *sink, uint16_t status, const char
  * game-file download runs: then it answers error code "busy" and keeps the first. */
 char *save_relay_init(const SaveRelayHost *host);
 
-/* `resolve` is NULL, "keep-server" or "keep-local" (the answer to a `conflict`). */
+/* `resolve` is NULL, "keep-server" or "keep-local" (the answer to a `conflict`). A push to an
+ * account that is full, where the service says so (Dropbox insufficient_space, a WebDAV 507,
+ * Drive storageQuotaExceeded), answers error code "account_full": nothing was written, and the
+ * push works again once space is freed in that account. */
 char *save_relay_pull(const char *manifest_json, const char *saves_dir, const char *resolve);
 char *save_relay_push(const char *manifest_json, const char *saves_dir, const char *resolve);
 char *save_relay_status(const char *manifest_json, const char *saves_dir);
@@ -112,6 +124,38 @@ char *save_relay_checkpoint(const char *manifest_json, const char *saves_dir, co
 char *save_relay_push_bounded(const char *manifest_json, const char *saves_dir,
                               const char *resolve, uint32_t timeout_ms);
 
+/* The rest of what the desktop launcher answers (#373). Each runs the CLI command named and
+ * returns its `--json` envelope, byte for byte.
+ *
+ * Play anyway: `pull --anyway` (command "pull"), after save_relay_pull answered action "held"
+ * (another device has the game open: data.held names it and since when). The saves come down past
+ * the other device's open-elsewhere mark and this device writes its own. Arguments as
+ * save_relay_pull. */
+char *save_relay_pull_anyway(const char *manifest_json, const char *saves_dir,
+                             const char *resolve);
+
+/* `history <game>` (command "history"): the server's entries for `game` (a manifest id,
+ * "<id>-slot-<n>" for a slot), newest first. An entry name is what save_relay_restore takes. */
+char *save_relay_history(const char *game);
+
+/* `restore <game> <entry>` (command "restore"): the saves of history entry `entry` become the
+ * server's newest revision and are written into `saves_dir`; unsynced local changes are kept
+ * first as an entry (data.backup). */
+char *save_relay_restore(const char *manifest_json, const char *saves_dir, const char *entry);
+
+/* `where` (command "where"): every game this device remembers, with the device that has it open
+ * (data.games[].held, this device included) and the server's current side. */
+char *save_relay_where_open(void);
+
+/* `sign-out` (command "sign-out", empty data): every credential of the setup is removed through
+ * `cred_delete`, then the setup is forgotten; a browser sign-in waiting for
+ * save_relay_sign_in_finish is dropped. Saves and remembered games stay. */
+char *save_relay_sign_out(void);
+
+/* `status` with no game (command "status"): data.configured, data.service and data.account
+ * from the saved setup, without asking the credential store or the network. */
+char *save_relay_account_status(void);
+
 /* Nextcloud setup, once per machine. The password goes to `cred_set` only. `device` and `root`
  * may be NULL. */
 char *save_relay_setup(const char *server, const char *user, const char *password,
@@ -133,17 +177,42 @@ char *save_relay_sign_in_finish(const char *redirect_url);
  * Game files (docs/assets.md, #305, #309, #310): resumable download of an app's files.
  *
  * VERSION. save_relay_game_files_version() returns the version of this part of the interface
- * (1). Within one version no signature, envelope command or error code listed here changes; a
+ * (2). Within one version no signature, envelope command or error code listed here changes; a
  * host built against this header may compare the number at start-up and refuse a library that
- * answers something else.
+ * answers something else. Version 1 (1.0.0-rc.3) had the first seven functions below, read only
+ * `game-files/<app_id>/`, and had no "storage_full". Version 2 adds, and changes no signature:
+ * the `<os>` folder (LAYOUT), save_relay_game_files_plan_legacy and
+ * save_relay_game_files_download_legacy (LEGACY ROOT), the free-space check and "storage_full"
+ * (FREE SPACE), and `remote_root` and `bytes_free` in the plan's data.
  *
- * SERVICE. The files come from whichever service this device is signed in to or set up for:
- * `game-files/<app_id>/manifest.json` and `game-files/<app_id>/files/...` in its folder, which
- * is Dropbox's App folder, the Nextcloud account's WebDAV files root, or My Drive under the
- * drive.file scope (only files the app created or was given; duplicate names in a path fail,
+ * SERVICE. The files come from whichever service this device is signed in to or set up for, in
+ * its folder: Dropbox's App folder, the Nextcloud account's WebDAV files root, or My Drive under
+ * the drive.file scope (only files the app created or was given; duplicate names in a path fail,
  * and a file Drive hides from the app is "not_yet_uploaded" with a message saying Drive may be
  * hiding it). The calls and answers are the same for every service. Needs the sign-in or setup
  * that service uses.
+ *
+ * LAYOUT. The standard layout is `game-files/<app_id>/<os>/manifest.json` with the payload under
+ * `game-files/<app_id>/<os>/files/...`. `<os>` is the system this library was built for, exactly
+ * "android", "ios", "linux", "macos" or "windows": the host decides it, never a manifest, and no
+ * argument or manifest field can name another. When `game-files/<app_id>/<os>/manifest.json` is
+ * not there, the flat layout of version 1 is read in place instead (`game-files/<app_id>/
+ * manifest.json`, payload under `game-files/<app_id>/files/...`): files staged for 1.0.0-rc.3
+ * keep working, nothing on the service is moved or rewritten, and a download that build started
+ * resumes. The plan's data.remote_root names the folder that was read. With neither manifest
+ * the answer is "not_yet_uploaded", and its message names the `<os>` path to upload to.
+ *
+ * LEGACY ROOT. An app whose files already sit in a folder of its own outside `game-files/`
+ * (ACNH: `acnh-universal-game/android`) passes that folder to save_relay_game_files_plan_legacy
+ * and save_relay_game_files_download_legacy as `legacy_root`. It is read in place: the manifest
+ * is `<legacy_root>/manifest.json` (version, files[path, size, sha256]; `app_id` may be absent)
+ * and the payload sits directly beside it; nothing on the service is moved, renamed or rewritten
+ * and there is no migration. `legacy_root` is a plain relative path (no `..`, no backslash, no
+ * leading `/`) that the host's own code supplies, with its `<os>` part chosen by the host; it is
+ * never read from a manifest. A legacy manifest may not name the player's `user/`, `config.ini`
+ * or `logs`, nor `manifest.json`. A partial legacy folder (the manifest is up, some payload
+ * files are not yet) installs the files that are there and ends in "not_yet_uploaded"; a later
+ * call continues. Everything else in this comment applies unchanged.
  *
  * FOLDERS. `dest_dir` is where the files go and `state_dir` is where the library keeps its
  * checkpoints and `.part` files: both app-private, on the same volume, neither inside the
@@ -177,6 +246,11 @@ char *save_relay_sign_in_finish(const char *redirect_url);
  * refuses (error code "busy") to replace the host while a download runs, so a running download
  * always uses the host it started with; it does not wait for the other calls. The Kotlin and Swift wrappers follow this rule themselves (see their doc comments).
  *
+ * PAUSE. Pause is cancel: there is no separate pause call and no "paused" state. A cancel stops
+ * the download after the chunk in flight is durable and keeps the checkpoint, and the next
+ * download call continues from it; only cleanup discards the checkpoint. One download runs at
+ * a time per process; a second answers "busy".
+ *
  * CANCEL. save_relay_game_files_cancel asks the running download to stop. The request is
  * remembered only for the run that is running when it arrives (data.running is true); the run
  * stops after the chunk in flight is durable (a wait to retry is cut short by the cancel, and
@@ -202,7 +276,9 @@ char *save_relay_sign_in_finish(const char *redirect_url);
  * in the service folder yet), "reauth_needed" (sign in again) or "fatal" (do not retry
  * unchanged). error.code is stable within a version: "busy", "not_set_up", "usage",
  * "not_yet_uploaded", "range_unsupported", "remote_changed", "integrity_failed",
- * "destination_conflict", "download_host_blocked", "manifest_invalid", "io" and the usual network and sign-in codes.
+ * "destination_conflict", "download_host_blocked", "manifest_invalid", "storage_full", "io" and the
+ * usual network and sign-in codes, among them "token_not_stored" (cred_set refused a rotated
+ * refresh token, class "fatal").
  * "remote_changed" is one code with two classes, so decide by class: a file that changed on the
  * service mid-download is "retryable" (the next call restarts that file); a total size that
  * differs from the manifest is "fatal".
@@ -212,6 +288,17 @@ char *save_relay_sign_in_finish(const char *redirect_url);
  * host name and holds no URL or token. Show "this network blocks the download server; try
  * mobile data or another Wi-Fi"; calling again on a working network continues from the
  * checkpoint. A device that is simply offline stays "server_unreachable" (class "retryable").
+ *
+ * FREE SPACE. Before the first byte of a download, and again before each file is fetched, the
+ * library compares the bytes still to fetch with the free space of the volume that holds
+ * `dest_dir` and `state_dir`. Too little answers error code "storage_full" (class "fatal": the
+ * same call fails the same way until space is freed) before that file is requested; the message
+ * gives the bytes needed and the bytes free. A write the system refuses because the volume is
+ * full is "storage_full" too. The checkpoint and every finished file are kept: free space, call
+ * download again, and it continues. The plan's data.bytes_free (null when the system does not
+ * say) beside data.bytes_to_fetch lets a host ask the player before it starts. This is about
+ * the device. A full cloud account concerns uploads only, so no game-files call reports it;
+ * save_relay_push answers "account_full" there.
  *
  * DURABILITY. A killed process, a dead battery or a dropped network is designed to lose at most
  * one chunk: every chunk is fsynced before its checkpoint. That is tested with a local server and
@@ -227,11 +314,13 @@ char *save_relay_sign_in_finish(const char *redirect_url);
  * one chunk in memory (4 MiB by default), never a file.
  * ------------------------------------------------------------------------------------------- */
 
-/* The version of the game-files interface above: 1. Not an envelope; no allocation. */
+/* The version of the game-files interface above: 2. Not an envelope; no allocation. */
 int save_relay_game_files_version(void);
 
-/* What a download would do, from file sizes only; changes nothing. data: files and bytes
- * present, partial and missing, and the files in the way. Blocks for one request. */
+/* What a download would do, from file sizes only; changes nothing. data: remote_root (the
+ * folder on the service that was read), files and bytes present, partial and missing, the files
+ * in the way, and bytes_free (the device's free space, or null). Blocks for one request (two
+ * when the flat layout is read). */
 char *save_relay_game_files_plan(const char *app_id, const char *dest_dir, const char *state_dir);
 
 /* Download or resume everything missing. Blocks until it finishes, fails or is cancelled, so
@@ -253,6 +342,16 @@ char *save_relay_game_files_cancel(void);
 /* Remove the checkpoints and `.part` files in `state_dir` (never the game folder), so the next
  * download starts unfinished files again. Refused (error code "busy") while a download runs. */
 char *save_relay_game_files_cleanup(const char *state_dir);
+
+/* Plan and download for an app in a legacy folder (LEGACY ROOT above): the same answers,
+ * envelope commands ("game-files-plan", "game-files-download") and rules as the two functions
+ * they are named after, reading `<legacy_root>/manifest.json` and the payload beside it, in
+ * place. `legacy_root` is required (NULL is refused; use the plain functions for the standard
+ * layout) and comes from the host's code, never from a manifest. Since version 2. */
+char *save_relay_game_files_plan_legacy(const char *app_id, const char *dest_dir,
+                                        const char *state_dir, const char *legacy_root);
+char *save_relay_game_files_download_legacy(const char *app_id, const char *dest_dir,
+                                            const char *state_dir, const char *legacy_root);
 
 /* Compatibility wrappers (#324), kept with the same signatures and envelope commands
  * ("game-files", "game-files-status"); they run the same engine as the functions above.

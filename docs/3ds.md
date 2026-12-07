@@ -1,5 +1,7 @@
 # 3DS and Azahar: proposed transport design
 
+> **Superseded for the 3DS ↔ Azahar on Android route** by [ADR 0005](adr/0005-3ds-direct-to-dropbox.md) (2026-12-05): the console talks to Dropbox directly, with no bridge. The bridge design below stays as the fallback if the console's TLS proof fails (#341).
+
 The save-set contract both sides use (game id, `savedata/` and `extdata/<id>/`, metadata, first sync) is `docs/3ds-layouts.md` (#393).
 
 This is a design for [#300](https://github.com/iannitram/save-relay/issues/300), not a shipped feature. Implementation is tracked by [#319](https://github.com/iannitram/save-relay/issues/319). No real 3DS, emulator, TLS, or account validation has been performed for this proposal.

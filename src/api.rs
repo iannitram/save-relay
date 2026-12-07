@@ -479,7 +479,8 @@ pub fn exit_code_for(action: Action) -> i32 {
 /// The exit code of a failed command:
 /// 2 `usage`, `manifest_invalid`, `game_unknown`, `no_such_entry`, `save_location_unclear`,
 /// `steam_not_found`, `steam_running`, `no_pending_choice`;
-/// 4 `not_set_up`, `auth_failed`, `credentials`, `reauth_needed`, `sign_in_failed`;
+/// 4 `not_set_up`, `auth_failed`, `credentials`, `reauth_needed`, `sign_in_failed`,
+/// `token_not_stored`;
 /// 5 `server_unreachable`, `server_error`, `state_invalid`, `changed_on_server`, `not_found`,
 /// `range_unsupported`, `remote_changed`, `not_yet_uploaded`, `download_host_blocked`;
 /// 1 anything else (`io`, `integrity_failed`, `destination_conflict`, `busy`).
@@ -497,7 +498,8 @@ pub fn exit_code(error: &Error) -> i32 {
         | Error::AuthFailed
         | Error::Credentials(_)
         | Error::ReauthNeeded(_)
-        | Error::SignInFailed(_) => 4,
+        | Error::SignInFailed(_)
+        | Error::TokenNotStored(_) => 4,
         Error::Unreachable(_)
         | Error::Server(_)
         | Error::TooLarge(_)
@@ -511,8 +513,10 @@ pub fn exit_code(error: &Error) -> i32 {
         | Error::Changed
         | Error::ChangedRepair(_)
         | Error::MissingDriveClaim { .. }
+        | Error::AccountFull(_)
         | Error::NotFound(_) => 5,
         Error::Io(_)
+        | Error::StorageFull(_)
         | Error::IntegrityFailed(_)
         | Error::DestinationConflict(_)
         | Error::Busy(_) => 1,

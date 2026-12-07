@@ -103,7 +103,7 @@ fn a_dropped_connection_is_retried_and_a_missing_file_is_not_yet_uploaded() {
     // The manifest lists a file the service does not hold: Dropbox answers 409 path/not_found.
     let server2 = RangeServer::start();
     server2.put(
-        &format!("game-files/{APP}/manifest.json"),
+        &format!("game-files/{APP}/{OS}/manifest.json"),
         manifest(APP, &[("big.bin", &big)]),
     );
     let error = run(
@@ -131,7 +131,7 @@ fn error_answers_to_a_tiny_range_keep_their_class() {
     let root = folder("tiny-missing");
     let server = RangeServer::start();
     server.put(
-        &format!("game-files/{APP}/manifest.json"),
+        &format!("game-files/{APP}/{OS}/manifest.json"),
         manifest(APP, &[("tiny.bin", &tiny)]),
     );
     let error = run(

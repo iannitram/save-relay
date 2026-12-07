@@ -83,3 +83,34 @@ fn refresh_a_minute_before_expiry() {
     assert!(needs_refresh(1000, 2000));
     assert!(needs_refresh(0, 0));
 }
+
+#[test]
+fn escaped_tokens_are_unescaped_like_before() {
+    // K8: the tokens are read from the raw answer, not through serde_json's scratch buffer; a
+    // server that escapes `/` or writes `\u` escapes still gives the same tokens.
+    let body = r#"{"access_token":"ya29.\u0061\/b","expires_in":10,"refresh_token":"1\/\/r\"q"}"#;
+    let got = parse_token_response(Service::Gdrive, 200, body, 5).unwrap();
+    assert_eq!(got.access.expose(), "ya29.a/b");
+    assert_eq!(got.refresh.as_ref().map(Secret::expose), Some("1//r\"q"));
+    assert_eq!(got.expires_at, 15);
+    // A refresh token that is not a string is no refresh token, as before.
+    let got = parse_token_response(
+        Service::Gdrive,
+        200,
+        r#"{"access_token":"a","refresh_token":null}"#,
+        0,
+    )
+    .unwrap();
+    assert_eq!(got.refresh, None);
+    // An error answer's escaped description reads as text.
+    let got = parse_token_response(
+        Service::Dropbox,
+        400,
+        r#"{"error":"bad\/request","error_description":"no \"code\""}"#,
+        0,
+    );
+    assert_eq!(
+        got,
+        Err(Error::SignInFailed("bad/request: no \"code\"".into()))
+    );
+}

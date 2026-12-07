@@ -25,11 +25,16 @@
 //! directory handles that never follow a link (`fsx` lists what each platform guarantees and
 //! the one residual Windows risk). Other limits (docs/assets.md): every file is fetched one at
 //! a time; updating a file this library installed earlier is a conflict.
+//!
+//! Free space: before the first byte of a run, and again before each file is fetched, the bytes
+//! still to fetch are compared with the free space of the volume. Too little is `storage_full`
+//! (as is a write the system refuses because the volume is full); the checkpoint stays, and a
+//! run after space was freed continues.
 
 use super::fsx::{self, is_not_plain, Dir, Kind, Meta, SMALL_MAX};
 use super::manifest::{self, Entry, Manifest};
 use super::{
-    GameSource, Layout, Plan, Progress, RangeAnswer, Report, State, DEFAULT_CHUNK,
+    GameSource, HostOs, Layout, Place, Plan, Progress, RangeAnswer, Report, State, DEFAULT_CHUNK,
     INLINE_STATE_DIR, MANIFEST_MAX_BYTES, MAX_CHUNK,
 };
 use crate::error::{Class, Error, Result};
@@ -68,8 +73,17 @@ pub struct Options {
     /// Retries of one request after a retryable failure (waits 1 s, 2 s, 4 s, ... up to 30 s).
     /// A request that succeeds starts the count again, so a long file survives many drops.
     pub retries: u32,
-    /// Where the manifest and payload live (`Layout::Standard` for the C interface).
+    /// Where the manifest and payload live (`Layout::Standard` unless the host names a legacy
+    /// root).
     pub layout: Layout,
+    /// The `<os>` folder of `Layout::Standard`: the host's own (`HostOs::current()` by
+    /// default), never a manifest's. `None` (a system with no folder name) refuses a standard
+    /// run with `usage`.
+    pub os: Option<HostOs>,
+    /// Free bytes on the volume of the game and state folders; `None` asks the system. A test
+    /// passes a function to stand in for a full or filling disk; an answer of `None` means
+    /// "unknown" and checks nothing.
+    pub free_space: Option<FreeSpaceFn>,
     /// How to wait; tests pass a no-op. The default is interruptible: it sleeps in short
     /// slices and the run's cancel flag ends the wait. A custom function is called once per
     /// wait and the flag is checked after it.
@@ -85,6 +99,9 @@ pub struct Options {
 
 type SleepFn = Arc<dyn Fn(Duration) + Send + Sync>;
 
+/// See `Options::free_space`.
+pub type FreeSpaceFn = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
+
 fn default_sleep() -> &'static SleepFn {
     static SLEEP: OnceLock<SleepFn> = OnceLock::new();
     SLEEP.get_or_init(|| Arc::new(std::thread::sleep))
@@ -96,6 +113,8 @@ impl Default for Options {
             chunk: DEFAULT_CHUNK,
             retries: 5,
             layout: Layout::Standard,
+            os: HostOs::current(),
+            free_space: None,
             sleep: default_sleep().clone(),
             protected: Vec::new(),
             crash_at: None,
@@ -130,12 +149,24 @@ struct Dirs {
     dest_id: String,
 }
 
+/// A write the system refused because the volume is full.
+fn disk_full(what: &str, name: &str) -> Error {
+    Error::StorageFull(format!(
+        "{what} {name}: this device is out of space; free some, then run the download again (what was fetched is kept)"
+    ))
+}
+
 fn io(what: &str, path: &Path, error: std::io::Error) -> Error {
+    if fsx::is_full(&error) {
+        return disk_full(what, &path.display().to_string());
+    }
     Error::Io(format!("{what} {}: {error}", path.display()))
 }
 
 fn io_in(what: &str, name: &str, error: std::io::Error) -> Error {
-    if is_not_plain(&error) {
+    if fsx::is_full(&error) {
+        disk_full(what, name)
+    } else if is_not_plain(&error) {
         Error::DestinationConflict(format!(
             "{what} {name}: a link or the wrong kind of entry is in the way"
         ))
@@ -382,7 +413,8 @@ struct Session {
     version: u32,
     app_id: String,
     service: String,
-    /// The layout key (`Layout::key`); sessions written before it existed were `standard`.
+    /// The place key (`Place::key`); sessions written before it existed were `standard`, which
+    /// is still the flat layout's key.
     #[serde(default = "standard_layout")]
     layout: String,
     /// The canonical destination the partials were staged for; a different one resets them.
@@ -698,37 +730,84 @@ fn retrying<T>(
     }
 }
 
+/// One bounded manifest read with the engine's retries. `Ok(None)` when stopped while waiting;
+/// a manifest that is not there stays `Error::NotFound` for the caller to judge.
+fn read_manifest(
+    source: &dyn GameSource,
+    path: &str,
+    options: &Options,
+    stop: &AtomicBool,
+    watch: &mut HostWatch,
+) -> Result<Option<Vec<u8>>> {
+    retrying(source, watch, options, stop, || {
+        source.read_bounded(path, MANIFEST_MAX_BYTES)
+    })
+}
+
+/// Read and parse the manifest, and settle where this run reads from. `Layout::Standard` is
+/// the host's `<os>` folder; when that folder has no manifest, the flat folder of 1.0.0-rc.3
+/// (`game-files/<app-id>/`) is read in place instead. Which of the two is used follows from
+/// the host's OS and from which manifest exists, never from anything a manifest says.
 fn load_manifest(
     source: &dyn GameSource,
     app_id: &str,
     options: &Options,
     stop: &AtomicBool,
     watch: &mut HostWatch,
-) -> Result<Option<Manifest>> {
+) -> Result<Option<(Manifest, Place)>> {
     // Before any remote path is built from it.
     manifest::check_app_id(app_id)?;
     options.layout.validate()?;
-    let Some(path) = options.layout.manifest_path(app_id) else {
-        // The caller supplied the manifest: no request, no retry.
-        let Layout::Inline { manifest, .. } = &options.layout else {
-            unreachable!("only an inline layout has no remote manifest");
-        };
-        return options.layout.parse(manifest, app_id).map(Some);
+    let missing = |place: &Place| {
+        Error::NotYetUploaded(format!(
+            "the manifest for {app_id} is not in the service folder ({}){}",
+            place.manifest_path(app_id).unwrap_or_default(),
+            hidden_hint(source)
+        ))
     };
-    let fetched = retrying(source, watch, options, stop, || {
-        source
-            .read_bounded(&path, MANIFEST_MAX_BYTES)
-            .map_err(|error| match error {
-                Error::NotFound(_) => Error::NotYetUploaded(format!(
-                    "the manifest for {app_id} is not in the service folder{}",
-                    hidden_hint(source)
-                )),
-                other => other,
-            })
-    })?;
-    match fetched {
-        Some(bytes) => options.layout.parse(&bytes, app_id).map(Some),
-        None => Ok(None),
+    let candidates = match &options.layout {
+        Layout::Inline { manifest, prefix } => {
+            // The caller supplied the manifest: no request, no retry.
+            let parsed = options.layout.parse(manifest, app_id)?;
+            return Ok(Some((parsed, Place::Inline(prefix.clone()))));
+        }
+        Layout::Standard => {
+            let os = options.os.ok_or_else(|| {
+                Error::Usage(
+                    "this system has no game-files folder name (android, ios, linux, macos or windows)"
+                        .into(),
+                )
+            })?;
+            vec![Place::Os(os), Place::Flat]
+        }
+        Layout::Flat => vec![Place::Flat],
+        Layout::Legacy { root } => vec![Place::Legacy(root.clone())],
+    };
+    for place in &candidates {
+        let path = place
+            .manifest_path(app_id)
+            .expect("only an inline layout has no remote manifest");
+        match read_manifest(source, &path, options, stop, watch) {
+            Ok(Some(bytes)) => {
+                return options
+                    .layout
+                    .parse(&bytes, app_id)
+                    .map(|m| Some((m, place.clone())))
+            }
+            Ok(None) => return Ok(None),
+            Err(Error::NotFound(_)) => continue,
+            Err(other) => return Err(other),
+        }
+    }
+    // Name the place the owner should upload to: the first candidate.
+    Err(missing(&candidates[0]))
+}
+
+/// Free bytes on the volume of `folder` (`Options::free_space` in tests).
+fn free_bytes(options: &Options, folder: &Path) -> Option<u64> {
+    match &options.free_space {
+        Some(ask) => ask(),
+        None => fsx::free_bytes_near(folder),
     }
 }
 
@@ -781,13 +860,16 @@ pub fn plan(
     // Read-only, but the same folder rules as a run: a plan never reports on a saves folder.
     judge_roots(dest, state_dir, &options.layout, &options.protected)?;
     let never = AtomicBool::new(false);
-    let manifest = load_manifest(source, app_id, options, &never, &mut HostWatch::default())?
-        .ok_or_else(|| Error::Io("stopped".into()))?;
+    let (manifest, place) =
+        load_manifest(source, app_id, options, &never, &mut HostWatch::default())?
+            .ok_or_else(|| Error::Io("stopped".into()))?;
+    let bytes_free = free_bytes(options, state_dir);
     check_manifest_clear_of_saves(dest, &options.protected, &manifest)?;
     let dest = open_existing(dest);
     let parts = open_parts_readonly(state_dir);
     let mut plan = Plan {
         app_id: app_id.to_string(),
+        remote_root: place.root(app_id),
         files_total: manifest.files.len() as u64,
         bytes_total: manifest.total_bytes,
         files_present: 0,
@@ -798,6 +880,7 @@ pub fn plan(
         bytes_to_fetch: 0,
         conflicts: Vec::new(),
         conflict_count: 0,
+        bytes_free,
     };
     let note_conflict = |plan: &mut Plan, path: &str| {
         plan.conflict_count += 1;
@@ -882,6 +965,8 @@ struct Run<'a> {
     app_id: &'a str,
     dirs: Dirs,
     options: &'a Options,
+    /// Where this run reads from; settled when the manifest is found (`load_manifest`).
+    place: Place,
     stop: &'a AtomicBool,
     observe: &'a mut dyn FnMut(&Progress),
     progress: Progress,
@@ -967,7 +1052,7 @@ impl Run<'_> {
         len: u64,
         expected: Option<&str>,
     ) -> Result<Option<Chunk>> {
-        let path = self.options.layout.file_path(self.app_id, &entry.path);
+        let path = self.place.file_path(self.app_id, &entry.path);
         let source = self.source;
         retrying(source, &mut self.watch, self.options, self.stop, || {
             let answer = match source.fetch_matching(&path, start, len, expected) {
@@ -1058,6 +1143,8 @@ impl Run<'_> {
             .unwrap_or_else(|| Partial::fresh(entry));
         let mut file = self.open_part(&part, &mut partial)?;
         let resumed = partial.durable > 0;
+        // Before this file is fetched: room for the rest of it (free space can shrink mid-run).
+        self.require_space(entry.size - partial.durable, &entry.path)?;
         self.notify(partial.durable);
         while partial.durable < entry.size {
             if self.stop.load(Ordering::SeqCst) {
@@ -1128,6 +1215,33 @@ impl Run<'_> {
             self.drop_partial(&entry.path);
             Ok(Fetched::Corrupt(resumed))
         }
+    }
+
+    /// Refuse (`storage_full`) when the volume has fewer than `need` bytes free. An unknown
+    /// figure checks nothing: a full disk then surfaces as the write error it is.
+    fn require_space(&self, need: u64, what: &str) -> Result<()> {
+        if need == 0 {
+            return Ok(());
+        }
+        match free_bytes(self.options, Path::new(&self.dirs.dest_id)) {
+            Some(free) if free < need => Err(Error::StorageFull(format!(
+                "{what} needs {need} more bytes and this device has {free} free; free some space, then run the download again (what was fetched is kept)"
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    /// The bytes this run still has to fetch: every file not in the game folder yet, less what
+    /// its checkpoint already holds.
+    fn bytes_to_fetch(&self, manifest: &Manifest) -> Result<u64> {
+        let mut need = 0u64;
+        for entry in &manifest.files {
+            if matches!(probe(&self.dirs.dest, &entry.path)?, Found::Missing) {
+                let have = resumable(Some(&self.dirs.parts), entry);
+                need = need.saturating_add(entry.size - have);
+            }
+        }
+        Ok(need)
     }
 
     /// Make `entry` present and verified. `false` when stopped on request.
@@ -1214,6 +1328,7 @@ impl Run<'_> {
                     Err(conflict(&entry.path, "a different file appeared meanwhile"))
                 }
             }
+            Err(e) if fsx::is_full(&e) => Err(disk_full("cannot move", &entry.path)),
             Err(e) => Err(Error::Io(format!(
                 "cannot move {} into place without replacing anything: {e}",
                 entry.path
@@ -1262,6 +1377,8 @@ pub fn run_report(
         app_id,
         dirs,
         options: &options,
+        // Replaced as soon as the manifest is found.
+        place: Place::Flat,
         stop,
         observe,
         progress: Progress::new(app_id),
@@ -1338,7 +1455,7 @@ impl Run<'_> {
     fn go(&mut self) -> Result<Progress> {
         self.progress.state = State::Running;
         (self.observe)(&self.progress);
-        let Some(manifest) = load_manifest(
+        let Some((manifest, place)) = load_manifest(
             self.source,
             self.app_id,
             self.options,
@@ -1348,6 +1465,7 @@ impl Run<'_> {
         else {
             return Ok(self.stopped());
         };
+        self.place = place;
         check_manifest_clear_of_saves(
             Path::new(&self.dirs.dest_id),
             &self.options.protected,
@@ -1356,7 +1474,7 @@ impl Run<'_> {
         self.progress.files_total = manifest.files.len() as u64;
         self.progress.bytes_total = manifest.total_bytes;
         let service = self.source.service();
-        let layout = self.options.layout.key();
+        let layout = self.place.key();
         let mut reset_all = false;
         if let Some(old) = read_session(&self.dirs.state) {
             if old.app_id != self.app_id {
@@ -1382,6 +1500,8 @@ impl Run<'_> {
         };
         write_json(&self.dirs.state, "session.json", &session)?;
         self.notify(0);
+        // Before the first byte: the whole of what is still to fetch must fit.
+        self.require_space(self.bytes_to_fetch(&manifest)?, "the download")?;
         for entry in &manifest.files {
             if self.stop.load(Ordering::SeqCst) || !self.install(entry)? {
                 return Ok(self.stopped());
@@ -1405,5 +1525,25 @@ impl Run<'_> {
     fn stopped(&mut self) -> Progress {
         self.progress.state = State::Cancelled;
         self.progress.clone()
+    }
+}
+
+#[cfg(test)]
+mod storage_full_tests {
+    use super::*;
+
+    #[test]
+    fn a_write_refused_by_a_full_volume_is_storage_full_not_io() {
+        let full = || std::io::Error::from(std::io::ErrorKind::StorageFull);
+        for error in [
+            io_in("cannot write", "0123.part", full()),
+            io("cannot create", Path::new("game"), full()),
+        ] {
+            assert_eq!(error.code(), "storage_full", "{error:?}");
+            assert_eq!(error.class(), Class::Fatal);
+            assert!(error.to_string().contains("out of space"), "{error}");
+        }
+        let other = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert_eq!(io_in("cannot write", "0123.part", other).code(), "io");
     }
 }
