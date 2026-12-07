@@ -83,12 +83,6 @@ p {
   border-radius: 14px;
   cursor: pointer;
 }
-.btn:disabled {
-  color: var(--ink-muted);
-  background: var(--surface);
-  border-color: var(--border-subtle);
-  cursor: default;
-}
 .icon {
   width: 28px;
   height: 28px;
@@ -126,6 +120,25 @@ p {
 .btn-danger:focus-visible,
 .btn-danger[data-focused] {
   background: var(--danger);
+}
+/* Disabled buttons stay muted in every variant and never show a focus ring or hover state. */
+.btn:disabled,
+.btn-primary:disabled,
+.btn-danger:disabled,
+.btn:disabled:hover,
+.btn-primary:disabled:hover,
+.btn-danger:disabled:hover,
+.btn:disabled:focus-visible,
+.btn:disabled[data-focused],
+.btn-primary:disabled:focus-visible,
+.btn-primary:disabled[data-focused],
+.btn-danger:disabled:focus-visible,
+.btn-danger:disabled[data-focused] {
+  color: var(--ink-muted);
+  background: var(--surface);
+  border-color: var(--border-subtle);
+  outline: none;
+  cursor: default;
 }
 .list {
   list-style: none;
