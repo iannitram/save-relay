@@ -81,7 +81,7 @@ def api_args(command, args, picture_out=None):
     for key in positionals:
         value = args.get(key)
         if key == "app-ids":
-            if value is None:
+            if key not in args:
                 continue
             if not isinstance(value, list) or any(type(app_id) is not int or not 1 <= app_id <= MAX_APP_ID for app_id in value):
                 raise ValueError("app-ids must be positive whole numbers")

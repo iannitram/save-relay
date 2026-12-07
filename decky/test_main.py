@@ -214,7 +214,8 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
             self.process.communicate.return_value = (json.dumps({"ok": True, "command": command, "data": {}}).encode(), None)
             await self.plugin._run(command, args, "owned-output")
             self.assertEqual(self.spawn.call_args.args[1:], (command, *expected, "--json"))
-        for args in [{"appid": 42, "current": "two\nlines"}, {"app-ids": ["42"]}]:
+        for args in [{"appid": 42, "current": "two\nlines"}, {"app-ids": ["42"]},
+                     {"app-ids": None}, {"app-ids": 42}, {"app-ids": [4294967296]}]:
             self.assert_error(await self.plugin.run("launch-option" if "appid" in args else "install-wrap", args), "usage")
 
     async def test_picture_data_url_owned_output_and_cleanup(self):
