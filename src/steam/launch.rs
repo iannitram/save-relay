@@ -696,7 +696,17 @@ fn write_config(path: &Path, config: &Vdf, permissions: &fs::Permissions) -> Res
             let _ = fs::set_permissions(path, writable);
         }
     }
-    crate::transfer::rename_retrying(&temp, path)?;
+    let renamed = crate::transfer::rename_retrying(&temp, path);
+    // A failed rename must not leave the destination writable: put its read-only attribute back.
+    #[cfg(windows)]
+    if renamed.is_err() && permissions.readonly() {
+        if let Ok(metadata) = fs::metadata(path) {
+            let mut readonly = metadata.permissions();
+            readonly.set_readonly(true);
+            let _ = fs::set_permissions(path, readonly);
+        }
+    }
+    renamed?;
     Ok(())
 }
 
