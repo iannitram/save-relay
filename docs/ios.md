@@ -6,7 +6,7 @@ iOS apps call save-relay through the Swift wrapper in `bindings/ios/SaveRelay.sw
 
 ## Linking the library and the Swift wrapper
 
-**Target and minimum OS.** `aarch64-apple-ios` (64-bit ARM physical devices) only: there is no simulator slice (`x86_64-apple-ios` or `aarch64-apple-ios-sim`) and no XCFramework. The release workflow type-checks the Swift wrapper with `-target arm64-apple-ios15.0`, and the device harness (`bindings/ios/example/README.md`) targets iOS 15 or later; the Rust `cargo build` step itself sets no `IPHONEOS_DEPLOYMENT_TARGET`.
+**Target and minimum OS.** `aarch64-apple-ios` (64-bit ARM physical devices), iOS 15 or later: there is no simulator slice (`x86_64-apple-ios` or `aarch64-apple-ios-sim`) and no XCFramework. The release workflow sets `IPHONEOS_DEPLOYMENT_TARGET: "15.0"` for the Rust build and compiles the Swift wrapper with `-target arm64-apple-ios15.0`; the device harness (`bindings/ios/example/README.md`) also targets iOS 15 or later.
 
 Each release tag carries `save-relay-<version>-aarch64-apple-ios.zip` (`.github/workflows/release.yml`). Verify it against `SHA256SUMS` before unzipping:
 
@@ -33,7 +33,7 @@ Inside the zip:
 To build the static library from source instead:
 
 ```sh
-cargo build --locked --release --lib --target aarch64-apple-ios --no-default-features --features ffi
+IPHONEOS_DEPLOYMENT_TARGET=15.0 cargo build --locked --release --lib --target aarch64-apple-ios --no-default-features --features ffi
 ```
 
 A source build without the release workflow's Google Actions secrets has no Google Drive client secrets embedded (`src/clients.rs`) and cannot sign in to Google Drive.
@@ -60,7 +60,7 @@ let relay = SaveRelay(
     credentials: SaveRelayKeychain(),
     network: myNetwork
 )
-guard relay.isReady else { /* refused with "busy" while a game-file download runs */ }
+precondition(relay.isReady, relay.initialized) // refused with "busy" during a download
 ```
 
 - **Host lifetime.** The native library keeps the active `SaveRelayHost` until replaced, and `save_relay_init` refuses replacement with `"busy"` while a game-file download runs. Inside `SaveRelay.swift`, accepted host boxes stay retained for the life of the process so in-flight calls never touch freed memory.
@@ -113,11 +113,11 @@ Follow the phone lifecycle (`SPEC.md` Q11 as amended by owner ruling 2026-12-05,
 
 | Moment | Call | Notes |
 |---|---|---|
-| Before Play | `pull(manifestJson:savesDir:resolve:)` | Run on a background queue before starting the game. `conflict`: ask the player, then call `pull` again with `"keep-server"` or `"keep-local"`. `held`: show `data.held` and offer Wait (poll `status` until `held` is `null`) or Play anyway (`pullAnyway`). Writes this device's open-elsewhere mark. |
+| Before Play | `pull(manifestJson:savesDir:resolve:)` | Run on a background queue before starting the game. `conflict`: ask the player, then call `pull` again with `"keep-server"` or `"keep-local"`. `held`: show `data.held` and offer Wait (poll `status` until `held` is `null`) or Play anyway (`pullAnyway`). After an in-step result, attempts to write this device's open-elsewhere mark; inspect `data.message` for bookkeeping failures. |
 | App moves to background while game keeps running | `checkpoint(manifestJson:savesDir:resolve:)` | Uploads saves without clearing this device's open-elsewhere mark or play session (`#364`). Another device still sees the game as open here. |
 | App terminates (`applicationWillTerminate`) | `pushBounded(manifestJson:savesDir:resolve:timeoutMs:)` | Runs `push` on a worker thread and waits up to `timeoutMs` (default `3000`, must be `> 0`) so termination does not hang (`#365`). Returns `data.state`: `"done"` (with the `push` report), `"late"` (still running while the process lives, `push_waiting` stays raised), or `"taken"` (another final push is already running). |
 | Explicit in-app quit | `push(manifestJson:savesDir:resolve:)` | Clears this device's open-elsewhere mark and play session on success. |
-| Next launch after an interrupted push | `status(manifestJson:savesDir:)` / `pull(...)` | Every `push`, `checkpoint`, and `pushBounded` raises a durable `push-waiting/<game>.json` marker before sending and clears it once saves are in step. `status` reports `data.push_waiting: true`, and the next `pull` sends local saves first (or asks on conflict). |
+| Next launch after an interrupted push | `status(manifestJson:savesDir:)` / `pull(...)` | `push`, `checkpoint`, and `pushBounded` attempt to raise a durable `push-waiting/<game>.json` marker before sending and clear it once saves are in step. `status` reports `data.push_waiting`. The next `pull` uses normal sync rules: local-only changes upload, divergent changes conflict, and another device's mark can return `held`. The marker does not override those rules. |
 
 - **Slots:** There is no slot parameter in the Swift wrapper. Put `<game id>-slot-<n>` (`n` from 1 to 10; 64 characters max including `-slot-<n>`) in `manifestJson`'s `id`, pass that slot's folder as `savesDir`, and pass the same suffixed id to `history(game:)` (`#313`).
 - **History and restore:** `history(game:)`, `restore(manifestJson:savesDir:entry:)`, and `whereOpen()`.
@@ -125,9 +125,9 @@ Follow the phone lifecycle (`SPEC.md` Q11 as amended by owner ruling 2026-12-05,
 ## Game-file downloads and background limits
 
 - **Layout:** On iOS, `gameFilesPlan(appId:destDir:stateDir:)` and `gameFilesDownload(appId:destDir:stateDir:)` read `game-files/<appId>/ios/manifest.json` and `game-files/<appId>/ios/files/...` (`ios` is chosen by the library via `HostOs::current()`, never from a manifest). If no `ios` manifest exists, the flat rc.3 folder `game-files/<appId>/` is read in place. For an app in its own legacy folder (such as `acnh-universal-game/ios`), call `gameFilesPlanLegacy` and `gameFilesDownloadLegacy`.
-- **Progress, pause, and cleanup:** `gameFilesDownload` blocks for minutes to hours. Run it on a background queue, poll `gameFilesProgress()` about twice a second from another queue, and stop it with `gameFilesCancel()`. **Pause is cancel:** there is no separate pause call and no `"paused"` state; cancel stops after the chunk in flight is durable and keeps the checkpoint, and the next `gameFilesDownload` resumes from it. Only `gameFilesCleanup(stateDir:)` discards checkpoints and `.part` files. One download runs at a time per process (`"busy"`).
+- **Progress, pause, and cleanup:** `gameFilesDownload` blocks for minutes to hours. Run it on a background queue, poll `gameFilesProgress()` about twice a second from another queue, and stop it with `gameFilesCancel()`. **Pause is cancel:** there is no separate pause call and no `"paused"` state; cancel keeps resumable checkpoints, and the next `gameFilesDownload` resumes from them. `gameFilesCleanup(stateDir:)` explicitly discards checkpoints and `.part` files. The engine also removes completed, obsolete, corrupt, or identity-mismatched partials. One download runs at a time per process (`"busy"`).
 - **Storage and blocked networks:** Check `data.bytes_free` and `data.bytes_to_fetch` from `gameFilesPlan` before starting; running out of device space answers `"storage_full"` (class `"fatal"` until space is freed) and keeps the checkpoint. If a network blocks the service's content host while its API host still answers, the error code is `SaveRelay.errorDownloadHostBlocked` (`"download_host_blocked"`, class `"fatal"`).
-- **iOS background limits:** The library creates no threads and schedules no background tasks; iOS background execution is not guaranteed, and the OS can suspend or kill the app during a download or a `"late"` final push. Every download chunk is fsynced before its checkpoint is updated so an OS kill or dead battery is designed to lose at most one chunk — call `gameFilesDownload` again at the next launch or when iOS grants execution time to continue.
+- **iOS background limits:** Downloads run synchronously on the caller's queue; `pushBounded` starts a worker thread. The library schedules no iOS background tasks. iOS background execution is not guaranteed, and the OS can suspend or kill the app during a download or a `"late"` final push. Each resumable chunk is synced before its checkpoint is updated; cancellation during final verification can require fetching the final chunk again. Call `gameFilesDownload` again at the next launch or when iOS grants execution time to continue. Kill and power-loss durability remain unverified on devices.
 - **Background `URLSession` verify-and-publish (not implemented):** `SPEC.md` Q8 notes a planned entry point (`#370`) to verify and publish files downloaded by iOS's own background `URLSession`. Issue `#370` moved to After 1.0 and is not implemented in this repo.
 
 ## Device verification status

@@ -97,7 +97,8 @@ resolution, before migrating an existing launcher; see [issue #301](https://gith
 
 The helper cannot tell whether an omitted `--slot` was accidental, because unslotted games may
 move their saves folder. Do not infer slot identity from directory names; supply `--slot` (or a
-slot-suffixed manifest id on the C interface) and check `data.game` on every response.
+slot-suffixed manifest id on the C interface) and check `data.game` on successful sync/history
+reports, including conflict and held reports. Error envelopes have no `data.game`.
 
 ### Several games in one saves folder
 

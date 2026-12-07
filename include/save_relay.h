@@ -103,7 +103,8 @@ char *save_relay_init(const SaveRelayHost *host);
  * the same "<game id>-slot-<n>" to save_relay_history. The full suffixed id must still fit the
  * 64-character limit (so a base id used with slots 1-10 is at most 56 characters, or 57 for
  * 1-9). Each slot then has its own server folder, revision, history, open-elsewhere mark and
- * local record. Check that `data.game` equals that suffixed id.
+ * local record. Check that `data.game` in sync/history reports (including conflict and held)
+ * equals that suffixed id. Error envelopes have no `data.game`.
  *
  * `resolve` is NULL, "keep-server" or "keep-local" (the answer to a `conflict`). A push to an
  * account that is full, where the service says so (Dropbox insufficient_space, a WebDAV 507,

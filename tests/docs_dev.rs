@@ -329,6 +329,148 @@ fn ios_guide_matches_swift_wrapper_and_states_unverified() {
 }
 
 #[test]
+fn ios_build_floor_and_worker_match_the_release_and_ffi() {
+    let workflow = read(".github/workflows/release.yml");
+    let ios_job = workflow
+        .split_once("\n  ios:\n")
+        .unwrap()
+        .1
+        .split_once("\n  verify:\n")
+        .unwrap()
+        .0;
+    let doc = read("docs/ios.md");
+    let floor = ios_job
+        .split_once("IPHONEOS_DEPLOYMENT_TARGET: \"")
+        .unwrap()
+        .1
+        .split('"')
+        .next()
+        .unwrap();
+    assert!(doc.contains(&format!("IPHONEOS_DEPLOYMENT_TARGET: \"{floor}\"")));
+    assert!(doc.contains(&format!("IPHONEOS_DEPLOYMENT_TARGET={floor} cargo build")));
+    assert!(ios_job.contains(&format!("-target arm64-apple-ios{floor}")));
+
+    let ffi = read("src/ffi.rs");
+    let bounded = ffi
+        .split_once("fn save_relay_push_bounded(")
+        .unwrap()
+        .1
+        .split_once("#[no_mangle]")
+        .unwrap()
+        .0;
+    assert!(bounded.contains("std::thread::Builder::new()"));
+    assert!(bounded.contains(".spawn(move ||"));
+    assert!(doc.contains("`pushBounded` starts a worker thread"));
+    assert!(!doc.contains("library creates no threads"));
+}
+
+#[test]
+fn installer_adr_matches_range_validation_and_error_classes() {
+    use save_relay::error::{Class, Error};
+    use save_relay::gamefiles::{engine::validate, RangeAnswer};
+
+    let answer = RangeAnswer {
+        status: 206,
+        content_range: Some("bytes 0-1/8".into()),
+        content_encoding: None,
+        content_type: None,
+        identity: Some("rev-1".into()),
+        body: vec![0; 2],
+    };
+    // A valid response may be shorter than the requested four bytes.
+    assert!(validate(answer.clone(), 0, 4, 8).is_ok());
+    let wrong_total = validate(answer, 0, 4, 9).unwrap_err();
+    assert_eq!(wrong_total.code(), "remote_changed");
+    assert_eq!(wrong_total.class(), Class::Fatal);
+    let revised = Error::RemoteRevised("different provider version".into());
+    assert_eq!(revised.code(), wrong_total.code());
+    assert_eq!(revised.class(), Class::Retryable);
+
+    let adr = read("docs/adr/0008-game-files-installer.md");
+    for fact in [
+        "shorter chunks are allowed",
+        "total-size mismatch is `remote_changed` (class `fatal`)",
+        "`remote_changed` (class `retryable`)",
+        "`session.json` is written at run start and on completion",
+        "final chunk is verified and published without a new offset checkpoint",
+    ] {
+        assert!(adr.contains(fact), "installer ADR lacks {fact}");
+    }
+}
+
+#[test]
+fn scope_and_recovery_docs_preserve_bookkeeping_and_normal_sync_rules() {
+    let scope = read("docs/adr/0010-strict-manifest-scope.md");
+    assert!(scope.contains("Local bookkeeping may already have changed"));
+    assert!(scope.contains("selected history entry"));
+    let sync = read("src/sync.rs");
+    let exit_flag = sync.find(".mark_push_waiting(id, s.now)").unwrap();
+    let scope_check = sync
+        .find("check_strict_scope(game, &state.save_set())?")
+        .unwrap();
+    assert!(exit_flag < scope_check);
+
+    // The marker is reported by status; it is not an input to the sync planner.
+    // In particular, a mark elsewhere must still hold a pull with pending local changes.
+    use save_relay::plan::{decide_with_mark, Decision, Intent, ServerView};
+    use save_relay::presence::Hold;
+    use save_relay::scan::{FileEntry, SaveSet};
+    let local = SaveSet {
+        files: vec![FileEntry {
+            path: "progress.sav".into(),
+            size: 1,
+            mtime: 0,
+            sha256: "a".repeat(64),
+        }],
+    };
+    assert_eq!(
+        decide_with_mark(
+            Intent::Launch,
+            &Hold::Free,
+            false,
+            &local,
+            None,
+            &ServerView::Empty
+        ),
+        Decision::Push
+    );
+    assert_eq!(
+        decide_with_mark(
+            Intent::Launch,
+            &Hold::Elsewhere {
+                device: "other-device".into(),
+                since: "2026-12-05T00:00:00Z".into()
+            },
+            false,
+            &local,
+            None,
+            &ServerView::Empty,
+        ),
+        Decision::Held
+    );
+    for path in ["docs/ios.md", "docs/adr/0011-launcher-contract.md"] {
+        assert!(read(path).contains("normal sync rules"), "{path}");
+    }
+    // Errors have no data object, so requiring data.game in every envelope is impossible.
+    let error: serde_json::Value = serde_json::from_str(&save_relay::api::failure(
+        "pull",
+        &save_relay::error::Error::NotSetUp,
+    ))
+    .unwrap();
+    assert!(error.get("data").is_none());
+    for path in [
+        "include/save_relay.h",
+        "docs/manifest.md",
+        "docs/adr/0009-slot-suffixed-game-ids.md",
+    ] {
+        assert!(
+            read(path).contains("Error envelopes have no `data.game`"),
+            "{path}"
+        );
+    }
+}
+
+#[test]
 fn dev_docs_have_no_private_details() {
     for path in [
         "GLOSSARY.md",
