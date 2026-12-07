@@ -1,7 +1,8 @@
-//! `save-relay game-files plan|download|cleanup` (#310): the installer engine (`gamefiles`) from
-//! the command line, over the service and credential store this machine is set up with
-//! (`service::open_game_source`). The envelopes are the C interface's (`game-files-plan`,
-//! `game-files-download`) plus `game-files-cleanup`, and failures carry `error.class`.
+//! `save-relay game-files plan|download|cleanup|manifest` (#310, #485): the installer engine
+//! (`gamefiles`) from the command line, over the service and credential store this machine is set
+//! up with (`service::open_game_source`). The envelopes are the C interface's (`game-files-plan`,
+//! `game-files-download`) plus `game-files-cleanup` and `game-files-manifest`, and failures carry
+//! `error.class`.
 //!
 //! The files are read from `game-files/<app-id>/<os>/`, `<os>` being this machine's (the flat
 //! `game-files/<app-id>/` of 1.0.0-rc.3 is read in place when that folder has no manifest). A
@@ -21,6 +22,7 @@ use crate::local::LocalStore;
 use crate::platform::AppDirs;
 use crate::service;
 use serde::Serialize;
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -53,6 +55,15 @@ pub enum GameFilesCommand {
     },
     /// `game-files cleanup --state <dir>`
     Cleanup { state: PathBuf },
+    /// `game-files manifest <app-id> --folder <dir> [--build-id <label>] [--abi <label>]
+    /// [--legacy-root <root>]`
+    Manifest {
+        app_id: String,
+        folder: PathBuf,
+        build_id: Option<String>,
+        abi: Option<String>,
+        legacy_root: Option<String>,
+    },
 }
 
 impl GameFilesCommand {
@@ -62,6 +73,7 @@ impl GameFilesCommand {
             GameFilesCommand::Plan { .. } => "game-files-plan",
             GameFilesCommand::Download { .. } => "game-files-download",
             GameFilesCommand::Cleanup { .. } => "game-files-cleanup",
+            GameFilesCommand::Manifest { .. } => "game-files-manifest",
         }
     }
 }
@@ -72,7 +84,7 @@ pub(super) fn guess_name(args: &[String]) -> String {
     let mut words = args.iter().filter(|a| a.as_str() != "--json");
     words.next();
     match words.next().map(String::as_str) {
-        Some(sub @ ("plan" | "download" | "cleanup")) => format!("game-files-{sub}"),
+        Some(sub @ ("plan" | "download" | "cleanup" | "manifest")) => format!("game-files-{sub}"),
         _ => "game-files".to_string(),
     }
 }
@@ -81,7 +93,7 @@ pub(super) fn guess_name(args: &[String]) -> String {
 pub(super) fn parse(args: &[&str]) -> Result<GameFilesCommand> {
     let Some((sub, rest)) = args.split_first() else {
         return Err(Error::Usage(
-            "game-files needs plan, download or cleanup".into(),
+            "game-files needs plan, download, cleanup or manifest".into(),
         ));
     };
     match *sub {
@@ -140,10 +152,36 @@ pub(super) fn parse(args: &[&str]) -> Result<GameFilesCommand> {
                 state: folder(&flags, "--state")?,
             })
         }
+        // The `manifest` subcommand is adapted from iannitram/ACNH-Universal (MIT)
+        // `crates/cli/src/cloud.rs` (lines 21-28, 59-90), commit
+        // d088071a0c69674ad3d38ca55c1cb2a9a44c6b2e.
+        "manifest" => {
+            let flags = super::split(
+                rest,
+                &["--folder", "--build-id", "--abi", "--legacy-root"],
+                &[],
+            )?;
+            super::require(&flags.positionals, 1, &["<app-id>"])?;
+            Ok(GameFilesCommand::Manifest {
+                app_id: app_id(flags.positionals[0])?,
+                folder: folder(&flags, "--folder")?,
+                build_id: optional_label(&flags, "--build-id")?,
+                abi: optional_label(&flags, "--abi")?,
+                legacy_root: legacy_root(&flags)?,
+            })
+        }
         other => Err(Error::Usage(format!(
-            "unknown game-files command '{other}': use plan, download or cleanup"
+            "unknown game-files command '{other}': use plan, download, cleanup or manifest"
         ))),
     }
+}
+
+fn optional_label(flags: &super::Flags<'_>, name: &str) -> Result<Option<String>> {
+    let value = flags.flag(name).map(str::to_owned);
+    if let Err(Error::ManifestInvalid(msg)) = manifest::check_label(name, &value) {
+        return Err(Error::Usage(msg));
+    }
+    Ok(value)
 }
 
 fn app_id(text: &str) -> Result<String> {
@@ -521,6 +559,17 @@ struct CleanupData {
     cleaned: bool,
 }
 
+#[derive(Serialize)]
+struct ManifestData {
+    app_id: String,
+    path: String,
+    files_total: u64,
+    bytes_total: u64,
+    digest: String,
+    build_id: Option<String>,
+    nx_game_abi: Option<String>,
+}
+
 fn options(
     chunk: Option<u64>,
     retries: Option<u32>,
@@ -682,6 +731,44 @@ pub(super) fn execute(
                     .into(),
                 0,
             ))
+        }
+        GameFilesCommand::Manifest {
+            app_id,
+            folder,
+            build_id,
+            abi,
+            legacy_root,
+        } => {
+            let mode = match legacy_root.as_deref() {
+                Some(root) => manifest::Mode::Legacy { root },
+                None => manifest::Mode::Standard,
+            };
+            let manifest = manifest::Manifest::scan_with(
+                folder,
+                app_id,
+                build_id.as_deref(),
+                abi.as_deref(),
+                mode,
+                &HashMap::new(),
+            )?;
+            let path = manifest.write_to_with(folder, mode)?;
+            let data = ManifestData {
+                app_id: manifest.app_id,
+                path: path.to_string_lossy().into_owned(),
+                files_total: manifest.files.len() as u64,
+                bytes_total: manifest.total_bytes,
+                digest: manifest.digest,
+                build_id: manifest.build_id,
+                nx_game_abi: manifest.nx_game_abi,
+            };
+            let text = format!(
+                "{}: wrote {} ({} files, {})",
+                data.app_id,
+                path.display(),
+                data.files_total,
+                bytes(data.bytes_total),
+            );
+            Ok(outcome("game-files-manifest", &data, text, 0))
         }
     }
 }
