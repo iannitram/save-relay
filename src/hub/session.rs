@@ -7,7 +7,7 @@
 //! A hub's pairing window. The owner turns pairing on, a device asks to pair, both screens show
 //! the same six digits, and the owner answers Codes match or Not mine. This is the hub's side of
 //! that: the window, the one attempt it holds at a time, and the owner's answer. The exchange
-//! itself (the keys and the digits) drives it and comes in the next piece.
+//! itself (the keys and the digits, `hub::pair`) drives it.
 
 use std::time::{Duration, Instant};
 
@@ -87,9 +87,7 @@ impl Default for PairingSession<SystemClock> {
     }
 }
 
-// The exchange (the next piece of #433) calls `reserve`, `show`, `state` and `finish`; until it
-// lands only the tests here do.
-#[cfg_attr(not(test), allow(dead_code))]
+// The exchange (`hub::pair`) drives `reserve`, `show`, `state` and `finish`.
 impl<C: Clock> PairingSession<C> {
     /// A window timed by `clock`, open from now.
     pub fn with_clock(clock: C) -> PairingSession<C> {

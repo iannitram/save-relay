@@ -34,7 +34,10 @@ from crates/core/src/hub.rs and crates/core/src/hub/host.rs at commit
 tests/hub_home_network.rs from crates/core/tests/hub_home_network.rs.
 Used in src/hub/peers.rs (the paired-devices file, from crates/core/src/hub.rs) and
 src/hub/session.rs (the hub's pairing window, from crates/core/src/hub/pair.rs, ACNH
-#822), at the same commit.
+#822), at the same commit. Used in src/hub/pair.rs: the pairing exchange by numeric
+comparison, from crates/core/src/hub/pair.rs (ACNH #822, its own code); and in
+tests/hub_pair.rs, from crates/core/tests/hub_pair.rs (its peers-file cases adapted
+there from totk-universal).
 Parts of that hub code were adapted there from totk-universal (below).
 
 totk-universal (https://github.com/iannitram/totk-universal), MIT licence

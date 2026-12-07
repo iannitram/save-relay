@@ -530,6 +530,7 @@ pub fn exit_code(error: &Error) -> i32 {
         | Error::DestinationConflict(_)
         | Error::IncompatibleGameFiles(_)
         | Error::Busy(_)
-        | Error::Hub(_) => 1,
+        | Error::Hub(_)
+        | Error::Pairing(_) => 1,
     }
 }
