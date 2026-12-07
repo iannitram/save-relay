@@ -42,6 +42,14 @@ machine does not scan can still be in the revision another machine pushed:
 Keep the `include` and `exclude` lists the same on every machine that shares a game, so no file
 is ever left out of a push.
 
+## A pull's safety copy (K6)
+
+Before a pull replaces or deletes saves, it copies them, paths kept, into
+`<data>/save-relay/safety/<game>/<UTC stamp>/` (never the saves folder; in an app, the host's data
+folder). The report names it as `safety_copy`, `save-relay where` lists the copies, and the newest
+three per game are kept. A failed copy, or a save the game wrote since the scan, stops the pull with
+nothing replaced (`io_error`): quit the game and pull again.
+
 ## Placeholders
 
 The following placeholders are supported:

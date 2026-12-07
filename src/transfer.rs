@@ -404,7 +404,108 @@ fn stage(
 /// parts are renamed into place, then the aside files are removed. A failure at any point puts
 /// the pre-pull files back and leaves no part file (S10). Files whose names differ only by case
 /// count as the same name on a case-folding file system (S11). Creates folders as needed.
-pub fn commit_staged(mut staged: Staged) -> Result<Counts> {
+pub fn commit_staged(staged: Staged) -> Result<Counts> {
+    commit(staged, None).map(|(counts, _)| counts)
+}
+
+/// Where a guarded commit keeps the files it replaces (K6): `root` is `<data>/safety/<game>`,
+/// and the copy goes into `root/<entry_stamp(now)>/` (`-2`, `-3`... when that is taken).
+#[derive(Debug, Clone, Copy)]
+pub struct Safety<'a> {
+    pub root: &'a Path,
+    pub now: u64,
+}
+
+/// `commit_staged` for a pull (K6). Before anything is moved: every file the commit would
+/// overwrite or delete is copied, with its relative path, into a new folder under
+/// `safety.root`, and every old save it moves must still have the size and modification time
+/// the scan saw (checked before and after the copy). A failed copy, or a save the game wrote
+/// meanwhile, is `Error::Io` with nothing replaced (the part files and the partial copy are
+/// removed). Returns the counts and the copy's folder, `None` when nothing was replaced.
+pub fn commit_staged_guarded(
+    staged: Staged,
+    safety: Safety<'_>,
+) -> Result<(Counts, Option<PathBuf>)> {
+    commit(staged, Some(safety))
+}
+
+/// Whether each old save in `old` still has the size and modification time of `local`'s scan.
+/// A file that is gone is left to the commit (it has nothing to move).
+fn check_unwritten(old: &[(PathBuf, &FileEntry)]) -> Result<()> {
+    for (path, entry) in old {
+        let Ok(metadata) = path.symlink_metadata() else {
+            continue;
+        };
+        let mtime = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|since| since.as_secs());
+        if metadata.len() != entry.size || mtime != Some(entry.mtime) {
+            return Err(Error::Io(format!(
+                "{} changed during the pull: the game may be writing its saves; nothing was replaced. Quit the game and pull again",
+                entry.path
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Copy each existing file of `paths` (all under `saves_dir`) into a new folder under
+/// `safety.root`, keeping its path below `saves_dir`. `None` when none exists. On a failure
+/// the new folder is removed.
+fn safety_copy(safety: Safety<'_>, saves_dir: &Path, paths: &[PathBuf]) -> Result<Option<PathBuf>> {
+    let present: Vec<&PathBuf> = paths
+        .iter()
+        .filter(|path| path.symlink_metadata().is_ok_and(|m| m.is_file()))
+        .collect();
+    if present.is_empty() {
+        return Ok(None);
+    }
+    let failed = |path: &Path, error: std::io::Error| {
+        Error::Io(format!(
+            "could not keep a safety copy in {}: {error}; nothing was replaced",
+            path.display()
+        ))
+    };
+    fs::create_dir_all(safety.root).map_err(|e| failed(safety.root, e))?;
+    let stamp = crate::stamp::entry_stamp(safety.now);
+    let mut dir = safety.root.join(&stamp);
+    let mut n = 1;
+    loop {
+        match fs::create_dir(&dir) {
+            Ok(()) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && n < 100 => {
+                n += 1;
+                dir = safety.root.join(format!("{stamp}-{n}"));
+            }
+            Err(error) => return Err(failed(&dir, error)),
+        }
+    }
+    for path in present {
+        let relative = path.strip_prefix(saves_dir).unwrap_or(path);
+        let to = dir.join(relative);
+        let copied = to
+            .parent()
+            .map_or(Ok(()), fs::create_dir_all)
+            .and_then(|()| fs::copy(path, &to))
+            .and_then(|_| fs::File::open(&to)?.sync_all());
+        if let Err(error) = copied {
+            let _ = fs::remove_dir_all(&dir);
+            return Err(failed(&dir, error));
+        }
+    }
+    Ok(Some(dir))
+}
+
+/// Remove a safety copy whose pull was rolled back: the files it holds are back in place.
+fn drop_copy(copy: &Option<PathBuf>) {
+    if let Some(dir) = copy {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+fn commit(mut staged: Staged, safety: Option<Safety<'_>>) -> Result<(Counts, Option<PathBuf>)> {
     let parts = std::mem::take(&mut staged.parts);
     let (local, wanted) = (&staged.local, &staged.wanted);
     let saves_dir: &Path = &staged.saves_dir;
@@ -435,9 +536,58 @@ pub fn commit_staged(mut staged: Staged) -> Result<Counts> {
         to_move.push(path);
     }
     to_move.extend(parts.iter().map(|(_, target)| target.clone()));
+    // K6: keep what is about to be replaced, and refuse when the game wrote since the scan.
+    let mut copy = None;
+    if let Some(safety) = safety {
+        let old: Vec<(PathBuf, &FileEntry)> = local
+            .files
+            .iter()
+            .map(|entry| (local_path(saves_dir, &entry.path), entry))
+            .filter(|(path, _)| to_move.contains(path))
+            .collect();
+        let guarded = check_unwritten(&old)
+            .and_then(|()| safety_copy(safety, saves_dir, &to_move))
+            .and_then(|dir| match check_unwritten(&old) {
+                Ok(()) => Ok(dir),
+                Err(error) => {
+                    if let Some(dir) = dir {
+                        let _ = fs::remove_dir_all(dir);
+                    }
+                    Err(error)
+                }
+            });
+        match guarded {
+            Ok(dir) => copy = dir,
+            Err(error) => {
+                rollback(&[], &parts, &[]);
+                return Err(error);
+            }
+        }
+    }
     for path in &to_move {
         if let Err(err) = set_aside(path, &mut moved) {
             rollback(&[], &parts, &moved);
+            drop_copy(&copy);
+            return Err(err);
+        }
+    }
+    // A save written between the check above and its move aside is caught here, on the moved
+    // file (a rename keeps the size and time), and the whole pull is rolled back.
+    if safety.is_some() {
+        let aside: Vec<(PathBuf, &FileEntry)> = local
+            .files
+            .iter()
+            .filter_map(|entry| {
+                let path = local_path(saves_dir, &entry.path);
+                moved
+                    .iter()
+                    .find(|(original, _)| *original == path)
+                    .map(|(_, aside)| (aside.clone(), entry))
+            })
+            .collect();
+        if let Err(err) = check_unwritten(&aside) {
+            rollback(&[], &parts, &moved);
+            drop_copy(&copy);
             return Err(err);
         }
     }
@@ -446,6 +596,7 @@ pub fn commit_staged(mut staged: Staged) -> Result<Counts> {
     for (part, target) in &parts {
         if let Err(e) = rename(part, target) {
             rollback(&placed, &parts, &moved);
+            drop_copy(&copy);
             return Err(io_err(target, e));
         }
         placed.push(target.clone());
@@ -463,11 +614,14 @@ pub fn commit_staged(mut staged: Staged) -> Result<Counts> {
             folder = dir.parent().map(Path::to_path_buf);
         }
     }
-    Ok(Counts {
-        downloaded: parts.len() as u32,
-        deleted: removed.len() as u32,
-        ..Counts::default()
-    })
+    Ok((
+        Counts {
+            downloaded: parts.len() as u32,
+            deleted: removed.len() as u32,
+            ..Counts::default()
+        },
+        copy,
+    ))
 }
 
 /// Make `saves_dir` hold exactly `wanted` (the files of history entry `entry`): `stage_entry`,
@@ -483,6 +637,26 @@ pub fn download_entry(
 ) -> Result<Counts> {
     download(
         remote, layout, game, entry, wanted, saves_dir, local, FOLD_CASE,
+    )
+}
+
+/// `download_entry` for a pull (K6): `stage_entry`, then `commit_staged_guarded`.
+#[allow(clippy::too_many_arguments)]
+pub fn download_entry_guarded(
+    remote: &dyn Remote,
+    layout: &Layout,
+    game: &str,
+    entry: &str,
+    wanted: &SaveSet,
+    saves_dir: &Path,
+    local: &SaveSet,
+    safety: Safety<'_>,
+) -> Result<(Counts, Option<PathBuf>)> {
+    commit_staged_guarded(
+        stage(
+            remote, layout, game, entry, wanted, saves_dir, local, FOLD_CASE,
+        )?,
+        safety,
     )
 }
 

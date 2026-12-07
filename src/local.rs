@@ -226,6 +226,47 @@ impl LocalStore {
     }
 
     /// Every game id with a `games/<game>.json`, sorted (`where`, the panel).
+    /// `<data>/safety/<game>`: the safety copies a pull keeps of the files it replaces (K6),
+    /// one folder per pull, named by its UTC time (`transfer::Safety`).
+    pub fn safety_root(&self, game: &str) -> PathBuf {
+        self.dirs.data.join("safety").join(game)
+    }
+
+    /// This game's safety copies, newest first. None yet is an empty list.
+    pub fn safety_copies(&self, game: &str) -> Result<Vec<PathBuf>> {
+        let entries = match fs::read_dir(self.safety_root(game)) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut copies: Vec<(u64, u32, PathBuf)> = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let (stamp, n) = match name.split_once('-') {
+                Some((stamp, n)) => (stamp.to_string(), n.parse().unwrap_or(0)),
+                None => (name.clone(), 1),
+            };
+            if let Some(time) = crate::stamp::parse_entry_stamp(&stamp) {
+                copies.push((time, n, entry.path()));
+            }
+        }
+        copies.sort_by_key(|(time, n, _)| std::cmp::Reverse((*time, *n)));
+        Ok(copies.into_iter().map(|(_, _, path)| path).collect())
+    }
+
+    /// Remove all but the newest `keep` safety copies of `game`; best effort.
+    pub fn prune_safety(&self, game: &str, keep: usize) {
+        if let Ok(copies) = self.safety_copies(game) {
+            for old in copies.into_iter().skip(keep) {
+                let _ = fs::remove_dir_all(old);
+            }
+        }
+    }
+
     pub fn list_games(&self) -> Result<Vec<String>> {
         let entries = match fs::read_dir(self.dirs.data.join("games")) {
             Ok(entries) => entries,

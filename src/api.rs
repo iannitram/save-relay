@@ -93,6 +93,10 @@ pub struct SyncReport {
     /// `null` when there are no local saves.
     #[serde(default)]
     pub local_card: Option<Card>,
+    /// The folder holding the local files this pull replaced, as they were (K6:
+    /// `<data>/safety/<game>/<UTC stamp>/`); `null` when nothing was replaced.
+    #[serde(default)]
+    pub safety_copy: Option<String>,
 }
 
 /// `data` of `status`.
@@ -229,6 +233,9 @@ pub struct WhereGame {
     pub held: Option<Held>,
     /// The server's current saves; `null` when nothing was pushed yet.
     pub server: Option<Side>,
+    /// This machine's safety copies of the files pulls replaced (K6), newest first.
+    #[serde(default)]
+    pub safety_copies: Vec<String>,
 }
 
 /// `data` of `where`: every game this machine remembers, by id. Unreachable is an error (exit 5).
