@@ -132,7 +132,7 @@ Edges the picture leaves out for room: `sync` reads `steam` and `platform` for t
 1. Entry: `cli::run` (process arguments) or a C function, which builds the same arguments and calls `cli::run_with_net` with the app's store and transport. One code path, one envelope shape.
 2. `cli` loads the manifest (`manifest`, expanded by `platform`), the machine's config and last-synced record (`local`), the credential (`creds`), and opens the backend (`service::open` -> `webdav` | `dropbox` | `gdrive`, the latter two with an `oauth::TokenSource`).
 3. `sync::pull` or `push`: `scan` hashes the local save set; `Remote::get` reads `state.json` and `playing.json`; `plan::decide_with_mark` (pure) returns Noop, Adopt, Pull, Push, Conflict, Offline or Held.
-4. Pull: `transfer::stage_entry` checks for links below the saves folder, downloads changed files to part files, checks every hash, then `commit_staged` checks again, sets old files aside and renames the parts in, rolling back on failure. Push: `scan` reports links it skipped in the `message`; `transfer::upload_entry` writes to `incoming/`, moves it into `history/`, then `state.json` is written with a precondition (the backend's guard: `rev/<n>` claim on WebDAV, `rev` on Dropbox, claim files on Drive). `retention` prunes to 10.
+4. Pull: `transfer::stage_entry` checks for links below the saves folder, downloads changed files to part files, checks every hash, then `commit_staged_guarded` checks again, copies replaced saves into the safety folder, sets old files aside and renames the parts in, rolling back on failure. Push: `scan` reports links it skipped in the `message`; `transfer::upload_entry` writes to `incoming/`, moves it into `history/`, then `state.json` is written with a precondition (the backend's guard: `rev/<n>` claim on WebDAV, `rev` on Dropbox, claim files on Drive). `retention` prunes to 10.
 5. `local` records the new last-synced set; `api` prints one envelope line; the exit code comes from the action or the error.
 
 ### Data flow: game-file install
@@ -210,11 +210,11 @@ The JSON records `LocalStore` writes, and `steam/cloud.json` through the same wr
 | `src/oauth.rs` | present | PKCE, authorize URL, redirect parsing, `TokenSource` (inside `storing_rotation_in`, a rotated refresh token is written to the credential store before its access token is handed out; a refusal is `token_not_stored`, K8), token-endpoint forms and answers wiped once read, browser / code / device sign-in, `open_browser` | `http`, `clients`; used by `panel` for random bytes and the browser |
 | `src/clients.rs` | present | the app registrations; Google secrets come only from build-time environment (Actions secrets); `registered` refuses an empty id or secret | `oauth` |
 | `src/fake.rs`, `src/fake/` | present | `FakeDropbox`, `FakeDrive` (with resumable uploads) as `Transport`s; compiled into every build, mobile included | tests |
-| `src/transfer.rs` | present | `upload_entry`, `stage_entry`, `commit_staged`, cards with entries; follows symlinks on download. K5: a save is uploaded from a reader (`Remote::put_file`) and downloaded straight into its part file (`Remote::get_to`, bounded by the recorded size), each hashed as it streams | `Remote`, `scan`, `card` |
+| `src/transfer.rs` | present | `upload_entry`, `stage_entry`, `commit_staged`, `commit_staged_guarded` and `download_entry_guarded` (K6, #437: a pull's safety copy into `Safety::root` and the check that no save it moves changed since the scan, before and after the copy and after the move aside, rolled back on a change), cards with entries; refuses symlinks below the saves folder on download. K5: a save is uploaded from a reader (`Remote::put_file`) and downloaded straight into its part file (`Remote::get_to`, bounded by the recorded size), each hashed as it streams | `Remote`, `scan`, `card` |
 | `src/creds.rs` | present | `Secret` (prints `***`; wiped on drop with the `zeroize` crate, K8; `FileStore` wipes the logins it read), `CredentialStore`, `MemoryStore`, `KeyringStore` (feature `keyring`), `EnvPasswordStore`; `FileStore` (one private `0600` login file) and `MigratingStore` (a one-time move out of an older store) in `creds/file.rs`, for a host whose builds change code identity (#342); the CLI never picks them; `creds/wipe.rs`: crate-internal helpers that keep secrets out of freed memory (JSON written into one exact buffer, JSON strings unescaped without serde_json's scratch buffer, a lossy text and a line in one allocation, a reader whose outgrown buffers are wiped; K8) | `cli`, `service`, `ffi`, `oauth`, `http` |
-| `src/local.rs` | present | `LocalStore`: `Config`, `LastSynced`, `GameRecord`, `Session`, pending choices, `DriveClaimEvidence`, `clear_config`, `list_games`, `list_pending`, `set_waiting` / `is_waiting`, `PushWaiting` with `mark_push_waiting` / `push_waiting` / `clear_push_waiting` (#365) | `platform`, `state`, `manifest` |
+| `src/local.rs` | present | `LocalStore`: `Config`, `LastSynced`, `GameRecord`, `Session`, pending choices, `DriveClaimEvidence`, `clear_config`, `list_games`, `list_pending`, `set_waiting` / `is_waiting`, `PushWaiting` with `mark_push_waiting` / `push_waiting` / `clear_push_waiting` (#365), `safety_root` / `safety_copies` / `prune_safety` (`<data>/save-relay/safety/<game>/`, K6) | `platform`, `state`, `manifest` |
 | `src/lock.rs` | present | `GameLock`, `acquire` / `acquire_with_wait`, `DEFAULT_WAIT` (10 s): OS file lock (`File::try_lock`) on `<data>/locks/<game>.lock`, returning `Error::Busy` past the wait | `error` |
-| `src/sync.rs` | present | the engine: `pull`, `push`, `checkpoint` (a push that keeps the mark and the session, #364), `status`, `history`, `restore`, `repair`, `where_open`, `picture`; `carry_left_out`; `check_strict_scope`. Per-game lock via `lock` | everything above |
+| `src/sync.rs` | present | the engine: `pull` (keeps `SAFETY_KEEP` (3) safety copies per game and names the new one in `SyncReport::safety_copy`, K6), `push`, `checkpoint` (a push that keeps the mark and the session, #364), `status`, `history`, `restore`, `repair`, `where_open`, `picture`; `carry_left_out`; `check_strict_scope`. Per-game lock via `lock` | everything above |
 | `src/api.rs` | present | the envelope, the typed `data` shapes, exit codes. Global `status` and `sign-out` data are built in `cli.rs`, not here | `cli`, `ffi`, `panel` |
 | `src/pending.rs` | present | `PendingChoice`, `answer`, `wait_for_answer` (120 s) | `local`, `wrap` |
 | `src/steam.rs` | present | Steam root per OS, libraries, app names, Proton prefix, users, screenshots, `game_id` | `steam::vdf`, `platform` |
@@ -335,7 +335,7 @@ Exactly one line on stdout with `--json`, and the return value of every C functi
 
 | Command | Shape | Fields |
 |---|---|---|
-| `pull`, `push` | `SyncReport` | `game`, `action`, `revision`, `server`, `local` (`Side`: device, time, revision), `backup`, `counts` (uploaded, downloaded, deleted), `message`, `held`, `server_card`, `local_card` |
+| `pull`, `push` | `SyncReport` | `game`, `action`, `revision`, `server`, `local` (`Side`: device, time, revision), `backup`, `counts` (uploaded, downloaded, deleted), `message`, `held`, `server_card`, `local_card`, `safety_copy` (K6: the folder of the replaced local files) |
 | `status <game>` | `StatusData` | `game`, `service`, `reachable`, `would`, `server`, `local`, `last_synced_revision`, `local_changed`, `message`, `held`, `pending`, `push_waiting` (#365) |
 | `status` (no game) | built in `cli.rs` | `configured`, `service`, `account`; no network |
 | `sign-out` | built in `cli.rs` | `{}` |
@@ -344,7 +344,7 @@ Exactly one line on stdout with `--json`, and the return value of every C functi
 | `restore` | `RestoreData` | `game`, `entry`, `revision`, `new_entry`, `backup`, `counts`, `message` |
 | `setup` | `SetupData` | `service`, `server`, `user`, `device`, `root`, `credential_store` (`secret-service`, `windows-credential-manager`, `macos-keychain`, `host-app`); never a password or token |
 | `setup --no-browser`, positional service | `SignInPrompt` | `service`, `url`, `code`, `expires_at`, `message` |
-| `where` | `WhereData` | `games[]` (game, held, server) |
+| `where` | `WhereData` | `games[]` (game, held, server, safety_copies: this machine's safety copies of replaced saves, newest first, K6) |
 | `which` | `WhichData` | `app_id`, `game`, `name`, `saves_dir`, `include`, `source`, `message` |
 | `steam-games` | `SteamGamesData` | `games[]` (app_id, name, steam_cloud, saves, wrapped), `unknown` |
 | `install-wrap` | `InstallWrapData` | `dry_run`, `changed[]` (app_id, user_id, before, after), `skipped[]` (app_id, name, reason), `backups`, `message` |
@@ -374,7 +374,7 @@ Values:
 | `answer.kind`, `PendingChoice.kind` | `conflict` · `held` |
 | `answer.answer`, `PendingChoice.answer` | `keep_server` · `keep_local` · `play_anyway` · `wait`: underscores in JSON, hyphens on the command line (`keep-server`) |
 
-Nullable: in `pull` and `push`, `revision`, `server`, `local`, `backup`, `held`, `server_card`, `local_card` (`held` is set only with `action: held`); in `status`, `server`, `local`, `last_synced_revision`, `held`, `pending`; `Side.revision`; `Card.playtime_secs`, `place`, `picture`; `history.entries[].card`; `repair.markers[].entry` and `set_aside`, `repair.claim_recovery`; `restore.backup`; `SignInPrompt.code` (Dropbox shows its code on the sign-in page); `where.games[].held` and `server`; `install-wrap.changed[].before` and `after`; `launch-option.before` and `after`; `PendingChoice.server`, `local`, both cards, `held`, `answer`.
+Nullable: in `pull` and `push`, `revision`, `server`, `local`, `backup`, `held`, `server_card`, `local_card`, `safety_copy` (`held` is set only with `action: held`); in `status`, `server`, `local`, `last_synced_revision`, `held`, `pending`; `Side.revision`; `Card.playtime_secs`, `place`, `picture`; `history.entries[].card`; `repair.markers[].entry` and `set_aside`, `repair.claim_recovery`; `restore.backup`; `SignInPrompt.code` (Dropbox shows its code on the sign-in page); `where.games[].held` and `server`; `install-wrap.changed[].before` and `after`; `launch-option.before` and `after`; `PendingChoice.server`, `local`, both cards, `held`, `answer`.
 
 A `pull` answer:
 
@@ -386,7 +386,8 @@ A `pull` answer:
  "message":"Pulled revision 7 from strix-halo-tablet (2026-10-31T19:51:00Z).",
  "held":null,
  "server_card":{"format":1,"device":"strix-halo-tablet","time":"2026-10-31T19:51:00Z","playtime_secs":3120,"place":"Chapter 7: The Fortress","picture":".save-relay-picture.jpg"},
- "local_card":null}
+ "local_card":null,
+ "safety_copy":"/var/lib/save-relay/safety/uncharted-1/20261031T195200Z"}
 ```
 
 ### Exit codes
@@ -434,7 +435,7 @@ A wrapped game has no launcher: at `conflict` or `held`, `wrap` writes a pending
 | WebDAV | `webdav_urls`, `webdav_propfind`, `webdav_read`, `webdav_write`, `webdav_move`, `webdav_http_warning`; `webdav_live` (ignored); `cli_webdav` (CI `integration`) |
 | Dropbox, Drive | `dropbox_requests`, `dropbox_answers`, `dropbox_backend`, `fake_dropbox`, `gdrive_answers`, `gdrive_guard`, `drive_backend`, `fake_drive`, `account_full` (a full account on all three, #371); `live_services` (ignored, owner sign-in) |
 | OAuth, credentials | `oauth_pkce`, `oauth_urls`, `oauth_tokens`, `oauth_token_source`, `oauth_flows`, `oauth_platform`, `oauth_stray_request`, `creds`, `creds_file`, `service` |
-| Engine | `sync_pull_push`, `sync_history`, `sync_restore_validates`, `sync_mark`, `sync_where`, `sync_cards`, `sync_rev_marker`, `sync_same_second`, `sync_services`, `game_lock`, `repair`, `shared_save_layout`, `local`, `pending`, `baton` |
+| Engine | `sync_pull_push`, `sync_history`, `sync_restore_validates`, `sync_mark`, `sync_where`, `sync_cards`, `sync_rev_marker`, `sync_same_second`, `sync_safety_copy`, `sync_services`, `game_lock`, `repair`, `shared_save_layout`, `local`, `pending`, `baton` |
 | CLI | `cli_parse`, `cli_parse_baton`, `cli_parse_service`, `cli_run`, `cli_services`, `cli_game_id`, `cli_password_eq`, `cli_terminal_password`, `cli_finish_transient`, `non_utf8_args` |
 | Steam, wrap | `steam`, `steam_vdf`, `steam_launch`, `steam_cloud`, `steam_cloud_cache`, `steam_games_flow`, `cli_steam_games`, `cli_install_wrap_bulk`, `cli_launch_option`, `ludusavi_translate`, `ludusavi_cache`, `ludusavi_fresh_machine`, `wrap`, `wrap_flow`, `wrap_signal` |
 | Panel | `panel`, `panel_panic`; vitest in `panel/` and `decky/`; `decky/test_main.py` (not in CI) |
