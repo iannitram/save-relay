@@ -262,6 +262,12 @@ jobs:
         # Linux only: rclone, the Windows and macOS server, ignores If-Match.
         if: runner.os == 'Linux'
         run: cargo test --locked --test gamefiles_nextcloud_live -- --ignored --test-threads=1 --nocapture
+      - name: Chunked upload against Nextcloud (Linux)
+        # The publisher's Nextcloud upload (#385): chunked upload v2, multi-chunk and resumed.
+        if: runner.os == 'Linux'
+        env:
+          SR_WEBDAV_CHUNKED: "1"
+        run: cargo test --locked --test webdav_chunked_live -- --ignored --test-threads=1 --nocapture
       - name: Integration tests (Windows, rclone)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -289,6 +295,9 @@ jobs:
             }
             cargo test --locked --test cli_webdav -- --ignored --test-threads=1
             $code = $LASTEXITCODE
+            # The publisher's upload falls back to one PUT on rclone, which has no chunked upload (#385).
+            cargo test --locked --test webdav_chunked_live -- --ignored --test-threads=1 --nocapture
+            if ($code -eq 0) { $code = $LASTEXITCODE }
           } finally {
             Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
           }
@@ -322,3 +331,5 @@ jobs:
             sleep 1
           done
           cargo test --locked --test cli_webdav -- --ignored --test-threads=1
+          # The publisher's upload falls back to one PUT on rclone, which has no chunked upload (#385).
+          cargo test --locked --test webdav_chunked_live -- --ignored --test-threads=1 --nocapture

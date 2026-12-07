@@ -265,8 +265,10 @@ private func hostHttp(
 /// host (credentials and network) at a time, and the newest instance the library accepted owns
 /// it. Check `isReady` (or `initialized`) after creating one.
 ///
-/// Threading: every method may block on the network or the disk, so call them all off the main
-/// thread. The game-file methods are meant to be used from several threads at once: run
+/// Threading: every method may block on the network, disk, or a game lock, so call them all off
+/// the main thread. Save-sync calls for one game serialize through a per-game lock (a second call
+/// waits up to 10 seconds, then answers `errorBusy`); calls for different games may run at once.
+/// The game-file methods are meant to be used from several threads at once: run
 /// `gameFilesDownload` on one background queue and call `gameFilesProgress` and
 /// `gameFilesCancel` from others; they return at once. One download runs at a time per process.
 /// `include/save_relay.h` is the reference for the contract (game-files version 1).
@@ -282,6 +284,9 @@ public final class SaveRelay {
     /// the host that serves the file bytes (class "fatal"; `error.message` ends with the host
     /// name). A device that is only offline gets "server_unreachable" (class "retryable").
     public static let errorDownloadHostBlocked = "download_host_blocked"
+    /// The `error.code` when another sync holds this game's lock past the 10-second wait, or
+    /// another game-file download runs (class "retryable"; retry after a short wait).
+    public static let errorBusy = "busy"
 
     public let initialized: String
     /// Whether the native library accepted this instance's host. It refuses (error code "busy")
