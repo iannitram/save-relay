@@ -4,15 +4,15 @@
 //! between the scan and the replace. Against `MemoryRemote`; synthetic saves only.
 
 use save_relay::api::Action;
-use save_relay::layout::{entry_name, Layout};
+use save_relay::layout::{Layout, entry_name};
 use save_relay::local::LocalStore;
 use save_relay::manifest::Manifest;
 use save_relay::platform::AppDirs;
 use save_relay::remote::{MemoryRemote, Precondition, Remote, RemoteEntry};
-use save_relay::scan::{scan, SaveSet};
+use save_relay::scan::{SaveSet, scan};
 use save_relay::stamp;
 use save_relay::state::{LastSynced, ServerState};
-use save_relay::sync::{pull, restore, Game, Session, SAFETY_KEEP};
+use save_relay::sync::{Game, SAFETY_KEEP, Session, pull, restore};
 use save_relay::transfer::upload_entry;
 use save_relay::{Error, Result};
 use std::fs;
@@ -468,4 +468,139 @@ fn a_leftover_held_open_is_named_by_the_pull_and_cleared_by_the_next_one() {
     fixture.pull_with(&fixture.remote, NOW + 60).unwrap();
     assert_eq!(fixture.read("a.sav"), "a.sav newer");
     assert!(!leftover.exists(), "the next pull cleared the leftover");
+}
+
+/// A remote that swaps `saves/extra` with a symlink to `outside` on the first history download
+/// (after `scan`), so `commit` sees a symlinked parent component for a file slated to be removed.
+#[cfg(unix)]
+struct SwapParentWithSymlink<'a> {
+    inner: &'a MemoryRemote,
+    saves: PathBuf,
+    outside: PathBuf,
+    done: AtomicBool,
+}
+
+#[cfg(unix)]
+impl SwapParentWithSymlink<'_> {
+    fn swap_once(&self, path: &str) {
+        if path.contains("/history/") && !self.done.swap(true, Ordering::SeqCst) {
+            let parent = self.saves.join("extra");
+            fs::remove_dir_all(&parent).unwrap();
+            std::os::unix::fs::symlink(&self.outside, &parent).unwrap();
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Remote for SwapParentWithSymlink<'_> {
+    fn list(&self, dir: &str) -> Result<Vec<RemoteEntry>> {
+        self.inner.list(dir)
+    }
+    fn get(&self, path: &str) -> Result<(Vec<u8>, String)> {
+        self.swap_once(path);
+        self.inner.get(path)
+    }
+    fn get_to(&self, path: &str, out: &mut dyn Write, max: u64) -> Result<String> {
+        self.swap_once(path);
+        self.inner.get_to(path, out, max)
+    }
+    fn put(&self, path: &str, bytes: &[u8], pre: &Precondition) -> Result<String> {
+        self.inner.put(path, bytes, pre)
+    }
+    fn mkcol(&self, dir: &str) -> Result<()> {
+        self.inner.mkcol(dir)
+    }
+    fn copy(&self, from: &str, to: &str) -> Result<()> {
+        self.inner.copy(from, to)
+    }
+    fn move_to(&self, from: &str, to: &str) -> Result<()> {
+        self.inner.move_to(from, to)
+    }
+    fn delete(&self, path: &str) -> Result<()> {
+        self.inner.delete(path)
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_parent_appearing_after_scan_refuses_pull_without_copying_outside() {
+    let fixture = Fixture::new();
+    fixture.ready(2, "old", "new");
+    let mtime = UNIX_EPOCH + Duration::from_secs(NOW - 1000);
+    // A local-only save slated for deletion by rev 2 (never touched by `stage_downloads`).
+    let extra_file = fixture.game.saves_dir.join("extra").join("old.sav");
+    fs::create_dir_all(extra_file.parent().unwrap()).unwrap();
+    fs::write(&extra_file, "extra/old.sav old").unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&extra_file)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    let local = scan_all(&fixture.game.saves_dir);
+    fixture
+        .store
+        .save_last(&LastSynced {
+            format: 1,
+            game: GAME.into(),
+            revision: 1,
+            time: stamp::rfc3339(NOW - 900),
+            saves_folder: None,
+            files: local.files,
+        })
+        .unwrap();
+    // Outside folder with the same file name, byte length and mtime so `check_unwritten` alone
+    // would not catch the swap; only an upfront `check_no_link` stops `safety_copy` following it.
+    let outside = fixture.root.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let secret = outside.join("old.sav");
+    fs::write(&secret, "outside-secret!!!").unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&secret)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+
+    let remote = SwapParentWithSymlink {
+        inner: &fixture.remote,
+        saves: fixture.game.saves_dir.clone(),
+        outside: outside.clone(),
+        done: AtomicBool::new(false),
+    };
+    let result = fixture.pull_with(&remote, NOW);
+    match result {
+        Err(Error::Io(message)) => {
+            assert!(message.contains("extra"), "{message}");
+            assert!(message.contains("symbolic link"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(
+        remote.done.load(Ordering::SeqCst),
+        "the symlink was planted"
+    );
+    assert_eq!(fixture.read("a.sav"), "a.sav old");
+    assert_eq!(fixture.read("slot/b.sav"), "slot/b.sav old");
+    assert_eq!(fs::read_to_string(&secret).unwrap(), "outside-secret!!!");
+    let mut top: Vec<String> = fs::read_dir(&fixture.game.saves_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    top.sort();
+    assert_eq!(top, ["a.sav", "extra", "slot"]);
+    let slot_entries: Vec<String> = fs::read_dir(fixture.game.saves_dir.join("slot"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(slot_entries, ["b.sav"]);
+    assert!(
+        fixture.store.safety_copies(GAME).unwrap().is_empty(),
+        "no safety copy is left behind"
+    );
+    assert!(
+        !fixture.safety_root().exists(),
+        "safety_copy never ran and copied nothing outside the saves folder"
+    );
+    assert_eq!(fixture.store.load_last(GAME).unwrap().unwrap().revision, 1);
 }

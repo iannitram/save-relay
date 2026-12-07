@@ -143,6 +143,11 @@ impl LocalStore {
         LocalStore { dirs }
     }
 
+    /// The directories this machine store reads and writes under.
+    pub fn dirs(&self) -> &AppDirs {
+        &self.dirs
+    }
+
     /// `uninstall --forget`: remove this machine's state folders (`AppDirs::config` and
     /// `AppDirs::data`: the config, last-synced records, game records, pending choices, and the
     /// Steam and ludusavi caches) and return the paths that existed, each once. Nothing else is

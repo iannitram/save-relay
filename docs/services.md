@@ -32,6 +32,12 @@ unset relay_password
 
 Direct terminal input is refused because it would echo the password. A launcher can instead supply the password on its standard input pipe. On Windows, use a launcher that sends the password via a pipe. The password is saved in the system credential store. Nextcloud stores save-relay's files in its `save-relay` folder.
 
+### WebDAV transport security (K15)
+
+The WebDAV URL accepts both `https://` and plain `http://` (`src/webdav.rs`). Plain HTTP sends the app password (HTTP Basic authentication), save contents and game-file downloads without transport encryption. It is allowed, not blocked or upgraded to HTTPS. Setup's human-readable result warns for HTTP outside `localhost`, loopback IPs, RFC 1918 IPv4 private addresses and IPv6 unique-local addresses. This is a spelling/address check, not a test that the network is safe; a private address still carries unencrypted traffic. The warning is not a separate JSON field or an approval gate (`src/cli.rs`, `tests/webdav_http_warning.rs`). Prefer HTTPS.
+
+The desktop CLI uses ureq with rustls and its bundled public trust roots (`Cargo.toml`, `Cargo.lock`, `src/http.rs`). It exposes no custom/private CA bundle, certificate pin, client certificate or skip-verification option. A private CA installed only in the operating system's trust store is not a supported way to trust that server in this transport. Use a certificate trusted by the bundled roots, or supply a transport in a host app that deliberately implements the required trust policy. Android/iOS hosts supply their own HTTP/TLS implementation through `src/ffi.rs`; its trust behavior is the host's responsibility. The desktop transport follows no redirects (`redirects(0)`), including for authenticated downloads.
+
 ## Google Drive
 
 Setup opens your browser. Sign in to the Google account you want to use and approve access. Drive access is limited to `drive.file`: save-relay can see files it created, not your other Drive files. Its files are in a normal `save-relay` folder in My Drive, so you can find and rescue them yourself.
@@ -45,6 +51,8 @@ The browser returns to a small page on this machine when sign-in is done. The re
 ## Dropbox
 
 Setup opens your browser. Sign in to the Dropbox account you want to use and approve access. Dropbox access is limited to the app's App folder, `Apps/<app name>/`; save-relay cannot see your other Dropbox files.
+
+The folder belongs to the app registration, not to one game. Bundled games using the same registration and account share it; save sync and prepared game files use separate paths within it. A separate game does not get an isolated Dropbox permission boundary.
 
 ```text
 save-relay setup --service dropbox
@@ -93,6 +101,10 @@ A launcher can query `save-relay status --json` without a network request. Its `
 For Nextcloud, run `setup nextcloud --url <url> --user <name> --password-stdin --json` and write the app password followed by a newline to standard input. For Google Drive or Dropbox, run `setup gdrive --json` or `setup dropbox --json`; `data.verification_url` and `data.user_code` mirror the existing `url` and `code` fields. Nothing is configured until the launcher completes the challenge with `setup <service> --finish --json`. Dropbox's code from the web page goes on standard input; Google completes the device flow without a typed stdin code. A failed transient exchange can be retried with `--finish`. The existing `--service` forms remain available.
 
 `sign-out --json` deletes the current service's stored credentials and pending Google and Dropbox sign-ins before removing configuration. It leaves game records and save history in place. If deletion fails, configuration remains so the operation can be retried.
-## Planned game-file downloads
+## Game-file downloads
 
-Save Relay is also planned to act as an installer hub for a game's prepared files using the same chosen service and sign-in. This is a design, not a released download feature. Assets remain separate from save data. Google Drive's `drive.file` scope only covers files created or opened with the app or explicitly shared with it; placing existing files in a folder alone does not make every file accessible. See [the installer design](assets.md) for the layout, resumable transfer, and current limits.
+Prepared game-file downloads are implemented for Dropbox, Nextcloud over WebDAV and Google Drive in `src/gamefiles/`, exposed by `save-relay game-files plan`, `save-relay game-files download`, `save-relay game-files cleanup` and the C interface in `src/ffi.rs` with Kotlin and Swift wrappers. They use the same service and sign-in as save sync. The standard source is `game-files/<app-id>/<os>/manifest.json` with payloads under `files/`; the host chooses `<os>`. The flat rc.3 layout is read in place as a fallback, and explicitly configured legacy roots are supported. Assets remain separate from save data.
+
+Downloads resume from durable checkpoints, check exact size and SHA-256 before publication, and refuse to overwrite a different existing file. Cancel keeps the checkpoint; calling download again resumes. The current installer contract is game-files interface version 2; use a release containing that interface for the OS layout and legacy calls. Code and fake/local-server tests are not evidence of a real-account or phone run.
+
+Google Drive's `drive.file` scope limits downloads to already accessible files: placing existing files in a folder alone does not make each descendant accessible. No picker or ingestion/upload flow is implemented here. The installer reads prepared files; it does not publish them. See [game-file downloads](assets.md) for layout, bounded transfers, C calls, tests and current limits.

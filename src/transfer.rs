@@ -8,10 +8,10 @@
 //! and before `state.json` (`put_card`): a crash in between leaves an entry with no card,
 //! which reads as `card: null`, never a broken revision.
 
-use crate::card::{is_reserved, Card, PictureKind, CARD_FILE};
+use crate::card::{CARD_FILE, Card, PictureKind, is_reserved};
 use crate::error::{Error, Result};
 use crate::layout::Layout;
-use crate::remote::{ensure_dir, Precondition, Remote};
+use crate::remote::{Precondition, Remote, ensure_dir};
 use crate::scan::{FileEntry, HashingReader, HashingWriter, SaveSet};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -52,6 +52,58 @@ fn check_save_path(path: &str) -> Result<()> {
 
 fn io_err(path: &Path, err: std::io::Error) -> Error {
     Error::Io(format!("{}: {err}", path.display()))
+}
+
+/// Refuse any symlink below the saves root on the path to a save. The root itself may be a
+/// symlink because players can move their saves folder.
+fn check_no_link(saves_dir: &Path, target: &Path) -> Result<()> {
+    check_no_link_with(saves_dir, target, |path| {
+        fs::symlink_metadata(path).map(|metadata| metadata.file_type().is_symlink())
+    })
+}
+
+fn check_no_link_with(
+    saves_dir: &Path,
+    target: &Path,
+    mut is_link: impl FnMut(&Path) -> std::io::Result<bool>,
+) -> Result<()> {
+    let relative = target
+        .strip_prefix(saves_dir)
+        .map_err(|_| Error::StateInvalid(format!("unsafe save path: {}", target.display())))?;
+    let mut current = saves_dir.to_path_buf();
+    for component in relative.components() {
+        current.push(component.as_os_str());
+        match is_link(&current) {
+            Ok(true) => {
+                return Err(Error::Io(format!(
+                    "{}: symbolic link in save path",
+                    current.display()
+                )));
+            }
+            Ok(false) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io_err(&current, error)),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod symlink_path_tests {
+    use super::*;
+
+    #[test]
+    fn path_check_probes_components_and_stops_at_a_link() {
+        let root = Path::new("saves");
+        let target = root.join("folder").join("file");
+        let mut probed = Vec::new();
+        let result = check_no_link_with(root, &target, |path| {
+            probed.push(path.to_path_buf());
+            Ok(path == root.join("folder"))
+        });
+        assert!(matches!(result, Err(Error::Io(message)) if message.contains("folder")));
+        assert_eq!(probed, vec![root.join("folder")]);
+    }
 }
 
 /// `set` without the reserved names (`card::is_reserved`): a sidecar or a part file is never a
@@ -145,6 +197,7 @@ fn stage_downloads(
             continue;
         }
         let target = local_path(saves_dir, &file.path);
+        check_no_link(saves_dir, &target)?;
         let mut part_name = target.as_os_str().to_os_string();
         part_name.push(PART);
         let part = PathBuf::from(part_name);
@@ -659,6 +712,13 @@ fn commit(mut staged: Staged, safety: Option<Safety<'_>>) -> Result<Committed> {
         to_move.push(path);
     }
     to_move.extend(parts.iter().map(|(_, target)| target.clone()));
+    // K4: refuse any symlink below `saves_dir` before copying or touching anything on disk.
+    for path in &to_move {
+        if let Err(err) = check_no_link(saves_dir, path) {
+            rollback(&[], &parts, &[]);
+            return Err(err);
+        }
+    }
     // K6: keep what is about to be replaced, and refuse when the game wrote since the scan.
     let mut copy = None;
     if let Some(safety) = safety {
@@ -704,6 +764,9 @@ fn commit(mut staged: Staged, safety: Option<Safety<'_>>) -> Result<Committed> {
         clear_leftovers(dir, &mut leftovers);
     }
     for path in &to_move {
+        if let Err(err) = check_no_link(saves_dir, path) {
+            return Err(drop_copy(&copy, rollback(&[], &parts, &moved), err));
+        }
         if let Err(err) = set_aside(path, &mut moved) {
             return Err(drop_copy(&copy, rollback(&[], &parts, &moved), err));
         }
@@ -730,6 +793,10 @@ fn commit(mut staged: Staged, safety: Option<Safety<'_>>) -> Result<Committed> {
     // Place: rename each part over its target (which is free now).
     let mut placed: Vec<PathBuf> = Vec::new();
     for (part, target) in &parts {
+        if let Err(err) = check_no_link(saves_dir, target) {
+            let whole = rollback(&placed, &parts, &moved);
+            return Err(drop_copy(&copy, whole, err));
+        }
         if let Err(e) = rename(part, target) {
             let whole = rollback(&placed, &parts, &moved);
             return Err(drop_copy(&copy, whole, io_err(target, e)));
@@ -1225,5 +1292,121 @@ mod tests {
         .unwrap();
         assert!(leftovers.is_empty(), "{leftovers:?}");
         assert_eq!(names(&saves), ["a.sav"]);
+    }
+
+    /// K4 + K6: a symlink appearing after the safety copy (before set_aside) stops the pull,
+    /// rolls back any already-moved file, and drops the safety copy.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_appearing_before_set_aside_rolls_back_and_drops_the_copy() {
+        let remote = MemoryRemote::new();
+        let (entry, wanted) = publish(
+            &remote,
+            "link-before-aside",
+            &[("a.sav", b"new-a"), ("b.sav", b"new-b")],
+        );
+        let saves = folder("link-before-aside-saves");
+        let outside = folder("link-before-aside-outside");
+        fs::write(saves.join("a.sav"), b"old-a").unwrap();
+        fs::write(outside.join("secret"), b"outside").unwrap();
+        let local = scan(&saves, &["**".to_string()], &[]).unwrap();
+        let root = folder("link-before-aside-safety");
+        let dir = saves.clone();
+        let target = outside.join("secret");
+        GUARD_HOOK.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(move |point| {
+                if point == "copied" {
+                    std::os::unix::fs::symlink(&target, dir.join("b.sav")).unwrap();
+                }
+            }))
+        });
+        let result = download_entry_guarded(
+            &remote,
+            &Layout::new("root").unwrap(),
+            GAME,
+            &entry,
+            &wanted,
+            &saves,
+            &local,
+            Safety {
+                root: &root,
+                now: 1_793_476_260,
+            },
+        );
+        GUARD_HOOK.with(|cell| *cell.borrow_mut() = None);
+        match result {
+            Err(Error::Io(message)) => {
+                assert!(message.contains("b.sav"), "{message}");
+                assert!(message.contains("symbolic link"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(fs::read(saves.join("a.sav")).unwrap(), b"old-a");
+        assert_eq!(fs::read(outside.join("secret")).unwrap(), b"outside");
+        assert_eq!(names(&saves), ["a.sav", "b.sav"]);
+        assert!(names(&root).is_empty(), "complete rollback drops the copy");
+    }
+
+    /// K4 + K6: a symlink appearing before placement stops the pull, rolls every set-aside save
+    /// back, and drops the safety copy when rollback succeeds whole.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_appearing_before_placement_rolls_back_and_drops_the_copy() {
+        let outside = folder("link-before-place-outside");
+        fs::write(outside.join("secret"), b"outside").unwrap();
+        let target = outside.join("secret");
+        let (result, saves, root) = guarded_pull("link-before-place", None, move |point, saves| {
+            if point == "moved" {
+                std::os::unix::fs::symlink(&target, saves.join("a.sav")).unwrap();
+            }
+        });
+        match result {
+            Err(Error::Io(message)) => {
+                assert!(message.contains("a.sav"), "{message}");
+                assert!(message.contains("symbolic link"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(fs::read(saves.join("a.sav")).unwrap(), b"old-a");
+        assert_eq!(fs::read(saves.join("b.sav")).unwrap(), b"old-b");
+        assert_eq!(fs::read(outside.join("secret")).unwrap(), b"outside");
+        assert_eq!(names(&saves), ["a.sav", "b.sav"]);
+        assert!(names(&root).is_empty(), "complete rollback drops the copy");
+    }
+
+    /// K4 + K6: when rollback after a `check_no_link` failure cannot put a set-aside save back,
+    /// the safety copy is kept and named in the error.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_before_placement_with_incomplete_rollback_keeps_the_copy() {
+        let outside = folder("link-stuck-outside");
+        fs::write(outside.join("secret"), b"outside").unwrap();
+        let target = outside.join("secret");
+        let (result, _saves, root) = guarded_pull("link-stuck", None, move |point, saves| {
+            if point == "moved" {
+                std::os::unix::fs::symlink(&target, saves.join("a.sav")).unwrap();
+                fs::create_dir(saves.join("b.sav")).unwrap();
+                fs::write(saves.join("b.sav").join("x"), b"x").unwrap();
+            }
+        });
+        let copies = names(&root);
+        assert_eq!(copies.len(), 1, "incomplete rollback keeps the copy");
+        match result {
+            Err(Error::Io(message)) => {
+                assert!(message.contains("a.sav"), "{message}");
+                assert!(message.contains("symbolic link"), "{message}");
+                assert!(message.contains(&copies[0]), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            fs::read(root.join(&copies[0]).join("a.sav")).unwrap(),
+            b"old-a"
+        );
+        assert_eq!(
+            fs::read(root.join(&copies[0]).join("b.sav")).unwrap(),
+            b"old-b"
+        );
+        assert_eq!(fs::read(outside.join("secret")).unwrap(), b"outside");
     }
 }
