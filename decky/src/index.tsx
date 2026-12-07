@@ -9,6 +9,7 @@ import type { ApiArgs, ApiCommand, Bridge } from "panel/bridge";
 import { deckyBridge, type RunBackend } from "./bridge.ts";
 import { readLaunchOption, writeLaunchOption, type SteamLaunchOptionsApi } from "./launch-options.ts";
 import { pressKey } from "../../panel/src/focus.ts";
+import { steamNavNode } from "./steam-nav.ts";
 import panelTokens from "../../panel/src/tokens.css?inline";
 import panelCss from "../../panel/src/app.css?inline";
 import atkinsonFont from "../../panel/src/fonts/AtkinsonHyperlegible-Regular.ttf?asset";
@@ -122,7 +123,7 @@ function DeckyPanel({ run, picture }: {
     event.stopPropagation();
   };
   return (
-    <Focusable className="save-relay-decky" ref={root} onButtonDown={button}>
+    <Focusable className="save-relay-decky" ref={root} onButtonDown={button} noFocusRing {...steamNavNode}>
       <style>{css}</style>
       <App bridge={bridge} pictureUrl={(game, entry) => pictures.get(JSON.stringify([game, entry])) ?? null} />
     </Focusable>
