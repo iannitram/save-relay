@@ -17,6 +17,11 @@ STALL_TIMEOUT = 60
 # Transfers (pull, push, restore) may run longer while they still move bytes, up to this (seconds).
 TRANSFER_CEILING = 4 * 3600
 TRANSFER_COMMANDS = {"pull", "push", "restore"}
+# `setup --finish` waits for the person to sign in on a phone (Google polls until the code
+# expires, about 30 minutes), so it moves almost no bytes and is stopped only past this (seconds).
+SIGN_IN_CEILING = 31 * 60
+# The longest Dropbox sign-in code passed on (src/panel.rs MAX_CODE).
+MAX_CODE = 512
 PROGRESS_POLL = 1.0
 PLUGIN_DIR = Path(__file__).resolve().parent
 API_COMMANDS = {
@@ -28,6 +33,24 @@ API_COMMANDS = {
 def failure(command, code, message):
     return json.dumps({"ok": False, "command": command,
                        "error": {"code": code, "message": message}})
+
+
+def sign_in_code(command, args):
+    """Mirror panel::api_call: a Dropbox `setup` with `finish` takes the typed `code`, which goes
+    to standard input (one line), never into the arguments. Returns (args without it, stdin)."""
+    if command != "setup" or "code" not in args:
+        # Without a code the command line reads an empty first line and answers `usage`.
+        return args, None
+    rest = {key: value for key, value in args.items() if key != "code"}
+    code = args["code"]
+    if rest.get("finish") is not True or rest.get("service") != "dropbox":
+        raise ValueError("code is only for finishing a Dropbox sign-in")
+    if not isinstance(code, str):
+        raise ValueError("code must be text")
+    code = code.strip()
+    if not code or len(code) > MAX_CODE or any(c in code for c in "\n\r\0"):
+        raise ValueError("code must be the one-line code Dropbox shows")
+    return rest, (code + "\n").encode("utf-8")
 
 
 def api_args(command, args, picture_out):
@@ -108,12 +131,13 @@ def _progress(pid):
     return total
 
 
-async def _communicate(process, command):
-    """Wait for the child's output. A transfer is stopped only when its I/O has stopped moving
-    for STALL_TIMEOUT, or when it runs past TRANSFER_CEILING; any other command past
-    STALL_TIMEOUT. Raises asyncio.TimeoutError after killing and reaping the child."""
+async def _communicate(process, command, stdin=None, finishing=False):
+    """Wait for the child's output, after writing `stdin` to it. A transfer is stopped only when
+    its I/O has stopped moving for STALL_TIMEOUT, or when it runs past TRANSFER_CEILING; a sign-in
+    finish (`finishing`) past SIGN_IN_CEILING; any other command past STALL_TIMEOUT. Raises
+    asyncio.TimeoutError after killing and reaping the child."""
     loop = asyncio.get_running_loop()
-    task = asyncio.ensure_future(process.communicate())
+    task = asyncio.ensure_future(process.communicate(stdin) if stdin else process.communicate())
     started = moved = loop.time()
     last = _progress(process.pid)
     try:
@@ -125,7 +149,9 @@ async def _communicate(process, command):
             current = _progress(process.pid)
             if current is not None and current != last:
                 last, moved = current, now
-            if command in TRANSFER_COMMANDS:
+            if finishing:
+                expired = now - started >= SIGN_IN_CEILING
+            elif command in TRANSFER_COMMANDS:
                 expired = now - moved >= STALL_TIMEOUT or now - started >= TRANSFER_CEILING
             else:
                 expired = now - started >= STALL_TIMEOUT
@@ -144,8 +170,9 @@ async def _communicate(process, command):
 class Plugin:
     async def _run(self, command, args, picture_out):
         try:
+            args, stdin = sign_in_code(command, args)
             argv = api_args(command, args, picture_out)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, AttributeError):
             return failure(command, "usage", "Invalid command arguments")
         bundled = PLUGIN_DIR / "bin" / "save-relay"
         binary = str(bundled) if os.access(bundled, os.X_OK) else shutil.which("save-relay")
@@ -154,10 +181,12 @@ class Plugin:
         process = None
         try:
             process = await asyncio.create_subprocess_exec(
-                binary, *argv, stdin=asyncio.subprocess.DEVNULL,
+                binary, *argv,
+                stdin=asyncio.subprocess.PIPE if stdin else asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
             )
-            stdout, _ = await _communicate(process, command)
+            finishing = command == "setup" and args.get("finish") is True
+            stdout, _ = await _communicate(process, command, stdin, finishing)
             line = stdout.decode("utf-8")
             envelope = json.loads(line)
             if (not isinstance(envelope, dict)

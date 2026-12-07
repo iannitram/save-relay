@@ -123,6 +123,17 @@ export interface RestoreData {
   message: string;
 }
 
+/** `data` of `setup` (src/api.rs `SetupData`): never the password or a token. */
+export interface SetupData {
+  service: string;
+  server: string;
+  /** For Google Drive and Dropbox, the account's e-mail address. */
+  user: string;
+  device: string;
+  root: string;
+  credential_store: string;
+}
+
 /** `data` of `setup --no-browser`: show `url` as a QR code and `code` as text. */
 export interface SignInPrompt {
   service: string;

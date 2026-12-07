@@ -11,6 +11,7 @@ import { readLaunchOption, writeLaunchOption, type SteamLaunchOptionsApi } from 
 import { pressKey } from "../../panel/src/focus.ts";
 import panelTokens from "../../panel/src/tokens.css?inline";
 import panelCss from "../../panel/src/app.css?inline";
+import signInCss from "../../panel/src/signin.css?inline";
 import atkinsonFont from "../../panel/src/fonts/AtkinsonHyperlegible-Regular.ttf?asset";
 import jetBrainsFont from "../../panel/src/fonts/JetBrainsMono[wght].ttf?asset";
 
@@ -34,7 +35,7 @@ const scoped = (source: string) => source.replace(/\/\*[\s\S]*?\*\//g, "").repla
     return s === "body" ? ".save-relay-decky" : `.save-relay-decky ${s}`;
   }).join(",") + "{",
 );
-const css = scoped(panelTokens + panelCss)
+const css = scoped(panelTokens + panelCss + signInCss)
   .replace(/[^\s"')]*AtkinsonHyperlegible-Regular\.ttf/, atkinsonFont)
   .replace(/[^\s"')]*JetBrainsMono\[wght\]\.ttf/, jetBrainsFont) + `
 .save-relay-decky .screen { min-height: 0; padding: 8px; }
@@ -48,6 +49,8 @@ const css = scoped(panelTokens + panelCss)
 .save-relay-decky .body, .save-relay-decky .body-lg, .save-relay-decky .big, .save-relay-decky .label,
 .save-relay-decky .row .name, .save-relay-decky .btn, .save-relay-decky .dialog p { font-size: 16px; line-height: 22px; }
 .save-relay-decky .btn { min-height: 40px; }
+.save-relay-decky .field { font-size: 16px; line-height: 22px; min-height: 40px; flex-basis: 100%; }
+.save-relay-decky .signin-finish { gap: 12px; margin-top: 12px; }
 .save-relay-decky .meta, .save-relay-decky .row .meta, .save-relay-decky .badge,
 .save-relay-decky .qr-label, .save-relay-decky .address { font-size: 14px; line-height: 20px; }
 .save-relay-decky .code { font-size: 28px; line-height: 34px; }

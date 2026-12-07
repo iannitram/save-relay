@@ -10,6 +10,7 @@ import type {
   Held,
   HistoryData,
   PendingChoice,
+  SetupData,
   Side,
   SignInPrompt,
   SteamGame,
@@ -532,10 +533,17 @@ export function QrCode(props: { text: string }) {
 export function SignInView(props: {
   prompt: SignInPrompt | null;
   error: string | null;
+  /** True while `setup --finish` runs (for Google, until the code is entered on the phone). */
+  finishing?: boolean;
+  /** The finished setup: the service is signed in. */
+  done?: SetupData | null;
+  /** Finish the sign-in: Dropbox with the code its page showed, Google with none (a retry). */
+  onFinish?: (code?: string) => void;
   onPick: (service: "gdrive" | "dropbox") => void;
   onBack: () => void;
 }) {
   const { prompt } = props;
+  const [code, setCode] = useState("");
   if (!prompt) {
     return (
       <Screen title="Sign in" onBack={props.onBack}>
@@ -552,8 +560,21 @@ export function SignInView(props: {
       </Screen>
     );
   }
+  const name = prompt.service === "gdrive" ? "Google Drive" : "Dropbox";
+  if (props.done) {
+    return (
+      <Screen title={`Sign in to ${name}`} onBack={props.onBack}>
+        <Banner tone="success" title="Signed in">
+          Save Relay now keeps your saves in {name}
+          {props.done.user ? ` (${props.done.user})` : ""}.
+        </Banner>
+      </Screen>
+    );
+  }
+  const dropbox = prompt.service === "dropbox";
+  const typed = code.trim();
   return (
-    <Screen title={`Sign in to ${prompt.service === "gdrive" ? "Google Drive" : "Dropbox"}`} onBack={props.onBack}>
+    <Screen title={`Sign in to ${name}`} onBack={props.onBack}>
       <ErrorBanner message={props.error} />
       <div className="signin">
         <div className="qr-box">
@@ -568,8 +589,44 @@ export function SignInView(props: {
               <p className="code">{prompt.code}</p>
             </>
           )}
-          <p className="meta">{prompt.message}</p>
+          {dropbox ? (
+            <p className="meta">Open the page and allow Save Relay. Dropbox then shows a code: type it below.</p>
+          ) : (
+            <p className="meta">{prompt.message}</p>
+          )}
           <p className="meta">Expires {when(prompt.expires_at)}.</p>
+          {dropbox ? (
+            <form
+              className="signin-finish"
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (typed && !props.finishing) props.onFinish?.(typed);
+              }}
+            >
+              <label className="qr-label" htmlFor="signin-code">Code from Dropbox</label>
+              <input
+                id="signin-code"
+                data-focus="signin-code"
+                className="field"
+                type="text"
+                autoComplete="off"
+                autoCapitalize="off"
+                spellCheck={false}
+                value={code}
+                disabled={props.finishing}
+                onChange={(event) => setCode(event.target.value)}
+              />
+              <button data-focus="finish" type="submit" className="btn btn-primary" disabled={props.finishing || !typed}>
+                {props.finishing ? "Finishing…" : "Finish"}
+              </button>
+            </form>
+          ) : props.finishing ? (
+            <p className="meta" role="status">Waiting for you to finish on your phone…</p>
+          ) : props.error && props.onFinish ? (
+            <button data-focus="finish" className="btn" onClick={() => props.onFinish?.()}>
+              Check again
+            </button>
+          ) : null}
         </div>
       </div>
     </Screen>

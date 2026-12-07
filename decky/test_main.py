@@ -184,6 +184,46 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
                 self.assert_error(await self.plugin.run(command, args), "usage")
         self.spawn.assert_not_awaited()
 
+    async def test_dropbox_finish_code_goes_to_stdin_never_argv(self):
+        # #440: the panel finishes a Dropbox sign-in with the code typed on the controller.
+        self.process.communicate.return_value = (json.dumps({"ok": True, "command": "setup", "data": {}}).encode(), None)
+        await self.plugin._run("setup", {"service": "dropbox", "finish": True, "code": "  abc-123 "}, "owned-output")
+        self.assertEqual(self.spawn.call_args.args[1:], ("setup", "--service", "dropbox", "--finish", "--json"))
+        self.assertEqual(self.spawn.call_args.kwargs["stdin"], asyncio.subprocess.PIPE)
+        self.process.communicate.assert_awaited_with(b"abc-123\n")
+        for args in [
+            {"service": "dropbox", "finish": True, "code": ""},
+            {"service": "dropbox", "finish": True, "code": "a\nb"},
+            {"service": "dropbox", "finish": True, "code": 7},
+            {"service": "dropbox", "finish": True, "code": "x" * 513},
+            {"service": "dropbox", "no-browser": True, "code": "abc"},
+            {"service": "gdrive", "finish": True, "code": "abc"},
+            {"game": "g", "code": "abc"},
+        ]:
+            with self.subTest(args=args):
+                self.spawn.reset_mock()
+                command = "status" if "game" in args else "setup"
+                self.assert_error(await self.plugin.run(command, args), "usage")
+                self.spawn.assert_not_awaited()
+
+    async def test_sign_in_finish_waits_past_the_stall_timeout(self):
+        finished = asyncio.Event()
+        line = json.dumps({"ok": True, "command": "setup", "data": {}}).encode()
+
+        async def slow():
+            await asyncio.sleep(0.2)
+            return (line, None)
+
+        self.process.communicate.side_effect = slow
+        with patch.object(backend, "STALL_TIMEOUT", 0.05), patch.object(backend, "PROGRESS_POLL", 0.01):
+            envelope = json.loads(await self.plugin.run("setup", {"service": "gdrive", "finish": True}))
+        self.assertTrue(envelope["ok"], envelope)
+        self.assertEqual(self.spawn.call_args.kwargs["stdin"], asyncio.subprocess.DEVNULL)
+        with patch.object(backend, "SIGN_IN_CEILING", 0.05), patch.object(backend, "PROGRESS_POLL", 0.01):
+            self.process.returncode = None
+            self.process.kill.side_effect = finished.set
+            self.assert_error(await self.plugin.run("setup", {"service": "gdrive", "finish": True}), "io")
+
     async def test_launch_option_preserves_empty_current_and_app_ids_are_numeric(self):
         for command, args, expected in [
             ("launch-option", {"appid": 42, "current": ""}, ["42", "--current="]),

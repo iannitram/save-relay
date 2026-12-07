@@ -8,12 +8,13 @@ import type {
   InstallWrapData,
   LaunchOptionData,
   PendingChoice,
+  SetupData,
   SignInPrompt,
   StatusData,
   SteamGamesData,
   WhereData,
 } from "./api.ts";
-import { call, choose, PanelError, restore, signIn } from "./actions.ts";
+import { call, choose, finishSignIn, PanelError, restore, signIn } from "./actions.ts";
 import type { Bridge } from "./bridge.ts";
 import {
   ConflictView,
@@ -381,14 +382,42 @@ function Timeline(props: {
 function SignIn(props: { bridge: Bridge; onBack: () => void }) {
   const [prompt, setPrompt] = useState<SignInPrompt | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [finishing, setFinishing] = useState(false);
+  const [done, setDone] = useState<SetupData | null>(null);
+  // Each sign-in shown is one session; an answer for a session the person has left is dropped.
+  const session = useRef(0);
+  const finish = useCallback(
+    (shown: SignInPrompt, code?: string) => {
+      const mine = session.current;
+      setFinishing(true);
+      setError(null);
+      finishSignIn(props.bridge, shown.service === "dropbox" ? "dropbox" : "gdrive", code).then(
+        (data) => mine === session.current && setDone(data),
+        (e) => mine === session.current && setError(message(e)),
+      ).finally(() => mine === session.current && setFinishing(false));
+    },
+    [props.bridge],
+  );
+  const show = (next: SignInPrompt | null) => {
+    session.current += 1;
+    setPrompt(next);
+    setDone(null);
+    setFinishing(false);
+    setError(null);
+    // Google's device flow finishes by itself once the code is entered on the phone.
+    if (next?.service === "gdrive") finish(next);
+  };
   return (
     <SignInView
       prompt={prompt}
       error={error}
+      finishing={finishing}
+      done={done}
       onPick={(service) =>
-        signIn(props.bridge, service).then(setPrompt, (e) => setError(message(e)))
+        signIn(props.bridge, service).then(show, (e) => setError(message(e)))
       }
-      onBack={() => (prompt ? setPrompt(null) : props.onBack())}
+      onFinish={(code) => prompt && finish(prompt, code)}
+      onBack={() => (prompt ? show(null) : props.onBack())}
     />
   );
 }
