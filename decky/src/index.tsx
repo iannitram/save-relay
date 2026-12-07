@@ -2,14 +2,23 @@
 import { callable, definePlugin } from "@decky/api";
 import { Focusable, GamepadButton, PanelSection, staticClasses } from "@decky/ui";
 import type { GamepadEvent } from "@decky/ui";
-import { useMemo, useRef, useState } from "react";
+import { forwardRef, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { App } from "panel/App";
 import type { Envelope, HistoryData } from "panel/api";
 import type { ApiArgs, ApiCommand, Bridge } from "panel/bridge";
 import { deckyBridge, type RunBackend } from "./bridge.ts";
 import { readLaunchOption, writeLaunchOption, type SteamLaunchOptionsApi } from "./launch-options.ts";
-import { pressKey } from "../../panel/src/focus.ts";
-import { steamNavNode } from "./steam-nav.ts";
+import { ControlContext, type ControlComponent, type ControlProps } from "../../panel/src/control.tsx";
+import { FocusHostContext, markFocus, pressKey, type FocusHost } from "../../panel/src/focus.ts";
+import {
+  focusSteamNavNode,
+  isSteamNavElement,
+  shouldActivateControl,
+  STEAM_FOCUS_CLASS,
+  steamNavContainer,
+  steamNavControl,
+  type SteamNavHandle,
+} from "./steam-nav.ts";
 import panelTokens from "../../panel/src/tokens.css?inline";
 import panelCss from "../../panel/src/app.css?inline";
 import atkinsonFont from "../../panel/src/fonts/AtkinsonHyperlegible-Regular.ttf?asset";
@@ -60,14 +69,34 @@ const css = scoped(panelTokens + panelCss)
 .save-relay-decky .dialog-actions { flex-wrap: wrap; }
 .save-relay-decky .qr-box { width: 100%; height: auto; aspect-ratio: 1 / 1; }
 .save-relay-decky .row { flex-direction: column; align-items: flex-start; }
+.save-relay-decky .save-relay-nav > .choice-card { width: 100%; }
+.save-relay-decky .save-relay-focused > .btn,
+.save-relay-decky .save-relay-focused > .choice-card,
+.save-relay-decky .save-relay-focused > .ds-choice-card {
+  outline: 6px solid var(--focus);
+  outline-offset: 4px;
+  background: var(--surface-focus);
+}
+.save-relay-decky .save-relay-focused > .btn-primary { background: var(--accent); }
+.save-relay-decky .save-relay-focused > .btn-danger { background: var(--danger); }
 `;
 
-/** Translate Steam's controller events to the panel's existing DOM focus controls. */
+interface ControlNavEntry {
+  el: HTMLDivElement | null;
+  nav: { current: SteamNavHandle | null };
+}
+
+/** Mount the shared panel inside Decky, giving every control its own Steam navigation node. */
 function DeckyPanel({ run, picture }: {
   run: RunBackend;
   picture: (game: string, entry: string) => Promise<string | null>;
 }) {
   const root = useRef<HTMLDivElement>(null);
+  const navNodes = useRef(new WeakMap<HTMLElement, ControlNavEntry>()).current;
+  const steamNavActive = useRef(false);
+  const withinPanel = useRef(false);
+  const programmaticFocus = useRef(false);
+  const userMoveListeners = useRef(new Set<() => void>()).current;
   // Bumped when a picture arrives, so the timeline draws it then (it does not wait for them).
   const [, setArrived] = useState(0);
   const { bridge, pictures } = useMemo(() => {
@@ -103,7 +132,41 @@ function DeckyPanel({ run, picture }: {
     return { bridge, pictures };
   }, [run, picture]);
 
+  useEffect(() => {
+    const container = root.current;
+    if (!container) return;
+    const onFocusOut = (event: FocusEvent) => {
+      // Leaving for an element outside the panel (e.g. Decky's header) clears our focus state;
+      // a null relatedTarget means a focused control unmounted during a view transition.
+      if (event.relatedTarget instanceof Node && !container.contains(event.relatedTarget)) {
+        withinPanel.current = false;
+        for (const el of container.querySelectorAll<HTMLElement>("[data-focused]")) {
+          delete el.dataset.focused;
+        }
+      }
+    };
+    container.addEventListener("focusout", onFocusOut);
+    return () => container.removeEventListener("focusout", onFocusOut);
+  }, []);
+
+  const hasSteamNav = (container: HTMLElement): boolean => {
+    if (steamNavActive.current) return true;
+    if (isSteamNavElement(container, null)) {
+      steamNavActive.current = true;
+      return true;
+    }
+    for (const btn of container.querySelectorAll<HTMLElement>("[data-focus]")) {
+      const entry = navNodes.get(btn);
+      if (entry && isSteamNavElement(entry.el, entry.nav.current)) {
+        steamNavActive.current = true;
+        return true;
+      }
+    }
+    return false;
+  };
+
   const button = (event: GamepadEvent) => {
+    if (event.defaultPrevented) return;
     const keys: Partial<Record<GamepadButton, string>> = {
       [GamepadButton.DIR_UP]: "ArrowUp", [GamepadButton.DIR_DOWN]: "ArrowDown",
       [GamepadButton.DIR_LEFT]: "ArrowLeft", [GamepadButton.DIR_RIGHT]: "ArrowRight",
@@ -112,6 +175,15 @@ function DeckyPanel({ run, picture }: {
     const key = keys[event.detail.button];
     const container = root.current;
     if (!key || !container) return;
+    if (key === "Escape") {
+      if (!pressKey("Escape")) return;
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    // When Steam's navigation tree owns the control nodes, leave D-pad movement and A (onActivate)
+    // to Steam so DOM focus never moves onto a plain <button> outside its nav tree (#475).
+    if (hasSteamNav(container)) return;
     if (key === "Enter") {
       const active = container.ownerDocument.activeElement;
       const target = active instanceof HTMLElement && container.contains(active) && active.dataset.focus
@@ -122,10 +194,110 @@ function DeckyPanel({ run, picture }: {
     event.preventDefault();
     event.stopPropagation();
   };
+  const buttonRef = useRef(button);
+  buttonRef.current = button;
+
+  const focusHost = useMemo<FocusHost>(() => ({
+    focus(el) {
+      const entry = navNodes.get(el);
+      const container = root.current;
+      const active = steamNavActive.current
+        || isSteamNavElement(entry?.el ?? null, entry?.nav.current ?? null)
+        || (container !== null && isSteamNavElement(container, null));
+      if (!active) return false;
+      steamNavActive.current = true;
+      // Do not steal Steam's focus from Decky's header on initial mount; once the user is inside
+      // the panel, move Steam's focus to the target control's own <Focusable> node.
+      if (!withinPanel.current) return true;
+      if (entry) {
+        programmaticFocus.current = true;
+        try {
+          focusSteamNavNode(entry.el, entry.nav.current);
+          markFocus(el);
+        } finally {
+          programmaticFocus.current = false;
+        }
+      }
+      return true;
+    },
+    onUserMove(listener) {
+      userMoveListeners.add(listener);
+      return () => { userMoveListeners.delete(listener); };
+    },
+  }), [navNodes, userMoveListeners]);
+
+  const DeckyControl = useMemo<ControlComponent>(() => {
+    return forwardRef<HTMLButtonElement, ControlProps>(function DeckyControl(props, forwardedRef) {
+      const btnRef = useRef<HTMLButtonElement | null>(null);
+      const nodeRef = useRef<HTMLDivElement | null>(null);
+      const navRef = useRef<SteamNavHandle | null>(null);
+      const navigable = !props.disabled && props["data-focus"] !== undefined;
+
+      const setButtonRef = (el: HTMLButtonElement | null) => {
+        btnRef.current = el;
+        if (typeof forwardedRef === "function") forwardedRef(el);
+        else if (forwardedRef) forwardedRef.current = el;
+      };
+
+      useLayoutEffect(() => {
+        const btn = btnRef.current;
+        if (!btn || !navigable) return;
+        const entry: ControlNavEntry = { el: nodeRef.current, nav: navRef };
+        navNodes.set(btn, entry);
+        return () => { navNodes.delete(btn); };
+      }, [navigable]);
+
+      if (!navigable) return <button {...props} ref={setButtonRef} />;
+
+      return (
+        <Focusable
+          ref={nodeRef}
+          className="save-relay-nav"
+          focusClassName={STEAM_FOCUS_CLASS}
+          noFocusRing
+          {...steamNavControl}
+          {...({ navRef } as Record<string, unknown>)}
+          onButtonDown={(e: GamepadEvent) => buttonRef.current(e)}
+          onActivate={(e: CustomEvent) => {
+            const btn = btnRef.current;
+            if (!btn || !shouldActivateControl(e, btn)) return;
+            withinPanel.current = true;
+            e.preventDefault?.();
+            e.stopPropagation?.();
+            btn.click();
+          }}
+          onGamepadFocus={() => {
+            steamNavActive.current = true;
+            withinPanel.current = true;
+            markFocus(btnRef.current);
+            if (!programmaticFocus.current) {
+              for (const listener of userMoveListeners) listener();
+            }
+          }}
+          onGamepadBlur={() => {
+            if (btnRef.current) delete btnRef.current.dataset.focused;
+          }}
+        >
+          <button {...props} ref={setButtonRef} />
+        </Focusable>
+      );
+    });
+  }, [navNodes, userMoveListeners]);
+
   return (
-    <Focusable className="save-relay-decky" ref={root} onButtonDown={button} noFocusRing {...steamNavNode}>
+    <Focusable
+      className="save-relay-decky"
+      ref={root}
+      onButtonDown={(e: GamepadEvent) => buttonRef.current(e)}
+      noFocusRing
+      {...steamNavContainer}
+    >
       <style>{css}</style>
-      <App bridge={bridge} pictureUrl={(game, entry) => pictures.get(JSON.stringify([game, entry])) ?? null} />
+      <FocusHostContext.Provider value={focusHost}>
+        <ControlContext.Provider value={DeckyControl}>
+          <App bridge={bridge} pictureUrl={(game, entry) => pictures.get(JSON.stringify([game, entry])) ?? null} />
+        </ControlContext.Provider>
+      </FocusHostContext.Provider>
     </Focusable>
   );
 }
