@@ -40,7 +40,7 @@ jobs:
       # The home-network hub (#433): its own feature, so its lint and tests run here too.
       - run: cargo clippy --all-targets --features hub -- -D warnings
       - run: 'cargo test --features hub --lib hub::'
-      - run: cargo test --features hub --test hub_home_network
+      - run: cargo test --features hub --test hub_home_network --test hub_pair
 
   mobile:
     # The C interface (`src/ffi.rs`, `include/save_relay.h`) cross-built for the two phone targets

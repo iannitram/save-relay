@@ -528,6 +528,7 @@ pub fn exit_code(error: &Error) -> i32 {
         | Error::IntegrityFailed(_)
         | Error::DestinationConflict(_)
         | Error::Busy(_)
-        | Error::Hub(_) => 1,
+        | Error::Hub(_)
+        | Error::Pairing(_) => 1,
     }
 }

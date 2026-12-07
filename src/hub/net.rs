@@ -61,10 +61,12 @@ pub(crate) fn connect_home<T>(
 
 /// This device's address on the home network, if it has one: the local address of the route to
 /// a private address. Nothing is sent (a UDP `connect` only picks the route). `None` when the
-/// route's address is not on the home network, or is loopback.
+/// route's address is not on the home network, or is loopback. The probe is 10.255.255.254, not
+/// the source's 10.255.255.255: that is the broadcast address of a 10/8 network, and a UDP `connect`
+/// to a broadcast address is refused without `SO_BROADCAST`, so a LAN on 10.x/8 found nothing.
 pub fn local_home_address() -> Option<IpAddr> {
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
-    socket.connect((Ipv4Addr::new(10, 255, 255, 255), 9)).ok()?;
+    socket.connect((Ipv4Addr::new(10, 255, 255, 254), 9)).ok()?;
     let ip = socket.local_addr().ok()?.ip();
     (is_home_network(ip) && !ip.is_loopback()).then_some(ip)
 }
@@ -127,6 +129,24 @@ mod tests {
             let mut bytes = Vec::new();
             receiver.read_to_end(&mut bytes).unwrap();
             assert!(bytes.is_empty());
+        }
+    }
+
+    #[test]
+    fn an_ipv4_mapped_address_is_never_home_even_when_private() {
+        // `is_home_network` judges an IPv6 address as IPv6: a mapped private IPv4 address is in
+        // none of the IPv6 home ranges. A peer that shows up that way is refused, never waved
+        // through as the IPv4 address it maps.
+        for address in [
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "::ffff:172.16.0.1",
+            "::ffff:192.168.1.1",
+            "::ffff:169.254.1.1",
+            "::ffff:100.64.0.1",
+            "::ffff:8.8.8.8",
+        ] {
+            assert!(!is_home_network(ip(address)), "{address}");
         }
     }
 
