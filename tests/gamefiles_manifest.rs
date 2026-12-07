@@ -592,10 +592,30 @@ mod writer {
         assert!(!dir.0.join("manifest.json").exists());
         assert!(!dir.0.join("manifest.json.tmp").exists());
 
-        // Even if total_bytes also matches the forged size, the disk check refuses it.
+        // Even if total_bytes also matches the forged size, the parse-back check refuses it.
         manifest.total_bytes = 99;
         assert!(manifest.write_to(&dir.0).is_err());
         assert!(!dir.0.join("manifest.json").exists());
+        assert!(!dir.0.join("manifest.json.tmp").exists());
+    }
+
+    #[test]
+    fn write_refuses_when_a_file_changed_size_on_disk_after_the_scan() {
+        // The manifest parses back to itself; only the on-disk size check (before any temp
+        // file is made) can catch this, and an old manifest is left as it was.
+        let dir = TempDir::new("disk-size");
+        fs::write(dir.0.join("romfs.pak"), b"abc").unwrap();
+        fs::write(dir.0.join("manifest.json"), b"old").unwrap();
+        let manifest = Manifest::scan(&dir.0, "app", None, None).unwrap();
+        fs::write(dir.0.join("romfs.pak"), b"abcdef").unwrap();
+        let err = manifest.write_to(&dir.0).unwrap_err();
+        assert!(err.to_string().contains("6 bytes"), "{err}");
+        assert_eq!(fs::read(dir.0.join("manifest.json")).unwrap(), b"old");
+        assert!(!dir.0.join("manifest.json.tmp").exists());
+
+        fs::remove_file(dir.0.join("romfs.pak")).unwrap();
+        assert!(manifest.write_to(&dir.0).is_err());
+        assert_eq!(fs::read(dir.0.join("manifest.json")).unwrap(), b"old");
         assert!(!dir.0.join("manifest.json.tmp").exists());
     }
 
