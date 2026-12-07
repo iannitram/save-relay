@@ -637,6 +637,13 @@ fn commit(mut staged: Staged, safety: Option<Safety<'_>>) -> Result<(Counts, Opt
         to_move.push(path);
     }
     to_move.extend(parts.iter().map(|(_, target)| target.clone()));
+    // K4: refuse any symlink below `saves_dir` before copying or touching anything on disk.
+    for path in &to_move {
+        if let Err(err) = check_no_link(saves_dir, path) {
+            rollback(&[], &parts, &[]);
+            return Err(err);
+        }
+    }
     // K6: keep what is about to be replaced, and refuse when the game wrote since the scan.
     let mut copy = None;
     if let Some(safety) = safety {
@@ -667,8 +674,7 @@ fn commit(mut staged: Staged, safety: Option<Safety<'_>>) -> Result<(Counts, Opt
     }
     for path in &to_move {
         if let Err(err) = check_no_link(saves_dir, path) {
-            rollback(&[], &parts, &moved);
-            return Err(err);
+            return Err(drop_copy(&copy, rollback(&[], &parts, &moved), err));
         }
         if let Err(err) = set_aside(path, &mut moved) {
             return Err(drop_copy(&copy, rollback(&[], &parts, &moved), err));
@@ -697,8 +703,8 @@ fn commit(mut staged: Staged, safety: Option<Safety<'_>>) -> Result<(Counts, Opt
     let mut placed: Vec<PathBuf> = Vec::new();
     for (part, target) in &parts {
         if let Err(err) = check_no_link(saves_dir, target) {
-            rollback(&placed, &parts, &moved);
-            return Err(err);
+            let whole = rollback(&placed, &parts, &moved);
+            return Err(drop_copy(&copy, whole, err));
         }
         if let Err(e) = rename(part, target) {
             let whole = rollback(&placed, &parts, &moved);
@@ -1117,5 +1123,121 @@ mod tests {
         assert_eq!(counts.deleted, 0);
         assert_eq!(fs::read(saves.join("save.sav")).unwrap(), b"new");
         assert_eq!(names(&saves), ["save.sav"]);
+    }
+
+    /// K4 + K6: a symlink appearing after the safety copy (before set_aside) stops the pull,
+    /// rolls back any already-moved file, and drops the safety copy.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_appearing_before_set_aside_rolls_back_and_drops_the_copy() {
+        let remote = MemoryRemote::new();
+        let (entry, wanted) = publish(
+            &remote,
+            "link-before-aside",
+            &[("a.sav", b"new-a"), ("b.sav", b"new-b")],
+        );
+        let saves = folder("link-before-aside-saves");
+        let outside = folder("link-before-aside-outside");
+        fs::write(saves.join("a.sav"), b"old-a").unwrap();
+        fs::write(outside.join("secret"), b"outside").unwrap();
+        let local = scan(&saves, &["**".to_string()], &[]).unwrap();
+        let root = folder("link-before-aside-safety");
+        let dir = saves.clone();
+        let target = outside.join("secret");
+        GUARD_HOOK.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(move |point| {
+                if point == "copied" {
+                    std::os::unix::fs::symlink(&target, dir.join("b.sav")).unwrap();
+                }
+            }))
+        });
+        let result = download_entry_guarded(
+            &remote,
+            &Layout::new("root").unwrap(),
+            GAME,
+            &entry,
+            &wanted,
+            &saves,
+            &local,
+            Safety {
+                root: &root,
+                now: 1_793_476_260,
+            },
+        );
+        GUARD_HOOK.with(|cell| *cell.borrow_mut() = None);
+        match result {
+            Err(Error::Io(message)) => {
+                assert!(message.contains("b.sav"), "{message}");
+                assert!(message.contains("symbolic link"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(fs::read(saves.join("a.sav")).unwrap(), b"old-a");
+        assert_eq!(fs::read(outside.join("secret")).unwrap(), b"outside");
+        assert_eq!(names(&saves), ["a.sav", "b.sav"]);
+        assert!(names(&root).is_empty(), "complete rollback drops the copy");
+    }
+
+    /// K4 + K6: a symlink appearing before placement stops the pull, rolls every set-aside save
+    /// back, and drops the safety copy when rollback succeeds whole.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_appearing_before_placement_rolls_back_and_drops_the_copy() {
+        let outside = folder("link-before-place-outside");
+        fs::write(outside.join("secret"), b"outside").unwrap();
+        let target = outside.join("secret");
+        let (result, saves, root) = guarded_pull("link-before-place", None, move |point, saves| {
+            if point == "moved" {
+                std::os::unix::fs::symlink(&target, saves.join("a.sav")).unwrap();
+            }
+        });
+        match result {
+            Err(Error::Io(message)) => {
+                assert!(message.contains("a.sav"), "{message}");
+                assert!(message.contains("symbolic link"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(fs::read(saves.join("a.sav")).unwrap(), b"old-a");
+        assert_eq!(fs::read(saves.join("b.sav")).unwrap(), b"old-b");
+        assert_eq!(fs::read(outside.join("secret")).unwrap(), b"outside");
+        assert_eq!(names(&saves), ["a.sav", "b.sav"]);
+        assert!(names(&root).is_empty(), "complete rollback drops the copy");
+    }
+
+    /// K4 + K6: when rollback after a `check_no_link` failure cannot put a set-aside save back,
+    /// the safety copy is kept and named in the error.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_before_placement_with_incomplete_rollback_keeps_the_copy() {
+        let outside = folder("link-stuck-outside");
+        fs::write(outside.join("secret"), b"outside").unwrap();
+        let target = outside.join("secret");
+        let (result, _saves, root) = guarded_pull("link-stuck", None, move |point, saves| {
+            if point == "moved" {
+                std::os::unix::fs::symlink(&target, saves.join("a.sav")).unwrap();
+                fs::create_dir(saves.join("b.sav")).unwrap();
+                fs::write(saves.join("b.sav").join("x"), b"x").unwrap();
+            }
+        });
+        let copies = names(&root);
+        assert_eq!(copies.len(), 1, "incomplete rollback keeps the copy");
+        match result {
+            Err(Error::Io(message)) => {
+                assert!(message.contains("a.sav"), "{message}");
+                assert!(message.contains("symbolic link"), "{message}");
+                assert!(message.contains(&copies[0]), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            fs::read(root.join(&copies[0]).join("a.sav")).unwrap(),
+            b"old-a"
+        );
+        assert_eq!(
+            fs::read(root.join(&copies[0]).join("b.sav")).unwrap(),
+            b"old-b"
+        );
+        assert_eq!(fs::read(outside.join("secret")).unwrap(), b"outside");
     }
 }

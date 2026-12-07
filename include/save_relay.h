@@ -106,7 +106,7 @@ char *save_relay_init(const SaveRelayHost *host);
  * stamp>/`, where <data> is the data folder the host gives (the app's own data folder on a
  * phone, never the saves folder); `data.safety_copy` names that folder, or is null when nothing
  * was replaced, and the newest three per game are kept (K6). A failed copy, or a save the game
- * wrote during the pull, answers error code "io_error" with nothing replaced. A push to an
+ * wrote during the pull, answers error code "io" with nothing replaced. A push to an
  * account that is full, where the service says so (Dropbox insufficient_space, a WebDAV 507,
  * Drive storageQuotaExceeded), answers error code "account_full": nothing was written, and the
  * push works again once space is freed in that account. */
