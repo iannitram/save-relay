@@ -13,11 +13,15 @@
 //! - `stream`: the byte stream every hub protocol runs over (`Stream`), a TCP one that refuses a
 //!   peer outside the home network before a byte is sent (`TcpHubStream`), and an in-memory pair
 //!   for tests (`MemoryHubStream`).
+//! - `discover`: announce a hub, and find one, over mDNS: one service for every app, the app id
+//!   in the TXT record (`announce`, `discover`, `SERVICE`).
 //!
 //! Failures are `Error::Hub`, code `hub`; the message never carries a key or a file's bytes.
 
+pub mod discover;
 pub mod net;
 pub mod stream;
 
+pub use discover::{announce, discover, Announcement, Found, SERVICE};
 pub use net::{is_home_network, local_home_address, local_tailnet_address, pick_listen_addresses};
 pub use stream::{MemoryHubStream, Stream, TcpHubStream, IO_TIMEOUT};

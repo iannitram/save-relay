@@ -37,7 +37,7 @@ panel-dist = []
 ffi = []
 # The home-network hub (`src/hub.rs`, #433): find the build computer on the home network, pair
 # once, pull the prepared game from it. Off by default; its crates come with its pieces.
-hub = []
+hub = ["dep:mdns-sd"]
 # No system libraries, so the core builds for Linux, Windows, macOS, Android and iOS
 # (`ring`, under rustls, compiles its own bundled C: docs/code-map.md, rules).
 [dependencies]
@@ -62,6 +62,10 @@ ureq = { version = "2.12", optional = true, default-features = false, features =
 # Wipes passwords and tokens from memory when they are dropped (`creds::Secret`, K8): pure Rust,
 # MIT OR Apache-2.0, no platform code; already in the tree under rustls and keyring.
 zeroize = "1"
+# mDNS announce and discover for the home-network hub (`src/hub/discover.rs`, #433, feature
+# `hub`): pure Rust, Apache-2.0 OR MIT, the version ACNH-Universal uses; no default features
+# (no logging).
+mdns-sd = { version = "0.21.7", optional = true, default-features = false }
 
 # Handle-relative, no-follow file operations for the game-file engine (src/gamefiles/fsx.rs).
 [target.'cfg(unix)'.dependencies]

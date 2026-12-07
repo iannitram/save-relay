@@ -41,6 +41,7 @@ jobs:
       - run: cargo clippy --all-targets --features hub -- -D warnings
       - run: cargo test --features hub --lib hub::
       - run: cargo test --features hub --test hub_home_network
+      - run: cargo test --features hub --test hub_discover
 
   mobile:
     # The C interface (`src/ffi.rs`, `include/save_relay.h`) cross-built for the two phone targets
