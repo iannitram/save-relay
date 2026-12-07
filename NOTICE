@@ -32,12 +32,16 @@ addresses, and the hub's byte streams (renamed from `Transport` to `Stream`), po
 from crates/core/src/hub.rs and crates/core/src/hub/host.rs at commit
 5d403cb8482ff1f558d18790abf856a815b4292d;
 tests/hub_home_network.rs from crates/core/tests/hub_home_network.rs.
+Used in src/hub/peers.rs (the paired-devices file, from crates/core/src/hub.rs) and
+src/hub/session.rs (the hub's pairing window, from crates/core/src/hub/pair.rs, ACNH
+#822), at the same commit.
 Parts of that hub code were adapted there from totk-universal (below).
 
 totk-universal (https://github.com/iannitram/totk-universal), MIT licence
 Copyright (c) 2026 iannitram
-The home-network hub's discovery and transport, used in src/hub/ through
-ACNH-Universal's port of crates/core/src/hub.rs (lines 27-285 there) at commit
+The home-network hub's discovery and transport, and src/hub/peers.rs's
+peers-file handling, adapted through ACNH-Universal's port of
+crates/core/src/hub.rs (lines 27-285 there) at commit
 80148e16e60b5ca5d34ca87d3ef3360567490352. Its licence:
 
 MIT License
