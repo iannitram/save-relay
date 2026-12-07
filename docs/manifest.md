@@ -8,7 +8,7 @@ There is one manifest per game, because each game has its own revision, history 
 | Field | Description |
 |-------|-------------|
 | `format` | 1 normally; 2 with `strict_scope: true` |
-| `id` | The game id: 1-64 characters of `a-z`, `0-9`, `-`, starting with a letter or digit. It names the game's folder on the server |
+| `id` | The game id: 1-64 characters of `a-z`, `0-9`, `-`, starting with a letter or digit, and not a Windows device name (`con`, `prn`, `aux`, `nul`, `com0`-`com9`, `lpt0`-`lpt9`). It names the game's folder on the server |
 | `name` | A display name, not empty |
 | `saves` | The saves folder template per platform; at least one, unless `saves_from` is set |
 | `saves_from` | The only value is `"launcher"`: the launcher always passes `--saves-dir`, so `saves` may be `{}` |
@@ -77,11 +77,16 @@ A `saves_from` game requires it.
 
 ### Ports with save slots
 
-Pass the selected slot's folder as `--saves-dir <slot-folder>` and pass `--slot <n>` (1 through 10)
-on every save-relay command for that game. Each slot then has an independent server id such as
-`<game>-slot-3`, with its own current save and history. The slot folder is also recorded with the
-local last-sync state; if the launcher changes folders under one id, save-relay treats the old
-record as absent and uses the first-sync rules rather than comparing saves across folders.
+Pass the selected slot's folder as `--saves-dir <slot-folder>` and pass `--slot <n>` (`n` from 1
+to 10) on every save-relay command for that game (`pull`, `push`, `status`, `history`, `repair`,
+`restore`, `answer`, `picture`, and `wrap` with `--game`). Each slot gets the server and local id
+`<game id>-slot-<n>` (for example `demo-game-slot-3`), with its own revision, history, mark and
+last-sync record. The full `<game id>-slot-<n>` must still fit the 64-character id rule (so a base
+id used with slots 1-10 is at most 56 characters, or 57 for 1-9). On the CLI, `--manifest` may
+carry either `<game id>` or `<game id>-slot-<n>`. On the C interface (no `--slot` flag), put
+`<game id>-slot-<n>` in the manifest's `id` and pass the same id to `save_relay_history`. If the
+folder changes under one id, save-relay treats the old last-sync record as absent and uses
+first-sync rules rather than comparing saves across folders.
 
 For launchers adopting `v1.0.0-rc.2`, use the [versioned argv contract](../examples/slot-contract-v1.0.0-rc.2.json)
 as an integration fixture. Substitute each placeholder in its own argument, and validate that
@@ -90,12 +95,9 @@ slot and folder when retrying a conflict. For `history`, pass the slot even thou
 needed. Test two distinct populated slots and an empty third, including history and conflict
 resolution, before migrating an existing launcher; see [issue #301](https://github.com/iannitram/save-relay/issues/301).
 
-The suffixed response identity provides an explicit check for a launcher that knows it selected a
-slot. The helper cannot tell whether an omitted `--slot` was accidental: ordinary unslotted games
-may legitimately move their saves folder. Do not infer slot identity from directory names. A future
-opt-in declaration could require slot identity, but would need explicit version negotiation so an
-older helper cannot silently ignore it. Until then, launchers must supply `--slot` and reject an
-unexpected response identity themselves.
+The helper cannot tell whether an omitted `--slot` was accidental, because unslotted games may
+move their saves folder. Do not infer slot identity from directory names; supply `--slot` (or a
+slot-suffixed manifest id on the C interface) and check `data.game` on every response.
 
 ### Several games in one saves folder
 
