@@ -59,6 +59,10 @@ jobs:
       # The configuration a phone build uses (no `http`, no `keyring`), run on the host: the
       # whole suite, not only the two files the `bindings` job runs.
       - run: cargo test --no-default-features --features ffi
+      # The home-network hub (#433): its own feature, so its lint and tests run here too.
+      - run: cargo clippy --all-targets --features hub -- -D warnings
+      - run: 'cargo test --features hub --lib hub::'
+      - run: cargo test --features hub --test hub_home_network
 
   msrv:
     # `rust-version` in Cargo.toml is the oldest toolchain the crate builds with. This job reads

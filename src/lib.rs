@@ -19,6 +19,8 @@ pub mod gamefiles;
 pub mod gdrive;
 pub mod glob;
 pub mod http;
+#[cfg(feature = "hub")]
+pub mod hub;
 pub mod layout;
 pub mod local;
 pub mod lock;

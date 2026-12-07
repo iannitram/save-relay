@@ -38,6 +38,9 @@ panel-dist = []
 # its own network and credential store through callbacks, so a mobile build needs neither `http`
 # nor `keyring`: `--no-default-features --features ffi`.
 ffi = []
+# The home-network hub (`src/hub.rs`, #433): find the build computer on the home network, pair
+# once, pull the prepared game from it. Off by default; its crates come with its pieces.
+hub = []
 # No system libraries, so the core builds for Linux, Windows, macOS, Android and iOS
 # (`ring`, under rustls, compiles its own bundled C: docs/code-map.md, rules).
 [dependencies]

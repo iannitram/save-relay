@@ -194,7 +194,6 @@ export function AddGamesView(props: {
             {games.map((game) => {
               const isAdded = added(game);
               const canAdd = game.saves !== "none";
-              const label = isAdded ? "Remove" : canAdd ? "Add" : "Unavailable";
               return (
                 <li key={game.app_id}>
                   <Control
@@ -207,13 +206,15 @@ export function AddGamesView(props: {
                     <span className="name label" style={{ minWidth: 0 }}>{game.name}</span>
                     <span className="meta">
                       {game.steam_cloud === "no" ? "No Steam Cloud" : game.steam_cloud === "yes" ? "Steam Cloud" : "Unknown"}
-                      {game.saves === "none" ? " · Saves folder not known" : ` · Saves: ${game.saves}`}
+                      {game.saves === "none" ? " · Saves folder not known" : " · Saves folder known"}
                     </span>
                     {isAdded ? <>
                       <span className="badge badge-success">Added</span>
                       <span className="btn">Remove</span>
-                    </> : (
-                      <span className={`btn ${canAdd ? "btn-primary" : ""}`}>{props.busyAppId === game.app_id ? "Working…" : label}</span>
+                    </> : canAdd ? (
+                      <span className="btn btn-primary">{props.busyAppId === game.app_id ? "Working…" : "Add"}</span>
+                    ) : (
+                      <span>Unavailable</span>
                     )}
                   </Control>
                 </li>

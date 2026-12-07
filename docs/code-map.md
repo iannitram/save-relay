@@ -204,6 +204,7 @@ The JSON records `LocalStore` writes, and `steam/cloud.json` through the same wr
 | `src/service.rs` | present | `Service` (`ALL`, keys, labels), credential account names, `open` / `open_with`, `open_game_source` (the `GameSource` of the configured service, Nextcloud, Dropbox or Drive, with its token source), `storing_rotation` (runs a command with a rotated refresh token stored when it is issued; used by the CLI, the game-file commands and the C interface) | `webdav`, `dropbox`, `gdrive`, `oauth`, `creds` |
 | `src/webdav.rs` | present | URL and path encoding, `parse_propfind`, `WebDav` (`If-Match`, `rev/` claims), `http_warning` for plain `http://`, `GameSource` (Range reads, strong ETag as identity, `If-Match` on resume). A save over its stream threshold goes up as one streamed PUT (`Transport::send_streaming`). No retry | `Remote`, `http` |
 | `src/webdav/upload.rs` | present (#385) | the publisher's Nextcloud part (#328): `upload_large` through Nextcloud chunked upload v2 (`MKCOL` an upload folder under `remote.php/dav/uploads/<user>/`, `PUT` numbered chunks of `MIN_CHUNK` (5 MiB) to `MAX_CHUNK` with `Destination` and `OC-Total-Length`, `MOVE .file`); the folder name binds path, size, chunk size and SHA-256, so a later call resumes by listing it and sending only missing or wrong-size chunks; a server without chunking (rclone) gets one streamed PUT up to `PLAIN_PUT_MAX` (4 GiB), refused above it; every result is size-checked and read back against its SHA-256 | `webdav`, `http` |
+| `src/hub.rs`, `src/hub/{net,stream}.rs` | piece 1 of #433 (feature `hub`) | the home-network hub, ported from ACNH-Universal in pieces: `net` (`is_home_network`: loopback, 10/8, 172.16/12, 192.168/16, 169.254/16, the tailnet's 100.64/10, fc00::/7, fe80::/10; `local_home_address`, `local_tailnet_address`, `pick_listen_addresses`), `stream` (`Stream`, `IO_TIMEOUT` 5 min, `TcpHubStream` that refuses a peer outside the home network before connecting or using it, `MemoryHubStream` for tests). Failures are `Error::Hub` (code `hub`). Discovery, pairing, the sealed transfer, the pull through `gamefiles::engine` and the host follow (#433) | `error` |
 | `src/dropbox.rs` | present | API v2 request builders and answer table, `Dropbox` with rev-checked uploads, range reads (`GameSource`, the file revision as identity); a save over its stream threshold goes up through the upload session in `SYNC_UPLOAD_CHUNK` (8 MiB) requests (`with_streaming` sets both) | `Remote`, `http`, `oauth` |
 | `src/dropbox/upload.rs` | present (#349) | the publisher's Dropbox part (#328): `content_hash`, `matching_file`, `upload_large` through an upload session with resume from a cursor and a size and hash check on the commit; also save sync's large-file path (K5) | `dropbox`, `http` |
 | `src/gdrive.rs`, `src/gdrive/guard.rs` | present | Drive v3 queries and parsers, oldest-wins path resolution, the claim guard (`LEASE_SECS` 120, `SLOW_SECS` 60, `MAX_HOPS` 3), `GameSource` (Range reads of `drive.file` files, file id and version as identity); a save over its stream threshold goes up as a resumable upload in `UPLOAD_CHUNK` (8 MiB) requests, resuming from Drive's 308 `Range` (`with_streaming` sets both) | `Remote`, `http`, `oauth` |
@@ -395,7 +396,7 @@ A `pull` answer:
 | Code | Meaning |
 |---|---|
 | 0 | done, including `offline` and `deferred` |
-| 1 | `io`, `integrity_failed`, `destination_conflict`, `storage_full`, `busy` |
+| 1 | `io`, `integrity_failed`, `destination_conflict`, `storage_full`, `busy`, `hub` |
 | 2 | `usage`, `manifest_invalid`, `game_unknown`, `no_such_entry`, `save_location_unclear`, `steam_not_found`, `steam_running`, `no_pending_choice` |
 | 3 | `conflict`: a choice is needed, nothing changed |
 | 4 | `not_set_up`, `auth_failed`, `credentials`, `reauth_needed`, `sign_in_failed`, `token_not_stored` |
@@ -410,6 +411,8 @@ On `main` before #331 (19, `Error::code` in `src/error.rs`): `usage` · `manifes
 Added by #331 (25 in all): `range_unsupported` · `remote_changed` (also a replaced revision, `RemoteRevised`) · `integrity_failed` · `destination_conflict` · `busy` · `not_yet_uploaded`. Added by K8 (#380, 26 in all): `token_not_stored` (the service rotated the refresh token and the credential store refused it; exit 4, class `fatal`). Added by #420 (27 in all): `download_host_blocked` (class `fatal`; carries the content host's name; raised by `gamefiles::engine`'s `HostWatch` after 3 content-host failures in a row while `GameSource::api_reachable` answers; Dropbox only, `GameSource::content_host` is `None` for Nextcloud and Drive). Classes (`error.class`): `retryable` (unreachable, rate limited, busy, a replaced revision, a retryable server status), `not_yet_uploaded`, `reauth_needed` (not set up, auth failed, reauth needed) and `fatal` (everything else).
 
 Added by #371 (29 in all): `storage_full` (game files: the device has too little free space for what is still to fetch, checked before a file is fetched, or a write hit a full volume; class `fatal` until space is freed) · `account_full` (any upload: the service said the account is full, which is Dropbox `insufficient_space`, a WebDAV 507 or Drive `storageQuotaExceeded`; class `fatal`). A full account a service reports another way is still `server_error`. The WebDAV client's value for a 507 stays `Error::Server("PUT <path>: 507")` (the locked `tests/webdav_write.rs` pins it); `Error::code` and its text read that shape as `account_full` (`error::webdav_full`).
+
+Added by #433 (30 in all): `hub` (the home-network hub, feature `hub`: a peer outside the home network, or a hub protocol failure; exit 1, class `fatal`; the message never carries a key or a file's bytes).
 
 ### The launcher's flow
 
@@ -426,13 +429,14 @@ A wrapped game has no launcher: at `conflict` or `held`, `wrap` writes a pending
 
 ## Tests and CI
 
-114 integration test files in `tests/`, plus inline test modules in `src/sync.rs`, `src/transfer.rs`, `src/cli/game_files.rs`, `src/gamefiles/engine.rs`, `src/gamefiles/fsx.rs`, `src/error.rs`, `src/ffi.rs`, `src/clients.rs`, `src/gdrive.rs`, `src/platform.rs`, `src/creds.rs` and `src/creds/wipe.rs` (the wipe tests always, the keyring tests only with feature `keyring`) and `src/wrap.rs` (only on Windows).
+115 integration test files in `tests/`, plus inline test modules in `src/hub/net.rs`, `src/hub/stream.rs`, `src/sync.rs`, `src/transfer.rs`, `src/cli/game_files.rs`, `src/gamefiles/engine.rs`, `src/gamefiles/fsx.rs`, `src/error.rs`, `src/ffi.rs`, `src/clients.rs`, `src/gdrive.rs`, `src/platform.rs`, `src/creds.rs` and `src/creds/wipe.rs` (the wipe tests always, the keyring tests only with feature `keyring`) and `src/wrap.rs` (only on Windows).
 
 | Area | Test files |
 |---|---|
 | Pure core | `glob`, `stamp`, `layout`, `platform`, `manifest`, `manifest_saves_from`, `manifest_drift`, `state`, `plan`, `plan_held`, `retention`, `presence`, `card`, `scan`, `api`, `api_contract` |
 | Storage interface | `remote`, `remote_contract`, `memory_remote_move_into_self`, `transfer`, `http_transport`, `bounded_reads` (K5: bounds and streamed uploads on all three services) |
 | WebDAV | `webdav_urls`, `webdav_propfind`, `webdav_read`, `webdav_write`, `webdav_move`, `webdav_http_warning`; `webdav_live` (ignored); `cli_webdav` (CI `integration`) |
+| Hub | `hub_home_network` (feature `hub`; ported from ACNH-Universal); inline in `src/hub/net.rs` and `src/hub/stream.rs` |
 | Dropbox, Drive | `dropbox_requests`, `dropbox_answers`, `dropbox_backend`, `fake_dropbox`, `gdrive_answers`, `gdrive_guard`, `drive_backend`, `fake_drive`, `account_full` (a full account on all three, #371); `live_services` (ignored, owner sign-in) |
 | OAuth, credentials | `oauth_pkce`, `oauth_urls`, `oauth_tokens`, `oauth_token_source`, `oauth_flows`, `oauth_platform`, `oauth_stray_request`, `creds`, `creds_file`, `service` |
 | Engine | `sync_pull_push`, `sync_history`, `sync_restore_validates`, `sync_mark`, `sync_where`, `sync_cards`, `sync_rev_marker`, `sync_same_second`, `sync_safety_copy`, `sync_services`, `game_lock`, `repair`, `shared_save_layout`, `local`, `pending`, `baton` |
@@ -450,7 +454,7 @@ Fixtures: `tests/fixtures/` (`games/`, `saves/`, `sidecar/`, `steam/`, `steam-ga
 
 | Job | Runners | Does |
 |---|---|---|
-| `rust` | Linux, Windows, macOS | fmt; clippy with default, no and `ffi` features; build; test with default features, with `--features ffi`, and with `--no-default-features --features ffi` (the phone configuration, whole suite) |
+| `rust` | Linux, Windows, macOS | fmt; clippy with default, no, `ffi` and `hub` features; build; test with default features, with `--features ffi`, and with `--no-default-features --features ffi` (the phone configuration, whole suite), and the hub's tests with `--features hub` (`--lib hub::`, then `--test hub_home_network`) |
 | `msrv` | Linux | `cargo check --locked --all-targets` with the toolchain `Cargo.toml`'s `rust-version` names, with `--features ffi` and with `--no-default-features --features ffi` |
 | `bindings` | Linux (Android), macOS (iOS) | first `cargo test --no-default-features --features ffi --test ffi_header --test ffi_bindings` (header, struct layout and wrapper parity), then `cargo build --lib --no-default-features --features ffi` for `aarch64-linux-android` or `aarch64-apple-ios` (`check.yml`'s only cross-builds for the phone targets; build only), then `kotlinc` and the NDK clang for the JNI shim, or `swiftc` type-check of `SaveRelay.swift` and `bindings/ios/example/` |
 | `release-gates` | Linux | `shellcheck scripts/*.sh` and `scripts/test-release-gates.sh` (stub `gh`, codesign output in `tests/fixtures/release/`) |

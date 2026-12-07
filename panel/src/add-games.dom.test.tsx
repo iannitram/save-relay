@@ -172,4 +172,17 @@ describe("Add Games", () => {
     expect(host.querySelector('[data-focus="steam-game:45"]')?.textContent).not.toContain("Added");
     expect(host.textContent).toContain("1 of 2 added. Second No Cloud Game: no_saves_entry");
   });
+
+  it("renders a disabled row without a .btn child and shows known saves folder copy", async () => {
+    const fixture = fixtureBridge();
+    await openAddGames(fixture.call);
+
+    const disabledRow = host.querySelector<HTMLElement>('[data-focus="steam-game:44"]');
+    expect(disabledRow?.hasAttribute("disabled")).toBe(true);
+    expect(disabledRow?.querySelector(".btn")).toBeNull();
+    expect(disabledRow?.textContent).toContain("Unavailable");
+    expect(host.textContent).toContain("Saves folder known");
+    expect(host.textContent).not.toContain("Saves: ludusavi");
+    expect(host.textContent).not.toContain("Saves: manifest");
+  });
 });
