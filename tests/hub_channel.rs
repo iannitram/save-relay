@@ -517,6 +517,87 @@ fn unpaired_device_name_gets_nothing() {
 }
 
 #[test]
+fn rogue_server_wrong_proof_is_rejected_by_client() {
+    use hmac::{Hmac, KeyInit as MacKeyInit, Mac};
+    use sha2_hub::Sha256;
+
+    let w = wire();
+    let p = peer("my-hub", 65);
+    let k = *p.key().unwrap();
+    let (mut rogue_server, mut client_stream) = MemoryHubStream::pair();
+
+    let client_err = thread::scope(|scope| {
+        let tag = *w.tag();
+        let label = w.label().to_string();
+        let server = scope.spawn(move || {
+            let server_salt = [0x37u8; 32];
+            rogue_server.write_all(&tag).unwrap();
+            rogue_server.write_all(&server_salt).unwrap();
+            rogue_server.flush().unwrap();
+
+            let mut client_salt = [0u8; 32];
+            rogue_server.read_exact(&mut client_salt).unwrap();
+            let mut client_proof = [0u8; 32];
+            rogue_server.read_exact(&mut client_proof).unwrap();
+
+            // Compute the real server proof and flip one bit so the client must verify every byte.
+            let mut transcript = Vec::from(tag.as_slice());
+            transcript.extend_from_slice(&server_salt);
+            transcript.extend_from_slice(&client_salt);
+            transcript.extend_from_slice(b"android");
+            let mut mac = <Hmac<Sha256> as MacKeyInit>::new_from_slice(&k).unwrap();
+            mac.update(label.as_bytes());
+            mac.update(b"server-proof");
+            mac.update(&transcript);
+            let mut wrong_proof: [u8; 32] = mac.finalize().into_bytes().into();
+            wrong_proof[31] ^= 1;
+
+            rogue_server.write_all(&wrong_proof).unwrap();
+            rogue_server.flush().unwrap();
+            // Wait for the client to drop its half so the client sees the bad proof, not EOF.
+            let mut eof = [0u8; 1];
+            let _ = rogue_server.read(&mut eof);
+        });
+
+        let err = handshake(&mut client_stream, &w, &k, "android", false)
+            .err()
+            .unwrap();
+        drop(client_stream);
+        server.join().unwrap();
+        err
+    });
+
+    assert_eq!(
+        client_err,
+        Error::Hub("this device is not paired for this target".into())
+    );
+    assert!(!format!("{client_err:?} {client_err}").contains(&p.key_hex));
+}
+
+#[test]
+fn unpaired_hub_name_refuses_device_handshake_before_touching_stream() {
+    let dirs = HubDir::new();
+    let populated_dir = dirs.side("device-populated");
+    let empty_dir = dirs.side("device-empty");
+    add_peer(&populated_dir, peer("known-hub", 67)).unwrap();
+
+    let w = wire();
+    for dir in [&populated_dir, &empty_dir] {
+        let (server_end, client_end) = MemoryHubStream::pair();
+        drop(server_end);
+        let mut inspected = Inspect::new(client_end, Fault::None);
+        let err = handshake_device_in(&mut inspected, &w, dir, "unknown-hub", "android")
+            .err()
+            .unwrap();
+        assert_eq!(err, Error::Hub("this device is not paired".into()));
+        assert_eq!(
+            inspected.metrics.max_io, 0,
+            "an unpaired hub name must be refused before any stream I/O"
+        );
+    }
+}
+
+#[test]
 fn paired_devices_key_under_another_name_fails() {
     let dirs = HubDir::new();
     let hub_dir = dirs.side("hub");
@@ -643,8 +724,10 @@ fn acnh_values_wire_produces_acnh_tag_and_matches_wire_layout() {
     let server_salt = [0x42u8; 32];
     let aad = b"manifest/v1";
     let plaintext = b"exact acnh wire payload";
+    let client_aad = b"request/v1";
+    let client_plaintext = b"exact acnh client payload";
 
-    let got = thread::scope(|scope| {
+    let (got_from_server, got_from_client) = thread::scope(|scope| {
         let server = scope.spawn(move || {
             raw_server.write_all(b"ACNHHUB1").unwrap();
             raw_server.write_all(&server_salt).unwrap();
@@ -667,9 +750,9 @@ fn acnh_values_wire_produces_acnh_tag_and_matches_wire_layout() {
             raw_server.flush().unwrap();
 
             let server_key = acnh_hmac(b"server-key", &transcript);
-            let cipher = ChaCha20Poly1305::new_from_slice(&server_key).unwrap();
+            let server_cipher = ChaCha20Poly1305::new_from_slice(&server_key).unwrap();
             let mut buf = plaintext.to_vec();
-            cipher
+            server_cipher
                 .encrypt_in_place(&Nonce::from([0u8; 12]), aad, &mut buf)
                 .unwrap();
             raw_server
@@ -677,12 +760,27 @@ fn acnh_values_wire_produces_acnh_tag_and_matches_wire_layout() {
                 .unwrap();
             raw_server.write_all(&buf).unwrap();
             raw_server.flush().unwrap();
+
+            // Also verify the client's outbound frame opens under ACNH's `client-key`.
+            let mut len_bytes = [0u8; 4];
+            raw_server.read_exact(&mut len_bytes).unwrap();
+            let mut frame = vec![0u8; u32::from_be_bytes(len_bytes) as usize];
+            raw_server.read_exact(&mut frame).unwrap();
+            let client_key = acnh_hmac(b"client-key", &transcript);
+            let client_cipher = ChaCha20Poly1305::new_from_slice(&client_key).unwrap();
+            client_cipher
+                .decrypt_in_place(&Nonce::from([0u8; 12]), client_aad, &mut frame)
+                .unwrap();
+            frame
         });
 
         let mut ch = handshake(&mut client_stream, &w, &k, "mac", false).unwrap();
         let received = ch.receive(&mut client_stream, aad, 64).unwrap();
-        server.join().unwrap();
-        received
+        ch.send(&mut client_stream, client_aad, client_plaintext.to_vec())
+            .unwrap();
+        let from_client = server.join().unwrap();
+        (received, from_client)
     });
-    assert_eq!(got, plaintext);
+    assert_eq!(got_from_server, plaintext);
+    assert_eq!(got_from_client, client_plaintext);
 }

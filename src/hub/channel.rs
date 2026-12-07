@@ -18,12 +18,11 @@
 //! Wire values are per-app (`ChannelWire`): an app that already shipped a hub passes its own
 //! 8-byte tag and HMAC label (`ChannelWire::new`), while a new one takes `ChannelWire::for_app`.
 
+use super::pair::{ct_eq32, hmac32};
 use super::peers::{find_peer, Peer};
 use super::stream::Stream;
 use crate::error::{Error, Result};
 use chacha20poly1305::{AeadInOut, ChaCha20Poly1305, KeyInit as AeadKeyInit, Nonce};
-use hmac::{Hmac, KeyInit as MacKeyInit, Mac};
-use sha2_hub::Sha256;
 use std::path::Path;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -89,21 +88,8 @@ pub fn transfer_error(error: Error) -> Error {
     }
 }
 
-fn keyed(wire: &ChannelWire, key: &[u8; 32], role: &[u8], data: &[u8]) -> Hmac<Sha256> {
-    let mut mac =
-        <Hmac<Sha256> as MacKeyInit>::new_from_slice(key).expect("HMAC accepts any key length");
-    mac.update(wire.label.as_bytes());
-    mac.update(role);
-    mac.update(data);
-    mac
-}
-
 fn derive(wire: &ChannelWire, key: &[u8; 32], role: &[u8], data: &[u8]) -> Zeroizing<[u8; 32]> {
-    let mut digest = keyed(wire, key, role, data).finalize().into_bytes();
-    let mut out = Zeroizing::new([0u8; 32]);
-    out.copy_from_slice(&digest);
-    digest.as_mut_slice().zeroize();
-    out
+    hmac32(key, &[wire.label.as_bytes(), role, data])
 }
 
 fn random_salt() -> Result<[u8; 32]> {
@@ -162,14 +148,21 @@ impl Channel {
         Ok(bytes.into())
     }
 
+    fn frame_length(plaintext_len: usize) -> Result<u32> {
+        plaintext_len
+            .checked_add(TAG_LEN)
+            .and_then(|total| u32::try_from(total).ok())
+            .ok_or_else(|| hub_error("transfer frame is too large"))
+    }
+
     /// Seal `bytes` with `aad` and write one length-prefixed frame to `stream`.
     pub fn send(&mut self, stream: &mut dyn Stream, aad: &[u8], mut bytes: Vec<u8>) -> Result<()> {
+        let length = Self::frame_length(bytes.len())?;
         let nonce = Self::nonce(&mut self.sent)?;
         self.send
             .encrypt_in_place(&nonce, aad, &mut bytes)
             .map_err(|_| hub_error("could not seal a transfer chunk"))?;
-        let length =
-            u32::try_from(bytes.len()).map_err(|_| hub_error("transfer frame is too large"))?;
+        debug_assert_eq!(u32::try_from(bytes.len()), Ok(length));
         stream
             .write_all(&length.to_be_bytes())
             .and_then(|()| stream.write_all(&bytes))
@@ -265,9 +258,10 @@ fn handshake_inner(
         stream.flush()?;
         stream.read_exact(&mut received)?;
     }
-    keyed(wire, key, receive_label, &transcript)
-        .verify_slice(&received)
-        .map_err(|_| hub_error("this device is not paired for this target"))?;
+    let expected = derive(wire, key, receive_label, &transcript);
+    if !ct_eq32(&expected, &received) {
+        return Err(hub_error("this device is not paired for this target"));
+    }
     if server {
         stream.write_all(&*proof)?;
         stream.flush()?;
@@ -340,8 +334,53 @@ mod tests {
 
     #[test]
     fn channel_and_ciphers_wipe_on_drop() {
+        use hmac::digest::CtOutput;
+        use sha2_hub::Sha256;
+
+        wipes_on_drop::<Sha256>();
+        wipes_on_drop::<CtOutput<Sha256>>();
         wipes_on_drop::<ChaCha20Poly1305>();
         wipes_on_drop::<Channel>();
+    }
+
+    #[test]
+    fn wiping_derive_matches_reference_hmac() {
+        use hmac::{Hmac, KeyInit as MacKeyInit, Mac};
+        use sha2_hub::Sha256;
+
+        let wire = test_wire();
+        let k = key(19);
+        let transcript = b"reference-transcript";
+        for role in [
+            &b"client-proof"[..],
+            &b"server-proof"[..],
+            &b"client-key"[..],
+            &b"server-key"[..],
+        ] {
+            let mut reference = <Hmac<Sha256> as MacKeyInit>::new_from_slice(&k).unwrap();
+            reference.update(wire.label().as_bytes());
+            reference.update(role);
+            reference.update(transcript);
+            assert_eq!(
+                &derive(&wire, &k, role, transcript)[..],
+                reference.finalize().as_bytes().as_slice()
+            );
+        }
+    }
+
+    #[test]
+    fn frame_length_limit_refuses_overflow() {
+        let max_plaintext = (u32::MAX as usize) - TAG_LEN;
+        assert_eq!(Channel::frame_length(0).unwrap(), TAG_LEN as u32);
+        assert_eq!(Channel::frame_length(max_plaintext).unwrap(), u32::MAX);
+        assert_eq!(
+            Channel::frame_length(max_plaintext + 1).unwrap_err(),
+            Error::Hub("transfer frame is too large".into())
+        );
+        assert_eq!(
+            Channel::frame_length(usize::MAX).unwrap_err(),
+            Error::Hub("transfer frame is too large".into())
+        );
     }
 
     #[test]
@@ -412,16 +451,29 @@ mod tests {
             client.receive(&mut c, b"aad", 4).unwrap_err(),
             Error::Hub("invalid transfer frame".into())
         );
+        assert_eq!(client.received, 2);
         // Drain the 21 unread bytes from that rejected frame so the stream is aligned.
         let mut discard = [0u8; 5 + TAG_LEN];
         std::io::Read::read_exact(&mut c, &mut discard).unwrap();
 
-        // A frame shorter than the 16-byte authentication tag is refused.
+        // A frame shorter than the 16-byte authentication tag is refused without consuming a nonce.
         s.write_all(&15u32.to_be_bytes()).unwrap();
         assert_eq!(
             client.receive(&mut c, b"aad", 64).unwrap_err(),
             Error::Hub("invalid transfer frame".into())
         );
+        assert_eq!(client.received, 2);
+
+        // Nonce 2 is still unused: a valid frame sealed with sequence 2 opens cleanly.
+        server.sent = 2;
+        server
+            .send(&mut s, b"after-reject", b"still-aligned".to_vec())
+            .unwrap();
+        assert_eq!(
+            client.receive(&mut c, b"after-reject", 64).unwrap(),
+            b"still-aligned"
+        );
+        assert_eq!(client.received, 3);
 
         // Wrong AAD fails authentication (fresh channel so nonces align).
         let mut server = Channel::new(&wire, &k, transcript, true);
