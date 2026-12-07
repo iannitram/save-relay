@@ -482,8 +482,9 @@ pub fn exit_code_for(action: Action) -> i32 {
 /// 4 `not_set_up`, `auth_failed`, `credentials`, `reauth_needed`, `sign_in_failed`,
 /// `token_not_stored`;
 /// 5 `server_unreachable`, `server_error`, `state_invalid`, `changed_on_server`, `not_found`,
-/// `range_unsupported`, `remote_changed`, `not_yet_uploaded`, `download_host_blocked`;
-/// 1 anything else (`io`, `integrity_failed`, `destination_conflict`, `busy`).
+/// `range_unsupported`, `remote_changed`, `not_yet_uploaded`, `download_host_blocked`,
+/// `account_full`;
+/// 1 anything else (`io`, `storage_full`, `integrity_failed`, `destination_conflict`, `busy`).
 pub fn exit_code(error: &Error) -> i32 {
     match error {
         Error::Usage(_)
