@@ -52,6 +52,19 @@ pub struct Uploaded {
     /// How many chunks this call sent: fewer than the file has when it resumed. 0 for the
     /// fallback.
     pub chunks_sent: u64,
+    /// `true` when the destination already held these bytes (a retry after an upload that
+    /// went through): nothing was sent, and `chunked` is `false`.
+    pub already_there: bool,
+}
+
+/// What the destination holds before an upload.
+enum There {
+    /// Nothing, or a folder.
+    Nothing,
+    /// A file with these bytes (checked by size and a read-back SHA-256): its etag.
+    Same(String),
+    /// A file with other bytes.
+    Other,
 }
 
 /// The SHA-256 of what `reader` holds from where it is to its end, as lowercase hex, with the
@@ -180,7 +193,10 @@ impl WebDav {
     /// server and sends only the missing ones. `progress` gets the bytes the server holds and
     /// the size, after the listing and after each chunk.
     ///
-    /// `pre` guards the destination: `Absent` sends `Overwrite: F` on the final `MOVE` (a file
+    /// A destination that already holds these bytes (by size and a read-back SHA-256) is an
+    /// upload already done, under any `pre`: nothing is sent (`Uploaded::already_there`).
+    /// `pre` guards the destination: `Absent` refuses another file there before anything is
+    /// sent, and sends `Overwrite: F` on the final `MOVE` (a file
     /// there is `Error::Changed`); `Match(etag)` checks the destination's etag in a listing
     /// just before the `MOVE` (a `MOVE` takes no `If-Match` for its destination), so a write
     /// between that check and the `MOVE` is not caught; `Any` overwrites. A full account is
@@ -210,6 +226,24 @@ impl WebDav {
                 "{path} is {size} bytes, more than {MAX_CHUNKS} chunks of {MAX_CHUNK} bytes"
             )));
         }
+        // A retry after a MOVE (or PUT) that went through finds the file already there: it
+        // is checked and counted as done, with nothing sent (#446). Under `Absent`, another
+        // file there is `Changed` before any chunk goes up.
+        match self.holds(path, size, &sha256)? {
+            There::Same(etag) => {
+                progress(size, size);
+                return Ok(Uploaded {
+                    etag,
+                    size,
+                    sha256,
+                    chunked: false,
+                    chunks_sent: 0,
+                    already_there: true,
+                });
+            }
+            There::Other if matches!(pre, Precondition::Absent) => return Err(Error::Changed),
+            There::Other | There::Nothing => {}
+        }
         let uploaded = match self.uploads_url() {
             Some(uploads) if size > 0 => {
                 let folder = format!("{uploads}{}", upload_folder(path, size, chunk, &sha256));
@@ -232,6 +266,7 @@ impl WebDav {
             sha256,
             chunked,
             chunks_sent,
+            already_there: false,
         })
     }
 
@@ -254,7 +289,7 @@ impl WebDav {
             ("Destination", destination.clone()),
             ("OC-Total-Length", total.clone()),
         ];
-        let have = match self.make_upload_folder(folder, &destination)? {
+        let have = match self.make_upload_folder(folder, &destination, &total)? {
             Folder::Unsupported => return Ok(None),
             Folder::New => Vec::new(),
             Folder::Existing => self.chunks_present(folder)?,
@@ -319,11 +354,16 @@ impl WebDav {
         Ok(Some(sent))
     }
 
-    fn make_upload_folder(&self, folder: &str, destination: &str) -> Result<Folder> {
+    /// `MKCOL` the upload folder with `Destination` and `OC-Total-Length`, so a server that
+    /// cannot fit the file refuses it (507, `AccountFull`) before any chunk is sent.
+    fn make_upload_folder(&self, folder: &str, destination: &str, total: &str) -> Result<Folder> {
         let response = self.send_raw(
             "MKCOL",
             folder,
-            &[("Destination", destination.to_string())],
+            &[
+                ("Destination", destination.to_string()),
+                ("OC-Total-Length", total.to_string()),
+            ],
             "the upload folder",
         )?;
         Ok(match response.status {
@@ -399,6 +439,26 @@ impl WebDav {
             .list(parent)?
             .into_iter()
             .find(|entry| !entry.is_dir && entry.name == name))
+    }
+
+    /// What `path` holds now, against `size` bytes with this SHA-256. A missing parent folder
+    /// is `Nothing`; the read-back happens only when the listed size matches.
+    fn holds(&self, path: &str, size: u64, sha256: &str) -> Result<There> {
+        let entry = match self.entry(path) {
+            Ok(Some(entry)) => entry,
+            Ok(None) | Err(Error::NotFound(_)) => return Ok(There::Nothing),
+            Err(error) => return Err(error),
+        };
+        if entry.size != size {
+            return Ok(There::Other);
+        }
+        let mut hasher = HashWriter::default();
+        let etag = Remote::get_to(self, path, &mut hasher, size)?;
+        Ok(if hasher.finish() == sha256 {
+            There::Same(entry.etag.unwrap_or(etag))
+        } else {
+            There::Other
+        })
     }
 
     /// Check the uploaded file: its listed size, then the SHA-256 of a read-back of it. The

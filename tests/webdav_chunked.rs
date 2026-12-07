@@ -132,6 +132,10 @@ impl Fake {
         match (request.method.as_str(), item) {
             ("MKCOL", "") => {
                 assert!(request.header_value("Destination").is_some());
+                assert!(
+                    request.header_value("OC-Total-Length").is_some(),
+                    "MKCOL carries the final size (#446)"
+                );
                 if state.uploads.contains_key(&folder) {
                     return Ok(Response::new(405, ""));
                 }
@@ -362,6 +366,11 @@ fn the_move_carries_the_destination_and_the_final_size() {
         }
         assert!(request.header_value("Authorization").is_some());
     }
+    let mkcol = requests.iter().find(|r| r.method == "MKCOL").unwrap();
+    assert_eq!(
+        mkcol.header_value("OC-Total-Length"),
+        Some(bytes.len().to_string().as_str())
+    );
     let mv = requests.iter().find(|r| r.method == "MOVE").unwrap();
     assert!(mv.url.ends_with("/.file"));
     assert_eq!(
@@ -497,6 +506,76 @@ fn absent_refuses_a_file_that_is_there() {
     );
     assert!(matches!(result, Err(Error::Changed)), "{result:?}");
     assert_eq!(fake.file("pub/big.bin").unwrap(), b"older");
+    assert_eq!(fake.count("MKCOL", UPLOADS), 0, "refused before any upload");
+    assert_eq!(fake.count("PUT", UPLOADS), 0);
+}
+
+#[test]
+fn a_retry_after_an_upload_that_went_through_sends_nothing() {
+    // The first call's MOVE landed; the retry (say, after the read-back dropped) finds the
+    // file there with the same bytes and counts it as done, even under `Absent` (#446).
+    let fake = Fake::new(true);
+    let bytes = three_chunks();
+    let first = upload(&dav(&fake), "pub/big.bin", &bytes, &Precondition::Absent)
+        .0
+        .unwrap();
+    assert!(!first.already_there);
+    let before = fake.log().len();
+    let (again, seen) = upload(&dav(&fake), "pub/big.bin", &bytes, &Precondition::Absent);
+    let again = again.unwrap();
+    assert!(again.already_there);
+    assert!(!again.chunked);
+    assert_eq!(again.chunks_sent, 0);
+    assert_eq!(again.etag, first.etag);
+    assert_eq!(again.sha256, sha(&bytes));
+    let size = bytes.len() as u64;
+    assert_eq!(seen, [(size, size)]);
+    let methods: Vec<String> = fake.log()[before..]
+        .iter()
+        .map(|(m, _)| m.clone())
+        .collect();
+    assert_eq!(
+        methods,
+        ["PROPFIND", "GET"],
+        "a listing and a read-back, nothing sent"
+    );
+}
+
+#[test]
+fn a_file_there_with_the_same_size_but_other_bytes_is_uploaded_over_under_any() {
+    let fake = Fake::new(true);
+    let bytes = three_chunks();
+    let mut other = bytes.clone();
+    other[7] ^= 0xff;
+    fake.put_file("pub/big.bin", &other);
+    let uploaded = upload(&dav(&fake), "pub/big.bin", &bytes, &Precondition::Any)
+        .0
+        .unwrap();
+    assert!(!uploaded.already_there);
+    assert_eq!(uploaded.chunks_sent, 3);
+    assert_eq!(fake.file("pub/big.bin").unwrap(), bytes);
+}
+
+#[test]
+fn a_full_account_is_refused_at_the_mkcol() {
+    struct FullAtMkcol(Arc<Fake>);
+    impl Transport for FullAtMkcol {
+        fn send(&self, request: &Request) -> Result<Response> {
+            if request.method == "MKCOL" {
+                return Ok(Response::new(507, ""));
+            }
+            self.0.send(request)
+        }
+        fn send_streaming(&self, r: &Request, b: &mut dyn Read, l: u64) -> Result<Response> {
+            self.0.send_streaming(r, b, l)
+        }
+    }
+    let fake = Fake::new(true);
+    let transport: Arc<dyn Transport> = Arc::new(FullAtMkcol(fake.clone()));
+    let dav = WebDav::new(FILES, "alex", Secret::new("s3cret"), transport);
+    let (result, _) = upload(&dav, "pub/big.bin", &three_chunks(), &Precondition::Any);
+    assert!(matches!(result, Err(Error::AccountFull(_))), "{result:?}");
+    assert_eq!(fake.count("PUT", UPLOADS), 0, "no chunk was sent");
 }
 
 #[test]
