@@ -237,3 +237,49 @@ fn not_even_xml_is_a_server_error() {
     let got = parse_propfind("this is not xml <<<", "/x/");
     assert!(matches!(got, Err(Error::Server(_))), "{got:?}");
 }
+
+// #439: quick-xml 0.38 and later report entity and character references as their own events;
+// the parser must read them into the text exactly as 0.32's `unescape` did.
+const ESCAPED: &str = r#"<d:multistatus xmlns:d="DAV:">
+  <d:response>
+    <d:href>/dav/saves/game/</d:href>
+    <d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat>
+  </d:response>
+  <d:response>
+    <d:href>/dav/saves/game/Tom&amp;Jerry%20&#x41;&#66;&lt;&gt;&apos;.sav</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:resourcetype/>
+        <d:getcontentlength>&#53;</d:getcontentlength>
+        <d:getetag>&quot;e&amp;1&quot;</d:getetag>
+      </d:prop>
+    </d:propstat>
+  </d:response>
+  <d:response>
+    <d:href><![CDATA[/dav/saves/game/a&b.sav]]></d:href>
+    <d:propstat>
+      <d:prop><d:resourcetype/><d:getcontentlength>2</d:getcontentlength></d:prop>
+    </d:propstat>
+  </d:response>
+</d:multistatus>"#;
+
+#[test]
+fn entity_and_character_references_and_cdata_are_read_into_the_text() {
+    let want = vec![
+        entry("Tom&Jerry AB<>'.sav", false, 5, Some("\"e&1\"")),
+        entry("a&b.sav", false, 2, None),
+    ];
+    let got = parse_propfind(ESCAPED, "/dav/saves/game/").unwrap();
+    assert_eq!(got, want);
+}
+
+#[test]
+fn an_unknown_entity_or_a_bad_character_reference_is_a_server_error() {
+    for href in ["/x/a&nbsp;b.sav", "/x/a&#0;b.sav", "/x/a&#xZZ;b.sav"] {
+        let body = format!(
+            r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>{href}</d:href></d:response></d:multistatus>"#
+        );
+        let got = parse_propfind(&body, "/x/");
+        assert!(matches!(got, Err(Error::Server(_))), "{href}: {got:?}");
+    }
+}
