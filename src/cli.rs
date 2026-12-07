@@ -2031,10 +2031,21 @@ fn picture_command(
 fn where_command(cx: &Context) -> Result<Outcome> {
     let config = load_config(cx)?;
     let games = cx.store.list_games()?;
-    let data = with_remote(&config, cx, |remote| {
+    let mut data = with_remote(&config, cx, |remote| {
         let s = session(&config, remote, cx)?;
         sync::where_open(&s, &games)
     })?;
+    // K6: the safety copies are this machine's, so they are read here, not from the server;
+    // best effort: an unreadable safety folder lists none.
+    for row in &mut data.games {
+        row.safety_copies = cx
+            .store
+            .safety_copies(&row.game)
+            .unwrap_or_default()
+            .iter()
+            .map(|dir| dir.display().to_string())
+            .collect();
+    }
     let text = where_text(&data);
     Ok(outcome("where", &data, text, 0))
 }
@@ -3399,7 +3410,15 @@ fn where_text(data: &WhereData) -> String {
                 },
                 None => "nothing pushed".to_string(),
             };
-            format!("{}: {open}; {server}", row.game)
+            let mut line = format!("{}: {open}; {server}", row.game);
+            if let Some(newest) = row.safety_copies.first() {
+                let n = row.safety_copies.len();
+                let copies = if n == 1 { "copy" } else { "copies" };
+                line.push_str(&format!(
+                    "\n  {n} safety {copies} of replaced saves; newest: {newest}"
+                ));
+            }
+            line
         })
         .collect::<Vec<_>>()
         .join("\n")

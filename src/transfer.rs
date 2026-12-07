@@ -319,6 +319,30 @@ fn injected_failure() -> bool {
     false
 }
 
+/// A test hook run at a named point of a guarded commit.
+#[cfg(test)]
+type GuardHook = Option<Box<dyn Fn(&str)>>;
+
+#[cfg(test)]
+thread_local! {
+    /// Test hook: runs at the named points of a guarded commit (`copied`, `moved`), where a
+    /// running game could write a save.
+    static GUARD_HOOK: std::cell::RefCell<GuardHook> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn guard_point(point: &str) {
+    GUARD_HOOK.with(|hook| {
+        if let Some(run) = &*hook.borrow() {
+            run(point);
+        }
+    });
+}
+
+#[cfg(not(test))]
+fn guard_point(_point: &str) {}
+
 /// `fs::rename`, retried on Windows while another program briefly holds the file (antivirus, the
 /// search indexer, a backup tool: a sharing or lock violation, or access denied) with
 /// `craft_atomic`'s bounded back-off (7 retries, 10 ms doubling to 200 ms). On other OSes it is
@@ -364,16 +388,23 @@ fn set_aside(path: &Path, moved: &mut Vec<(PathBuf, PathBuf)>) -> Result<()> {
 
 /// Undo a download that failed: remove the files already placed, put every set-aside file back,
 /// and remove the part files not placed yet. Best effort; the caller returns the first error.
-fn rollback(placed: &[PathBuf], staged: &[(PathBuf, PathBuf)], moved: &[(PathBuf, PathBuf)]) {
+/// Whether every set-aside file is back in place.
+fn rollback(
+    placed: &[PathBuf],
+    staged: &[(PathBuf, PathBuf)],
+    moved: &[(PathBuf, PathBuf)],
+) -> bool {
     for target in placed.iter().rev() {
         let _ = fs::remove_file(target);
     }
+    let mut whole = true;
     for (original, aside) in moved.iter().rev() {
-        let _ = rename_retrying(aside, original);
+        whole &= rename_retrying(aside, original).is_ok();
     }
     for (part, _) in &staged[placed.len()..] {
         let _ = fs::remove_file(part);
     }
+    whole
 }
 
 /// Files downloaded and checked, waiting in part files to be renamed into place
@@ -457,7 +488,125 @@ fn stage(
 /// parts are renamed into place, then the aside files are removed. A failure at any point puts
 /// the pre-pull files back and leaves no part file (S10). Files whose names differ only by case
 /// count as the same name on a case-folding file system (S11). Creates folders as needed.
-pub fn commit_staged(mut staged: Staged) -> Result<Counts> {
+pub fn commit_staged(staged: Staged) -> Result<Counts> {
+    commit(staged, None).map(|(counts, _)| counts)
+}
+
+/// Where a guarded commit keeps the files it replaces (K6): `root` is
+/// `<data>/save-relay/safety/<game>`, and the copy goes into `root/<entry_stamp(now)>/` (`-2`,
+/// `-3`... when that is taken).
+#[derive(Debug, Clone, Copy)]
+pub struct Safety<'a> {
+    pub root: &'a Path,
+    pub now: u64,
+}
+
+/// `commit_staged` for a pull (K6). Before anything is moved: every file the commit would
+/// overwrite or delete is copied, with its relative path, into a new folder under
+/// `safety.root`, and every old save it moves must still have the size and modification time
+/// the scan saw (checked before and after the copy). A failed copy, or a save the game wrote
+/// meanwhile, is `Error::Io` with nothing replaced (the part files and the partial copy are
+/// removed). Returns the counts and the copy's folder, `None` when nothing was replaced.
+pub fn commit_staged_guarded(
+    staged: Staged,
+    safety: Safety<'_>,
+) -> Result<(Counts, Option<PathBuf>)> {
+    commit(staged, Some(safety))
+}
+
+/// Whether each old save in `old` still has the size and modification time of `local`'s scan.
+/// A file that is gone is left to the commit (it has nothing to move).
+fn check_unwritten(old: &[(PathBuf, &FileEntry)]) -> Result<()> {
+    for (path, entry) in old {
+        let Ok(metadata) = path.symlink_metadata() else {
+            continue;
+        };
+        let mtime = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|since| since.as_secs());
+        if metadata.len() != entry.size || mtime != Some(entry.mtime) {
+            return Err(Error::Io(format!(
+                "{} changed during the pull: the game may be writing its saves; nothing was replaced. Quit the game and pull again",
+                entry.path
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Copy each existing file of `paths` (all under `saves_dir`) into a new folder under
+/// `safety.root`, keeping its path below `saves_dir`. `None` when none exists. On a failure
+/// the new folder is removed.
+fn safety_copy(safety: Safety<'_>, saves_dir: &Path, paths: &[PathBuf]) -> Result<Option<PathBuf>> {
+    let present: Vec<&PathBuf> = paths
+        .iter()
+        .filter(|path| path.symlink_metadata().is_ok_and(|m| m.is_file()))
+        .collect();
+    if present.is_empty() {
+        return Ok(None);
+    }
+    let failed = |path: &Path, error: std::io::Error| {
+        Error::Io(format!(
+            "could not keep a safety copy in {}: {error}; nothing was replaced",
+            path.display()
+        ))
+    };
+    fs::create_dir_all(safety.root).map_err(|e| failed(safety.root, e))?;
+    let stamp = crate::stamp::entry_stamp(safety.now);
+    let mut dir = safety.root.join(&stamp);
+    let mut n = 1;
+    loop {
+        match fs::create_dir(&dir) {
+            Ok(()) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && n < 100 => {
+                n += 1;
+                dir = safety.root.join(format!("{stamp}-{n}"));
+            }
+            Err(error) => return Err(failed(&dir, error)),
+        }
+    }
+    for path in present {
+        // A path outside the saves folder is refused; joined as it is, it would be copied onto
+        // itself. The bytes go into a new file of our own (`fs::copy` would carry a read-only
+        // save's permissions), flushed through that writable handle.
+        let copied = path
+            .strip_prefix(saves_dir)
+            .map_err(std::io::Error::other)
+            .and_then(|relative| {
+                let to = dir.join(relative);
+                to.parent().map_or(Ok(()), fs::create_dir_all)?;
+                let mut out = fs::File::create(&to)?;
+                std::io::copy(&mut fs::File::open(path)?, &mut out)?;
+                out.sync_all()
+            });
+        if let Err(error) = copied {
+            let _ = fs::remove_dir_all(&dir);
+            return Err(failed(&dir, error));
+        }
+    }
+    guard_point("copied");
+    Ok(Some(dir))
+}
+
+/// After a rollback, the pull's `error`. When `whole`, the files a safety copy holds are back
+/// in place and the copy is removed; otherwise it is kept and the error names its folder.
+fn drop_copy(copy: &Option<PathBuf>, whole: bool, error: Error) -> Error {
+    match (copy, error) {
+        (Some(dir), Error::Io(m)) if !whole => Error::Io(format!(
+            "{m}; the saves as they were are kept in {}",
+            dir.display()
+        )),
+        (Some(dir), error) if whole => {
+            let _ = fs::remove_dir_all(dir);
+            error
+        }
+        (_, error) => error,
+    }
+}
+
+fn commit(mut staged: Staged, safety: Option<Safety<'_>>) -> Result<(Counts, Option<PathBuf>)> {
     let parts = std::mem::take(&mut staged.parts);
     let (local, wanted) = (&staged.local, &staged.wanted);
     let saves_dir: &Path = &staged.saves_dir;
@@ -488,26 +637,78 @@ pub fn commit_staged(mut staged: Staged) -> Result<Counts> {
         to_move.push(path);
     }
     to_move.extend(parts.iter().map(|(_, target)| target.clone()));
+    // K4: refuse any symlink below `saves_dir` before copying or touching anything on disk.
     for path in &to_move {
         if let Err(err) = check_no_link(saves_dir, path) {
-            rollback(&[], &parts, &moved);
+            rollback(&[], &parts, &[]);
             return Err(err);
         }
+    }
+    // K6: keep what is about to be replaced, and refuse when the game wrote since the scan.
+    let mut copy = None;
+    if let Some(safety) = safety {
+        let old: Vec<(PathBuf, &FileEntry)> = local
+            .files
+            .iter()
+            .map(|entry| (local_path(saves_dir, &entry.path), entry))
+            .filter(|(path, _)| to_move.contains(path))
+            .collect();
+        let guarded = check_unwritten(&old)
+            .and_then(|()| safety_copy(safety, saves_dir, &to_move))
+            .and_then(|dir| match check_unwritten(&old) {
+                Ok(()) => Ok(dir),
+                Err(error) => {
+                    if let Some(dir) = dir {
+                        let _ = fs::remove_dir_all(dir);
+                    }
+                    Err(error)
+                }
+            });
+        match guarded {
+            Ok(dir) => copy = dir,
+            Err(error) => {
+                rollback(&[], &parts, &[]);
+                return Err(error);
+            }
+        }
+    }
+    for path in &to_move {
+        if let Err(err) = check_no_link(saves_dir, path) {
+            return Err(drop_copy(&copy, rollback(&[], &parts, &moved), err));
+        }
         if let Err(err) = set_aside(path, &mut moved) {
-            rollback(&[], &parts, &moved);
-            return Err(err);
+            return Err(drop_copy(&copy, rollback(&[], &parts, &moved), err));
+        }
+    }
+    guard_point("moved");
+    // A save written between the check above and its move aside is caught here, on the moved
+    // file (a rename keeps the size and time), and the whole pull is rolled back.
+    if safety.is_some() {
+        let aside: Vec<(PathBuf, &FileEntry)> = local
+            .files
+            .iter()
+            .filter_map(|entry| {
+                let path = local_path(saves_dir, &entry.path);
+                moved
+                    .iter()
+                    .find(|(original, _)| *original == path)
+                    .map(|(_, aside)| (aside.clone(), entry))
+            })
+            .collect();
+        if let Err(err) = check_unwritten(&aside) {
+            return Err(drop_copy(&copy, rollback(&[], &parts, &moved), err));
         }
     }
     // Place: rename each part over its target (which is free now).
     let mut placed: Vec<PathBuf> = Vec::new();
     for (part, target) in &parts {
         if let Err(err) = check_no_link(saves_dir, target) {
-            rollback(&placed, &parts, &moved);
-            return Err(err);
+            let whole = rollback(&placed, &parts, &moved);
+            return Err(drop_copy(&copy, whole, err));
         }
         if let Err(e) = rename(part, target) {
-            rollback(&placed, &parts, &moved);
-            return Err(io_err(target, e));
+            let whole = rollback(&placed, &parts, &moved);
+            return Err(drop_copy(&copy, whole, io_err(target, e)));
         }
         placed.push(target.clone());
     }
@@ -524,11 +725,14 @@ pub fn commit_staged(mut staged: Staged) -> Result<Counts> {
             folder = dir.parent().map(Path::to_path_buf);
         }
     }
-    Ok(Counts {
-        downloaded: parts.len() as u32,
-        deleted: removed.len() as u32,
-        ..Counts::default()
-    })
+    Ok((
+        Counts {
+            downloaded: parts.len() as u32,
+            deleted: removed.len() as u32,
+            ..Counts::default()
+        },
+        copy,
+    ))
 }
 
 /// Make `saves_dir` hold exactly `wanted` (the files of history entry `entry`): `stage_entry`,
@@ -544,6 +748,26 @@ pub fn download_entry(
 ) -> Result<Counts> {
     download(
         remote, layout, game, entry, wanted, saves_dir, local, FOLD_CASE,
+    )
+}
+
+/// `download_entry` for a pull (K6): `stage_entry`, then `commit_staged_guarded`.
+#[allow(clippy::too_many_arguments)]
+pub fn download_entry_guarded(
+    remote: &dyn Remote,
+    layout: &Layout,
+    game: &str,
+    entry: &str,
+    wanted: &SaveSet,
+    saves_dir: &Path,
+    local: &SaveSet,
+    safety: Safety<'_>,
+) -> Result<(Counts, Option<PathBuf>)> {
+    commit_staged_guarded(
+        stage(
+            remote, layout, game, entry, wanted, saves_dir, local, FOLD_CASE,
+        )?,
+        safety,
     )
 }
 
@@ -720,6 +944,162 @@ mod tests {
         assert_eq!(names(&saves), ["a.sav", "b.sav"]);
     }
 
+    /// K6: two old saves, `new-*` on the server, and a guarded pull run with `hook` at its
+    /// `copied` / `moved` points and `renames` successful renames (`None`: no failure). Returns
+    /// the result, the saves folder and the safety root.
+    fn guarded_pull(
+        tag: &str,
+        renames: Option<usize>,
+        hook: impl Fn(&str, &Path) + 'static,
+    ) -> (Result<(Counts, Option<PathBuf>)>, PathBuf, PathBuf) {
+        guarded_pull_with(tag, renames, false, hook)
+    }
+
+    /// `guarded_pull`, with `a.sav` made read-only before the scan when `read_only`.
+    fn guarded_pull_with(
+        tag: &str,
+        renames: Option<usize>,
+        read_only: bool,
+        hook: impl Fn(&str, &Path) + 'static,
+    ) -> (Result<(Counts, Option<PathBuf>)>, PathBuf, PathBuf) {
+        let remote = MemoryRemote::new();
+        let (entry, wanted) = publish(&remote, tag, &[("a.sav", b"new-a"), ("b.sav", b"new-b")]);
+        let saves = folder(&format!("{tag}-saves"));
+        fs::write(saves.join("a.sav"), b"old-a").unwrap();
+        fs::write(saves.join("b.sav"), b"old-b").unwrap();
+        if read_only {
+            let mut permissions = fs::metadata(saves.join("a.sav")).unwrap().permissions();
+            permissions.set_readonly(true);
+            fs::set_permissions(saves.join("a.sav"), permissions).unwrap();
+        }
+        let local = scan(&saves, &["**".to_string()], &[]).unwrap();
+        let root = folder(&format!("{tag}-safety"));
+        let dir = saves.clone();
+        GUARD_HOOK.with(|cell| *cell.borrow_mut() = Some(Box::new(move |point| hook(point, &dir))));
+        RENAMES_LEFT.with(|cell| cell.set(renames));
+        let result = download_entry_guarded(
+            &remote,
+            &Layout::new("root").unwrap(),
+            GAME,
+            &entry,
+            &wanted,
+            &saves,
+            &local,
+            Safety {
+                root: &root,
+                now: 1_793_476_260,
+            },
+        );
+        RENAMES_LEFT.with(|cell| cell.set(None));
+        GUARD_HOOK.with(|cell| *cell.borrow_mut() = None);
+        (result, saves, root)
+    }
+
+    /// The game appends to `path` (a running game writing a save).
+    fn game_writes(path: &Path) {
+        let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+        std::io::Write::write_all(&mut file, b"+progress").unwrap();
+    }
+
+    fn assert_changed_error(result: Result<(Counts, Option<PathBuf>)>) {
+        match result {
+            Err(Error::Io(message)) => assert!(
+                message.contains("a.sav changed during the pull"),
+                "{message}"
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// K6: a save written after the safety copy (the check after the copy) stops the pull; the
+    /// copy is removed and nothing is replaced.
+    #[test]
+    fn a_write_after_the_safety_copy_stops_the_pull() {
+        let (result, saves, root) = guarded_pull("after-copy", None, |point, saves| {
+            if point == "copied" {
+                game_writes(&saves.join("a.sav"));
+            }
+        });
+        assert_changed_error(result);
+        assert_eq!(fs::read(saves.join("a.sav")).unwrap(), b"old-a+progress");
+        assert_eq!(fs::read(saves.join("b.sav")).unwrap(), b"old-b");
+        assert_eq!(names(&saves), ["a.sav", "b.sav"]);
+        assert!(
+            names(&root).is_empty(),
+            "no copy of a pull that did not happen"
+        );
+    }
+
+    /// K6: a save written after its last check but before its move aside is caught on the
+    /// moved file; the set-aside files go back, the parts go, and the copy is removed.
+    #[test]
+    fn a_write_caught_on_the_moved_aside_file_rolls_the_pull_back() {
+        let (result, saves, root) = guarded_pull("after-aside", None, |point, saves| {
+            if point == "moved" {
+                game_writes(&aside_path(&saves.join("a.sav")));
+            }
+        });
+        assert_changed_error(result);
+        assert_eq!(fs::read(saves.join("a.sav")).unwrap(), b"old-a+progress");
+        assert_eq!(fs::read(saves.join("b.sav")).unwrap(), b"old-b");
+        assert_eq!(names(&saves), ["a.sav", "b.sav"]);
+        assert!(names(&root).is_empty());
+    }
+
+    /// K6: a failed rename while placing the new files rolls the pull back whole and removes
+    /// the safety copy (two moves aside and one placement succeed, the second placement fails).
+    #[test]
+    fn a_failed_placement_rolls_back_and_drops_the_copy() {
+        let (result, saves, root) = guarded_pull("placement", Some(3), |_, _| {});
+        assert!(result.is_err());
+        assert_eq!(fs::read(saves.join("a.sav")).unwrap(), b"old-a");
+        assert_eq!(fs::read(saves.join("b.sav")).unwrap(), b"old-b");
+        assert_eq!(names(&saves), ["a.sav", "b.sav"]);
+        assert!(names(&root).is_empty());
+    }
+
+    /// K6: when the rollback cannot put a save back (something now sits at its name), the
+    /// safety copy is kept: it is the only copy of that save under its own name.
+    #[test]
+    fn an_incomplete_rollback_keeps_the_copy() {
+        let (result, _saves, root) = guarded_pull("stuck", Some(2), |point, saves| {
+            if point == "moved" {
+                fs::create_dir(saves.join("a.sav")).unwrap();
+                fs::write(saves.join("a.sav").join("x"), b"x").unwrap();
+            }
+        });
+        let copies = names(&root);
+        assert_eq!(copies.len(), 1, "the copy is kept");
+        match result {
+            Err(Error::Io(message)) => assert!(message.contains(&copies[0]), "{message}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            fs::read(root.join(&copies[0]).join("a.sav")).unwrap(),
+            b"old-a"
+        );
+        assert_eq!(
+            fs::read(root.join(&copies[0]).join("b.sav")).unwrap(),
+            b"old-b"
+        );
+    }
+
+    /// K6: a read-only save (0444 on Unix, the read-only attribute on Windows) is still
+    /// replaced, and its safety copy is a file of our own that can be written (`fs::copy` would
+    /// carry the read-only permission and the flush would be refused).
+    #[test]
+    fn a_read_only_save_is_kept_and_replaced() {
+        let (result, saves, root) = guarded_pull_with("read-only", None, true, |_, _| {});
+        let (_, copy) = result.unwrap();
+        let copy = copy.expect("a copy is named");
+        assert!(copy.starts_with(&root));
+        assert_eq!(fs::read(copy.join("a.sav")).unwrap(), b"old-a");
+        let kept = fs::metadata(copy.join("a.sav")).unwrap();
+        assert!(!kept.permissions().readonly(), "the copy is our own file");
+        assert_eq!(fs::read(saves.join("a.sav")).unwrap(), b"new-a");
+        assert_eq!(fs::read(saves.join("b.sav")).unwrap(), b"new-b");
+    }
+
     /// S11: on a case-folding file system `Save.sav` and `save.sav` are one file. The download
     /// replaces it and nothing is counted as deleted.
     #[test]
@@ -743,5 +1123,121 @@ mod tests {
         assert_eq!(counts.deleted, 0);
         assert_eq!(fs::read(saves.join("save.sav")).unwrap(), b"new");
         assert_eq!(names(&saves), ["save.sav"]);
+    }
+
+    /// K4 + K6: a symlink appearing after the safety copy (before set_aside) stops the pull,
+    /// rolls back any already-moved file, and drops the safety copy.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_appearing_before_set_aside_rolls_back_and_drops_the_copy() {
+        let remote = MemoryRemote::new();
+        let (entry, wanted) = publish(
+            &remote,
+            "link-before-aside",
+            &[("a.sav", b"new-a"), ("b.sav", b"new-b")],
+        );
+        let saves = folder("link-before-aside-saves");
+        let outside = folder("link-before-aside-outside");
+        fs::write(saves.join("a.sav"), b"old-a").unwrap();
+        fs::write(outside.join("secret"), b"outside").unwrap();
+        let local = scan(&saves, &["**".to_string()], &[]).unwrap();
+        let root = folder("link-before-aside-safety");
+        let dir = saves.clone();
+        let target = outside.join("secret");
+        GUARD_HOOK.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(move |point| {
+                if point == "copied" {
+                    std::os::unix::fs::symlink(&target, dir.join("b.sav")).unwrap();
+                }
+            }))
+        });
+        let result = download_entry_guarded(
+            &remote,
+            &Layout::new("root").unwrap(),
+            GAME,
+            &entry,
+            &wanted,
+            &saves,
+            &local,
+            Safety {
+                root: &root,
+                now: 1_793_476_260,
+            },
+        );
+        GUARD_HOOK.with(|cell| *cell.borrow_mut() = None);
+        match result {
+            Err(Error::Io(message)) => {
+                assert!(message.contains("b.sav"), "{message}");
+                assert!(message.contains("symbolic link"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(fs::read(saves.join("a.sav")).unwrap(), b"old-a");
+        assert_eq!(fs::read(outside.join("secret")).unwrap(), b"outside");
+        assert_eq!(names(&saves), ["a.sav", "b.sav"]);
+        assert!(names(&root).is_empty(), "complete rollback drops the copy");
+    }
+
+    /// K4 + K6: a symlink appearing before placement stops the pull, rolls every set-aside save
+    /// back, and drops the safety copy when rollback succeeds whole.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_appearing_before_placement_rolls_back_and_drops_the_copy() {
+        let outside = folder("link-before-place-outside");
+        fs::write(outside.join("secret"), b"outside").unwrap();
+        let target = outside.join("secret");
+        let (result, saves, root) = guarded_pull("link-before-place", None, move |point, saves| {
+            if point == "moved" {
+                std::os::unix::fs::symlink(&target, saves.join("a.sav")).unwrap();
+            }
+        });
+        match result {
+            Err(Error::Io(message)) => {
+                assert!(message.contains("a.sav"), "{message}");
+                assert!(message.contains("symbolic link"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(fs::read(saves.join("a.sav")).unwrap(), b"old-a");
+        assert_eq!(fs::read(saves.join("b.sav")).unwrap(), b"old-b");
+        assert_eq!(fs::read(outside.join("secret")).unwrap(), b"outside");
+        assert_eq!(names(&saves), ["a.sav", "b.sav"]);
+        assert!(names(&root).is_empty(), "complete rollback drops the copy");
+    }
+
+    /// K4 + K6: when rollback after a `check_no_link` failure cannot put a set-aside save back,
+    /// the safety copy is kept and named in the error.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_before_placement_with_incomplete_rollback_keeps_the_copy() {
+        let outside = folder("link-stuck-outside");
+        fs::write(outside.join("secret"), b"outside").unwrap();
+        let target = outside.join("secret");
+        let (result, _saves, root) = guarded_pull("link-stuck", None, move |point, saves| {
+            if point == "moved" {
+                std::os::unix::fs::symlink(&target, saves.join("a.sav")).unwrap();
+                fs::create_dir(saves.join("b.sav")).unwrap();
+                fs::write(saves.join("b.sav").join("x"), b"x").unwrap();
+            }
+        });
+        let copies = names(&root);
+        assert_eq!(copies.len(), 1, "incomplete rollback keeps the copy");
+        match result {
+            Err(Error::Io(message)) => {
+                assert!(message.contains("a.sav"), "{message}");
+                assert!(message.contains("symbolic link"), "{message}");
+                assert!(message.contains(&copies[0]), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            fs::read(root.join(&copies[0]).join("a.sav")).unwrap(),
+            b"old-a"
+        );
+        assert_eq!(
+            fs::read(root.join(&copies[0]).join("b.sav")).unwrap(),
+            b"old-b"
+        );
+        assert_eq!(fs::read(outside.join("secret")).unwrap(), b"outside");
     }
 }
