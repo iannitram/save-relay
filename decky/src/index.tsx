@@ -133,7 +133,7 @@ export default definePlugin(() => ({
   name: "Save Relay",
   titleView: <div className={staticClasses.Title}>Save Relay</div>,
   content: <PanelSection><DeckyPanel run={run} picture={picture} /></PanelSection>,
-  icon: <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-label="Save Relay">
+  icon: <svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" strokeWidth="2" aria-label="Save Relay">
     <path d="M5 4h14v16H5zM8 4v6h8V4M8 20v-6h8v6" />
   </svg>,
 }));
