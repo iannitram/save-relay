@@ -53,6 +53,8 @@ export interface SyncReport {
   held: Held | null;
   server_card: Card | null;
   local_card: Card | null;
+  /** The folder holding the local files this pull replaced (K6); `null` when none were. */
+  safety_copy: string | null;
 }
 
 export type ChoiceKind = "conflict" | "held";
@@ -107,6 +109,8 @@ export interface WhereGame {
   game: string;
   held: Held | null;
   server: Side | null;
+  /** This machine's safety copies of the files pulls replaced (K6), newest first. */
+  safety_copies: string[];
 }
 
 export interface WhereData {
