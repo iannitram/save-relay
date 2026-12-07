@@ -82,7 +82,7 @@ Owner rulings that shape this roadmap, newest first. The eleven rulings of 2026-
 | Nextcloud (M6, M9) | yes | CI `integration`: real Nextcloud on Linux, `rclone serve webdav` on Windows and macOS (`tests/cli_webdav.rs`) | rc.2 | none (#26, #287) |
 | Dropbox, Google Drive (M9, M10) | yes | fakes only: `tests/sync_services.rs`, `tests/dropbox_backend.rs`, `tests/drive_backend.rs`, `tests/gdrive_guard.rs`; `tests/live_services.rs` is ignored and has no recorded run | rc.2 | none (#47 has no owner run) |
 | Open-elsewhere mark, wrap, install-wrap, save cards (M11-M14) | yes | `tests/baton.rs`, `tests/wrap*.rs`, `tests/steam_launch.rs`, `tests/sync_cards.rs` | rc.2 | none (#72) |
-| Panel and Decky plugin (M15) | yes | `tests/panel.rs`, panel and decky vitest suites (CI `frontend`); `decky/test_main.py` is not run in CI | rc.2 | none (#72, #73) |
+| Panel and Decky plugin (M15) | yes | `tests/panel.rs`, panel and decky vitest suites and `decky/test_main.py` (CI `frontend`) | rc.2 | none (#72, #73) |
 | Add games (M16) | yes | `tests/steam_games_flow.rs`, `tests/cli_steam_games.rs`, panel `add-games.dom.test.tsx` | rc.2 | none (#212: the Steam client call was source-inspected only) |
 | macOS build (M17) | yes; signing is wired (`scripts/macos-sign.sh`) | CI `rust` on macOS, unsigned | rc.2, **unsigned** arm64 CLI; no Mac library asset | none (#287, #238) |
 | iOS library and C interface (M18; after 1.0 since 2026-12-05) | yes | `tests/ffi.rs`, `tests/ffi_header.rs` on desktop hosts; CI `mobile` and `bindings` are build and type-check only | rc.2: arm64 device static library zip | none (#289) |
