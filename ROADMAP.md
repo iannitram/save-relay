@@ -88,7 +88,7 @@ Owner rulings that shape this roadmap, newest first. The eleven rulings of 2026-
 | Nextcloud (M6, M9) | yes | CI `integration`: real Nextcloud on Linux, `rclone serve webdav` on Windows and macOS | rc.3 | none by the owner (#26, #287) |
 | Dropbox, Google Drive (M9, M10) | yes | fakes only; `tests/live_services.rs` ignored, no recorded run | rc.3 | none (#47) |
 | Open-elsewhere mark, wrap, install-wrap, save cards (M11-M14) | yes | `tests/baton.rs`, `tests/wrap*.rs`, `tests/steam_launch.rs`, `tests/sync_cards.rs` | rc.3 | agent run on the AMD handheld 2026-12-07: install-wrap and `--remove` through Proton on a live Steam install passed (#72); found #460 and #461 |
-| Panel and Decky plugin (M15) | yes; panel hardening (token page, anti-framing headers) #412 | panel and decky vitest suites (CI `frontend`); `decky/test_main.py` runs in CI once #431 lands | rc.3 | agent run in desktop Big Picture on the AMD handheld 2026-12-07 (#73): the D-pad and A did not reach the panel (#475, fixed in review #541); design findings #476-#478 in review |
+| Panel and Decky plugin (M15) | yes; panel hardening (token page, anti-framing headers) #412 | panel and decky vitest suites and `decky/test_main.py` (CI `frontend`, #431) | rc.3 | agent run in desktop Big Picture on the AMD handheld 2026-12-07 (#73): the D-pad and A did not reach the panel (#475, fixed in review #541); design findings #476-#478 in review |
 | Add games (M16) | yes | `tests/steam_games_flow.rs`, `tests/cli_steam_games.rs`, panel tests | rc.3 | not yet: #212's Steam launch-option call in Game Mode is still owed |
 | macOS build (M17) | yes; signing wired | CI `rust` on macOS, unsigned | rc.3, unsigned arm64 CLI | none (#287, #238: the owner's Apple secrets) |
 | C interface (M18 calls #424, checkpoint #367, bounded final push #368, interface version #410) | yes | `tests/ffi*.rs`, `tests/ffi_bindings.rs` (wrapper parity, #407) | partly rc.3; the rest after rc.3 | none |
@@ -274,7 +274,7 @@ Installing Save Relay itself and removing it on each desktop: #381 (README) and 
 | M17 (CLI on Apple Silicon, ruling Q5) | CI macOS | G1, G2 |
 | M18 (after 1.0, ruling 2026-12-05) | `tests/ffi*.rs` | G3, #401, #402, P2a (all after 1.0) |
 | M19 installer (ruling Q1; `SPEC.md` M19) | P1's and P13's tests | G6 |
-| Android (a Must, ruling Q2; `SPEC.md` M20) | CI `mobile` and `bindings`; the Android asset check (#375) | G4, G6, G10 |
+| Android (a Must, ruling Q2; `SPEC.md` M20) | CI `bindings`; the Android asset check (#375) | G4, G6, G10 |
 | M21 3DS (ruling 2026-12-05) | synthetic fixture tests (#394) | G12 |
 
 ### N: ACNH ports and the home-network hub (in 1.0 since 2026-12-07)
