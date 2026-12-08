@@ -1550,6 +1550,15 @@ fn installed_reads_no_recorded_file_contents_when_there_is_no_update() {
     fs::write(game.dest.join("change.bin"), &edited).unwrap();
     let answer = engine::installed(APP, &game.dest, &game.state).unwrap();
     assert!(answer.ready, "{answer:?}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = game.dest.join("change.bin");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        let answer = engine::installed(APP, &game.dest, &game.state);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(answer.unwrap().ready);
+    }
 }
 
 #[test]

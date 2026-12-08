@@ -1509,3 +1509,25 @@ fn installed_without_a_record_points_at_one_complete_run() {
     assert_eq!(code, 0);
     assert!(text.contains("not ready"), "{text}");
 }
+
+#[test]
+fn installed_is_offline_and_answers_busy_with_exit_0_while_locked() {
+    let m = Machine::bare();
+    fs::create_dir_all(m.dir("state")).unwrap();
+    let held = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(m.dir("state/lock"))
+        .unwrap();
+    held.try_lock().unwrap();
+    let line = m.with("installed", "");
+    let (code, e) = m.json(&line);
+    assert_eq!(code, 0, "{e}");
+    assert_eq!(e["data"]["ready"], false);
+    assert_eq!(e["data"]["busy"], true);
+    let (code, text) = m.line(&line);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("busy"), "{text}");
+    drop(held);
+}
