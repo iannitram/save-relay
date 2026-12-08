@@ -607,6 +607,20 @@ fn check_unwritten(old: &[(PathBuf, &FileEntry)]) -> Result<()> {
     Ok(())
 }
 
+/// Whether each path that the scan did not hold is still absent. A file the game creates at a
+/// download target meanwhile would be replaced without a safety copy, so it stops the pull like
+/// a write to one of the saves the pull replaces.
+fn check_still_absent(absent: &[(PathBuf, String)]) -> Result<()> {
+    for (path, relative) in absent {
+        if path.symlink_metadata().is_ok() {
+            return Err(Error::Io(format!(
+                "{relative} changed during the pull: the game may be writing its saves; nothing was replaced. Quit the game and pull again"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Copy each existing file of `paths` (all under `saves_dir`) into a new folder under
 /// `safety.root`, keeping its path below `saves_dir`. `None` when none exists. On a failure
 /// the new folder is removed.
@@ -721,6 +735,11 @@ fn commit(mut staged: Staged, safety: Option<Safety<'_>>) -> Result<Committed> {
     }
     // K6: keep what is about to be replaced, and refuse when the game wrote since the scan.
     let mut copy = None;
+    // Scan entries the pull keeps as they are: a rewrite of one would mix old and new saves.
+    let mut kept: Vec<(PathBuf, &FileEntry)> = Vec::new();
+    // Download targets that were absent in the scan: a file the game creates there would be
+    // replaced without a safety copy.
+    let mut absent: Vec<(PathBuf, String)> = Vec::new();
     if let Some(safety) = safety {
         let old: Vec<(PathBuf, &FileEntry)> = local
             .files
@@ -728,15 +747,44 @@ fn commit(mut staged: Staged, safety: Option<Safety<'_>>) -> Result<Committed> {
             .map(|entry| (local_path(saves_dir, &entry.path), entry))
             .filter(|(path, _)| to_move.contains(path))
             .collect();
-        let guarded = check_unwritten(&old)
+        for entry in &local.files {
+            if wanted
+                .files
+                .iter()
+                .any(|w| w.path == entry.path && w.sha256 == entry.sha256)
+            {
+                kept.push((local_path(saves_dir, &entry.path), entry));
+            }
+        }
+        let on_disk: std::collections::BTreeSet<PathBuf> = local
+            .files
+            .iter()
+            .map(|entry| local_path(saves_dir, &entry.path))
+            .collect();
+        for path in &to_move {
+            if on_disk.contains(path) {
+                continue;
+            }
+            let relative = path
+                .strip_prefix(saves_dir)
+                .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| path.display().to_string());
+            absent.push((path.clone(), relative));
+        }
+        let mut watched = old;
+        watched.extend(kept.iter().cloned());
+        let guarded = check_unwritten(&watched)
+            .and_then(|()| check_still_absent(&absent))
             .and_then(|()| safety_copy(safety, saves_dir, &to_move))
-            .and_then(|dir| match check_unwritten(&old) {
-                Ok(()) => Ok(dir),
-                Err(error) => {
-                    if let Some(dir) = dir {
-                        let _ = fs::remove_dir_all(dir);
+            .and_then(|dir| {
+                match check_unwritten(&watched).and_then(|()| check_still_absent(&absent)) {
+                    Ok(()) => Ok(dir),
+                    Err(error) => {
+                        if let Some(dir) = dir {
+                            let _ = fs::remove_dir_all(dir);
+                        }
+                        Err(error)
                     }
-                    Err(error)
                 }
             });
         match guarded {
@@ -763,6 +811,13 @@ fn commit(mut staged: Staged, safety: Option<Safety<'_>>) -> Result<Committed> {
     for dir in &folders {
         clear_leftovers(dir, &mut leftovers);
     }
+    // A file the game creates at a target that was absent in the scan is caught here, just before
+    // the first move: once set aside it would pass unseen.
+    if safety.is_some() {
+        if let Err(err) = check_still_absent(&absent) {
+            return Err(drop_copy(&copy, rollback(&[], &parts, &[]), err));
+        }
+    }
     for path in &to_move {
         if let Err(err) = check_no_link(saves_dir, path) {
             return Err(drop_copy(&copy, rollback(&[], &parts, &moved), err));
@@ -786,7 +841,10 @@ fn commit(mut staged: Staged, safety: Option<Safety<'_>>) -> Result<Committed> {
                     .map(|(_, aside)| (aside.clone(), entry))
             })
             .collect();
-        if let Err(err) = check_unwritten(&aside) {
+        if let Err(err) = check_unwritten(&aside)
+            .and_then(|()| check_unwritten(&kept))
+            .and_then(|()| check_still_absent(&absent))
+        {
             return Err(drop_copy(&copy, rollback(&[], &parts, &moved), err));
         }
     }
@@ -1095,6 +1153,43 @@ mod tests {
         (result, saves, root)
     }
 
+    /// A guarded pull of `wanted_files` over a saves folder holding `local_files`, run with `hook`
+    /// at its `copied` / `moved` points. Returns the result, the saves folder and the safety root.
+    fn guarded_pull_from(
+        tag: &str,
+        wanted_files: &[(&str, &[u8])],
+        local_files: &[(&str, &[u8])],
+        hook: impl Fn(&str, &Path) + 'static,
+    ) -> (Result<Committed>, PathBuf, PathBuf) {
+        let remote = MemoryRemote::new();
+        let (entry, wanted) = publish(&remote, tag, wanted_files);
+        let saves = folder(&format!("{tag}-saves"));
+        for (path, bytes) in local_files {
+            fs::write(saves.join(path), bytes).unwrap();
+        }
+        let local = scan(&saves, &["**".to_string()], &[]).unwrap();
+        let root = folder(&format!("{tag}-safety"));
+        let dir = saves.clone();
+        GUARD_HOOK.with(|cell| *cell.borrow_mut() = Some(Box::new(move |point| hook(point, &dir))));
+        RENAMES_LEFT.with(|cell| cell.set(None));
+        let result = download_entry_guarded(
+            &remote,
+            &Layout::new("root").unwrap(),
+            GAME,
+            &entry,
+            &wanted,
+            &saves,
+            &local,
+            Safety {
+                root: &root,
+                now: 1_793_476_260,
+            },
+        );
+        RENAMES_LEFT.with(|cell| cell.set(None));
+        GUARD_HOOK.with(|cell| *cell.borrow_mut() = None);
+        (result, saves, root)
+    }
+
     /// The game appends to `path` (a running game writing a save).
     fn game_writes(path: &Path) {
         let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
@@ -1144,6 +1239,66 @@ mod tests {
         assert_eq!(fs::read(saves.join("b.sav")).unwrap(), b"old-b");
         assert_eq!(names(&saves), ["a.sav", "b.sav"]);
         assert!(names(&root).is_empty());
+    }
+
+    /// K6: a file the game creates at a download target that was absent in the scan, after the
+    /// safety copy, stops the pull; the new file stays with its bytes, and nothing is replaced.
+    #[test]
+    fn a_file_created_at_a_download_target_after_the_copy_stops_the_pull() {
+        let (result, saves, root) = guarded_pull_from(
+            "create-target",
+            &[("a.sav", b"new-a"), ("b.sav", b"new-b")],
+            &[("a.sav", b"old-a")],
+            |point, saves| {
+                if point == "copied" {
+                    fs::write(saves.join("b.sav"), b"late-b").unwrap();
+                }
+            },
+        );
+        match result {
+            Err(Error::Io(message)) => assert!(
+                message.contains("b.sav changed during the pull"),
+                "{message}"
+            ),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(fs::read(saves.join("a.sav")).unwrap(), b"old-a");
+        assert_eq!(fs::read(saves.join("b.sav")).unwrap(), b"late-b");
+        assert_eq!(names(&saves), ["a.sav", "b.sav"], "no part file is left");
+        assert!(
+            names(&root).is_empty(),
+            "no copy of a pull that did not happen"
+        );
+    }
+
+    /// K6: a save the pull keeps as it is (same sha256 in the scan and the wanted list) that the
+    /// game rewrites during the pull stops the pull, so old and new saves are never mixed.
+    #[test]
+    fn a_kept_save_rewritten_during_the_pull_stops_it() {
+        let (result, saves, root) = guarded_pull_from(
+            "kept-rewritten",
+            &[("a.sav", b"new-a"), ("b.sav", b"same-b")],
+            &[("a.sav", b"old-a"), ("b.sav", b"same-b")],
+            |point, saves| {
+                if point == "copied" {
+                    game_writes(&saves.join("b.sav"));
+                }
+            },
+        );
+        match result {
+            Err(Error::Io(message)) => assert!(
+                message.contains("b.sav changed during the pull"),
+                "{message}"
+            ),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(fs::read(saves.join("a.sav")).unwrap(), b"old-a");
+        assert_eq!(fs::read(saves.join("b.sav")).unwrap(), b"same-b+progress");
+        assert_eq!(names(&saves), ["a.sav", "b.sav"], "no part file is left");
+        assert!(
+            names(&root).is_empty(),
+            "no copy of a pull that did not happen"
+        );
     }
 
     /// K6: a failed rename while placing the new files rolls the pull back whole and removes
