@@ -814,6 +814,14 @@ impl<'a> Flags<'a> {
         None
     }
 
+    fn all(&self, name: &str) -> Vec<&'a str> {
+        self.values
+            .iter()
+            .filter(|(flag, _)| *flag == name)
+            .map(|(_, value)| *value)
+            .collect()
+    }
+
     fn has(&self, name: &str) -> bool {
         self.switches.contains(&name)
     }
@@ -823,6 +831,17 @@ fn split<'a>(
     args: &[&'a str],
     allowed_values: &[&str],
     allowed_switches: &[&str],
+) -> Result<Flags<'a>> {
+    split_with(args, allowed_values, allowed_switches, &[])
+}
+
+/// `split`, with the flags in `repeatable` accepted more than once (their values are collected
+/// in order); every other flag still refuses a second use.
+fn split_with<'a>(
+    args: &[&'a str],
+    allowed_values: &[&str],
+    allowed_switches: &[&str],
+    repeatable: &[&str],
 ) -> Result<Flags<'a>> {
     let mut flags = Flags {
         positionals: Vec::new(),
@@ -842,7 +861,7 @@ fn split<'a>(
                 flags.switches.push(arg);
                 index += 1;
             } else if allowed_values.contains(&arg) {
-                if flags.values.iter().any(|(name, _)| *name == arg) {
+                if !repeatable.contains(&arg) && flags.values.iter().any(|(name, _)| *name == arg) {
                     return Err(Error::Usage(format!("flag '{arg}' given twice")));
                 }
                 let value = match args.get(index + 1) {

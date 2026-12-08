@@ -306,7 +306,7 @@ mod imp {
             match fs::renameat_with(&self.fd, from, &to_dir.fd, to, RenameFlags::NOREPLACE) {
                 Ok(()) => {}
                 Err(e) if e == Errno::EXIST => {
-                    return Err(io::Error::from(io::ErrorKind::AlreadyExists))
+                    return Err(io::Error::from(io::ErrorKind::AlreadyExists));
                 }
                 // The file system or the kernel has no no-replace rename: a hard link fails if
                 // the name exists, then the part's own name goes. Never a replacing rename.
@@ -321,7 +321,7 @@ mod imp {
                             let _ = fs::unlinkat(&self.fd, from, AtFlags::empty());
                         }
                         Err(l) if l == Errno::EXIST => {
-                            return Err(io::Error::from(io::ErrorKind::AlreadyExists))
+                            return Err(io::Error::from(io::ErrorKind::AlreadyExists));
                         }
                         Err(l) => {
                             return Err(io::Error::new(
@@ -329,7 +329,7 @@ mod imp {
                                 format!(
                                     "this file system can neither rename without replacing ({e}) nor hard-link ({l})"
                                 ),
-                            ))
+                            ));
                         }
                     }
                 }

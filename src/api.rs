@@ -491,7 +491,8 @@ pub fn exit_code_for(action: Action) -> i32 {
 /// 5 `server_unreachable`, `server_error`, `state_invalid`, `changed_on_server`, `not_found`,
 /// `range_unsupported`, `remote_changed`, `not_yet_uploaded`, `download_host_blocked`,
 /// `account_full`;
-/// 1 anything else (`io`, `storage_full`, `integrity_failed`, `destination_conflict`, `busy`).
+/// 1 anything else (`io`, `integrity_failed`, `destination_conflict`, `storage_full`, `busy`,
+/// `incompatible_game_files`, `hub`).
 pub fn exit_code(error: &Error) -> i32 {
     match error {
         Error::Usage(_)
@@ -527,6 +528,7 @@ pub fn exit_code(error: &Error) -> i32 {
         | Error::StorageFull(_)
         | Error::IntegrityFailed(_)
         | Error::DestinationConflict(_)
+        | Error::IncompatibleGameFiles(_)
         | Error::Busy(_)
         | Error::Hub(_)
         | Error::Pairing(_) => 1,

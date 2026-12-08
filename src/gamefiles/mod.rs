@@ -462,6 +462,10 @@ pub struct Plan {
     /// standard layout), `game-files/<app-id>` (the flat layout of 1.0.0-rc.3, read in place)
     /// or the legacy root the host named.
     pub remote_root: String,
+    /// The manifest's publisher build label (`build_id`), or `null` when absent.
+    pub build_id: Option<String>,
+    /// The manifest's runtime ABI label (`nx_game_abi`), or `null` when absent.
+    pub nx_game_abi: Option<String>,
     pub files_total: u64,
     pub bytes_total: u64,
     /// Present with the manifest's size; the run still rehashes each before trusting it.
