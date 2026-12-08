@@ -429,13 +429,13 @@ A wrapped game has no launcher: at `conflict` or `held`, `wrap` writes a pending
 
 ## Tests and CI
 
-118 integration test files in `tests/`, plus inline test modules in `src/hub/channel.rs`, `src/hub/net.rs`, `src/hub/pair.rs`, `src/hub/peers.rs`, `src/hub/service.rs`, `src/hub/session.rs`, `src/hub/stream.rs`, `src/sync.rs`, `src/transfer.rs`, `src/cli/game_files.rs`, `src/gamefiles/engine.rs`, `src/gamefiles/fsx.rs`, `src/error.rs`, `src/ffi.rs`, `src/clients.rs`, `src/gdrive.rs`, `src/platform.rs`, `src/creds.rs` and `src/creds/wipe.rs` (the wipe tests always, the keyring tests only with feature `keyring`) and `src/wrap.rs` (only on Windows).
+129 integration test files in `tests/`, plus inline test modules in `src/hub/channel.rs`, `src/hub/net.rs`, `src/hub/pair.rs`, `src/hub/peers.rs`, `src/hub/service.rs`, `src/hub/session.rs`, `src/hub/stream.rs`, `src/sync.rs`, `src/transfer.rs`, `src/cli/game_files.rs`, `src/gamefiles/engine.rs`, `src/gamefiles/fsx.rs`, `src/error.rs`, `src/ffi.rs`, `src/clients.rs`, `src/gdrive.rs`, `src/platform.rs`, `src/creds.rs` and `src/creds/wipe.rs` (the wipe tests always, the keyring tests only with feature `keyring`) and `src/wrap.rs` (only on Windows).
 
 | Area | Test files |
 |---|---|
 | Pure core | `glob`, `stamp`, `layout`, `platform`, `manifest`, `manifest_saves_from`, `manifest_drift`, `state`, `plan`, `plan_held`, `retention`, `presence`, `card`, `scan`, `api`, `api_contract` |
 | Storage interface | `remote`, `remote_contract`, `memory_remote_move_into_self`, `transfer`, `http_transport`, `bounded_reads` (K5: bounds and streamed uploads on all three services) |
-| WebDAV | `webdav_urls`, `webdav_propfind`, `webdav_read`, `webdav_write`, `webdav_move`, `webdav_http_warning`; `webdav_live` (ignored); `cli_webdav` (CI `integration`) |
+| WebDAV | `webdav_urls`, `webdav_propfind`, `webdav_read`, `webdav_write`, `webdav_move`, `webdav_http_warning`; `webdav_live` (ignored); `webdav_chunked`, `webdav_chunked_live` (ignored); `webdav_chunked_446`; `cli_webdav` (CI `integration`) |
 | Hub | `hub_home_network`, `hub_pair`, `hub_channel`, `hub_service` (feature `hub`; ported from ACNH-Universal, plus cross-app wire cases); inline in `src/hub/channel.rs`, `src/hub/net.rs`, `src/hub/pair.rs`, `src/hub/peers.rs`, `src/hub/service.rs`, `src/hub/session.rs` and `src/hub/stream.rs` |
 | Dropbox, Drive | `dropbox_requests`, `dropbox_answers`, `dropbox_backend`, `fake_dropbox`, `gdrive_answers`, `gdrive_guard`, `drive_backend`, `fake_drive`, `account_full` (a full account on all three, #371); `live_services` (ignored, owner sign-in) |
 | OAuth, credentials | `oauth_pkce`, `oauth_urls`, `oauth_tokens`, `oauth_token_source`, `oauth_flows`, `oauth_platform`, `oauth_stray_request`, `creds`, `creds_file`, `service` |
@@ -460,7 +460,7 @@ Fixtures: `tests/fixtures/` (`games/`, `saves/`, `sidecar/`, `steam/`, `steam-ga
 | `release-gates` | Linux | `shellcheck scripts/*.sh` and `scripts/test-release-gates.sh` (stub `gh`, codesign output in `tests/fixtures/release/`) |
 | `audit` | Linux | `cargo deny check advisories` (cargo-deny pinned by the action's commit) on `Cargo.lock`; `deny.toml` lists the accepted advisories with their reasons |
 | `frontend` | Linux | panel and decky typecheck, test, build; `python3 decky/test_main.py`; `cargo clippy` and `cargo test --test panel` with `panel-dist` |
-| `integration` | Linux (Nextcloud container), Windows and macOS (rclone) | `tests/cli_webdav.rs` against a real WebDAV server; Linux also checks Nextcloud's write preconditions |
+| `integration` | Linux (Nextcloud container), Windows and macOS (rclone) | `tests/cli_webdav.rs` against a real WebDAV server; Linux also checks Nextcloud's write preconditions; the chunked upload leg `tests/webdav_chunked_live` (Nextcloud on Linux, rclone on Windows and macOS) |
 
 The release configuration (musl, `--release`, `panel-dist` on Linux, Windows and macOS, the Decky, panel and iOS zips, the Android `.aar`) is built on every pull request by `release.yml`'s dry run: jobs `prepare`, `gates`, `build` (3), `decky`, `ios`, `android`, `verify` (3), `publish`. `.github/dependabot.yml` opens weekly update pull requests for cargo (the crate and `3ds/`), the pnpm workspace and the actions.
 
