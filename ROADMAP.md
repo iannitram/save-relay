@@ -78,26 +78,26 @@ Owner rulings that shape this roadmap, newest first. The eleven rulings of 2026-
 
 ## Where it stands (2026-12-07)
 
-**Main: `0b1fec5`. Stage: Dev Loop.** The newest release is `v1.0.0-rc.3` (2026-11-26, a pre-release). `main` is 113 commits past it and versioned `1.0.0-rc.3`. The gate candidate rc.4 (R1, #387) is not cut. 37 PRs merged between rc.3 and this update, listed below. 33 are open. The owner's 1.0 rule (2026-12-06): 1.0 is reached when only the owner's own beta testing is left. Any open bug, or any test an agent could run, means it isn't 1.0 yet.
+**Main: `30f95ef` (updated after the 2026-12-07 merges, which ran past midnight UTC). Stage: Dev Loop.** The newest release is `v1.0.0-rc.3` (2026-11-26, a pre-release). `main` is 229 commits past it and versioned `1.0.0-rc.3`. The gate candidate rc.4 (R1, #387) is not cut. 65 PRs merged between rc.3 and this update, listed below. 9 are open. The owner's 1.0 rule (2026-12-06): 1.0 is reached when only the owner's own beta testing is left. Any open bug, or any test an agent could run, means it isn't 1.0 yet.
 
 | Capability | implemented | tested | released | device checks |
 |---|---|---|---|---|
 | Save sync core: pull, push, conflict, offline, history, restore, repair (M1-M5, M7, M8) | yes | `tests/sync_*.rs`, `tests/remote_contract.rs`, `tests/cli_run.rs`; CI `rust` x3 | rc.3 | none by the owner (#26) |
 | Save-sync hardening: bounded reads and streamed saves (K5), a rotated refresh token stored when issued (K8), symlinks treated the same both ways (K4), one lock per game (K7) | yes (#419, #418, #456, #463) | `tests/` per item; CI `rust` x3 | K4, K5, K7, K8 after rc.3: not released | none |
-| Safety copy before a pull replaces saves (K6) | in review (#453) | - | - | - |
+| Safety copy before a pull replaces saves (K6); a read-only save leaves no blocking leftover (#464) | yes (#453, #473) | `tests/sync_safety_copy.rs`; CI `rust` x3 | after rc.3: not released | none |
 | Nextcloud (M6, M9) | yes | CI `integration`: real Nextcloud on Linux, `rclone serve webdav` on Windows and macOS | rc.3 | none by the owner (#26, #287) |
 | Dropbox, Google Drive (M9, M10) | yes | fakes only; `tests/live_services.rs` ignored, no recorded run | rc.3 | none (#47) |
 | Open-elsewhere mark, wrap, install-wrap, save cards (M11-M14) | yes | `tests/baton.rs`, `tests/wrap*.rs`, `tests/steam_launch.rs`, `tests/sync_cards.rs` | rc.3 | agent run on the AMD handheld 2026-12-07: install-wrap and `--remove` through Proton on a live Steam install passed (#72); found #460 and #461 |
-| Panel and Decky plugin (M15) | yes; panel hardening (token page, anti-framing headers) #412 | panel and decky vitest suites and `decky/test_main.py` (CI `frontend`, #431) | rc.3 | agent run in desktop Big Picture on the AMD handheld 2026-12-07 (#73): the D-pad and A did not reach the panel (#475, fixed in review #541); design findings #476-#478 in review |
+| Panel and Decky plugin (M15) | yes; panel hardening (token page, anti-framing headers) #412 | panel and decky vitest suites and `decky/test_main.py` (CI `frontend`, #431) | rc.3 | agent run in desktop Big Picture on the AMD handheld 2026-12-07 (#73): the D-pad and A did not reach the panel (#475, fixed by #541); design findings #476 and #478 fixed (#492, #481), #477 in review (#515) |
 | Add games (M16) | yes | `tests/steam_games_flow.rs`, `tests/cli_steam_games.rs`, panel tests | rc.3 | not yet: #212's Steam launch-option call in Game Mode is still owed |
 | macOS build (M17) | yes; signing wired | CI `rust` on macOS, unsigned | rc.3, unsigned arm64 CLI | none (#287, #238: the owner's Apple secrets) |
 | C interface (M18 calls #424, checkpoint #367, bounded final push #368, interface version #410) | yes | `tests/ffi*.rs`, `tests/ffi_bindings.rs` (wrapper parity, #407) | partly rc.3; the rest after rc.3 | none |
 | Android bindings and release asset (Must since 2026-11-25) | yes: `.aar` release asset (#413), ready host and credential store (#351), loopback sign-in (#350) | as above; no emulator run | the `.aar` ships from the next tag | agent run 2026-12-07 through the Azahar-Universal fork on the Android tablet (below) |
-| Game-file installer, three services (#309, #310, #371, #420) | yes: `src/gamefiles/`, `save-relay game-files`, C calls, wrappers; standard `<os>` layout, legacy root, free-space check, `download_host_blocked` | through fakes of all three providers | no | none (G6, #391) |
-| Recoverable update over an earlier install (#353) | in review (#462, reviewer fix round 2) | - | - | - |
-| Publisher (#328) | Dropbox upload session (#366) on main; Google Drive (#452) and Nextcloud chunked upload (#445) in review; the publish command #386 planned | fakes | no | none |
+| Game-file installer, three services (#309, #310, #371, #420) | yes: `src/gamefiles/`, `save-relay game-files`, C calls, wrappers; standard `<os>` layout, legacy root, free-space check, `download_host_blocked`; `game-files manifest` (#485, #544); a manifest for another build or ABI refused before the first payload byte (#486, #545) | through fakes of all three providers | no | none (G6, #391) |
+| Recoverable update over an earlier install (#353) | in review (#462): its size-up check passed on 2026-12-07; it needs a merge from main (conflicts in the engine and its tests) | - | - | - |
+| Publisher (#328) | all three uploads on main: Dropbox upload session (#366), Nextcloud chunked upload (#445), Google Drive resumable session (#452); the manifest writer (#544); the publish command #386 planned | fakes | no | none |
 | 3DS (M21) | 3DS-direct-to-Dropbox ADR 0005 (#369) and the console's platform layer (#406) on main; the shared save-set contract (#423) and test plan (#428) in review | host tests | no | agent run 2026-12-07 on the Android tablet: four 3DS games pushed, pulled before boot and kept the mark until quit through the Azahar-Universal fork against a throwaway WebDAV server (Azahar-Universal #4) |
-| Home-network hub (#433, in 1.0 since 2026-12-07) | pieces 1-5 in review (#472, #527, #474, #537, #540); the rest planned (N below) | hub tests per piece | no | none yet (#533, #536) |
+| Home-network hub (#433, in 1.0 since 2026-12-07) | pieces 1, 3, 4, 5 and 6 on main behind the `hub` feature (#472, #474, #537, #540, #543); piece 2, discovery (#527), needs a rebase onto main; the rest planned (N below) | hub tests per piece | no | none yet (#533, #536) |
 
 **Device checks.** No capability has the owner's own device run yet. On 2026-12-07 agents ran the two checks named above, on the AMD handheld and the Android tablet, under the owner's screen-control approval. They count as the agent-runnable part of the gates, not as the owner's gate.
 
@@ -111,30 +111,21 @@ Owner rulings that shape this roadmap, newest first. The eleven rulings of 2026-
 | #422 batch c (2026-12-06) | `download_host_blocked` (#421, #420); K5 bounded reads (#419); release gates (#417, #374); Android `AttachCurrentThread` fix (#415, #414); panel token page and anti-framing (#412, #378); the compatibility rule, ADR 0007 (#410, #377); bounded final push (#368, #365) |
 | #427 batch d (2026-12-06) | the held-game test flake (#426, #334); K8 token rotation (#418); the installer contract: `<os>` layout, legacy root, free-space check (#411, #371); ADR 0005, 3DS straight to Dropbox (#369, #341) |
 | 2026-12-07 | C interface covers M18 (#424, #373); K4 symlinks (#456, #436); K7 one lock per game (#463, #438); docs sync part A: privacy, install and remove, services, assets, android, SECURITY.md (#465, #381) |
+| 2026-12-07 evening (past the macOS and iOS jobs, owner ruling that day, for PRs with no Mac work) | K6 safety copy (#453, #437); the read-only leftover (#473, #464); CI on main, coverage and the `cargo deny` audit (#431, #376), with RUSTSEC-2026-0620 accepted in `deny.toml` (AVX-512 backend only, not in our stable build); Decky allow-list (#432, #379); publisher: Nextcloud chunked upload (#445, #385), Google Drive resumable session (#452, #384), the manifest writer (#544, #485); refuse another build or ABI (#545, #486); Dropbox port fallback (#546, #489); install-wrap keeps `localconfig.vdf`'s mode (#468, #460); `which` for a Proton game outside Steam (#469, #461); panel and Decky: D-pad and A in Big Picture (#541, #475), Keep buttons (#454, #443), no entry id in restore (#450, #441), disabled Add games rows (#451, #442), slow first load explained (#481, #478), plugin icon size (#492, #476); hub pieces 1, 3, 4, 5, 6 (#472, #474, #537, #540, #543; #482, #499, #511, #512, #517); docs and CHANGELOG (#448, #429; #449, #434; #470, #467); tests (#444, #435; #479, #471; #539, #480) |
 
-### Open pull requests (2026-12-07)
+### Open pull requests (2026-12-08)
 
-All have one review by the 2026-12-07 rules unless the row says otherwise. Most wait on GitHub's macOS and iOS jobs, which were backed up across the account that day.
+All have one review by the 2026-12-07 rules unless the row says otherwise.
 
 | PR | Issue | State |
 |---|---|---|
-| #431 | #376 CI on main | PASS; then the owner protects `main` |
-| #432 | #379 Decky allow-list | PASS |
-| #444 | #435 flaky sign-in test | PASS; #489 fixes the cause |
-| #445, #452 | #385, #384 publisher pieces | PASS (#446 follow-ups for #445) |
-| #447 | #440 sign-in finishes in the panel | PASS; partial (`Refs`): the Game Mode on-screen keyboard check is owner beta testing |
-| #448, #449 | #429, #434 docs and CHANGELOG | PASS; merge #448 first |
-| #450, #451, #454, #481, #492 | #441, #442, #443, #478, #476 panel design findings | PASS |
-| #453 | #437 K6 | PASS after a review fix for how it merged with K4 |
-| #455 | #439 quick-xml advisories | PASS; drops its `deny.toml` entries after #431 |
-| #462 | #353 update path | reviewer fix round 2 (Windows, Linux and case-only renames) |
-| #466 | #381 docs sync part B | PASS on its merge from main |
-| #468, #469, #470, #479, #539 | #460, #461, #467, #471, #480 | PASS |
-| #473 | #464 read-only leftover file | PASS; stacked on #453 |
-| #515 | #477 disabled buttons | held until #451 and #447 merge, then a test is added in review |
-| #541 | #475 D-pad and A in Big Picture | PASS; device re-proof of the exact head running |
+| #462 | #353 update path | size-up check of fix round 2 PASS (2026-12-07); needs a merge from main (code conflicts in `src/gamefiles/engine.rs`, `tests/cli_game_files.rs`, `docs/assets.md`) |
+| #447 | #440 sign-in finishes in the panel | held: the Decky allow-list (#432, now merged) has to allow the panel's `setup --finish` with the code on stdin only; re-port, then an Opus-tier review |
+| #515 | #477 disabled buttons | held until #447 merges, then a test is added in review |
+| #455 | #439 quick-xml advisories | PASS; drop its `deny.toml` entries now that #431 is in |
+| #466 | #381 docs sync part B | PASS; touches the iOS guide, so it waits for the macOS and iOS jobs; its Linux `rust` job is red on `setup_without_a_service_asks_and_takes_a_number_or_a_key` |
+| #527 | #498 hub piece 2, discovery | PASS; needs a rebase onto main now that pieces 1 and 3-6 are in |
 | #423, #428 | #393, #394 3DS contract and test plan | #423 updating from main; #428 stacked on it |
-| #472, #527, #474, #537, #540 | hub pieces #482, #498, #499, #511, #512 | #472, #527, #474 and #540 PASS; #537 reviewer fix round 2. Stacked in that order |
 | #330 | #319 3DS bridge design | draft, idle; the bridge is the fallback only |
 
 ## Owner questions
@@ -152,27 +143,27 @@ Order: agent work (P, and the 3DS steps T) lands, then the gate release candidat
 | Step | Status |
 |---|---|
 | P0, P1, P12 | done (2026-11-25) |
-| P2 | done for the layout, legacy root and free-space check (#411); the update path #353 is in review (#462, reviewer fix round 2) |
+| P2 | done for the layout, legacy root and free-space check (#411); the update path #353 is in review (#462: size-up check passed, needs a merge from main) |
 | P2a | after 1.0 (#370) |
 | P3 | done (#407) |
 | P4 | done (#424, #367, #368) |
 | P5 | done (#417, #413); the Android asset ships from rc.4 |
-| P6 | in review (#431, PASS); then the owner protects `main` |
+| P6 | done (#431); next the owner protects `main` |
 | P7 | done (#410) |
-| P8 | (a) done (#412); (b) in review (#432, PASS) |
-| P9 | K4, K5, K7, K8 done (#456, #419, #463, #418); K6 in review (#453); follow-ups #458, #459, #464 (in review #473) |
-| P10 | part A done (#465); part B in review (#466) |
-| P11 | done (#409); catch-up in review (#449, #434) |
-| P13 | Dropbox done (#366); Google Drive (#452) and Nextcloud (#445) in review; the publish command #386 next, then #485's manifest writer |
+| P8 | done (#412, #432) |
+| P9 | K4, K5, K6, K7, K8 done (#456, #419, #453, #463, #418); follow-up #464 done (#473); #458, #459 open |
+| P10 | part A done (#465); part B in review (#466, waits for the macOS and iOS jobs) |
+| P11 | done (#409); catch-up done (#449) |
+| P13 | all three uploads done (#366, #445, #452) and the manifest writer (#544); the publish command #386 next |
 | T1, T2 | in review (#423, #428) |
-| T4 | the Azahar-Universal fork is at Dev Loop; its save-relay link, save map and sync hooks are in its PRs #19, #22, #23, #25, and #20 is merged; an agent ran four games through it on the Android tablet against a throwaway WebDAV server (Azahar-Universal #4) |
+| T4 | the Azahar-Universal fork is at Dev Loop; its save-relay link, save map and sync hooks: #19, #20, #22 and #24 merged on 2026-12-07; #23 (conflicts with its main) and #25 (stacked on #23) open; an agent ran four games through it on the Android tablet against a throwaway WebDAV server (Azahar-Universal #4) |
 | T6 | ADR done (#369) and the console's platform layer on main (#406); the console app is not built for the console yet |
 | R1 | not cut; waits on P13, the open hardening PRs and N |
 | G7 | owed: #212's Steam launch-option call in Game Mode |
 | G8 | partly run by an agent on the AMD handheld: install-wrap through Proton passed (#72) |
-| D1 | an agent ran the Big Picture pass (#73): found #475 (fixed, #541), #476-#478 (in review); the Game Mode and on-screen keyboard checks are owner beta testing |
-| N1 | pieces 1-5 in review (#472, #527, #474, #537, #540); #517 being built; the rest planned |
-| N2-N11 | planned; #485, #486, #489 being built |
+| D1 | an agent ran the Big Picture pass (#73): found #475 (fixed, #541), #476 and #478 (fixed, #492, #481), #477 (in review, #515); the Game Mode and on-screen keyboard checks are owner beta testing |
+| N1 | pieces 1, 3, 4, 5, 6 done (#472, #474, #537, #540, #543); piece 2 (#527) needs a rebase; the rest planned |
+| N2-N11 | N6's manifest writer (#485) done (#544); N7's build and ABI refusal (#486) done (#545); N9 done (#546); the rest planned |
 
 ### P: agent work before rc.3
 

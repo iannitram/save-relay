@@ -2,7 +2,7 @@
 
 One Rust crate (`save-relay`: a library and a command-line tool), a C interface over it for Android and iOS apps, thin Kotlin, JNI and Swift wrappers, the panel's front end (`panel/`) and its Game Mode shell (`decky/`). It does two jobs: save sync through one of three services (Nextcloud over WebDAV, Google Drive, Dropbox), and resumable downloads of prepared game files for thin apps. The plan and the order of work: `ROADMAP.md`.
 
-**Re-checked at main `0b1fec5` (2026-12-07).** Released tags: `v1.0.0-rc.1`, `v1.0.0-rc.2` (`961513c`), `v1.0.0-rc.3` (2026-11-26). `main` is 113 commits past rc.3 and versioned `1.0.0-rc.3`. Status words are the ones defined in `ROADMAP.md` § Status terms: implemented, tested, released, device-verified, in review (#PR), planned (#issue). In the Modules table the Status column is the pipeline's `present` (implemented on `main`) or `planned`. What open PRs add is listed in § In review on 2026-12-07, not in the tables. **Nothing here is device-verified by the owner yet.** Two agent device checks ran on 2026-12-07 (install-wrap through Proton on the AMD handheld, #72; 3DS save sync through the Azahar-Universal fork on the Android tablet, Azahar-Universal #4); `ROADMAP.md` § Where it stands has them.
+**Re-checked at main `30f95ef` (2026-12-08, after the 2026-12-07 merges).** Released tags: `v1.0.0-rc.1`, `v1.0.0-rc.2` (`961513c`), `v1.0.0-rc.3` (2026-11-26). `main` is 229 commits past rc.3 and versioned `1.0.0-rc.3`. Status words are the ones defined in `ROADMAP.md` § Status terms: implemented, tested, released, device-verified, in review (#PR), planned (#issue). In the Modules table the Status column is the pipeline's `present` (implemented on `main`) or `planned`. What open PRs add is listed in § In review on 2026-12-07, not in the tables. **Nothing here is device-verified by the owner yet.** Two agent device checks ran on 2026-12-07 (install-wrap through Proton on the AMD handheld, #72; 3DS save sync through the Azahar-Universal fork on the Android tablet, Azahar-Universal #4); `ROADMAP.md` § Where it stands has them.
 
 ## Capabilities
 
@@ -28,24 +28,16 @@ One Rust crate (`save-relay`: a library and a command-line tool), a C interface 
 
 ## In review on 2026-12-07
 
-Files the open PRs add or change. Each row moves into the tables above, in the same PR, when it merges.
+Files the open PRs add or change. Each row moves into the tables above, in the same PR, when it merges. Everything else listed here on 2026-12-07 merged that night.
 
 | PR (issue) | Adds or changes |
 |---|---|
-| #453 (#437, K6) | `src/transfer.rs` commit: a local safety copy before a pull replaces saves, no pull while the game writes, `drop_copy` on every refusal; envelope `safety_copy` and `safety_copies`; header, panel fixtures, `docs/manifest.md` |
-| #473 (#464) | `src/transfer.rs`: read-only `.save-relay-prev-*` leftovers cleared at the start of the next commit (stacked on #453) |
-| #462 (#353) | `src/gamefiles/engine/update.rs`: per-file swap under a durable journal (`update.json`, `state/old/`), ownership record `installed.json`, recovery at the start of every run, case-aware renames on case-insensitive volumes |
-| #445 (#385) | `src/webdav/upload.rs`: Nextcloud chunked upload v2 (resumable, size and SHA-256 read-back), plain-WebDAV fallback up to 4 GiB |
-| #452 (#384) | `src/gdrive.rs`: Google Drive resumable upload session for the publisher |
-| #455 (#439) | `src/webdav.rs` on quick-xml 0.42: the parser resolves `Event::GeneralRef` itself |
-| #432 (#379) | `decky/main.py`: the backend allows only the commands and flags the panel uses |
-| #447 (#440), #515 (#477), #541 (#475), #450, #451, #454, #481, #492 | `panel/`, `decky/src/`, `src/panel.rs`: sign-in finishes in the panel (code to stdin, never argv); disabled-control styling; every control a Steam navigation node; design-pass fixes |
-| #468 (#460), #469 (#461) | `src/steam/`: `localconfig.vdf` keeps its mode and read-only attribute; `which` explains a Proton game outside a Steam launch |
-| #431 (#376) | `.github/workflows/`: CI on main, coverage, `cargo deny` audit, `decky/test_main.py`; `deny.toml` |
+| #462 (#353) | `src/gamefiles/engine/update.rs`: per-file swap under a durable journal (`update.json`, `state/old/`), ownership record `installed.json`, recovery at the start of every run, case-aware renames on case-insensitive volumes. Passed its size-up check; needs a merge from main |
+| #455 (#439) | `src/webdav.rs` on quick-xml 0.42: the parser resolves `Event::GeneralRef` itself; drops the two quick-xml entries from `deny.toml` |
+| #447 (#440), #515 (#477) | `panel/`, `decky/`, `src/panel.rs`: sign-in finishes in the panel (code to stdin, never argv); a disabled button looks unavailable |
 | #423 (#393), #428 (#394) | `src/threeds/`, `docs/3ds-layouts.md`: one save-set contract for the console and the emulators; synthetic fixture generator and a no-game-data check |
-| #472, #527, #474, #537, #540 (#482, #498, #499, #511, #512) | `src/hub/` behind the `hub` feature: `net.rs` and `stream.rs` (home-network check, TCP and memory streams, `Error::Hub`), `discover.rs` (mDNS under `_save-relay._tcp.local.`, app id in TXT), `peers.rs` (paired-device records and the pairing window), `pair.rs` (numeric-comparison exchange, per-app `PairWire`), the sealed channel (HMAC handshake, ChaCha20-Poly1305 frames). Ported from ACNH-Universal, with credits in `NOTICE` |
-| #466 (#381 part B), #448, #449, #470 | docs: slot ids, glossary, ADRs, the iOS guide and the header doc test; CHANGELOG; code-map rows |
-| #444 (#435), #479 (#471), #539 (#480) | tests only: load-tolerant Dropbox setup, Windows console and panel tests |
+| #527 (#498) | `src/hub/discover.rs`: mDNS announce and discover under `_save-relay._tcp.local.`, app id in TXT (hub piece 2; needs a rebase onto main) |
+| #466 (#381 part B) | docs: slot ids, glossary, ADRs, the iOS guide and the header doc test |
 
 ## Platforms (R04)
 
