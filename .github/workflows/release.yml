@@ -118,7 +118,7 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm --dir panel build
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: panel-dist
           path: panel/dist
@@ -328,7 +328,7 @@ jobs:
           bin="$check/${ASSET%.zip}/save-relay"
           "$bin" version
           bash scripts/release-mac-check.sh "$bin" "$VERSION"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.name.outputs.asset }}
           path: dist/${{ steps.name.outputs.asset }}
@@ -382,12 +382,12 @@ jobs:
           (cd stage/panel && zip -X "$out/save-relay-panel-${VERSION}.zip" index.html app.js app.css LICENSE NOTICE)
           unzip -l "$out/save-relay-decky-${VERSION}.zip"
           unzip -l "$out/save-relay-panel-${VERSION}.zip"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: save-relay-decky-${{ needs.prepare.outputs.version }}
           path: dist/save-relay-decky-${{ needs.prepare.outputs.version }}.zip
           if-no-files-found: error
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: save-relay-panel-${{ needs.prepare.outputs.version }}
           path: dist/save-relay-panel-${{ needs.prepare.outputs.version }}.zip
@@ -484,7 +484,7 @@ jobs:
             -I "$check/bindings/ios" \
             -c "$check/bindings/ios/SaveRelay.swift" \
             -o "$check/obj/SaveRelay.o"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: save-relay-${{ needs.prepare.outputs.version }}-aarch64-apple-ios
           path: dist/save-relay-${{ needs.prepare.outputs.version }}-aarch64-apple-ios.zip
@@ -653,7 +653,7 @@ jobs:
       - name: Check the .aar
         shell: bash
         run: bash scripts/android-aar.sh check "dist/save-relay-${VERSION}-aarch64-linux-android.aar"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: save-relay-${{ needs.prepare.outputs.version }}-aarch64-linux-android
           path: dist/save-relay-${{ needs.prepare.outputs.version }}-aarch64-linux-android.aar
@@ -684,7 +684,7 @@ jobs:
         run: |
           sha256sum save-relay-* > SHA256SUMS
           cat SHA256SUMS
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: SHA256SUMS
           path: dist/SHA256SUMS
@@ -695,7 +695,7 @@ jobs:
         run: |
           bash scripts/release-notes.sh "v$VERSION" > release-notes.md
           cat release-notes.md
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-notes
           path: release-notes.md
