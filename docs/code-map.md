@@ -273,6 +273,7 @@ The JSON records `LocalStore` writes, and `steam/cloud.json` through the same wr
 | `save_relay_restore(manifest_json, saves_dir, entry)` | `restore` | same |
 | `save_relay_where_open()` | `where` | same (`where` is a Swift keyword, hence the name) |
 | `save_relay_sign_out()` | `sign-out` | same; credentials go through `cred_delete` |
+| `save_relay_sync_off()` | `sync-off` | same; keeps a game-files setup record and account, so game-file installs keep working through `cred_get`; saves and remembered games stay |
 | `save_relay_account_status()` | `status` | global `status` (no game); same |
 | `save_relay_sign_in_start(service, redirect_uri, device, root)` | `setup` | same; Android foreground retry (#306) not released |
 | `save_relay_sign_in_finish(redirect_url)` | `setup` | same |

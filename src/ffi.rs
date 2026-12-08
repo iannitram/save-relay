@@ -914,6 +914,20 @@ pub extern "C" fn save_relay_sign_out() -> *mut c_char {
     })
 }
 
+/// Turn save sync off: the `--json` envelope of `sync-off` (`sync-off`, empty `data`). The sync
+/// setup is forgotten, but a small game-files setup record and a game-files account keep the
+/// secret, so game-file installs keep working; saves and remembered games stay. A browser sign-in
+/// still waiting for `save_relay_sign_in_finish` is dropped first.
+#[no_mangle]
+pub extern "C" fn save_relay_sync_off() -> *mut c_char {
+    guard("sync-off", || {
+        *SIGN_IN
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        run_json("sync-off", vec!["sync-off".into(), "--json".into()], None)
+    })
+}
+
 /// Whether this device is set up, for which service and which account, read from the saved
 /// setup without touching a credential or the network: the `--json` envelope of `status` with no
 /// game (`status`; `data` is `configured`, `service`, `account`).

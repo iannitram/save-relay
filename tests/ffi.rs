@@ -13,6 +13,11 @@ use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "http")]
+mod support_gamefiles;
+#[cfg(feature = "http")]
+use support_gamefiles::RangeServer;
+
 const MANIFEST: &str = r#"{"format":1,"id":"ffi-game","name":"FFI Game","saves":{},"saves_from":"launcher","include":["**/*"]}"#;
 const PASSWORD: &str = "hunter2-app-password";
 
@@ -1544,6 +1549,18 @@ fn rows() -> Vec<Row> {
             },
         },
         Row {
+            name: "sync-off",
+            before: nothing,
+            call: |_| line(save_relay_sync_off()),
+            args: |_| vec!["sync-off".into(), "--json".into()],
+            check: |_, v| {
+                assert_eq!(v["command"], "sync-off", "{v}");
+                assert!(v["data"].as_object().unwrap().is_empty(), "{v}");
+                let after = envelope(save_relay_account_status());
+                assert_eq!(after["data"]["configured"], false, "{after}");
+            },
+        },
+        Row {
             name: "account status after sign-out",
             before: |d, remote| {
                 ok(&d.cli(remote, &["sign-out", "--json"], T0 + 300, ""));
@@ -1683,4 +1700,75 @@ fn the_new_calls_refuse_flag_shaped_arguments_as_usage() {
         assert_eq!(result["command"], "history", "{game}: {result}");
         assert_eq!(result["error"]["code"], "usage", "{game}: {result}");
     }
+}
+
+/// #506: "turn sync off" over the C interface keeps a game-files sign-in, so installs still work,
+/// while save sync answers `not_set_up`; `sign-out` ends both.
+#[cfg(feature = "http")]
+#[test]
+fn sync_off_keeps_game_file_installs_and_sign_out_ends_both() {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let server = RangeServer::start();
+    server.put_game("sync-off-app", &[("a.bin", b"abc")]);
+    let device = Device::new("sync-off");
+    assert_eq!(
+        device.init_with(
+            Some(Arc::new(MemoryRemote::new())),
+            Some(server.transport())
+        )["ok"],
+        true
+    );
+
+    // Sign in to Dropbox through the app's browser session over the fake's transport.
+    let started = start_dropbox_sign_in();
+    let state = state_of(started["data"]["url"].as_str().unwrap());
+    let redirect = format!("saverelay://oauth?code={SIGN_IN_CODE}&state={state}");
+    let finished = envelope(unsafe { save_relay_sign_in_finish(c(&redirect).as_ptr()) });
+    assert_eq!(finished["ok"], true, "{finished}");
+
+    let dir = device.root.join("game-files");
+    let (dest, game_state) = (dir.join("dest"), dir.join("state"));
+    let plan = || {
+        envelope(unsafe {
+            save_relay_game_files_plan(
+                c("sync-off-app").as_ptr(),
+                c(dest.to_str().unwrap()).as_ptr(),
+                c(game_state.to_str().unwrap()).as_ptr(),
+            )
+        })
+    };
+
+    // A game-file install works from the sync sign-in.
+    let before = plan();
+    assert_eq!(before["ok"], true, "{before}");
+    assert_eq!(before["command"], "game-files-plan", "{before}");
+
+    // Turn save sync off: the record and account it keeps still let installs work.
+    let off = envelope(save_relay_sync_off());
+    assert_eq!(off["command"], "sync-off", "{off}");
+    assert!(off["data"].as_object().unwrap().is_empty(), "{off}");
+    assert_eq!(
+        envelope(save_relay_account_status())["data"]["configured"],
+        false
+    );
+    let kept = plan();
+    assert_eq!(kept["ok"], true, "{kept}");
+
+    // A save-sync call is not set up.
+    let pulled = envelope(unsafe {
+        save_relay_pull(
+            c(MANIFEST).as_ptr(),
+            c(device.saves().to_str().unwrap()).as_ptr(),
+            std::ptr::null(),
+        )
+    });
+    assert_eq!(pulled["ok"], false, "{pulled}");
+    assert_eq!(pulled["error"]["code"], "not_set_up", "{pulled}");
+
+    // Sign-out ends both: the kept record and account go, and an install stops.
+    let out = envelope(save_relay_sign_out());
+    assert_eq!(out["ok"], true, "{out}");
+    let after = plan();
+    assert_eq!(after["ok"], false, "{after}");
+    assert_eq!(after["error"]["code"], "not_set_up", "{after}");
 }
