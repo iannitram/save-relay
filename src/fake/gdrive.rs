@@ -4,7 +4,9 @@ use crate::error::{Error, Result};
 use crate::fake::{DEVICE_CODE, REFRESH_TOKEN};
 use crate::gdrive::FOLDER_MIME;
 use crate::http::{Request, Response, Transport};
+use md5::{Digest, Md5};
 use serde_json::{json, Value};
+use sha2::Sha256;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard};
 
@@ -109,6 +111,15 @@ struct Inner {
     cursors: BTreeMap<String, Cursor>,
     /// Open resumable uploads by `upload_id`.
     uploads: BTreeMap<String, Resumable>,
+    /// A lost session answers 410 Gone instead of 404 Not Found.
+    gone_uploads: bool,
+    /// The next resumable PUT accepts only this many bytes of its body, as when Drive takes
+    /// part of a chunk.
+    partial_chunk: Option<usize>,
+    /// Flip the first stored byte of the next completed upload, for the checksum test.
+    corrupt_next_upload: bool,
+    /// The next file metadata answer leaves out `sha256Checksum`, so a reader must fall back.
+    omit_sha256: bool,
     next_upload: u64,
     next_file: u64,
     next_generated: u64,
@@ -136,6 +147,10 @@ impl Default for Inner {
             tokens: BTreeMap::new(),
             cursors: BTreeMap::new(),
             uploads: BTreeMap::new(),
+            gone_uploads: false,
+            partial_chunk: None,
+            corrupt_next_upload: false,
+            omit_sha256: false,
             next_upload: 1,
             next_file: 1,
             next_generated: 1,
@@ -484,6 +499,29 @@ fn node_json(node: &Node) -> Value {
     object
 }
 
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// `node_json`, with the checksums a `fields` query named. Drive sends `md5Checksum` and
+/// `sha256Checksum` only when asked for them.
+fn node_json_fields(node: &Node, fields: Option<&str>, omit_sha256: bool) -> Value {
+    let mut object = node_json(node);
+    if node.is_dir {
+        return object;
+    }
+    let wanted = |name: &str| {
+        fields.is_some_and(|fields| fields.split(',').any(|field| field.trim() == name))
+    };
+    if wanted("md5Checksum") {
+        object["md5Checksum"] = json!(hex(&Md5::digest(&node.bytes)));
+    }
+    if wanted("sha256Checksum") && !omit_sha256 {
+        object["sha256Checksum"] = json!(hex(&Sha256::digest(&node.bytes)));
+    }
+    object
+}
+
 fn error_response(status: u16, reason: &str, message: &str) -> Response {
     Response::new(
         status,
@@ -508,6 +546,10 @@ fn bad_request(message: &str) -> Response {
 
 fn not_found(id: &str) -> Response {
     error_response(404, "notFound", &format!("File not found: {id}."))
+}
+
+fn gone(id: &str) -> Response {
+    error_response(410, "gone", &format!("Upload session gone: {id}."))
 }
 
 fn conflict_id(id: &str) -> Response {
@@ -909,7 +951,11 @@ impl Inner {
             }
             return Response::new(200, node.bytes.clone()).header("Content-Type", &node.mime_type);
         }
-        Response::new(200, node_json(node).to_string())
+        let fields = query.get("fields").map(String::as_str);
+        Response::new(
+            200,
+            node_json_fields(node, fields, self.omit_sha256).to_string(),
+        )
     }
 
     fn update(&mut self, id: &str, request: &Request) -> Response {
@@ -1057,7 +1103,11 @@ impl Inner {
     /// `Range: bytes=0-<last>` (none while empty). Done: the create's or update's answer.
     fn resumable_put(&mut self, upload_id: &str, request: &Request) -> Response {
         let Some(mut upload) = self.uploads.remove(upload_id) else {
-            return not_found(upload_id);
+            return if self.gone_uploads {
+                gone(upload_id)
+            } else {
+                not_found(upload_id)
+            };
         };
         let range = request.header_value("Content-Range").unwrap_or("").trim();
         let Some(spec) = range.strip_prefix("bytes ") else {
@@ -1073,13 +1123,28 @@ impl Inner {
             let start = span
                 .split_once('-')
                 .and_then(|(start, _)| start.parse::<u64>().ok());
-            if start != Some(upload.received.len() as u64)
-                || upload.received.len() as u64 + request.body.len() as u64 > upload.total
-            {
-                self.uploads.insert(upload_id.to_string(), upload);
-                return bad_request("fake drive: a chunk out of place");
+            match start {
+                Some(start) if start as usize == upload.received.len() => {
+                    if upload.received.len() as u64 + request.body.len() as u64 > upload.total {
+                        self.uploads.insert(upload_id.to_string(), upload);
+                        return bad_request("fake drive: a chunk out of place");
+                    }
+                    // A test may ask Drive to confirm only part of this chunk.
+                    let body = match self.partial_chunk.take() {
+                        Some(limit) if limit < request.body.len() => &request.body[..limit],
+                        _ => &request.body,
+                    };
+                    upload.received.extend_from_slice(body);
+                }
+                // A retried chunk whose bytes already landed: Drive says what it holds.
+                Some(start)
+                    if (start as usize) < upload.received.len()
+                        && upload.received[start as usize..].starts_with(&request.body) => {}
+                _ => {
+                    self.uploads.insert(upload_id.to_string(), upload);
+                    return bad_request("fake drive: a chunk out of place");
+                }
             }
-            upload.received.extend_from_slice(&request.body);
         }
         if (upload.received.len() as u64) < upload.total {
             let mut response = Response::new(308, "");
@@ -1089,6 +1154,12 @@ impl Inner {
             }
             self.uploads.insert(upload_id.to_string(), upload);
             return response;
+        }
+        if self.corrupt_next_upload {
+            self.corrupt_next_upload = false;
+            if let Some(byte) = upload.received.first_mut() {
+                *byte ^= 0xff;
+            }
         }
         match upload.target {
             None => self.create_node(upload.metadata, upload.received),
@@ -1344,6 +1415,34 @@ impl FakeDrive {
     pub fn advance(&self, secs: u64) {
         let mut inner = self.lock();
         inner.clock = inner.clock.saturating_add(secs);
+    }
+
+    /// Drop every open resumable upload, as when sessions expire; their URLs answer 404.
+    pub fn forget_upload_sessions(&self) {
+        self.lock().uploads.clear();
+    }
+
+    /// Drop every open resumable upload and answer 410 Gone for their URLs.
+    pub fn forget_upload_sessions_gone(&self) {
+        let mut inner = self.lock();
+        inner.uploads.clear();
+        inner.gone_uploads = true;
+    }
+
+    /// The next resumable PUT confirms only `bytes` of its body, so Drive's 308 `Range` names
+    /// fewer bytes than were sent.
+    pub fn confirm_part_of_next_chunk(&self, bytes: usize) {
+        self.lock().partial_chunk = Some(bytes);
+    }
+
+    /// Flip the first stored byte of the next completed upload, so its checksum is wrong.
+    pub fn corrupt_next_upload(&self) {
+        self.lock().corrupt_next_upload = true;
+    }
+
+    /// Leave `sha256Checksum` out of every file metadata answer, as a service may.
+    pub fn omit_sha256_checksum(&self) {
+        self.lock().omit_sha256 = true;
     }
 
     /// From now on the token endpoint answers `invalid_grant` and every access token is refused.
