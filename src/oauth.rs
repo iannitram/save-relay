@@ -706,8 +706,34 @@ impl Pending {
     }
 }
 
+/// The Dropbox desktop browser sign-in's loopback redirect URIs, in the order tried: the
+/// registered `53710` first, then the fixed backup `28710` when it is busy (#489).
+const DROPBOX_REDIRECTS: [(&str, u16); 2] = [
+    (crate::clients::DROPBOX_REDIRECT, 53710),
+    (crate::clients::DROPBOX_BACKUP_REDIRECT, 28710),
+];
+
+/// Bind Dropbox's loopback listener on `127.0.0.1`: `53710` first, then the fixed backup
+/// `28710`. Any bind failure counts as busy (Windows answers a port held exclusively by another
+/// program with "access denied", not "in use"). When both are busy, the error names both and
+/// keeps save-relay's `--no-browser` hint.
+// The fallback below is ported from iannitram/ACNH-Universal (MIT)
+// `crates/core/src/relay/loopback.rs` (`PORT`, `BACKUP_PORT`, `PORTS`, `Loopback::bind`,
+// `bind_first`, `bind_port`), commit d088071a0c69674ad3d38ca55c1cb2a9a44c6b2e, landed in ACNH commit 599b1dd0 (#818).
+fn bind_dropbox_loopback() -> Result<(TcpListener, &'static str)> {
+    for &(redirect, port) in &DROPBOX_REDIRECTS {
+        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) {
+            return Ok((listener, redirect));
+        }
+    }
+    Err(crate::error::Error::SignInFailed(format!(
+        "ports {} and {} are in use: close what holds them or use --no-browser",
+        DROPBOX_REDIRECTS[0].1, DROPBOX_REDIRECTS[1].1
+    )))
+}
+
 /// The browser sign-in: a PKCE verifier and a random `state`, a loopback listener
-/// (`127.0.0.1`, any free port for Google, `clients::DROPBOX_REDIRECT`'s port for Dropbox),
+/// (`127.0.0.1`, any free port for Google, `53710` or its fixed backup `28710` for Dropbox),
 /// `open(url)`, one redirect answered with a short "signed in, you can close this tab" page,
 /// then the code exchange. No redirect within `SIGN_IN_TIMEOUT` is `Error::SignInFailed`.
 pub fn sign_in_browser(
@@ -750,10 +776,8 @@ pub fn sign_in_browser_timeout(
             (listener, format!("http://127.0.0.1:{port}/"))
         }
         Service::Dropbox => {
-            let listener = TcpListener::bind("127.0.0.1:53710").map_err(|_| {
-                crate::error::Error::SignInFailed("port 53710 is in use: use --no-browser".into())
-            })?;
-            (listener, crate::clients::DROPBOX_REDIRECT.to_string())
+            let (listener, redirect_uri) = bind_dropbox_loopback()?;
+            (listener, redirect_uri.to_string())
         }
         Service::Nextcloud => {
             return Err(crate::error::Error::Usage(
@@ -783,6 +807,11 @@ pub fn sign_in_browser_timeout(
                 Ok(pair) => break pair,
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     if start.elapsed() >= timeout {
+                        if redirect_uri.as_str() == crate::clients::DROPBOX_BACKUP_REDIRECT {
+                            return Err(crate::error::Error::SignInFailed(
+                                "timed out waiting for sign-in in browser on port 28710: Dropbox accepts it only after http://127.0.0.1:28710/ is a Redirect URI of the save-relay app (owed from ACNH #348/#818); use --no-browser".into(),
+                            ));
+                        }
                         return Err(crate::error::Error::SignInFailed(
                             "timed out waiting for sign-in in browser".into(),
                         ));

@@ -57,6 +57,9 @@ pub enum Resolve {
     KeepLocal,
 }
 
+/// How many safety copies of replaced saves a pull keeps per game (K6).
+pub const SAFETY_KEEP: usize = 3;
+
 /// Before Play (M1, M3, M5, M11). Read the server state, then the mark when reachable
 /// (`read_mark`: no file, or one that does not parse, is no mark), then
 /// `plan::decide_with_mark(Intent::Launch, ..)`: Noop; Adopt (record
@@ -200,6 +203,7 @@ fn sync(
         message: "No saves transferred.".into(),
     };
     let mut held = None;
+    let mut safety_copy = None;
     // The entry `state.json` names once this command is done; `None` without a server state.
     let mut server_entry = state.as_ref().map(|state| state.entry.clone());
     let folder = canonical_saves_folder(&game.saves_dir);
@@ -256,7 +260,10 @@ fn sync(
             })?;
             let files = if decision == Decision::Pull {
                 let wanted = transfer::without_reserved(&state.save_set());
-                let counts = transfer::download_entry(
+                // K6: the replaced files are kept first, and a save the game writes meanwhile
+                // stops the pull with nothing replaced.
+                let root = store.safety_root(id);
+                let (counts, copy, leftovers) = transfer::download_entry_guarded(
                     s.remote,
                     &s.layout,
                     id,
@@ -264,7 +271,16 @@ fn sync(
                     &wanted,
                     &game.saves_dir,
                     &local,
+                    transfer::Safety {
+                        root: &root,
+                        now: s.now,
+                    },
                 )?;
+                if copy.is_some() {
+                    store.prune_safety(id, SAFETY_KEEP);
+                }
+                safety_copy = copy.map(|dir| dir.display().to_string());
+                found.notes.extend(leftovers);
                 data.counts.downloaded = counts.downloaded;
                 data.counts.deleted = counts.deleted;
                 data.action = Action::Pulled;
@@ -424,6 +440,7 @@ fn sync(
         held,
         server_card,
         local_card,
+        safety_copy,
     })
 }
 
@@ -1465,9 +1482,10 @@ pub fn restore(s: &Session, game: &Game, store: &LocalStore, entry: &str) -> Res
         files: wanted.files.clone(),
     };
     write_state(s, Some(store), id, revision, &new_entry, &next, &pre)?;
-    let downloaded = transfer::commit_staged(staged)?;
+    let (downloaded, leftovers) = transfer::commit_staged(staged)?;
     counts.downloaded = downloaded.downloaded;
     counts.deleted = downloaded.deleted;
+    notes.extend(leftovers);
     record_sync(s, store, id, revision, &wanted, &game.saves_dir)?;
     prune_after_publish(s, id, backup.as_deref(), &new_entry, revision);
     let mut message = format!("Restored {entry} as revision {revision}.");
@@ -1504,6 +1522,7 @@ pub fn where_open(s: &Session, games: &[String]) -> Result<WhereData> {
             game: game.clone(),
             held,
             server: state.as_ref().map(server_side),
+            safety_copies: Vec::new(),
         });
     }
     Ok(WhereData { games: rows })

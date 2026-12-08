@@ -9,6 +9,8 @@ The project's own words, one line each. `/grill-with-docs` adds to this during t
 | manifest | A port's small data file naming its game id and saves folder per platform | Ludusavi's manifest |
 | service | Where the saves are kept, chosen once at setup and the same on every machine: Nextcloud, Google Drive or Dropbox | a system service or daemon |
 | backend | The code that speaks one service's API behind the `Remote` trait (`webdav`, `dropbox`, `gdrive`) | a server |
+| hub | The build computer on the home network that serves a port's prepared game to the owner's devices, which find it, pair with it once and pull from it (#433, feature `hub`) | a cloud service; a USB hub |
+| home network | The addresses a hub talks to: private and link-local ranges, loopback, and the owner's tailnet (100.64.0.0/10, fc00::/7); checked by address, never by name (`hub::is_home_network`) | the internet; any network the device happens to be on |
 | refresh token | The long-lived sign-in Google Drive or Dropbox gives at setup, kept only in the credential store | an access token (short-lived, memory only) |
 | claim | On Google Drive, a small file created with a pre-chosen id so that only one machine may write `state.json` next (`gdrive::guard`) | a lock that someone must release |
 | rev marker | On WebDAV, the create-once file `<game>/rev/<n>` a push or restore creates before it writes `state.json`, so only one writer may publish revision n when etags can repeat; `save-relay repair <game>` releases a stranded next marker; a complete entry it names is moved to `<game>/set-aside/` first, never deleted (`layout::rev_path`, `layout::set_aside_path`, `sync::claim_revision`, `sync::repair`, #149/#159) | the Drive claim file (`claim`), and the open-elsewhere mark |

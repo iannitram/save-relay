@@ -83,6 +83,12 @@ p {
   border-radius: 14px;
   cursor: pointer;
 }
+.btn:disabled {
+  color: var(--ink-muted);
+  background: var(--surface);
+  border-color: var(--border-subtle);
+  cursor: default;
+}
 .icon {
   width: 28px;
   height: 28px;
@@ -190,6 +196,7 @@ footer {
 .cards {
   display: grid;
   grid-template-columns: 1fr 1fr;
+  align-items: stretch;
   gap: var(--space-5);
 }
 .choice-card,
@@ -242,7 +249,7 @@ footer {
 }
 .choice-action,
 .ds-choice-action {
-  margin-top: var(--space-4);
+  margin-top: auto;
   align-self: stretch;
 }
 .choice-action .btn,
@@ -254,6 +261,8 @@ footer {
   justify-content: center;
 }
 .card {
+  display: flex;
+  flex-direction: column;
   background: var(--surface-raised);
   border-radius: 12px;
   padding: 20px 24px;
