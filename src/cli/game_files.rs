@@ -448,12 +448,13 @@ fn same_volume(a: &Path, b: &Path) -> bool {
 
 /// A state folder holds only what the engine writes there. Refuse to run or clean in a folder
 /// with anything else (the game folder, a home folder), so nothing foreign is ever swept or
-/// deleted. The names are the engine's own (`engine::is_state_name`, `engine::is_part_name`:
-/// the ownership marker, `lock`, `session.json`, `parts/<32 hex>.part` and `.json`, and an
-/// interrupted atomic write's `.tmp`), so this early refusal never contradicts the engine's
-/// ownership rules; it is stricter only in kind: `parts` must be a real folder (not a link or
-/// junction) and every other name a plain file. The engine judges ownership again (marker or
-/// adoption) with the same `destination_conflict` code. A missing folder is fine.
+/// deleted. The names are the engine's own (`engine::is_state_name`, `engine::is_part_name`,
+/// `engine::is_old_name`: the ownership marker, `lock`, `session.json`, `installed.json`,
+/// `update.json`, `parts/<32 hex>.part` and `.json`, `old/<32 hex>`, and an interrupted atomic
+/// write's `.tmp`), so this early refusal never contradicts the engine's ownership rules; it is
+/// stricter only in kind: `parts` and `old` must be real folders (not links or junctions) and
+/// every other name a plain file. The engine judges ownership again (marker or adoption) with the
+/// same `destination_conflict` code. A missing folder is fine.
 fn refuse_foreign_state(state: &Path) -> Result<()> {
     let entries = match std::fs::read_dir(state) {
         Ok(entries) => entries,
@@ -471,6 +472,11 @@ fn refuse_foreign_state(state: &Path) -> Result<()> {
                 return Err(foreign_state());
             }
             refuse_foreign_parts(&entry.path())?;
+        } else if name == "old" {
+            if !kind.is_dir() || is_link(&kind) {
+                return Err(foreign_state());
+            }
+            refuse_foreign_old(&entry.path())?;
         } else if !engine::is_state_name(name) || !kind.is_file() || is_link(&kind) {
             return Err(foreign_state());
         }
@@ -495,6 +501,22 @@ fn refuse_foreign_parts(parts: &Path) -> Result<()> {
         let kind = std::fs::symlink_metadata(entry.path())
             .map_err(|e| Error::Io(format!("cannot read --state: {e}")))?;
         if !engine::is_part_name(name) || !kind.is_file() || is_link(&kind) {
+            return Err(foreign_state());
+        }
+    }
+    Ok(())
+}
+
+fn refuse_foreign_old(old: &Path) -> Result<()> {
+    let entries =
+        std::fs::read_dir(old).map_err(|e| Error::Io(format!("cannot read --state: {e}")))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| Error::Io(format!("cannot read --state: {e}")))?;
+        let name = entry.file_name();
+        let name = name.to_str().ok_or_else(foreign_state)?;
+        let kind = std::fs::symlink_metadata(entry.path())
+            .map_err(|e| Error::Io(format!("cannot read --state: {e}")))?;
+        if !engine::is_old_name(name) || !kind.is_file() || is_link(&kind) {
             return Err(foreign_state());
         }
     }
@@ -945,6 +967,11 @@ mod tests {
             "lock",
             "session.json",
             "session.json.tmp",
+            "installed.json",
+            "installed.json.tmp",
+            "update.json",
+            "update.json.tmp",
+            "old",
         ] {
             assert!(engine::is_state_name(name), "{name}");
         }
@@ -958,6 +985,10 @@ mod tests {
         ));
         assert!(!engine::is_part_name("notes"));
         assert!(!engine::is_part_name(&format!(".{id}.json.12-3.craft_tmp")));
+        assert!(engine::is_old_name(id));
+        assert!(!engine::is_old_name("0123456789ABCDEF0123456789abcdef"));
+        assert!(!engine::is_old_name("notes.txt"));
+        assert!(!engine::is_old_name(&format!("{id}.part")));
     }
 
     #[cfg(windows)]
