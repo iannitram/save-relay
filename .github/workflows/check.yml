@@ -1,22 +1,40 @@
 name: check
 
+# Every job here runs on each pull request and on each push to `main`; `main`'s branch protection
+# requires them by name (#376), so a renamed job or a changed matrix value needs the same change
+# in the repository's rule. The weekly run is for the `audit` job (a new advisory against an
+# unchanged Cargo.lock) and for runner-image drift.
 on:
   push:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  schedule:
+    - cron: "17 5 * * 1"
 
 permissions:
   contents: read
 
+# A newer push to a pull request cancels that pull request's running check. Nothing else is ever
+# cancelled: a push to `main`, a manual run and the weekly run each get a group of their own
+# (the run id), so every `main` commit ends with a completed check (#376, K14). A shared group
+# without cancel-in-progress would not do: GitHub keeps one pending run per group and cancels
+# the older pending one.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # The one Rust toolchain CI builds and tests with (#376, K16); release.yml pins the same. Raise
+  # it by hand, in both files: the update bot does not see it. The oldest toolchain the crate
+  # builds with is `rust-version` in Cargo.toml, checked by the `msrv` job.
+  RUST_TOOLCHAIN: "1.100.1"
 
 jobs:
   rust:
-    # A public repo: GitHub-hosted runners only. Linux and Windows are the 1.0 platforms;
-    # macOS is built and tested too, so the core stays portable for the game ports' 2.0.
+    # A public repo: GitHub-hosted runners only. Linux, Windows and macOS are all 1.0 platforms
+    # (macOS is a Must, M17), so each one builds and runs the whole suite.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -26,6 +44,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -37,54 +56,49 @@ jobs:
       - run: cargo build
       - run: cargo test
       - run: cargo test --features ffi
+      # The configuration a phone build uses (no `http`, no `keyring`), run on the host: the
+      # whole suite, not only the two files the `bindings` job runs.
+      - run: cargo test --no-default-features --features ffi
       # The home-network hub (#433): its own feature, so its lint and tests run here too.
       - run: cargo clippy --all-targets --features hub -- -D warnings
-      - run: cargo test --features hub --lib hub::
-      - run: cargo test --features hub --test hub_home_network
-      - run: cargo test --features hub --test hub_discover
+      - run: 'cargo test --features hub --lib hub::'
+      - run: cargo test --features hub --test hub_home_network --test hub_discover --test hub_pair --test hub_channel --test hub_service
 
-  mobile:
-    # The C interface (`src/ffi.rs`, `include/save_relay.h`) cross-built for the two phone targets
-    # (F70, #49). Build only: no device or emulator run. The app brings its own network and
-    # credential store through callbacks, so these builds leave out the `http` and `keyring`
-    # features (and with them ureq, ring and keyring).
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: android
-            os: ubuntu-latest
-            target: aarch64-linux-android
-          - name: ios
-            os: macos-latest
-            target: aarch64-apple-ios
-    runs-on: ${{ matrix.os }}
+  msrv:
+    # `rust-version` in Cargo.toml is the oldest toolchain the crate builds with. This job reads
+    # it from there and checks the library, the binary and the tests with that toolchain, in the
+    # desktop and the phone configuration, so the line cannot go stale.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Read rust-version from Cargo.toml
+        id: msrv
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          if ! [[ "$version" =~ ^1\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "::error::Cargo.toml has no usable rust-version: '$version'"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
-          targets: ${{ matrix.target }}
+          toolchain: ${{ steps.msrv.outputs.version }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           cache-bin: false
-          key: ${{ matrix.target }}
-      - name: Build for Android (NDK linker from the runner image)
-        if: matrix.name == 'android'
-        run: |
-          set -euo pipefail
-          ndk="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_ROOT:?no Android NDK on this runner}}"
-          bin="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$bin/aarch64-linux-android24-clang"
-          export CC_aarch64_linux_android="$bin/aarch64-linux-android24-clang"
-          export AR_aarch64_linux_android="$bin/llvm-ar"
-          cargo build --locked --lib --target aarch64-linux-android --no-default-features --features ffi
-      - name: Build for iOS
-        if: matrix.name == 'ios'
-        run: cargo build --locked --lib --target aarch64-apple-ios --no-default-features --features ffi
+          key: msrv
+      - run: cargo check --locked --all-targets --features ffi
+      - run: cargo check --locked --all-targets --no-default-features --features ffi
 
   bindings:
     # The platform wrappers (#254): the Kotlin `SaveRelay` over its JNI shim on Android, and the
     # Swift `SaveRelay` over the header's module map on iOS. Build only: no device or emulator run.
+    # These are also this workflow's only cross-builds of the library for the two phone targets (F70, #49):
+    # the app brings its own network and credential store through callbacks, so they leave out
+    # the `http` and `keyring` features (and with them ureq, ring and keyring).
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -100,6 +114,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -119,7 +134,7 @@ jobs:
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$bin/aarch64-linux-android24-clang"
           export CC_aarch64_linux_android="$bin/aarch64-linux-android24-clang"
           export AR_aarch64_linux_android="$bin/llvm-ar"
-          cargo build --locked --lib --target aarch64-linux-android --no-default-features --features ffi
+          cargo build --locked --lib --target aarch64-linux-android --no-default-features --features ffi,hub
       - name: Compile the JNI shim (Android)
         if: matrix.name == 'android'
         run: |
@@ -132,10 +147,14 @@ jobs:
             -o build/bindings/save_relay_jni.o
       - name: Compile the Kotlin wrapper (Android)
         if: matrix.name == 'android'
+        env:
+          # The same compiler and SHA-256 as release.yml's `android` job.
+          KOTLIN_VERSION: 2.0.21
+          KOTLIN_SHA256: 0352c0a45bd22f80f6b26e485cd04da8047baa5de54865281fb9f89a4a7bcf2a
         run: |
           set -euo pipefail
-          version=2.0.21
-          curl -fsSL -o "$RUNNER_TEMP/kotlin.zip" "https://github.com/JetBrains/kotlin/releases/download/v$version/kotlin-compiler-$version.zip"
+          curl -fsSL -o "$RUNNER_TEMP/kotlin.zip" "https://github.com/JetBrains/kotlin/releases/download/v$KOTLIN_VERSION/kotlin-compiler-$KOTLIN_VERSION.zip"
+          echo "$KOTLIN_SHA256  $RUNNER_TEMP/kotlin.zip" | sha256sum -c -
           unzip -q "$RUNNER_TEMP/kotlin.zip" -d "$RUNNER_TEMP/kotlin"
           chmod +x "$RUNNER_TEMP/kotlin/kotlinc/bin/kotlinc"
           # kotlinc 2.0.21 cannot parse the runner's default Java version; the image also ships JDK 17.
@@ -168,15 +187,31 @@ jobs:
     # The release workflow's gate scripts (#374): shellcheck, then their tests, with a stub `gh`
     # and recorded codesign output, so they need neither GitHub nor a Mac.
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: shellcheck scripts/*.sh
       - run: bash scripts/test-release-gates.sh
 
+  audit:
+    # The dependency audit (#376, K16): Cargo.lock against the RustSec advisory database, with
+    # cargo-deny at the version this action's commit pins. `deny.toml` lists the advisories that
+    # are accepted for now, each with its reason; anything else fails the job.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          rust-version: ${{ env.RUST_TOOLCHAIN }}
+          command: check advisories
+
   frontend:
     # The panel (shared views and the desktop page) and the Decky plugin, as one pnpm
-    # workspace. Then the Rust build with the panel embedded (`panel-dist`).
+    # workspace, and the plugin's Python backend tests (`decky/test_main.py`: unittest, fake child
+    # processes, Linux I/O counters). Then the Rust build with the panel embedded (`panel-dist`).
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # the version is package.json's packageManager
@@ -189,8 +224,10 @@ jobs:
       - run: pnpm -r typecheck
       - run: pnpm -r test
       - run: pnpm -r build
+      - run: python3 decky/test_main.py -v
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -202,7 +239,10 @@ jobs:
   integration:
     # The built CLI against a real WebDAV server (tests/cli_webdav.rs, ignored by `cargo test`).
     # Linux runs Nextcloud in a container; Windows and macOS run rclone's WebDAV server, pinned.
-    # Every server answers at http://127.0.0.1:8080/remote.php/dav/files/admin/.
+    # Every server answers at http://127.0.0.1:8080/remote.php/dav/files/admin/. Each rclone zip is
+    # checked against its SHA-256 from https://downloads.rclone.org/<version>/SHA256SUMS before it
+    # is unpacked.
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -211,6 +251,8 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           cache-bin: false
@@ -263,6 +305,12 @@ jobs:
         # Linux only: rclone, the Windows and macOS server, ignores If-Match.
         if: runner.os == 'Linux'
         run: cargo test --locked --test gamefiles_nextcloud_live -- --ignored --test-threads=1 --nocapture
+      - name: Chunked upload against Nextcloud (Linux)
+        # The publisher's Nextcloud upload (#385): chunked upload v2, multi-chunk and resumed.
+        if: runner.os == 'Linux'
+        env:
+          SR_WEBDAV_CHUNKED: "1"
+        run: cargo test --locked --test webdav_chunked_live -- --ignored --test-threads=1 --nocapture
       - name: Integration tests (Windows, rclone)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -273,10 +321,13 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $version = 'v1.73.5'
+          $sha256 = '201567c54304935112b06dfac4ad754786287fb5acfad8889feca8d1cdeba92b'
           $dir = Join-Path $env:RUNNER_TEMP 'rclone'
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
           $zip = Join-Path $dir 'rclone.zip'
           Invoke-WebRequest -Uri "https://downloads.rclone.org/$version/rclone-$version-windows-amd64.zip" -OutFile $zip
+          $actual = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLowerInvariant()
+          if ($actual -ne $sha256) { throw "rclone $version windows-amd64: SHA-256 is $actual, expected $sha256" }
           Expand-Archive -Path $zip -DestinationPath $dir -Force
           $exe = (Get-ChildItem -Path $dir -Recurse -Filter rclone.exe | Select-Object -First 1).FullName
           $root = Join-Path $dir 'dav-root'
@@ -290,6 +341,9 @@ jobs:
             }
             cargo test --locked --test cli_webdav -- --ignored --test-threads=1
             $code = $LASTEXITCODE
+            # The publisher's upload falls back to one PUT on rclone, which has no chunked upload (#385).
+            cargo test --locked --test webdav_chunked_live -- --ignored --test-threads=1 --nocapture
+            if ($code -eq 0) { $code = $LASTEXITCODE }
           } finally {
             Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
           }
@@ -304,12 +358,13 @@ jobs:
           set -euo pipefail
           version=v1.73.5
           case "$(uname -m)" in
-            arm64) arch=arm64 ;;
-            *) arch=amd64 ;;
+            arm64) arch=arm64; sha256=b9e265eb7a098743d0726c05c73fe207d355950fb8481e0b226c0c00173da1e8 ;;
+            *) arch=amd64; sha256=19c709563e455d8f8e343d5521e741afa7a77e37c6552ad8f7b03034f8bc214b ;;
           esac
           dir="$RUNNER_TEMP/rclone"
           mkdir -p "$dir"
           curl -fsSL -o "$dir/rclone.zip" "https://downloads.rclone.org/$version/rclone-$version-osx-$arch.zip"
+          echo "$sha256  $dir/rclone.zip" | shasum -a 256 -c -
           unzip -q "$dir/rclone.zip" -d "$dir"
           rclone_bin="$dir/rclone-$version-osx-$arch/rclone"
           chmod +x "$rclone_bin"
@@ -323,3 +378,5 @@ jobs:
             sleep 1
           done
           cargo test --locked --test cli_webdav -- --ignored --test-threads=1
+          # The publisher's upload falls back to one PUT on rclone, which has no chunked upload (#385).
+          cargo test --locked --test webdav_chunked_live -- --ignored --test-threads=1 --nocapture

@@ -93,6 +93,10 @@ pub struct SyncReport {
     /// `null` when there are no local saves.
     #[serde(default)]
     pub local_card: Option<Card>,
+    /// The folder holding the local files this pull replaced, as they were (K6:
+    /// `<data>/save-relay/safety/<game>/<UTC stamp>/`); `null` when nothing was replaced.
+    #[serde(default)]
+    pub safety_copy: Option<String>,
 }
 
 /// `data` of `status`.
@@ -229,6 +233,9 @@ pub struct WhereGame {
     pub held: Option<Held>,
     /// The server's current saves; `null` when nothing was pushed yet.
     pub server: Option<Side>,
+    /// This machine's safety copies of the files pulls replaced (K6), newest first.
+    #[serde(default)]
+    pub safety_copies: Vec<String>,
 }
 
 /// `data` of `where`: every game this machine remembers, by id. Unreachable is an error (exit 5).
@@ -482,8 +489,10 @@ pub fn exit_code_for(action: Action) -> i32 {
 /// 4 `not_set_up`, `auth_failed`, `credentials`, `reauth_needed`, `sign_in_failed`,
 /// `token_not_stored`;
 /// 5 `server_unreachable`, `server_error`, `state_invalid`, `changed_on_server`, `not_found`,
-/// `range_unsupported`, `remote_changed`, `not_yet_uploaded`, `download_host_blocked`;
-/// 1 anything else (`io`, `integrity_failed`, `destination_conflict`, `busy`).
+/// `range_unsupported`, `remote_changed`, `not_yet_uploaded`, `download_host_blocked`,
+/// `account_full`;
+/// 1 anything else (`io`, `integrity_failed`, `destination_conflict`, `storage_full`, `busy`,
+/// `incompatible_game_files`, `hub`).
 pub fn exit_code(error: &Error) -> i32 {
     match error {
         Error::Usage(_)
@@ -519,7 +528,9 @@ pub fn exit_code(error: &Error) -> i32 {
         | Error::StorageFull(_)
         | Error::IntegrityFailed(_)
         | Error::DestinationConflict(_)
+        | Error::IncompatibleGameFiles(_)
         | Error::Busy(_)
-        | Error::Hub(_) => 1,
+        | Error::Hub(_)
+        | Error::Pairing(_) => 1,
     }
 }

@@ -49,6 +49,13 @@ pub(crate) struct Meta {
     pub nlink: u64,
 }
 
+/// Platform file identity of a plain directory entry (device/volume + inode/file index).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct FileId {
+    volume: u64,
+    index: u64,
+}
+
 pub(crate) fn not_plain(what: &str) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
@@ -223,6 +230,24 @@ mod imp {
             }
         }
 
+        /// Device + inode of a plain file or folder without following links (`None` when missing
+        /// or a link/special file).
+        #[allow(clippy::unnecessary_cast)]
+        pub(crate) fn file_id(&self, name: &str) -> io::Result<Option<FileId>> {
+            check_name(name)?;
+            match fs::statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(st) => match FileType::from_raw_mode(st.st_mode as _) {
+                    FileType::RegularFile | FileType::Directory => Ok(Some(FileId {
+                        volume: st.st_dev as u64,
+                        index: st.st_ino as u64,
+                    })),
+                    _ => Ok(None),
+                },
+                Err(e) if e == Errno::NOENT => Ok(None),
+                Err(e) => Err(io_err(e)),
+            }
+        }
+
         fn open_with(&self, name: &str, flags: OFlags) -> io::Result<File> {
             check_name(name)?;
             let fd =
@@ -306,7 +331,7 @@ mod imp {
             match fs::renameat_with(&self.fd, from, &to_dir.fd, to, RenameFlags::NOREPLACE) {
                 Ok(()) => {}
                 Err(e) if e == Errno::EXIST => {
-                    return Err(io::Error::from(io::ErrorKind::AlreadyExists))
+                    return Err(io::Error::from(io::ErrorKind::AlreadyExists));
                 }
                 // The file system or the kernel has no no-replace rename: a hard link fails if
                 // the name exists, then the part's own name goes. Never a replacing rename.
@@ -321,7 +346,7 @@ mod imp {
                             let _ = fs::unlinkat(&self.fd, from, AtFlags::empty());
                         }
                         Err(l) if l == Errno::EXIST => {
-                            return Err(io::Error::from(io::ErrorKind::AlreadyExists))
+                            return Err(io::Error::from(io::ErrorKind::AlreadyExists));
                         }
                         Err(l) => {
                             return Err(io::Error::new(
@@ -329,7 +354,7 @@ mod imp {
                                 format!(
                                     "this file system can neither rename without replacing ({e}) nor hard-link ({l})"
                                 ),
-                            ))
+                            ));
                         }
                     }
                 }
@@ -368,7 +393,8 @@ mod imp {
     use windows_sys::Win32::Storage::FileSystem::{
         GetDiskFreeSpaceExW, GetFileInformationByHandle, MoveFileExW, BY_HANDLE_FILE_INFORMATION,
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, MOVEFILE_WRITE_THROUGH,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        MOVEFILE_WRITE_THROUGH,
     };
 
     fn is_reparse(attributes: u32) -> bool {
@@ -473,6 +499,30 @@ mod imp {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
                 Err(e) => Err(e),
             }
+        }
+
+        /// Volume serial + file index of a plain file or folder without following reparse points
+        /// (`None` when missing or a reparse point).
+        pub(crate) fn file_id(&self, name: &str) -> io::Result<Option<FileId>> {
+            check_name(name)?;
+            let file = match std::fs::OpenOptions::new()
+                .access_mode(FILE_READ_ATTRIBUTES)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(self.path.join(name))
+            {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            let info = info(&file)?;
+            if is_reparse(info.dwFileAttributes) {
+                return Ok(None);
+            }
+            Ok(Some(FileId {
+                volume: u64::from(info.dwVolumeSerialNumber),
+                index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+            }))
         }
 
         fn open_with(&self, name: &str, options: &mut std::fs::OpenOptions) -> io::Result<File> {

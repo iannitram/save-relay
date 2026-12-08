@@ -381,7 +381,14 @@ pub fn translate(
     }
     if folders.len() != 1 {
         let reason = if folders.is_empty() {
-            format!("no existing save folder for {name}; folders tried: {tried}")
+            if named.is_empty() && proton_has_candidates(entry, facts, name) {
+                format!(
+                    "{name}: a Proton game's save folders are only known inside a Steam launch \
+                     (or with STEAM_COMPAT_DATA_PATH set)"
+                )
+            } else {
+                format!("no existing save folder for {name}; folders tried: {tried}")
+            }
         } else {
             format!(
                 "multiple existing save folders for {name}: {}",
@@ -445,6 +452,19 @@ fn other_way_folder(
     folders.into_keys().find(|folder| {
         !named.contains(folder) && !guessed.contains(folder) && exists(Path::new(folder))
     })
+}
+
+/// True on Linux outside a Proton launch when the game's entry has save paths under Proton.
+fn proton_has_candidates(entry: &Entry, facts: &Facts, name: &str) -> bool {
+    if facts.platform != Platform::Linux || facts.proton {
+        return false;
+    }
+    let proton = Facts {
+        proton: true,
+        ..facts.clone()
+    };
+    let (candidates, dropped) = named_candidates(entry, &proton, Some(name));
+    !candidates.is_empty() || dropped > 0
 }
 
 /// The candidates grouped by the folder each names, with the include pattern under it, and the

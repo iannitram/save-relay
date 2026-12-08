@@ -179,6 +179,16 @@ fn hex(digest: impl AsRef<[u8]>) -> String {
 /// is a file is `Error::Io("<dir>: not a folder")`. A pattern with a `..` segment is
 /// `Error::ManifestInvalid`, and no file is read.
 pub fn scan(dir: &Path, include: &[String], exclude: &[String]) -> Result<SaveSet> {
+    scan_with_skipped_links(dir, include, exclude).map(|(set, _)| set)
+}
+
+/// Scan saves and report links encountered beneath the saves folder. The root may itself be a
+/// symlink; links below it are not followed.
+pub fn scan_with_skipped_links(
+    dir: &Path,
+    include: &[String],
+    exclude: &[String],
+) -> Result<(SaveSet, Vec<String>)> {
     // A pattern never names a path outside the saves folder: `..` is refused, as the manifest
     // refuses it, so nothing selected can lead out of `dir`.
     for pattern in include.iter().chain(exclude) {
@@ -191,18 +201,27 @@ pub fn scan(dir: &Path, include: &[String], exclude: &[String]) -> Result<SaveSe
     let metadata = match fs::symlink_metadata(dir) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(SaveSet::default());
+            return Ok((SaveSet::default(), Vec::new()));
         }
         Err(error) => return Err(Error::Io(format!("{}: {error}", dir.display()))),
     };
-    if !metadata.is_dir() {
+    if metadata.file_type().is_symlink() {
+        if !fs::metadata(dir)
+            .map(|target| target.is_dir())
+            .unwrap_or(false)
+        {
+            return Err(Error::Io(format!("{}: not a folder", dir.display())));
+        }
+    } else if !metadata.is_dir() {
         return Err(Error::Io(format!("{}: not a folder", dir.display())));
     }
 
     let mut files = Vec::new();
-    scan_directory(dir, dir, include, exclude, &mut files)?;
+    let mut skipped = Vec::new();
+    scan_directory(dir, dir, include, exclude, &mut files, &mut skipped)?;
     files.sort_by(|a: &FileEntry, b| a.path.as_bytes().cmp(b.path.as_bytes()));
-    Ok(SaveSet { files })
+    skipped.sort();
+    Ok((SaveSet { files }, skipped))
 }
 
 fn scan_directory(
@@ -211,6 +230,7 @@ fn scan_directory(
     include: &[String],
     exclude: &[String],
     files: &mut Vec<FileEntry>,
+    skipped: &mut Vec<String>,
 ) -> Result<()> {
     let entries =
         fs::read_dir(dir).map_err(|error| Error::Io(format!("{}: {error}", dir.display())))?;
@@ -220,10 +240,11 @@ fn scan_directory(
         let metadata = fs::symlink_metadata(&path)
             .map_err(|error| Error::Io(format!("{}: {error}", path.display())))?;
         if metadata.file_type().is_symlink() {
+            skipped.push(path_string(path.strip_prefix(root).unwrap_or(&path)));
             continue;
         }
         if metadata.is_dir() {
-            scan_directory(root, &path, include, exclude, files)?;
+            scan_directory(root, &path, include, exclude, files, skipped)?;
         } else if metadata.is_file() {
             let relative = path.strip_prefix(root).unwrap_or(&path);
             let relative = path_string(relative);

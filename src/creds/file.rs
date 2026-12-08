@@ -19,14 +19,14 @@
 //! file or the new one, never half a secret. A folder it has to make is `0700` on Unix. A file
 //! that does not read is an error that never carries its bytes.
 
-use super::{json_str, to_json, CredentialStore, Secret};
+use super::{json_str, read_whole, to_json, CredentialStore, Secret};
 use crate::error::{Error, Result};
 use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
 
 /// One change at a time within the process (a sign-in on one thread, a push on another).
 static FILE_STORE_LOCK: Mutex<()> = Mutex::new(());
@@ -80,7 +80,7 @@ impl FileStore {
     /// one buffer of its size, and each secret is unescaped from that buffer straight into its
     /// own exact-size string (`json_str`), never through serde_json's scratch buffer.
     fn load(&self) -> Result<Logins> {
-        let Some(bytes) = read_whole(&self.path)? else {
+        let Some(bytes) = read_whole(&self.path).map_err(|_| store_error("cannot be read"))? else {
             return Ok(Logins(BTreeMap::new()));
         };
         let raw: BTreeMap<String, &RawValue> =
@@ -108,28 +108,6 @@ impl FileStore {
             .atomic_write(&self.path, &bytes)
             .map_err(|_| store_error("cannot be written"))?;
         make_private(&self.path)
-    }
-}
-
-/// The whole file in one buffer of its size, wiped when dropped (`std::fs::read` sizes its
-/// buffer from the same length but grows it should the file be longer); `None` when there is no
-/// file. A file that changes length while it is read is an error.
-fn read_whole(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>> {
-    use std::io::Read;
-    let mut file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(store_error("cannot be read")),
-    };
-    let unreadable = |_| store_error("cannot be read");
-    let length = file.metadata().map_err(unreadable)?.len();
-    let length = usize::try_from(length).map_err(|_| store_error("cannot be read"))?;
-    let mut bytes = Zeroizing::new(vec![0u8; length]);
-    file.read_exact(&mut bytes).map_err(unreadable)?;
-    let mut more = Zeroizing::new([0u8; 1]);
-    match file.read(&mut more[..]) {
-        Ok(0) => Ok(Some(bytes)),
-        _ => Err(store_error("cannot be read")),
     }
 }
 
