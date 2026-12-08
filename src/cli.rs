@@ -26,6 +26,7 @@
 //!                    (no --service, --server or --user: asks which service on standard input)
 //! save-relay game-files plan     <app-id> --dest <dir> --state <dir> [--legacy-root <root>] [--json]
 //! save-relay game-files download <app-id> --dest <dir> --state <dir> [--chunk <bytes>] [--retries <n>] [--legacy-root <root>] [--json]
+//! save-relay game-files installed <app-id> --dest <dir> --state <dir> [--json]
 //! save-relay game-files cleanup  --state <dir> [--json]
 //! save-relay game-files manifest <app-id> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>] [--json]
 //! save-relay help | --help | -h
@@ -1062,6 +1063,7 @@ Commands:
   panel   [--port <n>] [--no-open]
   game-files plan     <app-id> --dest <dir> --state <dir> [--legacy-root <root>]
   game-files download <app-id> --dest <dir> --state <dir> [--chunk <bytes>] [--retries <n>] [--legacy-root <root>]
+  game-files installed <app-id> --dest <dir> --state <dir>
   game-files cleanup  --state <dir>
   game-files manifest <app-id> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>]
   setup   [nextcloud] (--server|--url) <url> --user <name> [--password-stdin] [--device <name>] [--root <folder>]
