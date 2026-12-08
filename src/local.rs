@@ -73,6 +73,17 @@ pub struct Session {
     pub started: u64,
 }
 
+/// `game-files.json`: the game-file sign-in kept when save sync is turned off ("Turn off save
+/// sync"), so prepared game files still install. Holds no password or token: the secret sits in
+/// the credential store under `service::game_files_account`. `client_kind` is `Some("device")`
+/// when a Google Drive sign-in used the device client, else `None`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GameFilesSetup {
+    pub server: String,
+    pub user: String,
+    pub client_kind: Option<String>,
+}
+
 /// `push-waiting/<game>.json` (#365): a push or checkpoint began and has not yet left the saves
 /// in step with the server. Written before the push sends a byte, removed by the next sync that
 /// leaves the saves in step, so a push cut short (the process ended, the network went, a
@@ -194,6 +205,42 @@ impl LocalStore {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error.into()),
         }
+    }
+
+    /// `None` when save sync was never turned off on this machine. A record that does not read
+    /// is `Error::StateInvalid`.
+    pub fn load_game_files_setup(&self) -> Result<Option<GameFilesSetup>> {
+        read_json(&self.dirs.data.join("game-files.json"))
+    }
+
+    /// Kept by "turn off save sync": the game-file sign-in that outlives the sync setup.
+    pub fn save_game_files_setup(&self, setup: &GameFilesSetup) -> Result<()> {
+        write_json(&self.dirs.data.join("game-files.json"), setup)
+    }
+
+    /// Remove the game-files record; none there is fine.
+    pub fn clear_game_files_setup(&self) -> Result<()> {
+        match fs::remove_file(self.dirs.data.join("game-files.json")) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Lower every push-waiting flag (`push-waiting/<game>.json`); none there is fine. Turning
+    /// sync off drops a push an older setup left waiting, so the next sign-in starts with a pull.
+    pub fn clear_all_push_waiting(&self) -> Result<()> {
+        clear_folder_files(&self.dirs.data.join("push-waiting"))
+    }
+
+    /// Remove every `session/<game>.json`; none there is fine.
+    pub fn clear_all_sessions(&self) -> Result<()> {
+        clear_folder_files(&self.dirs.data.join("session"))
+    }
+
+    /// Remove every `pending/<game>.json`; none there is fine.
+    pub fn clear_all_pending(&self) -> Result<()> {
+        clear_folder_files(&self.dirs.data.join("pending"))
     }
 
     /// `None` when this machine never synced `game`.
@@ -470,6 +517,27 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &std::path::Path) -> Result<Opt
     serde_json::from_str(&text)
         .map(Some)
         .map_err(|error| Error::StateInvalid(error.to_string()))
+}
+
+/// Remove every file directly in `dir`; a missing folder is fine. Non-files are left alone.
+fn clear_folder_files(dir: &std::path::Path) -> Result<()> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        match fs::remove_file(entry.path()) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
 }
 
 // Atomic write: craft-atomic, https://github.com/iannitram/craft-libs at 72ae8f3640bc605f489a5eb46bcc0f4aa9dc649c
