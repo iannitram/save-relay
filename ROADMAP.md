@@ -78,7 +78,7 @@ Owner rulings that shape this roadmap, newest first. The eleven rulings of 2026-
 
 ## Where it stands (2026-12-07)
 
-**Main: `30f95ef` (updated after the 2026-12-07 merges, which ran past midnight UTC). Stage: Dev Loop.** The newest release is `v1.0.0-rc.3` (2026-11-26, a pre-release). `main` is 229 commits past it and versioned `1.0.0-rc.3`. The gate candidate rc.4 (R1, #387) is not cut. 65 PRs merged between rc.3 and this update, listed below. 9 are open. The owner's 1.0 rule (2026-12-06): 1.0 is reached when only the owner's own beta testing is left. Any open bug, or any test an agent could run, means it isn't 1.0 yet.
+**Main: `c03376e` (updated after the 2026-12-07 merges, which ran past midnight UTC). Stage: Dev Loop.** The newest release is `v1.0.0-rc.3` (2026-11-26, a pre-release). `main` is 237 commits past it and versioned `1.0.0-rc.3`. The gate candidate rc.4 (R1, #387) is not cut. 66 PRs merged between rc.3 and this update, listed below. 8 are open. The owner's 1.0 rule (2026-12-06): 1.0 is reached when only the owner's own beta testing is left. Any open bug, or any test an agent could run, means it isn't 1.0 yet.
 
 | Capability | implemented | tested | released | device checks |
 |---|---|---|---|---|
@@ -94,7 +94,7 @@ Owner rulings that shape this roadmap, newest first. The eleven rulings of 2026-
 | C interface (M18 calls #424, checkpoint #367, bounded final push #368, interface version #410) | yes | `tests/ffi*.rs`, `tests/ffi_bindings.rs` (wrapper parity, #407) | partly rc.3; the rest after rc.3 | none |
 | Android bindings and release asset (Must since 2026-11-25) | yes: `.aar` release asset (#413), ready host and credential store (#351), loopback sign-in (#350) | as above; no emulator run | the `.aar` ships from the next tag | agent run 2026-12-07 through the Azahar-Universal fork on the Android tablet (below) |
 | Game-file installer, three services (#309, #310, #371, #420) | yes: `src/gamefiles/`, `save-relay game-files`, C calls, wrappers; standard `<os>` layout, legacy root, free-space check, `download_host_blocked`; `game-files manifest` (#485, #544); a manifest for another build or ABI refused before the first payload byte (#486, #545) | through fakes of all three providers | no | none (G6, #391) |
-| Recoverable update over an earlier install (#353) | in review (#462): its size-up check passed on 2026-12-07; it needs a merge from main (conflicts in the engine and its tests) | - | - | - |
+| Recoverable update over an earlier install (#353) | yes (#462): journaled per-file swap, ownership record, recovery first on every run, then the build and ABI refusal, then the download | `tests/gamefiles_update.rs`, `tests/cli_game_files.rs`; Windows and Linux, case-only renames on both kinds of volume | no | none |
 | Publisher (#328) | all three uploads on main: Dropbox upload session (#366), Nextcloud chunked upload (#445), Google Drive resumable session (#452); the manifest writer (#544); the publish command #386 planned | fakes | no | none |
 | 3DS (M21) | 3DS-direct-to-Dropbox ADR 0005 (#369) and the console's platform layer (#406) on main; the shared save-set contract (#423) and test plan (#428) in review | host tests | no | agent run 2026-12-07 on the Android tablet: four 3DS games pushed, pulled before boot and kept the mark until quit through the Azahar-Universal fork against a throwaway WebDAV server (Azahar-Universal #4) |
 | Home-network hub (#433, in 1.0 since 2026-12-07) | pieces 1, 3, 4, 5 and 6 on main behind the `hub` feature (#472, #474, #537, #540, #543); piece 2, discovery (#527), needs a rebase onto main; the rest planned (N below) | hub tests per piece | no | none yet (#533, #536) |
@@ -111,7 +111,7 @@ Owner rulings that shape this roadmap, newest first. The eleven rulings of 2026-
 | #422 batch c (2026-12-06) | `download_host_blocked` (#421, #420); K5 bounded reads (#419); release gates (#417, #374); Android `AttachCurrentThread` fix (#415, #414); panel token page and anti-framing (#412, #378); the compatibility rule, ADR 0007 (#410, #377); bounded final push (#368, #365) |
 | #427 batch d (2026-12-06) | the held-game test flake (#426, #334); K8 token rotation (#418); the installer contract: `<os>` layout, legacy root, free-space check (#411, #371); ADR 0005, 3DS straight to Dropbox (#369, #341) |
 | 2026-12-07 | C interface covers M18 (#424, #373); K4 symlinks (#456, #436); K7 one lock per game (#463, #438); docs sync part A: privacy, install and remove, services, assets, android, SECURITY.md (#465, #381) |
-| 2026-12-07 evening (past the macOS and iOS jobs, owner ruling that day, for PRs with no Mac work) | K6 safety copy (#453, #437); the read-only leftover (#473, #464); CI on main, coverage and the `cargo deny` audit (#431, #376), with RUSTSEC-2026-0620 accepted in `deny.toml` (AVX-512 backend only, not in our stable build); Decky allow-list (#432, #379); publisher: Nextcloud chunked upload (#445, #385), Google Drive resumable session (#452, #384), the manifest writer (#544, #485); refuse another build or ABI (#545, #486); Dropbox port fallback (#546, #489); install-wrap keeps `localconfig.vdf`'s mode (#468, #460); `which` for a Proton game outside Steam (#469, #461); panel and Decky: D-pad and A in Big Picture (#541, #475), Keep buttons (#454, #443), no entry id in restore (#450, #441), disabled Add games rows (#451, #442), slow first load explained (#481, #478), plugin icon size (#492, #476); hub pieces 1, 3, 4, 5, 6 (#472, #474, #537, #540, #543; #482, #499, #511, #512, #517); docs and CHANGELOG (#448, #429; #449, #434; #470, #467); tests (#444, #435; #479, #471; #539, #480) |
+| 2026-12-07 evening (past the macOS and iOS jobs, owner ruling that day, for PRs with no Mac work) | K6 safety copy (#453, #437); the read-only leftover (#473, #464); CI on main, coverage and the `cargo deny` audit (#431, #376), with RUSTSEC-2026-0620 accepted in `deny.toml` (AVX-512 backend only, not in our stable build); Decky allow-list (#432, #379); publisher: Nextcloud chunked upload (#445, #385), Google Drive resumable session (#452, #384), the manifest writer (#544, #485); refuse another build or ABI (#545, #486); Dropbox port fallback (#546, #489); install-wrap keeps `localconfig.vdf`'s mode (#468, #460); `which` for a Proton game outside Steam (#469, #461); panel and Decky: D-pad and A in Big Picture (#541, #475), Keep buttons (#454, #443), no entry id in restore (#450, #441), disabled Add games rows (#451, #442), slow first load explained (#481, #478), plugin icon size (#492, #476); hub pieces 1, 3, 4, 5, 6 (#472, #474, #537, #540, #543; #482, #499, #511, #512, #517); the recoverable update over an earlier install (#462, #353), merged with main by gpt-6.1-sol and checked by a fresh gpt-6.1-sol session: recovery first, then the manifest read and the build and ABI refusal, then the download; docs and CHANGELOG (#448, #429; #449, #434; #470, #467); tests (#444, #435; #479, #471; #539, #480) |
 
 ### Open pull requests (2026-12-08)
 
@@ -119,7 +119,6 @@ All have one review by the 2026-12-07 rules unless the row says otherwise.
 
 | PR | Issue | State |
 |---|---|---|
-| #462 | #353 update path | size-up check of fix round 2 PASS (2026-12-07); needs a merge from main (code conflicts in `src/gamefiles/engine.rs`, `tests/cli_game_files.rs`, `docs/assets.md`) |
 | #447 | #440 sign-in finishes in the panel | held: the Decky allow-list (#432, now merged) has to allow the panel's `setup --finish` with the code on stdin only; re-port, then an Opus-tier review |
 | #515 | #477 disabled buttons | held until #447 merges, then a test is added in review |
 | #455 | #439 quick-xml advisories | PASS; drop its `deny.toml` entries now that #431 is in |
@@ -143,7 +142,7 @@ Order: agent work (P, and the 3DS steps T) lands, then the gate release candidat
 | Step | Status |
 |---|---|
 | P0, P1, P12 | done (2026-11-25) |
-| P2 | done for the layout, legacy root and free-space check (#411); the update path #353 is in review (#462: size-up check passed, needs a merge from main) |
+| P2 | done (#411, #462) |
 | P2a | after 1.0 (#370) |
 | P3 | done (#407) |
 | P4 | done (#424, #367, #368) |
@@ -163,7 +162,7 @@ Order: agent work (P, and the 3DS steps T) lands, then the gate release candidat
 | G8 | partly run by an agent on the AMD handheld: install-wrap through Proton passed (#72) |
 | D1 | an agent ran the Big Picture pass (#73): found #475 (fixed, #541), #476 and #478 (fixed, #492, #481), #477 (in review, #515); the Game Mode and on-screen keyboard checks are owner beta testing |
 | N1 | pieces 1, 3, 4, 5, 6 done (#472, #474, #537, #540, #543); piece 2 (#527) needs a rebase; the rest planned |
-| N2-N11 | N6's manifest writer (#485) done (#544); N7's build and ABI refusal (#486) done (#545); N9 done (#546); the rest planned |
+| N2-N11 | N6's manifest writer (#485) done (#544); N7's build and ABI refusal (#486) done (#545); N9 done (#546); #353 is done (#462), so #483 (N6) and #487 (N7) are unblocked; the rest planned |
 
 ### P: agent work before rc.3
 
