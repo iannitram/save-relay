@@ -44,7 +44,7 @@ hub = ["dep:chacha20poly1305", "dep:curve25519-dalek", "dep:hkdf", "dep:hmac", "
 # No system libraries, so the core builds for Linux, Windows, macOS, Android and iOS
 # (`ring`, under rustls, compiles its own bundled C: docs/code-map.md, rules).
 [dependencies]
-getrandom = "0.2"
+getrandom = "0.4"
 # Crash-safe file writes shared with my other repos (craft-libs, MIT OR Apache-2.0), pinned to a commit.
 craft-atomic = { git = "https://github.com/iannitram/craft-libs", rev = "72ae8f3640bc605f489a5eb46bcc0f4aa9dc649c" }
 quick-xml = "0.32"
