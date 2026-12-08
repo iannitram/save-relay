@@ -585,6 +585,12 @@ pub fn commit_staged_guarded(staged: Staged, safety: Safety<'_>) -> Result<Commi
     commit(staged, Some(safety))
 }
 
+fn changed_during_pull(relative: &str) -> Error {
+    Error::Io(format!(
+        "{relative} changed during the pull: the game may be writing its saves; nothing was replaced. Quit the game and pull again"
+    ))
+}
+
 /// Whether each old save in `old` still has the size and modification time of `local`'s scan.
 /// A file that is gone is left to the commit (it has nothing to move).
 fn check_unwritten(old: &[(PathBuf, &FileEntry)]) -> Result<()> {
@@ -598,24 +604,66 @@ fn check_unwritten(old: &[(PathBuf, &FileEntry)]) -> Result<()> {
             .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|since| since.as_secs());
         if metadata.len() != entry.size || mtime != Some(entry.mtime) {
-            return Err(Error::Io(format!(
-                "{} changed during the pull: the game may be writing its saves; nothing was replaced. Quit the game and pull again",
-                entry.path
-            )));
+            return Err(changed_during_pull(&entry.path));
         }
     }
     Ok(())
 }
 
+/// Download targets in `to_move` that were not in `local`'s scan, comparing names under `fold`.
+fn absent_targets(
+    saves_dir: &Path,
+    local: &SaveSet,
+    to_move: &[PathBuf],
+    fold: bool,
+) -> Vec<(PathBuf, String)> {
+    let key = |relative: &str| {
+        if fold {
+            relative.to_lowercase()
+        } else {
+            relative.to_string()
+        }
+    };
+    let on_disk: std::collections::BTreeSet<String> =
+        local.files.iter().map(|entry| key(&entry.path)).collect();
+    let mut absent = Vec::new();
+    for path in to_move {
+        let relative = path
+            .strip_prefix(saves_dir)
+            .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| path.display().to_string());
+        if on_disk.contains(&key(&relative)) {
+            continue;
+        }
+        absent.push((path.clone(), relative));
+    }
+    absent
+}
+
 /// Whether each path that the scan did not hold is still absent. A file the game creates at a
 /// download target meanwhile would be replaced without a safety copy, so it stops the pull like
-/// a write to one of the saves the pull replaces.
+/// a write to one of the saves the pull replaces. A symlink is left to `check_no_link`.
 fn check_still_absent(absent: &[(PathBuf, String)]) -> Result<()> {
     for (path, relative) in absent {
-        if path.symlink_metadata().is_ok() {
-            return Err(Error::Io(format!(
-                "{relative} changed during the pull: the game may be writing its saves; nothing was replaced. Quit the game and pull again"
-            )));
+        if path
+            .symlink_metadata()
+            .is_ok_and(|metadata| !metadata.file_type().is_symlink())
+        {
+            return Err(changed_during_pull(relative));
+        }
+    }
+    Ok(())
+}
+
+/// Whether any `absent` target was moved aside during the set-aside loop (a file the game
+/// created between the pre-loop check and `set_aside`).
+fn check_absent_not_moved(
+    absent: &[(PathBuf, String)],
+    moved: &[(PathBuf, PathBuf)],
+) -> Result<()> {
+    for (path, relative) in absent {
+        if moved.iter().any(|(original, _)| original == path) {
+            return Err(changed_during_pull(relative));
         }
     }
     Ok(())
@@ -756,21 +804,7 @@ fn commit(mut staged: Staged, safety: Option<Safety<'_>>) -> Result<Committed> {
                 kept.push((local_path(saves_dir, &entry.path), entry));
             }
         }
-        let on_disk: std::collections::BTreeSet<PathBuf> = local
-            .files
-            .iter()
-            .map(|entry| local_path(saves_dir, &entry.path))
-            .collect();
-        for path in &to_move {
-            if on_disk.contains(path) {
-                continue;
-            }
-            let relative = path
-                .strip_prefix(saves_dir)
-                .map(|relative| relative.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_else(|_| path.display().to_string());
-            absent.push((path.clone(), relative));
-        }
+        absent = absent_targets(saves_dir, local, &to_move, fold);
         let mut watched = old;
         watched.extend(kept.iter().cloned());
         let guarded = check_unwritten(&watched)
@@ -843,6 +877,7 @@ fn commit(mut staged: Staged, safety: Option<Safety<'_>>) -> Result<Committed> {
             .collect();
         if let Err(err) = check_unwritten(&aside)
             .and_then(|()| check_unwritten(&kept))
+            .and_then(|()| check_absent_not_moved(&absent, &moved))
             .and_then(|()| check_still_absent(&absent))
         {
             return Err(drop_copy(&copy, rollback(&[], &parts, &moved), err));
@@ -1269,6 +1304,56 @@ mod tests {
             names(&root).is_empty(),
             "no copy of a pull that did not happen"
         );
+    }
+
+    /// K6 + S11: a case-only rename (`Save.sav` -> `save.sav`) is not treated as an absent target
+    /// when `fold` is true, and is treated as absent when `fold` is false.
+    #[test]
+    fn absent_targets_folds_case_when_requested() {
+        let saves = Path::new("saves");
+        let local = SaveSet {
+            files: vec![FileEntry {
+                path: "Save.sav".into(),
+                size: 3,
+                mtime: 0,
+                sha256: "0".into(),
+            }],
+        };
+        let to_move = vec![
+            local_path(saves, "Save.sav"),
+            local_path(saves, "save.sav"),
+            local_path(saves, "new.sav"),
+        ];
+        assert_eq!(
+            absent_targets(saves, &local, &to_move, true),
+            vec![(local_path(saves, "new.sav"), "new.sav".to_string())]
+        );
+        assert_eq!(
+            absent_targets(saves, &local, &to_move, false),
+            vec![
+                (local_path(saves, "save.sav"), "save.sav".to_string()),
+                (local_path(saves, "new.sav"), "new.sav".to_string()),
+            ]
+        );
+    }
+
+    /// K6: a file created at an absent target during the set-aside loop (and moved aside by
+    /// `set_aside`) is caught by `check_absent_not_moved` with the same error message.
+    #[test]
+    fn an_absent_target_moved_aside_is_reported_as_changed() {
+        let saves = Path::new("saves");
+        let absent = vec![(local_path(saves, "b.sav"), "b.sav".to_string())];
+        let a = local_path(saves, "a.sav");
+        let b = local_path(saves, "b.sav");
+        assert!(check_absent_not_moved(&absent, &[(a.clone(), aside_path(&a))]).is_ok());
+        let moved = vec![(a.clone(), aside_path(&a)), (b.clone(), aside_path(&b))];
+        match check_absent_not_moved(&absent, &moved) {
+            Err(Error::Io(message)) => assert!(
+                message.contains("b.sav changed during the pull"),
+                "{message}"
+            ),
+            other => panic!("{other:?}"),
+        }
     }
 
     /// K6: a save the pull keeps as it is (same sha256 in the scan and the wanted list) that the
