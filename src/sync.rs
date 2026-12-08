@@ -336,7 +336,9 @@ fn sync(
                 if error == Error::Changed
                     && claim_looks_stranded(s, id, revision, &pre, state.as_ref())
                 {
-                    return Err(Error::ChangedRepair(format!("another machine changed the saves on the server meanwhile; if a revision claim was stranded, inspect it with `save-relay repair {id}`")));
+                    return Err(Error::ChangedRepair(format!(
+                        "another machine changed the saves on the server meanwhile; if a revision claim was stranded, inspect it with `save-relay repair {id}`"
+                    )));
                 }
                 return Err(error);
             }
@@ -1445,6 +1447,16 @@ pub fn restore(s: &Session, game: &Game, store: &LocalStore, entry: &str) -> Res
         &game.saves_dir,
         &local,
     )?;
+    // K6: the safety copy and the game-write check run before the server is touched, so a
+    // restore that would be refused leaves the server's state and history unchanged.
+    let safety_root = store.safety_root(id);
+    let guarded = transfer::preflight(
+        &staged,
+        transfer::Safety {
+            root: &safety_root,
+            now: s.now,
+        },
+    )?;
     let mut taken = listed;
     let mut counts = transfer::Counts::default();
     // Notes from the backup's card (sidecar, picture, a failed card write); never an error.
@@ -1482,7 +1494,10 @@ pub fn restore(s: &Session, game: &Game, store: &LocalStore, entry: &str) -> Res
         files: wanted.files.clone(),
     };
     write_state(s, Some(store), id, revision, &new_entry, &next, &pre)?;
-    let (downloaded, leftovers) = transfer::commit_staged(staged)?;
+    let (downloaded, copy, leftovers) = transfer::commit_staged_prepared(staged, guarded)?;
+    if copy.is_some() {
+        store.prune_safety(id, SAFETY_KEEP);
+    }
     counts.downloaded = downloaded.downloaded;
     counts.deleted = downloaded.deleted;
     notes.extend(leftovers);
@@ -1500,6 +1515,7 @@ pub fn restore(s: &Session, game: &Game, store: &LocalStore, entry: &str) -> Res
         new_entry,
         backup,
         counts,
+        safety_copy: copy.map(|dir| dir.display().to_string()),
     })
 }
 

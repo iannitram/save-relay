@@ -867,7 +867,9 @@ pub unsafe extern "C" fn save_relay_history(game: *const c_char) -> *mut c_char 
 
 /// Restore `manifest_json`'s game from the history entry `entry` into `saves_dir`: the `--json`
 /// envelope of `restore` (`restore`, `RestoreData`). Unsynced local changes are kept first as a
-/// history entry (`data.backup`).
+/// history entry (`data.backup`); a safety copy of the local files it replaces is named in
+/// `data.safety_copy`, and a save the game wrote since the scan answers `io` with nothing
+/// replaced and the server unchanged (K6).
 ///
 /// # Safety
 /// Each pointer is null (refused) or a NUL-terminated string.

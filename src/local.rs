@@ -230,8 +230,8 @@ impl LocalStore {
         )
     }
 
-    /// `<data>/save-relay/safety/<game>`: the safety copies a pull keeps of the files it
-    /// replaces (K6), one folder per pull, named by its UTC time (`transfer::Safety`).
+    /// `<data>/save-relay/safety/<game>`: the safety copies a pull or restore keeps of the files
+    /// it replaces (K6), one folder per command, named by its UTC time (`transfer::Safety`).
     pub fn safety_root(&self, game: &str) -> PathBuf {
         self.dirs.data.join("safety").join(game)
     }

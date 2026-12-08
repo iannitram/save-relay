@@ -151,7 +151,10 @@ char *save_relay_history(const char *game);
 
 /* `restore <game> <entry>` (command "restore"): the saves of history entry `entry` become the
  * server's newest revision and are written into `saves_dir`; unsynced local changes are kept
- * first as an entry (data.backup). */
+ * first as an entry (data.backup). Before it replaces a save it copies it into
+ * `<data>/save-relay/safety/<game>/<UTC stamp>/` and `data.safety_copy` names that folder, as a
+ * pull's does; a failed copy, or a save the game wrote since the scan, answers error code "io"
+ * with nothing replaced and the server unchanged (K6, #459). */
 char *save_relay_restore(const char *manifest_json, const char *saves_dir, const char *entry);
 
 /* `where` (command "where"): every game this device remembers, with the device that has it open

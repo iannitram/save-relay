@@ -125,6 +125,9 @@ export interface RestoreData {
   backup: string | null;
   counts: Counts;
   message: string;
+  /** The folder holding the local files this restore replaced, as they were (K6); null when
+   * nothing was replaced. */
+  safety_copy: string | null;
 }
 
 /** `data` of `setup --no-browser`: show `url` as a QR code and `code` as text. */
