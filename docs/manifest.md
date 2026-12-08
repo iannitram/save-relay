@@ -44,11 +44,10 @@ is ever left out of a push.
 
 Symbolic links in the saves folder are never followed or uploaded; `push` and `status` name each one
 skipped in `message` (`Symbolic links skipped: profile-link.`). The saves folder may itself be a link,
-but a pull refuses (`io`, naming the path) if anything below it is one. Before a pull or restore
-replaces or deletes saves it copies them, paths kept, into `<data>/save-relay/safety/<game>/<UTC
-stamp>/` (in an app, the host's data folder): `safety_copy` in the report names it, `save-relay where`
-lists the newest three kept (K6). A failed copy, or a save the game wrote since the scan, stops it
-with nothing replaced.
+but a pull refuses (`io`, naming the path) if anything below it is one. Before a pull or restore replaces
+or deletes saves it copies them, paths kept, into `<data>/save-relay/safety/<game>/<UTC stamp>/` (in an
+app, the host's data folder): `safety_copy` in the report names it, `save-relay where` lists the newest
+three kept (K6). A failed copy, or a save the game wrote since the scan, stops it with nothing replaced.
 
 ## Placeholders
 
