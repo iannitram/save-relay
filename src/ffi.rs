@@ -1255,17 +1255,14 @@ fn with_game_source<T>(
 ) -> Result<T> {
     let store = LocalStore::new(AppDirs::from_vars(&host.vars));
     let creds = HostCreds(host.clone());
-    let config = store.load_config()?.ok_or(Error::NotSetUp)?;
-    let opened = service::open_game_source(
-        &config,
+    let opened = service::open_game_files_source(
+        &store,
         &creds,
         transport_for(host),
         stamp::now,
         &host.clients,
     )?;
-    service::storing_rotation(opened.tokens.as_ref(), &config, &creds, || {
-        work(opened.source.as_ref())
-    })
+    service::storing_game_rotation(&opened, &creds, || work(opened.source.as_ref()))
 }
 
 /// What a game-file download would do: reads the app's manifest from the service and compares

@@ -42,7 +42,7 @@ use crate::creds::{self, CredentialStore, Secret};
 use crate::error::{Error, Result};
 use crate::http::{Request, Response, Transport};
 use crate::layout::{self, Layout};
-use crate::local::{self, Config, GameRecord, LocalStore};
+use crate::local::{self, Config, GameFilesSetup, GameRecord, LocalStore};
 use crate::ludusavi::{self, Facts};
 use crate::manifest::Manifest;
 use crate::oauth::{self, Pending, TokenSource, Tokens};
@@ -174,6 +174,9 @@ pub enum Command {
     },
     GlobalStatus,
     SignOut,
+    /// `sync-off`: "Turn off save sync" (M19): the syncing stops and the sync setup is forgotten,
+    /// but the game-file sign-in is kept so installs still work. `sign-out` ends both.
+    SyncOff,
     History {
         game: String,
     },
@@ -456,6 +459,11 @@ pub fn parse(args: &[String]) -> Result<Args> {
             let flags = split(&args[1..], &[], &[])?;
             require(&flags.positionals, 0, &[])?;
             Command::SignOut
+        }
+        "sync-off" => {
+            let flags = split(&args[1..], &[], &[])?;
+            require(&flags.positionals, 0, &[])?;
+            Command::SyncOff
         }
         "setup" => {
             let flags = split(
@@ -1016,6 +1024,7 @@ pub fn command_name(command: &Command) -> &'static str {
         Command::Push { .. } | Command::Checkpoint { .. } => "push",
         Command::Status { .. } | Command::GlobalStatus => "status",
         Command::SignOut => "sign-out",
+        Command::SyncOff => "sync-off",
         Command::History { .. } => "history",
         Command::Repair { .. } => "repair",
         Command::Restore { .. } => "restore",
@@ -1045,6 +1054,7 @@ Commands:
   push    <game> [--manifest <file>] [--saves-dir <dir>] [--slot <n>] [--resolve keep-server|keep-local] [--checkpoint]
   status  [<game> [--manifest <file>] [--saves-dir <dir>] [--slot <n>]]
   sign-out
+  sync-off
   history <game> [--slot <n>]
   repair  <game> [--slot <n>] [--yes]
   restore <game> <entry> [--manifest <file>] [--saves-dir <dir>] [--slot <n>]
@@ -1501,7 +1511,7 @@ fn guess_command(args: &[String]) -> String {
     {
         return game_files::guess_name(args);
     }
-    const NAMES: [&str; 20] = [
+    const NAMES: [&str; 21] = [
         "pull",
         "push",
         "status",
@@ -1510,6 +1520,7 @@ fn guess_command(args: &[String]) -> String {
         "restore",
         "setup",
         "sign-out",
+        "sync-off",
         "wrap",
         "which",
         "steam-games",
@@ -1573,6 +1584,7 @@ fn execute(command: Command, stdin: &mut dyn Read, cx: &Context) -> Result<Outco
         Command::Status { game } => status(&game, cx),
         Command::GlobalStatus => global_status(cx),
         Command::SignOut => sign_out(cx),
+        Command::SyncOff => sync_off(cx),
         Command::History { game } => history(&game, cx),
         Command::Repair { .. } => unreachable!("repair runs with confirmation in run_with_net"),
         Command::Restore { game, entry } => restore(&game, &entry, cx),
@@ -2186,6 +2198,7 @@ fn sign_out(cx: &Context) -> Result<Outcome> {
     for account in sign_in_accounts(cx)? {
         cx.creds.delete(&account)?;
     }
+    clear_game_files_sign_in(cx.store, cx.creds)?;
     cx.store.clear_config()?;
     Ok(outcome(
         "sign-out",
@@ -2193,6 +2206,104 @@ fn sign_out(cx: &Context) -> Result<Outcome> {
         "Signed out.".into(),
         0,
     ))
+}
+
+/// "Turn off save sync": stop syncing and forget the sync setup, but first keep a small
+/// game-files setup record and a game-files account holding a copy of the secret, so game
+/// installs keep working. `sign-out` ends both. A store that cannot delete a secret does not
+/// leave a false success: a `FileStore` keeps only the game-files account (or, when the file
+/// does not read, the whole file goes), and any other store answers an error naming what is
+/// left, but only after everything else was done.
+fn sync_off(cx: &Context) -> Result<Outcome> {
+    let Some(config) = cx.store.load_config()? else {
+        return Ok(sync_off_outcome());
+    };
+    let service = Service::from_server(&config.server)?;
+
+    // Copy the sync secret, and for Drive the client kind, into the game-files account and
+    // record. Every read is best effort: a credential file that does not read still turns off.
+    let secret_account = match service {
+        Service::Nextcloud => creds::account(&config.server, &config.user).ok(),
+        _ => service::token_account(service, &config.user).ok(),
+    };
+    let secret = secret_account.and_then(|account| cx.creds.get(&account).ok().flatten());
+    let client_kind = if service == Service::Gdrive {
+        cx.creds
+            .get(&service::google_client_account(&config.user))
+            .ok()
+            .flatten()
+            .map(|kind| kind.expose().to_string())
+    } else {
+        None
+    };
+    let game_account = service::game_files_account(service, &config.user).ok();
+    let copied = match (&secret, &game_account) {
+        (Some(secret), Some(account)) => cx.creds.set(account, secret).is_ok(),
+        _ => false,
+    };
+    if copied {
+        cx.store.save_game_files_setup(&GameFilesSetup {
+            server: config.server.clone(),
+            user: config.user.clone(),
+            client_kind,
+        })?;
+    }
+
+    // Delete the sync accounts. A failure keeps the game-files account where the store can; a
+    // file that does not read is removed whole, so sync still turns off.
+    let accounts = service::credential_accounts(&config)?;
+    let mut failed: Vec<String> = Vec::new();
+    for account in &accounts {
+        if cx.creds.delete(account).is_err() {
+            failed.push(account.clone());
+        }
+    }
+    let mut leftover: Vec<String> = Vec::new();
+    if !failed.is_empty() {
+        let kept = match &game_account {
+            Some(account) => cx.creds.retain(&[account.as_str()]),
+            None => cx.creds.retain(&[]),
+        };
+        if kept.is_err() && cx.creds.remove_file().is_err() {
+            leftover = failed;
+        }
+    }
+
+    cx.store.clear_config()?;
+    cx.store.clear_all_push_waiting()?;
+    cx.store.clear_all_sessions()?;
+    cx.store.clear_all_pending()?;
+
+    if !leftover.is_empty() {
+        return Err(Error::Credentials(format!(
+            "save sync is off, but the {} credential store still holds: {}",
+            cx.creds.kind(),
+            leftover.join(", ")
+        )));
+    }
+    Ok(sync_off_outcome())
+}
+
+fn sync_off_outcome() -> Outcome {
+    outcome(
+        "sync-off",
+        &serde_json::json!({}),
+        "Sync is off. Game installs still work.".into(),
+        0,
+    )
+}
+
+/// A new sign-in, or a sign-out, replaces what "turn off save sync" kept for game installs: the
+/// record's game-files account and the record. The delete is best effort, like ACNH's `signedIn`.
+fn clear_game_files_sign_in(store: &LocalStore, creds: &dyn CredentialStore) -> Result<()> {
+    if let Some(setup) = store.load_game_files_setup()? {
+        if let Ok(service) = Service::from_server(&setup.server) {
+            if let Ok(account) = service::game_files_account(service, &setup.user) {
+                let _ = creds.delete(&account);
+            }
+        }
+    }
+    store.clear_game_files_setup()
 }
 
 /// Switching service or account starts fresh (docs/adr/0002-storage-backends.md): the credentials
@@ -2235,6 +2346,7 @@ fn setup(
     cx.remote.list("")?;
     remote::ensure_dir(cx.remote, layout.root())?;
     forget_other_sign_in(cx.store, cx.creds, server, user)?;
+    clear_game_files_sign_in(cx.store, cx.creds)?;
     cx.creds.set(&account, &password)?;
     let config = Config {
         format: local::FORMAT,
@@ -2473,6 +2585,7 @@ fn finish_setup(finish: FinishSetup<'_>) -> Result<Outcome> {
     let refresh = source.rotated().unwrap_or(refresh);
 
     forget_other_sign_in(store, creds, service.key(), &email)?;
+    clear_game_files_sign_in(store, creds)?;
     creds.set(&service::token_account(service, &email)?, &refresh)?;
     if service == Service::Gdrive {
         creds.set(&service::google_client_account(&email), &Secret::new(kind))?;
