@@ -108,11 +108,59 @@ pub enum Error {
     /// Game files: the manifest or a file it lists is not on the service (yet). The owner may
     /// still be uploading it.
     NotYetUploaded(String),
+    /// Game files: the manifest is for another build or runtime ABI than the host accepts, so
+    /// the game could not run here. Raised right after the manifest is read, before any range
+    /// request. The message names the expected values and the manifest's own, never the remote
+    /// URL or credentials. Class `fatal`: the same files stay incompatible until another build
+    /// is uploaded.
+    IncompatibleGameFiles(String),
     /// Game files: the service's content host failed three requests in a row while the same
     /// service's API host answered, so the network blocks that one host (a school or work
     /// Wi-Fi). Carries the host name only, never a URL. Class `fatal`: retrying on this network
     /// fails the same way; the player needs another network.
     DownloadHostBlocked(String),
+    /// The home-network hub (#433, feature `hub`): a peer outside the home network, or a hub
+    /// protocol failure. The string never carries a key or a file's bytes. Code `hub`, exit 1,
+    /// class `fatal`.
+    Hub(String),
+    /// The home-network hub's pairing ended without a paired device, for a reason a screen
+    /// names (`PairFailure`). Nothing was recorded on either side. Code `hub`, exit 1; class
+    /// `retryable` when the hub was busy with another device, else `fatal`.
+    Pairing(PairFailure),
+}
+
+/// Why a hub pairing attempt ended without a peer, so a screen can pick its words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairFailure {
+    /// The codes on the two screens differed, a person pressed Not mine, or the exchange was
+    /// tampered with.
+    Mismatch,
+    /// Both Accepts did not come within the wait (two minutes).
+    TimedOut,
+    /// The hub already shows another device's digits.
+    Busy,
+    /// Pairing is not open on the hub: turned off, used up or expired.
+    Closed,
+    /// The other side speaks another version of the exchange.
+    Update,
+    /// This side stopped the attempt (Back) before it finished.
+    Cancelled,
+}
+
+impl PairFailure {
+    /// The sentence a screen can show.
+    pub fn message(self) -> &'static str {
+        match self {
+            PairFailure::Mismatch => "the codes did not match, or pairing was turned down",
+            PairFailure::TimedOut => "pairing timed out: start pairing again",
+            PairFailure::Busy => "the hub is pairing another device: try again in a moment",
+            PairFailure::Closed => "pairing is not open on the hub: turn the hub on again",
+            PairFailure::Update => {
+                "Update this device to pair: the hub and this device use different pairing versions"
+            }
+            PairFailure::Cancelled => "pairing was cancelled",
+        }
+    }
 }
 
 /// What a caller should do about a failure (the `class` of a game-files error):
@@ -174,7 +222,9 @@ impl Error {
             Error::AccountFull(_) => "account_full",
             Error::Busy(_) => "busy",
             Error::NotYetUploaded(_) => "not_yet_uploaded",
+            Error::IncompatibleGameFiles(_) => "incompatible_game_files",
             Error::DownloadHostBlocked(_) => "download_host_blocked",
+            Error::Hub(_) | Error::Pairing(_) => "hub",
         }
     }
 
@@ -186,7 +236,8 @@ impl Error {
             Error::Unreachable(_)
             | Error::Busy(_)
             | Error::RemoteRevised(_)
-            | Error::RateLimited { .. } => Class::Retryable,
+            | Error::RateLimited { .. }
+            | Error::Pairing(PairFailure::Busy) => Class::Retryable,
             Error::Server(message) if retryable_status(message) => Class::Retryable,
             Error::NotYetUploaded(_) => Class::NotYetUploaded,
             Error::ReauthNeeded(_) | Error::AuthFailed | Error::NotSetUp => Class::ReauthNeeded,
@@ -295,17 +346,24 @@ impl fmt::Display for Error {
             Error::Io(m) => write!(f, "{m}"),
             Error::RangeUnsupported(m) => write!(f, "the service does not serve byte ranges: {m}"),
             Error::RemoteChanged(m) => write!(f, "the file changed on the server meanwhile: {m}"),
-            Error::RemoteRevised(m) => write!(f, "the file was replaced on the server meanwhile: {m}"),
-            Error::IntegrityFailed(m) => write!(f, "the downloaded file is not what the manifest lists: {m}"),
+            Error::RemoteRevised(m) => {
+                write!(f, "the file was replaced on the server meanwhile: {m}")
+            }
+            Error::IntegrityFailed(m) => {
+                write!(f, "the downloaded file is not what the manifest lists: {m}")
+            }
             Error::DestinationConflict(m) => write!(f, "{m}"),
             Error::StorageFull(m) => write!(f, "{m}"),
             Error::AccountFull(s) => write!(f, "{}", account_full_text(s)),
             Error::Busy(m) => write!(f, "{m}"),
             Error::NotYetUploaded(m) => write!(f, "not on the server yet: {m}"),
+            Error::IncompatibleGameFiles(m) => write!(f, "{m}"),
             Error::DownloadHostBlocked(host) => write!(
                 f,
                 "this network blocks the download host, though the service itself answers (try another network): {host}"
             ),
+            Error::Hub(m) => write!(f, "{m}"),
+            Error::Pairing(failure) => write!(f, "{}", failure.message()),
         }
     }
 }
@@ -321,6 +379,13 @@ impl From<std::io::Error> for Error {
 #[cfg(test)]
 mod class_tests {
     use super::*;
+
+    #[test]
+    fn an_incompatible_game_files_error_is_fatal() {
+        let error = Error::IncompatibleGameFiles("another build".into());
+        assert_eq!(error.code(), "incompatible_game_files");
+        assert_eq!(error.class(), Class::Fatal);
+    }
 
     #[test]
     fn only_a_status_after_a_known_prefix_is_retryable() {

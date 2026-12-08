@@ -9,12 +9,14 @@
 //!   for any string with a `\` escape);
 //! - `lossy_text`: bytes as text without `String::from_utf8_lossy`'s growing copy;
 //! - `line`: a secret and its `\n` in one exact allocation (`format!` grows);
+//! - `read_whole`: a file's bytes in one exact allocation, wiped when dropped;
 //! - `read_wiping`: a reader's bytes, every outgrown buffer wiped before it is freed.
 
 use super::Secret;
 use serde::Serialize;
 use serde_json::value::RawValue;
 use std::io::{self, Read, Write};
+use std::path::Path;
 use zeroize::{Zeroize, Zeroizing};
 
 #[cfg(test)]
@@ -202,6 +204,30 @@ pub(crate) fn line(text: &str) -> Zeroizing<String> {
     out
 }
 
+/// The whole file in one buffer of its size, wiped when dropped (`std::fs::read` sizes its
+/// buffer from the same length but grows it should the file be longer); `None` when there is no
+/// file. A file that changes length while it is read is an error.
+pub(crate) fn read_whole(path: &Path) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let length = usize::try_from(file.metadata()?.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "file is too large"))?;
+    let mut bytes = Zeroizing::new(vec![0u8; length]);
+    file.read_exact(&mut bytes)?;
+    let mut more = Zeroizing::new([0u8; 1]);
+    loop {
+        match file.read(&mut more[..]) {
+            Ok(0) => return Ok(Some(bytes)),
+            Ok(_) => return Err(io::Error::other("file grew while it was read")),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// Every byte `reader` gives until its end, read straight into the buffer's spare room; a full
 /// buffer moves to one twice its size and the old one is wiped before it is freed (`read_to_end`
 /// frees it unwiped), so an answer that carries tokens leaves no copy behind. The returned buffer
@@ -331,6 +357,20 @@ mod tests {
         let got = line("app-password");
         assert_eq!(got.as_str(), "app-password\n");
         assert_eq!(got.capacity(), got.len());
+    }
+
+    #[test]
+    fn read_whole_reads_into_one_exact_buffer() {
+        let path =
+            std::env::temp_dir().join(format!("save-relay-read-whole-{}.bin", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        assert!(read_whole(&path).unwrap().is_none());
+        let data = b"{\"k\":\"secret-value\"}";
+        std::fs::write(&path, data).unwrap();
+        let got = read_whole(&path).unwrap().unwrap();
+        assert_eq!(&got[..], data);
+        assert_eq!(got.capacity(), got.len());
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

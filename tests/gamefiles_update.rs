@@ -258,6 +258,58 @@ fn a_kill_at_every_update_boundary_loses_nothing_and_the_next_run_finishes() {
 }
 
 #[test]
+fn an_interrupted_update_is_recovered_before_a_wrong_abi_is_refused() {
+    let game = installed_v1("update-recover-before-abi-refusal");
+    let interrupted = game.run(
+        &game.b.v2(),
+        &crash_at(&game.options, Boundary::MovedOut, 1),
+    );
+    assert!(matches!(interrupted, Err(Error::Io(message)) if message.contains("crash injected")));
+    assert!(game.state.join("update.json").is_file());
+    assert!(game.state.join("old").is_dir());
+    game.assert_nothing_lost();
+
+    let source = game.b.v2();
+    let path = format!("game-files/{APP}/{OS}/manifest.json");
+    let expected_digest = {
+        let mut files = source.files.lock().unwrap();
+        let bytes = files.get(&path).unwrap();
+        let digest = sha(bytes);
+        let mut manifest: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        manifest["nx_game_abi"] = "wrong-abi".into();
+        files.insert(path.clone(), serde_json::to_vec(&manifest).unwrap());
+        digest
+    };
+    let options = Options {
+        expect_abi: Some("accepted-abi".into()),
+        ..game.options.clone()
+    };
+    let mut seen = Vec::new();
+    let error = engine::run(
+        &*source,
+        APP,
+        &game.dest,
+        &game.state,
+        &options,
+        &AtomicBool::new(false),
+        &mut |p| seen.push(p.state),
+    )
+    .unwrap_err();
+    assert_eq!(error.code(), "incompatible_game_files");
+    assert_eq!(error.class(), save_relay::error::Class::Fatal);
+    assert_eq!(seen.last(), Some(&State::Error));
+    assert_eq!(source.reads(), vec![path]);
+    assert!(source.fetches().is_empty(), "no payload request");
+    game.assert_v2_and_clean();
+    let record: serde_json::Value =
+        serde_json::from_slice(&fs::read(game.state.join("installed.json")).unwrap()).unwrap();
+    assert_eq!(record["manifest_sha256"], expected_digest);
+    let session: serde_json::Value =
+        serde_json::from_slice(&fs::read(game.state.join("session.json")).unwrap()).unwrap();
+    assert_eq!(session["ready"], true);
+}
+
+#[test]
 fn a_kill_during_recovery_is_recovered_by_the_run_after() {
     let game = installed_v1("update-kill-twice");
     assert!(game

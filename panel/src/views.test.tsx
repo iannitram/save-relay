@@ -283,6 +283,18 @@ describe("restore", () => {
     expect(calls).toEqual([["restore", { game: "celeste", entry }]]);
   });
 
+  it('says "No place recorded" in the confirm, never the entry id', () => {
+    const id = history.entries[2]!.entry;
+    const html = renderToStaticMarkup(view(id, []));
+    expect(html).toContain("No place recorded · Oct 20, 6:00pm");
+    expect(html).not.toContain(id);
+  });
+
+  it("still shows the place in the confirm when the entry has one", () => {
+    const html = renderToStaticMarkup(view(history.entries[1]!.entry, []));
+    expect(html).toContain("Chapter 6: Reflection · Oct 30, 9:05pm");
+  });
+
   it("lists cards newest first, an old entry without one, and no Restore on the current", () => {
     const html = renderToStaticMarkup(view(null, []));
     expect(html.indexOf("Chapter 7")).toBeLessThan(html.indexOf("Chapter 6"));

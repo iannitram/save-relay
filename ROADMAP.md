@@ -76,55 +76,57 @@ Owner rulings that shape this roadmap, newest first. The eleven rulings of 2026-
 
 `SPEC.md` was approved on 2026-11-17 and edited on 2026-11-24 (installer scope, a changed Won't) without a new approval line. The rulings above (Q1, Q2, Q5) change it again. Step P12 made that amendment under #308: `SPEC.md` now carries M19, Must M20 (Android) and the narrowed M17, and the owner approved the amended Musts on 2026-11-25 ("Approve all three", [#308](https://github.com/iannitram/save-relay/issues/308#issuecomment-7184308040)).
 
-## Where it stands (2026-11-25)
+## Where it stands (2026-12-07)
 
-**Audited main: `b0ce9dc`. Stage: Dev Loop.** Tags: `v1.0.0-rc.1` (2026-11-17) and `v1.0.0-rc.2` (`961513c`, 2026-11-18), both pre-releases. `main` is 33 commits past rc.2; `Cargo.toml`, `panel/package.json` and `decky/package.json` still say `1.0.0-rc.2`. The last three changes (#327, #322, #332) were pushed to `main` as squashes with their PRs closed, not merged, and `check.yml` cancels superseded runs on `main`, so 9 of the 14 pushes to `main` since rc.2 had their check cancelled; the audited commit had no completed check at audit time (step P6).
+**Main: `30f95ef` (updated after the 2026-12-07 merges, which ran past midnight UTC). Stage: Dev Loop.** The newest release is `v1.0.0-rc.3` (2026-11-26, a pre-release). `main` is 229 commits past it and versioned `1.0.0-rc.3`. The gate candidate rc.4 (R1, #387) is not cut. 65 PRs merged between rc.3 and this update, listed below. 9 are open. The owner's 1.0 rule (2026-12-06): 1.0 is reached when only the owner's own beta testing is left. Any open bug, or any test an agent could run, means it isn't 1.0 yet.
 
-| Capability | implemented | tested | released | device-verified |
+| Capability | implemented | tested | released | device checks |
 |---|---|---|---|---|
-| Save sync core: pull, push, conflict, offline, history, restore, repair (M1-M5, M7, M8) | yes | `tests/sync_*.rs`, `tests/remote_contract.rs`, `tests/cli_run.rs`; CI `rust` x3 | rc.2 | none (#26) |
-| Nextcloud (M6, M9) | yes | CI `integration`: real Nextcloud on Linux, `rclone serve webdav` on Windows and macOS (`tests/cli_webdav.rs`) | rc.2 | none (#26, #287) |
-| Dropbox, Google Drive (M9, M10) | yes | fakes only: `tests/sync_services.rs`, `tests/dropbox_backend.rs`, `tests/drive_backend.rs`, `tests/gdrive_guard.rs`; `tests/live_services.rs` is ignored and has no recorded run | rc.2 | none (#47 has no owner run) |
-| Open-elsewhere mark, wrap, install-wrap, save cards (M11-M14) | yes | `tests/baton.rs`, `tests/wrap*.rs`, `tests/steam_launch.rs`, `tests/sync_cards.rs` | rc.2 | none (#72) |
-| Panel and Decky plugin (M15) | yes | `tests/panel.rs`, panel and decky vitest suites (CI `frontend`); `decky/test_main.py` is not run in CI | rc.2 | none (#72, #73) |
-| Add games (M16) | yes | `tests/steam_games_flow.rs`, `tests/cli_steam_games.rs`, panel `add-games.dom.test.tsx` | rc.2 | none (#212: the Steam client call was source-inspected only) |
-| macOS build (M17) | yes; signing is wired (`scripts/macos-sign.sh`) | CI `rust` on macOS, unsigned | rc.2, **unsigned** arm64 CLI; no Mac library asset | none (#287, #238) |
-| iOS library and C interface (M18; after 1.0 since 2026-12-05) | yes | `tests/ffi.rs`, `tests/ffi_header.rs` on desktop hosts; CI `mobile` and `bindings` are build and type-check only | rc.2: arm64 device static library zip | none (#289) |
-| Android bindings (Must since 2026-11-25) | yes | as iOS; no emulator run | no Android asset in any release (a release asset is now required, P5) | none (no gate issue yet; G4 and G6 cover it) |
-| Save slots | desktop `--slot`: yes; slot-suffixed manifest ids through the C interface (#313): yes | `tests/cli_run.rs`, `tests/ffi.rs`, `examples/slot-contract-v1.0.0-rc.2.json` | `--slot` in rc.1 and rc.2; the C-interface part is not released | none |
-| Game-file installer, interim (#324) | replaced by #331: the two C functions are deprecated wrappers on the new engine (`src/game_files.rs`), removed after 1.0 (Q7) | through the engine's tests and `tests/ffi_game_files.rs` | not released | none |
-| Game-file installer, three services (#309, #310) | implemented on `main` (#331, merged 2026-11-25 as `bc3a7b1`): `src/gamefiles/`, the desktop `save-relay game-files` command, the C calls and the Kotlin and Swift wrappers | tested through fakes of all three providers (`tests/gamefiles_*.rs`, `tests/cli_game_files.rs`, `tests/ffi_game_files.rs`); CI green on 11 checks | no | none |
-| Publisher (#328), in 1.0 | planned (#328) | - | - | - |
-| 3DS (#300; in 1.0 since 2026-12-05) | planned (#341, #393-#399); bridge design in `docs/3ds.md` and draft #330, now the fallback (#319); direct-to-Dropbox ADR in review (#369) | - | - | - |
+| Save sync core: pull, push, conflict, offline, history, restore, repair (M1-M5, M7, M8) | yes | `tests/sync_*.rs`, `tests/remote_contract.rs`, `tests/cli_run.rs`; CI `rust` x3 | rc.3 | none by the owner (#26) |
+| Save-sync hardening: bounded reads and streamed saves (K5), a rotated refresh token stored when issued (K8), symlinks treated the same both ways (K4), one lock per game (K7) | yes (#419, #418, #456, #463) | `tests/` per item; CI `rust` x3 | K4, K5, K7, K8 after rc.3: not released | none |
+| Safety copy before a pull replaces saves (K6); a read-only save leaves no blocking leftover (#464) | yes (#453, #473) | `tests/sync_safety_copy.rs`; CI `rust` x3 | after rc.3: not released | none |
+| Nextcloud (M6, M9) | yes | CI `integration`: real Nextcloud on Linux, `rclone serve webdav` on Windows and macOS | rc.3 | none by the owner (#26, #287) |
+| Dropbox, Google Drive (M9, M10) | yes | fakes only; `tests/live_services.rs` ignored, no recorded run | rc.3 | none (#47) |
+| Open-elsewhere mark, wrap, install-wrap, save cards (M11-M14) | yes | `tests/baton.rs`, `tests/wrap*.rs`, `tests/steam_launch.rs`, `tests/sync_cards.rs` | rc.3 | agent run on the AMD handheld 2026-12-07: install-wrap and `--remove` through Proton on a live Steam install passed (#72); found #460 and #461 |
+| Panel and Decky plugin (M15) | yes; panel hardening (token page, anti-framing headers) #412 | panel and decky vitest suites and `decky/test_main.py` (CI `frontend`, #431) | rc.3 | agent run in desktop Big Picture on the AMD handheld 2026-12-07 (#73): the D-pad and A did not reach the panel (#475, fixed by #541); design findings #476 and #478 fixed (#492, #481), #477 in review (#515) |
+| Add games (M16) | yes | `tests/steam_games_flow.rs`, `tests/cli_steam_games.rs`, panel tests | rc.3 | not yet: #212's Steam launch-option call in Game Mode is still owed |
+| macOS build (M17) | yes; signing wired | CI `rust` on macOS, unsigned | rc.3, unsigned arm64 CLI | none (#287, #238: the owner's Apple secrets) |
+| C interface (M18 calls #424, checkpoint #367, bounded final push #368, interface version #410) | yes | `tests/ffi*.rs`, `tests/ffi_bindings.rs` (wrapper parity, #407) | partly rc.3; the rest after rc.3 | none |
+| Android bindings and release asset (Must since 2026-11-25) | yes: `.aar` release asset (#413), ready host and credential store (#351), loopback sign-in (#350) | as above; no emulator run | the `.aar` ships from the next tag | agent run 2026-12-07 through the Azahar-Universal fork on the Android tablet (below) |
+| Game-file installer, three services (#309, #310, #371, #420) | yes: `src/gamefiles/`, `save-relay game-files`, C calls, wrappers; standard `<os>` layout, legacy root, free-space check, `download_host_blocked`; `game-files manifest` (#485, #544); a manifest for another build or ABI refused before the first payload byte (#486, #545) | through fakes of all three providers | no | none (G6, #391) |
+| Recoverable update over an earlier install (#353) | in review (#462): its size-up check passed on 2026-12-07; it needs a merge from main (conflicts in the engine and its tests) | - | - | - |
+| Publisher (#328) | all three uploads on main: Dropbox upload session (#366), Nextcloud chunked upload (#445), Google Drive resumable session (#452); the manifest writer (#544); the publish command #386 planned | fakes | no | none |
+| 3DS (M21) | 3DS-direct-to-Dropbox ADR 0005 (#369) and the console's platform layer (#406) on main; the shared save-set contract (#423) and test plan (#428) in review | host tests | no | agent run 2026-12-07 on the Android tablet: four 3DS games pushed, pulled before boot and kept the mark until quit through the Azahar-Universal fork against a throwaway WebDAV server (Azahar-Universal #4) |
+| Home-network hub (#433, in 1.0 since 2026-12-07) | pieces 1, 3, 4, 5 and 6 on main behind the `hub` feature (#472, #474, #537, #540, #543); piece 2, discovery (#527), needs a rebase onto main; the rest planned (N below) | hub tests per piece | no | none yet (#533, #536) |
 
-### Implemented and tested on main since rc.2, not released
+**Device checks.** No capability has the owner's own device run yet. On 2026-12-07 agents ran the two checks named above, on the AMD handheld and the Android tablet, under the owner's screen-control approval. They count as the agent-runnable part of the gates, not as the owner's gate.
 
-| Issue / PR | What | Tested by |
+### Merged since rc.3
+
+| PR | What |
+|---|---|
+| #339 | release prep for rc.3 (#338) |
+| #404 batch a (2026-12-05) | from ACNH: Dropbox upload session (#366, #349); host callbacks must not throw through the library (#363, #360); machine name without `.local` (#362, #356); the sign-in loopback reads the whole request head (#361, #357); the Mac port guide (#359, #355); a private login file store for Mac ports (#358, #342); Windows retries a briefly held rename (#354, #345); `docs/android.md` pull and push timing (#352, #348); Android `HttpUrlConnectionHost` and `FileCredentialStore` (#351, #347); Android `LoopbackSignIn` (#350, #346); iOS `SaveRelayKeychain` (#344, #343) |
+| #416 batch b (2026-12-06) | Android `.aar` release asset (#413, #375); CHANGELOG by version (#409, #382); this roadmap with an issue per step (#400); `save-relay uninstall` (#408, #383); wrapper parity tests (#407, #372); the 3DS console's curl transport and save archive, from Cloudpoint (#406, #405); the checkpoint push keeps the mark (#367, #364) |
+| #422 batch c (2026-12-06) | `download_host_blocked` (#421, #420); K5 bounded reads (#419); release gates (#417, #374); Android `AttachCurrentThread` fix (#415, #414); panel token page and anti-framing (#412, #378); the compatibility rule, ADR 0007 (#410, #377); bounded final push (#368, #365) |
+| #427 batch d (2026-12-06) | the held-game test flake (#426, #334); K8 token rotation (#418); the installer contract: `<os>` layout, legacy root, free-space check (#411, #371); ADR 0005, 3DS straight to Dropbox (#369, #341) |
+| 2026-12-07 | C interface covers M18 (#424, #373); K4 symlinks (#456, #436); K7 one lock per game (#463, #438); docs sync part A: privacy, install and remove, services, assets, android, SECURITY.md (#465, #381) |
+| 2026-12-07 evening (past the macOS and iOS jobs, owner ruling that day, for PRs with no Mac work) | K6 safety copy (#453, #437); the read-only leftover (#473, #464); CI on main, coverage and the `cargo deny` audit (#431, #376), with RUSTSEC-2026-0620 accepted in `deny.toml` (AVX-512 backend only, not in our stable build); Decky allow-list (#432, #379); publisher: Nextcloud chunked upload (#445, #385), Google Drive resumable session (#452, #384), the manifest writer (#544, #485); refuse another build or ABI (#545, #486); Dropbox port fallback (#546, #489); install-wrap keeps `localconfig.vdf`'s mode (#468, #460); `which` for a Proton game outside Steam (#469, #461); panel and Decky: D-pad and A in Big Picture (#541, #475), Keep buttons (#454, #443), no entry id in restore (#450, #441), disabled Add games rows (#451, #442), slow first load explained (#481, #478), plugin icon size (#492, #476); hub pieces 1, 3, 4, 5, 6 (#472, #474, #537, #540, #543; #482, #499, #511, #512, #517); docs and CHANGELOG (#448, #429; #449, #434; #470, #467); tests (#444, #435; #479, #471; #539, #480) |
+
+### Open pull requests (2026-12-08)
+
+All have one review by the 2026-12-07 rules unless the row says otherwise.
+
+| PR | Issue | State |
 |---|---|---|
-| #306 / #307 | Android OAuth finish retries after the app returns to the foreground | `tests/ffi.rs` |
-| #302 / #314 | launcher contract: positional `setup`, `status` with no game, `sign-out` | `tests/cli_services.rs` |
-| #303 / #318 | manifest format 2 with `strict_scope` for games sharing a saves folder; rc.2 and older reject format 2 | `tests/shared_save_layout.rs` |
-| #301 / #315 | slot contract example and safeguards | `tests/cli_run.rs`, `examples/slot-contract-v1.0.0-rc.2.json` |
-| #293 / #320 | `steam::vdf::replace_string`, byte-preserving | `tests/steam_vdf.rs` |
-| #311 / #317 | a password typed at a terminal is refused; stable install instructions | `tests/cli_terminal_password.rs` |
-| #305 / #312 | installer contract, `docs/assets.md` (document only) | - |
-| #321 | `docs/3ds.md` (document only) | - |
-| #324 | interim Dropbox-only downloader and two C exports; replaced by #331, which keeps the two exports as deprecated wrappers on the new engine (K1) | `tests/ffi_game_files.rs` |
-| #313 / #327 | slot-suffixed manifest ids through the C interface | `tests/ffi.rs` |
-| #322 | `bindings/ios/example/` harness for #289 | CI `bindings` type-check only |
-| #329 / #332 | debug-only `SAVE_RELAY_TEST_STEAM_RUNNING` seam so tests do not depend on a running Steam | `tests/cli_install_wrap_bulk.rs`, `tests/steam_games_flow.rs` |
-| #205 | closed with rc.1 checksum and `version` output from Linux and Windows; both were satellite runs, not owner runs | - |
-
-### Open pull requests
-
-| PR | State | Disposition |
-|---|---|---|
-| #331 | merged 2026-11-25 (`bc3a7b1`) | the installer (step P1); #309 and #310 stay open for device proof (G6) |
-| #323 | closed 2026-11-25 | superseded by #331 |
-| #326 | closed 2026-11-25 | superseded by #331 |
-| #330 | draft | 3DS bridge design; the bridge is the fallback route (#319) since the owner decision of 2026-12-05 |
-| #366 | open | the publisher's Dropbox piece (#349) |
-| #369 | open | ADR 0005: 3DS saves go straight to Dropbox (#341) |
+| #462 | #353 update path | size-up check of fix round 2 PASS (2026-12-07); needs a merge from main (code conflicts in `src/gamefiles/engine.rs`, `tests/cli_game_files.rs`, `docs/assets.md`) |
+| #447 | #440 sign-in finishes in the panel | held: the Decky allow-list (#432, now merged) has to allow the panel's `setup --finish` with the code on stdin only; re-port, then an Opus-tier review |
+| #515 | #477 disabled buttons | held until #447 merges, then a test is added in review |
+| #455 | #439 quick-xml advisories | PASS; drop its `deny.toml` entries now that #431 is in |
+| #466 | #381 docs sync part B | PASS; touches the iOS guide, so it waits for the macOS and iOS jobs; its Linux `rust` job is red on `setup_without_a_service_asks_and_takes_a_number_or_a_key` |
+| #527 | #498 hub piece 2, discovery | PASS; needs a rebase onto main now that pieces 1 and 3-6 are in |
+| #423, #428 | #393, #394 3DS contract and test plan | #423 updating from main; #428 stacked on it |
+| #330 | #319 3DS bridge design | draft, idle; the bridge is the fallback only |
 
 ## Owner questions
 
@@ -135,6 +137,33 @@ None open. Q1-Q11 were ruled on 2026-11-25 and are written into Decisions above;
 Order: agent work (P, and the 3DS steps T) lands, then the gate release candidate (R1, #387; rc.3 was cut early, #338), then the owner gates G1-G7 and G10-G12 run against that tag, then the design pass (D), then the 1.0 acceptance (G8 and G9, which depend on D1) and the final tag. **rc.3 was not to be cut while the interim #324 downloader was exported as it was:** #331 (merged 2026-11-25) replaced its engine, and the two C functions remain only as deprecated compatibility wrappers on the new engine (Q7). P rows are independent unless a row says otherwise; an owner gate blocks only its dependents. A defect found at a gate gets its own issue, a fix and a new RC before the gate is repeated.
 
 "needs issue" marks a step with no issue yet, with the title to file.
+
+### Status of each step (2026-12-07)
+
+| Step | Status |
+|---|---|
+| P0, P1, P12 | done (2026-11-25) |
+| P2 | done for the layout, legacy root and free-space check (#411); the update path #353 is in review (#462: size-up check passed, needs a merge from main) |
+| P2a | after 1.0 (#370) |
+| P3 | done (#407) |
+| P4 | done (#424, #367, #368) |
+| P5 | done (#417, #413); the Android asset ships from rc.4 |
+| P6 | done (#431); next the owner protects `main` |
+| P7 | done (#410) |
+| P8 | done (#412, #432) |
+| P9 | K4, K5, K6, K7, K8 done (#456, #419, #453, #463, #418); follow-up #464 done (#473); #458, #459 open |
+| P10 | part A done (#465); part B in review (#466, waits for the macOS and iOS jobs) |
+| P11 | done (#409); catch-up done (#449) |
+| P13 | all three uploads done (#366, #445, #452) and the manifest writer (#544); the publish command #386 next |
+| T1, T2 | in review (#423, #428) |
+| T4 | the Azahar-Universal fork is at Dev Loop; its save-relay link, save map and sync hooks: #19, #20, #22 and #24 merged on 2026-12-07; #23 (conflicts with its main) and #25 (stacked on #23) open; an agent ran four games through it on the Android tablet against a throwaway WebDAV server (Azahar-Universal #4) |
+| T6 | ADR done (#369) and the console's platform layer on main (#406); the console app is not built for the console yet |
+| R1 | not cut; waits on P13, the open hardening PRs and N |
+| G7 | owed: #212's Steam launch-option call in Game Mode |
+| G8 | partly run by an agent on the AMD handheld: install-wrap through Proton passed (#72) |
+| D1 | an agent ran the Big Picture pass (#73): found #475 (fixed, #541), #476 and #478 (fixed, #492, #481), #477 (in review, #515); the Game Mode and on-screen keyboard checks are owner beta testing |
+| N1 | pieces 1, 3, 4, 5, 6 done (#472, #474, #537, #540, #543); piece 2 (#527) needs a rebase; the rest planned |
+| N2-N11 | N6's manifest writer (#485) done (#544); N7's build and ABI refusal (#486) done (#545); N9 done (#546); the rest planned |
 
 ### P: agent work before rc.3
 
@@ -236,7 +265,7 @@ Installing Save Relay itself and removing it on each desktop: #381 (README) and 
 | M17 (CLI on Apple Silicon, ruling Q5) | CI macOS | G1, G2 |
 | M18 (after 1.0, ruling 2026-12-05) | `tests/ffi*.rs` | G3, #401, #402, P2a (all after 1.0) |
 | M19 installer (ruling Q1; `SPEC.md` M19) | P1's and P13's tests | G6 |
-| Android (a Must, ruling Q2; `SPEC.md` M20) | CI `mobile` and `bindings`; the Android asset check (#375) | G4, G6, G10 |
+| Android (a Must, ruling Q2; `SPEC.md` M20) | CI `bindings`; the Android asset check (#375) | G4, G6, G10 |
 | M21 3DS (ruling 2026-12-05) | synthetic fixture tests (#394) | G12 |
 
 ### N: ACNH ports and the home-network hub (in 1.0 since 2026-12-07)

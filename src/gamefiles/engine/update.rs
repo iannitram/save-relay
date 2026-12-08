@@ -879,10 +879,10 @@ fn bad_journal(path: &str) -> Error {
     ))
 }
 
-/// Finish or undo an update a kill interrupted. Runs before anything else in a run and in a
-/// cleanup; `app_id` is the run's (a cleanup has none). Without a journal, removes any leftover
-/// empty owned `old/` folder (for example after a kill between journal removal and `old/`
-/// removal).
+/// Finish or undo an update a kill interrupted. Runs before the manifest read and any download
+/// in a run, and before staging removal in a cleanup; `app_id` is the run's (a cleanup has
+/// none). Without a journal, removes any leftover empty owned `old/` folder (for example after
+/// a kill between journal removal and `old/` removal).
 pub(super) fn recover(state: &Dir, app_id: Option<&str>, crash_at: &Hook) -> Result<()> {
     let bytes = match state.read_small(JOURNAL, LIST_MAX) {
         Ok(Some(bytes)) => bytes,
