@@ -24,6 +24,30 @@ pub trait Stream: Read + Write {
         let _ = timeout;
         Ok(())
     }
+
+    /// Limit how long one write may wait (`None`: no limit). A stream that cannot time out keeps
+    /// this default, which does nothing.
+    fn set_write_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        let _ = timeout;
+        Ok(())
+    }
+
+    /// The current read timeout on this stream, when the stream reports it.
+    fn read_timeout(&self) -> io::Result<Option<Duration>> {
+        Ok(None)
+    }
+
+    /// The current write timeout on this stream, when the stream reports it.
+    fn write_timeout(&self) -> io::Result<Option<Duration>> {
+        Ok(None)
+    }
+
+    /// Apply the long transfer settings (`IO_TIMEOUT` for both read and write, plus any transport
+    /// tuning such as TCP_NODELAY) before running a bulk transfer.
+    fn configure_transfer(&mut self) -> io::Result<()> {
+        self.set_read_timeout(Some(IO_TIMEOUT))?;
+        self.set_write_timeout(Some(IO_TIMEOUT))
+    }
 }
 
 /// The longest a single read or write may stall before the peer counts as gone. Five minutes,
@@ -100,6 +124,22 @@ impl Stream for TcpHubStream {
     fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
         self.stream.set_read_timeout(timeout)
     }
+
+    fn set_write_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        self.stream.set_write_timeout(timeout)
+    }
+
+    fn read_timeout(&self) -> io::Result<Option<Duration>> {
+        self.stream.read_timeout()
+    }
+
+    fn write_timeout(&self) -> io::Result<Option<Duration>> {
+        self.stream.write_timeout()
+    }
+
+    fn configure_transfer(&mut self) -> io::Result<()> {
+        Self::configure(&self.stream)
+    }
 }
 
 /// One end of a blocking, full-duplex in-memory byte stream, for hub protocol tests. A read
@@ -111,6 +151,7 @@ pub struct MemoryHubStream {
     receiver: Receiver<Vec<u8>>,
     pending: VecDeque<u8>,
     read_timeout: Option<Duration>,
+    write_timeout: Option<Duration>,
 }
 
 impl MemoryHubStream {
@@ -123,6 +164,7 @@ impl MemoryHubStream {
             receiver,
             pending: VecDeque::new(),
             read_timeout: None,
+            write_timeout: None,
         };
         (end(a_tx, b_rx), end(b_tx, a_rx))
     }
@@ -173,6 +215,19 @@ impl Stream for MemoryHubStream {
     fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
         self.read_timeout = timeout;
         Ok(())
+    }
+
+    fn set_write_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        self.write_timeout = timeout;
+        Ok(())
+    }
+
+    fn read_timeout(&self) -> io::Result<Option<Duration>> {
+        Ok(self.read_timeout)
+    }
+
+    fn write_timeout(&self) -> io::Result<Option<Duration>> {
+        Ok(self.write_timeout)
     }
 }
 
@@ -263,6 +318,9 @@ mod tests {
     fn a_memory_read_times_out_and_loses_nothing() {
         let (mut a, mut b) = MemoryHubStream::pair();
         Stream::set_read_timeout(&mut b, Some(Duration::from_millis(10))).unwrap();
+        assert_eq!(b.read_timeout().unwrap(), Some(Duration::from_millis(10)));
+        Stream::set_write_timeout(&mut b, Some(Duration::from_secs(2))).unwrap();
+        assert_eq!(b.write_timeout().unwrap(), Some(Duration::from_secs(2)));
         let mut byte = [0u8; 1];
         assert_eq!(
             b.read(&mut byte).unwrap_err().kind(),
@@ -273,5 +331,8 @@ mod tests {
         b.read_exact(&mut got).unwrap();
         assert_eq!(&got, b"late");
         assert_eq!(b.read(&mut []).unwrap(), 0, "an empty read reads nothing");
+        b.configure_transfer().unwrap();
+        assert_eq!(b.read_timeout().unwrap(), Some(IO_TIMEOUT));
+        assert_eq!(b.write_timeout().unwrap(), Some(IO_TIMEOUT));
     }
 }
