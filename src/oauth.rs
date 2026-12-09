@@ -204,26 +204,22 @@ pub fn revoke(service: Service, refresh_token: &Secret, transport: &dyn Transpor
         }
     }
 
-    let mut form: Option<Zeroizing<String>> = None;
     let request = match service {
-        Service::Gdrive => {
-            let encoded = Zeroizing::new(form_encode(&[("token", refresh_token.expose())]));
-            let request = Request::new("POST", url)
+        Service::Gdrive => WipeRequest(
+            Request::new("POST", url)
                 .header("Content-Type", "application/x-www-form-urlencoded")
-                .body(encoded.as_bytes().to_vec());
-            form = Some(encoded);
-            WipeRequest(request)
-        }
+                .body(form_encode(&[("token", refresh_token.expose())]).into_bytes()),
+        ),
         Service::Dropbox => WipeRequest(Request::new("POST", url).bearer(refresh_token.expose())),
         Service::Nextcloud => unreachable!("Nextcloud has no revocation endpoint"),
     };
 
     let mut response = transport.send(&request.0)?;
     drop(request);
-    drop(form);
     let status = response.status;
-    let already_revoked =
-        service == Service::Gdrive && status == 400 && response.text().contains("invalid_token");
+    let already_revoked = service == Service::Gdrive
+        && status == 400
+        && crate::creds::lossy_text(&response.body).contains("invalid_token");
     response.body.zeroize();
     match (service, status) {
         (Service::Gdrive, 200) => Ok(()),

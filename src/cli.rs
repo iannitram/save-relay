@@ -2290,29 +2290,69 @@ fn sign_in_accounts(cx: &Context) -> Result<BTreeSet<String>> {
     Ok(accounts)
 }
 
-/// Revoke the configured OAuth service's stored token before it is deleted (K20): `"revoked"`
-/// when the provider accepted it, `"failed"` when it did not, and `"not_applicable"` for
-/// Nextcloud, no config, no stored token, or a store that does not read. Best effort: the
-/// sign-out carries on whatever this answers.
+/// Revoke every OAuth token this machine still holds for the sign-out (K20), both the configured
+/// service's and the game-files copy "turn off save sync" kept: `"revoked"` when the provider
+/// accepted at least one and none failed, `"failed"` when any did not, and `"not_applicable"`
+/// when there was nothing to revoke (Nextcloud, no records, no stored token, or a store that does
+/// not read). A token held under both records is revoked once. Best effort: the sign-out carries
+/// on whatever this answers.
 fn revoke_on_sign_out(cx: &Context) -> &'static str {
-    let Some(config) = cx.store.load_config().ok().flatten() else {
-        return "not_applicable";
-    };
-    let Ok(service) = Service::from_server(&config.server) else {
-        return "not_applicable";
-    };
-    if !service.uses_oauth() {
+    let mut tokens: Vec<(Service, Secret)> = Vec::new();
+
+    // The configured sign-in, when it is an OAuth service that still has its token stored.
+    if let Some(config) = cx.store.load_config().ok().flatten() {
+        if let Ok(service) = Service::from_server(&config.server) {
+            if service.uses_oauth() {
+                if let Ok(account) = service::token_account(service, &config.user) {
+                    if let Ok(Some(token)) = cx.creds.get(&account) {
+                        remember_token(&mut tokens, service, token);
+                    }
+                }
+            }
+        }
+    }
+
+    // The game-files copy kept by "turn off save sync", when the service uses OAuth.
+    if let Some(setup) = cx.store.load_game_files_setup().ok().flatten() {
+        if let Ok(service) = Service::from_server(&setup.server) {
+            if service.uses_oauth() {
+                if let Ok(account) = service::game_files_account(service, &setup.user) {
+                    if let Ok(Some(token)) = cx.creds.get(&account) {
+                        remember_token(&mut tokens, service, token);
+                    }
+                }
+            }
+        }
+    }
+
+    if tokens.is_empty() {
         return "not_applicable";
     }
-    let Ok(account) = service::token_account(service, &config.user) else {
-        return "not_applicable";
-    };
-    let Ok(Some(token)) = cx.creds.get(&account) else {
-        return "not_applicable";
-    };
-    match oauth::revoke(service, &token, cx.net.transport.as_ref()) {
-        Ok(()) => "revoked",
-        Err(_) => "failed",
+    let mut revoked = false;
+    let mut failed = false;
+    for (service, token) in &tokens {
+        match oauth::revoke(*service, token, cx.net.transport.as_ref()) {
+            Ok(()) => revoked = true,
+            Err(_) => failed = true,
+        }
+    }
+    if failed {
+        "failed"
+    } else if revoked {
+        "revoked"
+    } else {
+        "not_applicable"
+    }
+}
+
+/// Add `token` for `service` to the sign-out's tokens unless the same service's token is already
+/// there, so a secret kept under both the sync and game-files records is revoked once.
+fn remember_token(tokens: &mut Vec<(Service, Secret)>, service: Service, token: Secret) {
+    let known = tokens
+        .iter()
+        .any(|(known_service, known_token)| *known_service == service && *known_token == token);
+    if !known {
+        tokens.push((service, token));
     }
 }
 

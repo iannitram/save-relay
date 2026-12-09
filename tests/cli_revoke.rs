@@ -8,7 +8,7 @@ use save_relay::http::{Request, Response, Transport};
 use save_relay::local::{Config, LocalStore};
 use save_relay::platform::{AppDirs, PathVars};
 use save_relay::remote::MemoryRemote;
-use save_relay::service::{token_account, Service};
+use save_relay::service::{game_files_account, token_account, Service};
 use save_relay::{Error, Result};
 use serde_json::Value;
 use std::fs;
@@ -38,6 +38,7 @@ enum Answer {
 struct Recorder {
     answer: Answer,
     seen: Mutex<Option<Seen>>,
+    calls: AtomicUsize,
 }
 
 impl Recorder {
@@ -45,6 +46,7 @@ impl Recorder {
         Recorder {
             answer: Answer::Status(status),
             seen: Mutex::new(None),
+            calls: AtomicUsize::new(0),
         }
     }
 
@@ -52,6 +54,7 @@ impl Recorder {
         Recorder {
             answer: Answer::Unreachable,
             seen: Mutex::new(None),
+            calls: AtomicUsize::new(0),
         }
     }
 
@@ -62,10 +65,15 @@ impl Recorder {
     fn seen_once(&self) -> Seen {
         self.seen().expect("a request was expected")
     }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::Relaxed)
+    }
 }
 
 impl Transport for Recorder {
     fn send(&self, request: &Request) -> Result<Response> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
         *self.seen.lock().unwrap() = Some(Seen {
             method: request.method.clone(),
             url: request.url.clone(),
@@ -165,11 +173,12 @@ impl Rig {
             .unwrap();
     }
 
-    fn sign_out_with(
+    fn run_with(
         &self,
+        args: &[&str],
         creds: &dyn CredentialStore,
         transport: &Arc<dyn Transport>,
-    ) -> (i32, Value) {
+    ) -> (i32, String) {
         let net = Net {
             transport: transport.clone(),
             open_browser: &no_browser,
@@ -177,7 +186,7 @@ impl Rig {
             game_mode: false,
             clock,
         };
-        let args = vec!["sign-out".into(), "--json".into()];
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
         let mut input = &b""[..];
         let mut output = Vec::new();
         let code = run_with_net(
@@ -191,7 +200,15 @@ impl Rig {
             clock(),
             &net,
         );
-        let text = String::from_utf8(output).unwrap();
+        (code, String::from_utf8(output).unwrap())
+    }
+
+    fn sign_out_with(
+        &self,
+        creds: &dyn CredentialStore,
+        transport: &Arc<dyn Transport>,
+    ) -> (i32, Value) {
+        let (code, text) = self.run_with(&["sign-out", "--json"], creds, transport);
         assert_eq!(
             text.lines().count(),
             1,
@@ -202,6 +219,12 @@ impl Rig {
 
     fn sign_out(&self, transport: &Arc<dyn Transport>) -> (i32, Value) {
         self.sign_out_with(&self.creds, transport)
+    }
+
+    fn sync_off(&self) {
+        let transport: Arc<dyn Transport> = Arc::new(NoNetwork);
+        let (code, text) = self.run_with(&["sync-off", "--json"], &self.creds, &transport);
+        assert_eq!(code, 0, "{text}");
     }
 
     fn assert_signed_out(&self, service: Service, user: &str) {
@@ -391,4 +414,70 @@ fn a_store_that_does_not_read_is_not_applicable() {
     assert_eq!(code, 0, "{envelope}");
     assert_eq!(revocation(&envelope), "not_applicable");
     assert!(rig.store.load_config().unwrap().is_none());
+}
+
+#[test]
+fn sync_off_keeps_a_game_files_token_that_sign_out_revokes_and_deletes() {
+    let rig = Rig::new();
+    rig.configure("gdrive", "alice");
+    rig.store_token(Service::Gdrive, "alice");
+    rig.sync_off();
+
+    // "Turn off save sync" left only the game-files record and its token copy.
+    let kept = game_files_account(Service::Gdrive, "alice").unwrap();
+    assert!(rig.creds.get(&kept).unwrap().is_some());
+    assert!(rig.store.load_config().unwrap().is_none());
+    assert!(rig.store.load_game_files_setup().unwrap().is_some());
+
+    let recorder = Arc::new(Recorder::answering(200));
+    let transport: Arc<dyn Transport> = recorder.clone();
+    let (code, envelope) = rig.sign_out(&transport);
+    assert_eq!(code, 0, "{envelope}");
+    assert_eq!(revocation(&envelope), "revoked");
+
+    let seen = recorder.seen_once();
+    assert_eq!(seen.method, "POST");
+    assert_eq!(seen.url, "https://oauth2.googleapis.com/revoke");
+    assert_eq!(seen.body, format!("token={TOKEN}"));
+
+    // The kept copy is deleted locally afterwards, with the record.
+    assert!(rig.creds.get(&kept).unwrap().is_none());
+    assert!(rig.store.load_game_files_setup().unwrap().is_none());
+    rig.assert_clean_folders();
+}
+
+#[test]
+fn a_failing_revoke_of_the_kept_game_files_token_reports_failed_and_deletes_it() {
+    let rig = Rig::new();
+    rig.configure("dropbox", "alice");
+    rig.store_token(Service::Dropbox, "alice");
+    rig.sync_off();
+
+    let kept = game_files_account(Service::Dropbox, "alice").unwrap();
+    let transport: Arc<dyn Transport> = Arc::new(Recorder::answering(500));
+
+    let (code, envelope) = rig.sign_out(&transport);
+    assert_eq!(code, 0, "{envelope}");
+    assert_eq!(revocation(&envelope), "failed");
+    assert!(rig.creds.get(&kept).unwrap().is_none());
+    assert!(rig.store.load_game_files_setup().unwrap().is_none());
+}
+
+#[test]
+fn a_token_held_under_both_records_is_revoked_once() {
+    let rig = Rig::new();
+    rig.configure("gdrive", "alice");
+    rig.store_token(Service::Gdrive, "alice");
+    rig.sync_off();
+
+    // The same secret is now under both the sync and game-files records.
+    rig.configure("gdrive", "alice");
+    rig.store_token(Service::Gdrive, "alice");
+
+    let recorder = Arc::new(Recorder::answering(200));
+    let transport: Arc<dyn Transport> = recorder.clone();
+    let (code, envelope) = rig.sign_out(&transport);
+    assert_eq!(code, 0, "{envelope}");
+    assert_eq!(revocation(&envelope), "revoked");
+    assert_eq!(recorder.calls(), 1, "the shared token is revoked once");
 }
