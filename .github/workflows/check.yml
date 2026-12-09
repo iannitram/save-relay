@@ -461,8 +461,8 @@ jobs:
           # shellcheck disable=SC2016
           dbus-run-session -- bash -c '
             set -euo pipefail
-            eval "$(printf "%s" "ci-throwaway" | gnome-keyring-daemon --daemonize --login --components=secrets)"
-            export GNOME_KEYRING_CONTROL SSH_AUTH_SOCK
+            eval "$(printf "%s" "ci-throwaway" | gnome-keyring-daemon --daemonize --unlock --components=secrets)"
+            export GNOME_KEYRING_CONTROL
             printf "%s" probe | secret-tool store --label "save-relay ci probe" ci probe \
               || { echo "::error::no usable Secret Service default collection on this runner"; exit 1; }
             secret-tool clear ci probe
