@@ -31,3 +31,19 @@ When both copies changed, the owner's rule for this 3DS route is newest timestam
 3. With privately held real saves for at least one explicitly mapped title, the owner verifies a 3DS → Azahar round trip and the reverse, launches both sides to confirm the saves load, and verifies both-changed resolution and backup recovery. Record versions, steps and outcomes without publishing save contents or credentials.
 
 Neither source review nor synthetic tests satisfy the real-device gate. Keep #300 open until its complete acceptance criteria, including this owner-run check, are met.
+
+## Signing in on the console
+
+Under [ADR 0005](adr/0005-3ds-direct-to-dropbox.md), the 3DS console app talks to Dropbox directly without a bridge. Because the console has no usable browser for OAuth, `3ds/src/signin.rs` (#619) implements a host-testable Dropbox OAuth 2.0 + PKCE (`S256`) sign-in core built on save-relay's existing `src/oauth.rs` helpers (`DROPBOX`, `authorize_url`, `finish_code`):
+
+1. **Start (`signin::start`):** generates 32 random bytes for the PKCE verifier (43 unreserved base64url characters), its `S256` challenge, a random `state`, and the Dropbox authorization URL for save-relay's App folder scope (`account_info.read files.metadata.read files.metadata.write files.content.read files.content.write`) with `token_access_type=offline`, no `redirect_uri`, and no verifier or client secret in the URL.
+2. **QR payload and link (`signin::qr_payload`, `signin::short_link`):** `qr_payload` returns the exact UTF-8 URL bytes for the console screen layer (a separate issue) to encode as a QR code, without pulling a QR rendering dependency into `3ds/`. `short_link` returns the same URL unchanged because save-relay does not use a third-party URL shortener in the sign-in flow.
+3. **Approve and enter the code:** the person scans the QR code (or opens the link) on a phone, approves access to the save-relay App folder on Dropbox, and types or pastes the resulting authorization code on the console.
+4. **Exchange and atomic token storage (`signin::finish`, `signin::TokenStore`):** `finish` exchanges the code and PKCE verifier through `save_relay::oauth::finish_code` over the caller's `Transport` (`CurlTransport` on the console). Only the refresh token is persisted on disk, written atomically to a sibling temp file in the same folder, flushed/synced, and renamed into place (`0600` on Unix hosts, `0700` for newly created folders; on the console's FAT32 SD card there are no Unix permission bits, so protection relies on Dropbox's App folder scope and revocation from Dropbox or sign-out). A refused, empty, or expired code writes no token file; a half-written temp file or truncated target file is never read back; nothing logs the code, verifier, or any token.
+
+### What was not run on a real console
+
+- Only host unit tests have been run (`cargo test --manifest-path 3ds/Cargo.toml signin`), using `save_relay::fake::FakeDropbox` and local temporary folders.
+- Not built for `armv6k-nintendo-3ds` and not run on a real Nintendo 3DS or New 3DS XL.
+- Not exercised over `CurlTransport` with a real TLS handshake to `api.dropboxapi.com`, nor against a live Dropbox account or the live Dropbox app registration's no-redirect code flow.
+- Not connected to a console QR rendering screen or on-screen keyboard UI (those are separate issues).

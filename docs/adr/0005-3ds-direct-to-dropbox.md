@@ -32,3 +32,10 @@
 - **Clock trust.** Newest-wins depends on the console's clock. As `docs/3ds.md` already requires, an equal or untrustworthy timestamp asks me rather than picking a winner.
 - **Layout mapping is unverified.** Azahar keeps a title's save as plain files under `sdmc/Nintendo 3DS/<32 zeros>/<32 zeros>/title/00040000/<title id low>/data/00000001/`. Checkpoint backups are also plain files, one folder per backup. Whether they match file for file must be shown on one title, with the save loading in Azahar, before the apps rely on it.
 - **A lost SD card exposes the token.** Revoking from Dropbox ends it. The app's sign-out must delete the token and revoke it.
+
+## Addendum (2026-12-09): No-browser sign-in core (#619)
+
+- `3ds/src/signin.rs` builds the console's no-browser sign-in on save-relay's existing Dropbox no-redirect PKCE (`S256`) code flow (`src/oauth.rs`: `DROPBOX`, `authorize_url` with empty `redirect_uri`, `finish_code`), asking only for the App folder scope with `token_access_type=offline` and no client secret.
+- No URL shortener sits in the sign-in flow (`short_link` returns the Dropbox URL directly), and `qr_payload` returns the exact URL bytes for the future screen layer without adding a QR dependency here.
+- `TokenStore` writes only the refresh token to a caller-chosen path via a sibling temp file (write, flush/sync, rename) with framing so a half-written temp or target file is never read back (`0600` on Unix hosts; FAT32 SD cards on the console have no Unix mode bits, so App folder scope and revocation remain the boundary).
+- Live Dropbox acceptance of the no-redirect code flow with the registered app key has not been verified against Dropbox's servers or on a real console yet; if live verification finds that Dropbox rejects no-redirect for this registration, this ADR will be revisited rather than guessing.
