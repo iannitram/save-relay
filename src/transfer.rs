@@ -604,6 +604,10 @@ fn rollback(
         let ours = wanted.files.iter().any(|entry| {
             local_path(saves_dir, &entry.path) == *target && has_downloaded_bytes(target, entry)
         });
+        // A check-then-remove window like the two in publication: the game can rewrite the
+        // target in the few instructions between this byte check and the remove, and that write
+        // is lost. The OS gives no way to close it, so it is accepted like the check-then-rename
+        // window of `publish_no_replace` and the final window before the asides go.
         whole &= ours && fs::remove_file(target).is_ok();
     }
     let mut unrestored = Vec::new();
@@ -1093,7 +1097,14 @@ fn drop_copy(copy: &Option<PathBuf>, rollback: RolledBack, error: Error) -> Erro
         let mut message = error.to_string().replace("; nothing was replaced", "");
         message.push_str("; the pull was NOT fully restored");
         for aside in rollback.unrestored {
-            message.push_str(&format!("; old save remains at {}", aside.display()));
+            if aside.symlink_metadata().is_ok() {
+                message.push_str(&format!("; old save remains at {}", aside.display()));
+            } else {
+                message.push_str(&format!(
+                    "; the old save set aside at {} is gone; it is kept in the safety copy folder",
+                    aside.display()
+                ));
+            }
         }
         if let Some(dir) = copy {
             message.push_str(&format!(
@@ -2214,6 +2225,47 @@ mod tests {
             fs::read(root.join(&copies[0]).join("a.sav")).unwrap(),
             b"old-a"
         );
+    }
+
+    /// The unrestored-aside message follows the aside: when an external process removed it
+    /// before the rollback, the message says it is gone and names the safety copy, never
+    /// "old save remains at" a file that is gone; an aside still in place keeps the wording.
+    #[test]
+    fn the_unrestored_aside_message_says_where_the_old_save_is() {
+        let first = std::cell::Cell::new(true);
+        let (result, saves, root) =
+            guarded_pull("gone-aside-message", None, move |point, saves| {
+                if point == "placed" && first.replace(false) {
+                    fs::remove_file(aside_path(&saves.join("a.sav"))).unwrap();
+                }
+            });
+        let message = k6_message(result, "a.sav");
+        assert!(message.contains("NOT fully restored"), "{message}");
+        assert!(!message.contains("old save remains at"), "{message}");
+        let gone = aside_path(&saves.join("a.sav"));
+        assert!(message.contains(&gone.display().to_string()), "{message}");
+        assert!(message.contains("is gone"), "{message}");
+        assert!(message.contains("safety copy"), "{message}");
+        let copies = names(&root);
+        assert_eq!(copies.len(), 1);
+        assert!(message.contains(&copies[0]), "{message}");
+        assert_eq!(
+            fs::read(root.join(&copies[0]).join("a.sav")).unwrap(),
+            b"old-a"
+        );
+        assert_eq!(names(&saves), ["b.sav"]);
+
+        let (result, saves, _root) = guarded_pull("kept-aside-message", None, |point, saves| {
+            if point == "moved" {
+                fs::write(saves.join("a.sav"), b"late-a").unwrap();
+            }
+        });
+        let message = k6_message(result, "a.sav");
+        let aside = aside_path(&saves.join("a.sav"));
+        assert!(message.contains("old save remains at"), "{message}");
+        assert!(message.contains(&aside.display().to_string()), "{message}");
+        assert!(!message.contains("is gone"), "{message}");
+        assert_eq!(fs::read(aside).unwrap(), b"old-a");
     }
 
     /// Finding 1, case twins: drive a folded Save.sav -> save.sav replacement and recreate
