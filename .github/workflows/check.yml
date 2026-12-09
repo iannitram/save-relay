@@ -93,7 +93,13 @@ jobs:
       # The home-network hub (#433): its own feature, so its lint and tests run here too.
       - run: cargo clippy --all-targets --features hub -- -D warnings
       - run: 'cargo test --features hub --lib hub::'
-      - run: cargo test --features hub --test hub_home_network --test hub_discover --test hub_pair --test hub_channel --test hub_service
+      - run: cargo test --features hub --test hub_channel --test hub_discover --test hub_home_network --test hub_pair --test hub_pair_followups --test hub_service
+      # Every hub test file must be named in the step above (or in a later PR's list): this
+      # fails on an unlisted one, so a new tests/hub_*.rs or tests/cli_hub*.rs cannot go unrun.
+      - name: Every hub test file is run
+        if: runner.os == 'Linux'
+        shell: bash
+        run: bash scripts/check-hub-tests.sh
 
   msrv:
     # `rust-version` in Cargo.toml is the oldest toolchain the crate builds with. This job reads

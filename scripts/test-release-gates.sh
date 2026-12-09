@@ -314,6 +314,19 @@ expect 0 "1 of 2 secret(s) set" "secrets: a tag run counts them" \
 expect 2 "is not a variable name" "secrets: a bad name is a usage error" \
   env GITHUB_EVENT_NAME=pull_request bash "$here/release-secret-guard.sh" 'bad-name'
 
+# --- check-hub-tests.sh ---------------------------------------------------------------------
+
+expect 0 "every hub test file is run" "hub tests: this repo's files are all listed" \
+  bash "$here/check-hub-tests.sh"
+
+hub_dir="$work/hub-tests"
+mkdir -p "$hub_dir"
+cp "$repo"/tests/hub_*.rs "$hub_dir/"
+cp "$repo"/tests/cli_hub*.rs "$hub_dir/" 2>/dev/null || true
+echo 'fn a_planted_test() {}' >"$hub_dir/hub_zz.rs"
+expect 1 "hub_zz" "hub tests: an unlisted file fails" \
+  env TESTS_DIR="$hub_dir" bash "$here/check-hub-tests.sh"
+
 # --- release-notes.sh -----------------------------------------------------------------------
 
 notes="$(bash "$here/release-notes.sh" v2.3.4)"
