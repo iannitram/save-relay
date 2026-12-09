@@ -1,6 +1,10 @@
-# cargo-deny configuration. CI runs `cargo deny check advisories` (check.yml, job `audit`); the
-# licence, ban and source checks are not configured.
+# cargo-deny configuration. CI runs `cargo deny --all-features check advisories` (check.yml, job
+# `audit`); the licence, ban and source checks are not configured.
 
 [advisories]
 # A yanked crate fails the audit.
 yanked = "deny"
+# Accepted for now. Each entry needs its reason, and goes when the reason does.
+ignore = [
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek only under the optional hub feature (on hold); fix tracked in #690" },
+]
