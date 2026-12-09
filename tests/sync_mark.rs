@@ -11,10 +11,12 @@ use save_relay::platform::AppDirs;
 use save_relay::presence::Mark;
 use save_relay::remote::{MemoryRemote, Precondition, Remote};
 use save_relay::stamp;
-use save_relay::sync::{checkpoint, pull, push, status, Game, Resolve, Session};
+use save_relay::sync::{
+    checkpoint, pull, push, remark, status, Game, RemarkOutcome, Resolve, Session,
+};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const NOW: u64 = 1_793_476_260;
 const GAME: &str = "fixture";
@@ -783,4 +785,467 @@ fn a_conflicting_checkpoint_changes_nothing() {
     assert_eq!(mark(&w.remote), launched);
     assert_eq!(amd.store.load_session(GAME).unwrap(), session);
     assert_eq!(amd.saves(), Some(b"amd".to_vec()));
+}
+
+// #490: ACNH's conditional write-back and retry, ported onto the checkpoint's mark. `keep_mark`
+// writes with `Precondition::Absent`, skips a write after another machine pushed (`moved_on`),
+// and leaves a mark-waiting flag when the write fails or the server is unreachable; `remark`
+// retries the write and clears the flag.
+
+/// Delegates to a `MemoryRemote`, but on this device's first write to `playing.json` another
+/// device's mark appears first, as if it landed between the read and the write.
+struct InjectMarkOnPut<'a> {
+    inner: &'a MemoryRemote,
+    injected: AtomicUsize,
+}
+
+impl<'a> InjectMarkOnPut<'a> {
+    fn new(inner: &'a MemoryRemote) -> Self {
+        Self {
+            inner,
+            injected: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl Remote for InjectMarkOnPut<'_> {
+    fn list(&self, dir: &str) -> save_relay::Result<Vec<save_relay::remote::RemoteEntry>> {
+        self.inner.list(dir)
+    }
+    fn get(&self, path: &str) -> save_relay::Result<(Vec<u8>, String)> {
+        self.inner.get(path)
+    }
+    fn put(&self, path: &str, bytes: &[u8], pre: &Precondition) -> save_relay::Result<String> {
+        if path.ends_with("/playing.json") && self.injected.fetch_add(1, Ordering::SeqCst) == 0 {
+            let theirs = mark_for(TABLET, NOW + 120, Some(2));
+            self.inner
+                .put(path, theirs.to_json().as_bytes(), &Precondition::Any)?;
+        }
+        self.inner.put(path, bytes, pre)
+    }
+    fn mkcol(&self, dir: &str) -> save_relay::Result<()> {
+        self.inner.mkcol(dir)
+    }
+    fn copy(&self, from: &str, to: &str) -> save_relay::Result<()> {
+        self.inner.copy(from, to)
+    }
+    fn move_to(&self, from: &str, to: &str) -> save_relay::Result<()> {
+        self.inner.move_to(from, to)
+    }
+    fn delete(&self, path: &str) -> save_relay::Result<()> {
+        self.inner.delete(path)
+    }
+}
+
+#[test]
+fn a_mark_another_device_writes_between_the_checkpoints_read_and_write_survives() {
+    let w = World::new();
+    let amd = w.machine(AMD);
+    amd.save("one");
+    amd.push(&w.remote, NOW);
+    amd.pull(&w.remote, NOW + 60, None, false);
+    w.remote.delete(&layout().playing_path(GAME)).unwrap();
+
+    amd.save("two");
+    let injecting = InjectMarkOnPut::new(&w.remote);
+    let data = checkpoint(
+        &amd.session_dyn(&injecting, NOW + 120),
+        &amd.game,
+        &amd.store,
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(data.sync.action, Action::Pushed);
+    // The other device's mark won the conditional write and was left untouched.
+    assert_eq!(mark(&w.remote), Some(mark_for(TABLET, NOW + 120, Some(2))));
+    assert_eq!(
+        w.remote
+            .file_paths()
+            .into_iter()
+            .filter(|path| path.ends_with("/playing.json"))
+            .count(),
+        1
+    );
+    assert!(!amd.store.mark_waiting(GAME));
+}
+
+/// Delegates to a `MemoryRemote`, but every read of `playing.json` is unreachable while `down`
+/// is set, as if the mark's file is briefly out of reach on an otherwise reachable server.
+struct MarkReadDown<'a> {
+    inner: &'a MemoryRemote,
+    down: AtomicBool,
+}
+
+impl<'a> MarkReadDown<'a> {
+    fn new(inner: &'a MemoryRemote) -> Self {
+        Self {
+            inner,
+            down: AtomicBool::new(false),
+        }
+    }
+    fn set_down(&self, down: bool) {
+        self.down.store(down, Ordering::SeqCst);
+    }
+}
+
+impl Remote for MarkReadDown<'_> {
+    fn list(&self, dir: &str) -> save_relay::Result<Vec<save_relay::remote::RemoteEntry>> {
+        self.inner.list(dir)
+    }
+    fn get(&self, path: &str) -> save_relay::Result<(Vec<u8>, String)> {
+        if self.down.load(Ordering::SeqCst) && path.ends_with("/playing.json") {
+            return Err(save_relay::Error::Unreachable("mark blip".into()));
+        }
+        self.inner.get(path)
+    }
+    fn put(&self, path: &str, bytes: &[u8], pre: &Precondition) -> save_relay::Result<String> {
+        self.inner.put(path, bytes, pre)
+    }
+    fn mkcol(&self, dir: &str) -> save_relay::Result<()> {
+        self.inner.mkcol(dir)
+    }
+    fn copy(&self, from: &str, to: &str) -> save_relay::Result<()> {
+        self.inner.copy(from, to)
+    }
+    fn move_to(&self, from: &str, to: &str) -> save_relay::Result<()> {
+        self.inner.move_to(from, to)
+    }
+    fn delete(&self, path: &str) -> save_relay::Result<()> {
+        self.inner.delete(path)
+    }
+}
+
+#[test]
+fn a_checkpoint_whose_write_back_fails_still_pushes_and_remark_writes_the_mark() {
+    let w = World::new();
+    let amd = w.machine(AMD);
+    amd.save("one");
+    amd.push(&w.remote, NOW);
+    amd.pull(&w.remote, NOW + 60, None, false);
+    w.remote.delete(&layout().playing_path(GAME)).unwrap();
+
+    amd.save("two");
+    let bad = NoMarkWrites(&w.remote);
+    let data = checkpoint(
+        &amd.session_dyn(&bad, NOW + 120),
+        &amd.game,
+        &amd.store,
+        None,
+    )
+    .unwrap();
+    assert_eq!(data.sync.action, Action::Pushed);
+    assert!(data.sync.message.contains("Could not write playing.json"));
+    assert!(amd.store.mark_waiting(GAME));
+    assert_eq!(mark(&w.remote), None);
+
+    let outcome = remark(&amd.session(&w.remote, NOW + 180), GAME, &amd.store).unwrap();
+    assert_eq!(outcome, RemarkOutcome::Kept);
+    assert!(!amd.store.mark_waiting(GAME));
+    assert_eq!(mark(&w.remote), Some(mark_for(AMD, NOW + 180, Some(2))));
+}
+
+#[test]
+fn an_unreachable_mark_read_at_a_checkpoint_still_pushes_and_remark_recovers() {
+    let w = World::new();
+    let amd = w.machine(AMD);
+    amd.save("one");
+    amd.push(&w.remote, NOW);
+    amd.pull(&w.remote, NOW + 60, None, false);
+    w.remote.delete(&layout().playing_path(GAME)).unwrap();
+
+    amd.save("two");
+    let down = MarkReadDown::new(&w.remote);
+    down.set_down(true);
+    let data = checkpoint(
+        &amd.session_dyn(&down, NOW + 120),
+        &amd.game,
+        &amd.store,
+        None,
+    )
+    .unwrap();
+    assert_eq!(data.sync.action, Action::Pushed);
+    assert!(amd.store.mark_waiting(GAME));
+    assert_eq!(mark(&w.remote), None);
+
+    down.set_down(false);
+    let outcome = remark(&amd.session(&w.remote, NOW + 180), GAME, &amd.store).unwrap();
+    assert_eq!(outcome, RemarkOutcome::Kept);
+    assert!(!amd.store.mark_waiting(GAME));
+    assert_eq!(mark(&w.remote), Some(mark_for(AMD, NOW + 180, Some(2))));
+}
+
+#[test]
+fn a_remark_after_another_device_pushed_moves_on_and_clears_the_flag() {
+    let w = World::new();
+    let amd = w.machine(AMD);
+    let tablet = w.machine(TABLET);
+    amd.save("one");
+    amd.push(&w.remote, NOW);
+    amd.pull(&w.remote, NOW + 60, None, false);
+    w.remote.delete(&layout().playing_path(GAME)).unwrap();
+
+    // A failed write-back leaves the mark waiting at revision 2.
+    amd.save("two");
+    let bad = NoMarkWrites(&w.remote);
+    checkpoint(
+        &amd.session_dyn(&bad, NOW + 120),
+        &amd.game,
+        &amd.store,
+        None,
+    )
+    .unwrap();
+    assert!(amd.store.mark_waiting(GAME));
+
+    // The tablet plays past it and pushes revision 3, clearing its own mark.
+    tablet.pull(&w.remote, NOW + 180, None, true);
+    tablet.save("tablet");
+    tablet.push(&w.remote, NOW + 240);
+    assert_eq!(mark(&w.remote), None);
+
+    let outcome = remark(&amd.session(&w.remote, NOW + 300), GAME, &amd.store).unwrap();
+    assert_eq!(outcome, RemarkOutcome::MovedOn);
+    assert!(!amd.store.mark_waiting(GAME));
+    assert_eq!(mark(&w.remote), None);
+}
+
+#[test]
+fn a_remark_with_another_devices_mark_leaves_it_and_clears_the_flag() {
+    let w = World::new();
+    let amd = w.machine(AMD);
+    let tablet = w.machine(TABLET);
+    amd.save("one");
+    amd.push(&w.remote, NOW);
+    amd.pull(&w.remote, NOW + 60, None, false);
+    w.remote.delete(&layout().playing_path(GAME)).unwrap();
+
+    amd.save("two");
+    let bad = NoMarkWrites(&w.remote);
+    checkpoint(
+        &amd.session_dyn(&bad, NOW + 120),
+        &amd.game,
+        &amd.store,
+        None,
+    )
+    .unwrap();
+    assert!(amd.store.mark_waiting(GAME));
+
+    // The tablet pulls the same revision and leaves its own mark there.
+    tablet.pull(&w.remote, NOW + 180, None, true);
+    let theirs = mark_for(TABLET, NOW + 180, Some(2));
+    assert_eq!(mark(&w.remote), Some(theirs.clone()));
+
+    let outcome = remark(&amd.session(&w.remote, NOW + 300), GAME, &amd.store).unwrap();
+    assert_eq!(outcome, RemarkOutcome::Elsewhere);
+    assert!(!amd.store.mark_waiting(GAME));
+    assert_eq!(mark(&w.remote), Some(theirs));
+}
+
+#[test]
+fn remark_without_the_flag_writes_nothing() {
+    let w = World::new();
+    let amd = w.machine(AMD);
+    amd.save("one");
+    amd.push(&w.remote, NOW);
+
+    let outcome = remark(&amd.session(&w.remote, NOW + 60), GAME, &amd.store).unwrap();
+    assert_eq!(outcome, RemarkOutcome::NotWaiting);
+    assert_eq!(mark(&w.remote), None);
+}
+
+#[test]
+fn a_quit_push_and_forget_state_clear_the_mark_waiting_flag() {
+    let w = World::new();
+    let amd = w.machine(AMD);
+    amd.save("one");
+    amd.push(&w.remote, NOW);
+
+    amd.store.mark_mark_waiting(GAME, NOW + 30).unwrap();
+    let data = amd.push(&w.remote, NOW + 60);
+    assert_eq!(data.sync.action, Action::Noop);
+    assert!(!amd.store.mark_waiting(GAME));
+
+    amd.store.mark_mark_waiting(GAME, NOW + 90).unwrap();
+    assert!(amd.store.mark_waiting(GAME));
+    amd.store.forget_state(false).unwrap();
+    assert!(!amd.store.mark_waiting(GAME));
+}
+
+#[test]
+fn status_reports_mark_waiting_beside_push_waiting() {
+    let w = World::new();
+    let amd = w.machine(AMD);
+    amd.save("one");
+    amd.push(&w.remote, NOW);
+    let data = status(&amd.session(&w.remote, NOW + 60), &amd.game, &amd.store).unwrap();
+    assert!(!data.mark_waiting);
+    let json = serde_json::to_value(&data).unwrap();
+    assert_eq!(json["mark_waiting"], false);
+
+    amd.store.mark_mark_waiting(GAME, NOW + 90).unwrap();
+    let data = status(&amd.session(&w.remote, NOW + 120), &amd.game, &amd.store).unwrap();
+    assert!(data.mark_waiting);
+    let json = serde_json::to_value(&data).unwrap();
+    assert_eq!(json["mark_waiting"], true);
+}
+
+/// Synchronises two threads right before their first `put` to `playing.json`, so two write-backs
+/// race on `Precondition::Absent` against the same `MemoryRemote`.
+struct BarrierOnMarkPut<'a> {
+    inner: &'a MemoryRemote,
+    barrier: &'a std::sync::Barrier,
+    waited: AtomicBool,
+}
+
+impl<'a> BarrierOnMarkPut<'a> {
+    fn new(inner: &'a MemoryRemote, barrier: &'a std::sync::Barrier) -> Self {
+        Self {
+            inner,
+            barrier,
+            waited: AtomicBool::new(false),
+        }
+    }
+}
+
+impl Remote for BarrierOnMarkPut<'_> {
+    fn list(&self, dir: &str) -> save_relay::Result<Vec<save_relay::remote::RemoteEntry>> {
+        self.inner.list(dir)
+    }
+    fn get(&self, path: &str) -> save_relay::Result<(Vec<u8>, String)> {
+        self.inner.get(path)
+    }
+    fn put(&self, path: &str, bytes: &[u8], pre: &Precondition) -> save_relay::Result<String> {
+        if path.ends_with("/playing.json") && !self.waited.swap(true, Ordering::SeqCst) {
+            self.barrier.wait();
+        }
+        self.inner.put(path, bytes, pre)
+    }
+    fn mkcol(&self, dir: &str) -> save_relay::Result<()> {
+        self.inner.mkcol(dir)
+    }
+    fn copy(&self, from: &str, to: &str) -> save_relay::Result<()> {
+        self.inner.copy(from, to)
+    }
+    fn move_to(&self, from: &str, to: &str) -> save_relay::Result<()> {
+        self.inner.move_to(from, to)
+    }
+    fn delete(&self, path: &str) -> save_relay::Result<()> {
+        self.inner.delete(path)
+    }
+}
+
+#[test]
+fn two_racing_write_backs_leave_exactly_one_mark() {
+    let w = World::new();
+    let amd = w.machine(AMD);
+    let tablet = w.machine(TABLET);
+    amd.save("one");
+    amd.push(&w.remote, NOW);
+    amd.pull(&w.remote, NOW + 60, None, false);
+    tablet.pull(&w.remote, NOW + 120, None, true);
+    w.remote.delete(&layout().playing_path(GAME)).unwrap();
+
+    amd.store.mark_mark_waiting(GAME, NOW + 150).unwrap();
+    tablet.store.mark_mark_waiting(GAME, NOW + 150).unwrap();
+
+    let barrier = std::sync::Barrier::new(2);
+    let (amd_outcome, tablet_outcome) = std::thread::scope(|scope| {
+        let a = scope.spawn(|| {
+            let raced = BarrierOnMarkPut::new(&w.remote, &barrier);
+            remark(&amd.session_dyn(&raced, NOW + 180), GAME, &amd.store).unwrap()
+        });
+        let t = scope.spawn(|| {
+            let raced = BarrierOnMarkPut::new(&w.remote, &barrier);
+            remark(&tablet.session_dyn(&raced, NOW + 180), GAME, &tablet.store).unwrap()
+        });
+        (a.join().unwrap(), t.join().unwrap())
+    });
+
+    assert_eq!(
+        w.remote
+            .file_paths()
+            .into_iter()
+            .filter(|path| path.ends_with("/playing.json"))
+            .count(),
+        1
+    );
+    match (amd_outcome, tablet_outcome) {
+        (RemarkOutcome::Kept, RemarkOutcome::Elsewhere) => {
+            assert_eq!(mark(&w.remote), Some(mark_for(AMD, NOW + 180, Some(1))));
+        }
+        (RemarkOutcome::Elsewhere, RemarkOutcome::Kept) => {
+            assert_eq!(mark(&w.remote), Some(mark_for(TABLET, NOW + 180, Some(1))));
+        }
+        other => panic!("expected one Kept and one Elsewhere, got {other:?}"),
+    }
+    assert!(!amd.store.mark_waiting(GAME));
+    assert!(!tablet.store.mark_waiting(GAME));
+}
+
+#[test]
+fn a_later_noop_checkpoint_writes_the_mark_and_clears_mark_waiting() {
+    let w = World::new();
+    let amd = w.machine(AMD);
+    amd.save("one");
+    amd.push(&w.remote, NOW);
+    amd.pull(&w.remote, NOW + 60, None, false);
+    w.remote.delete(&layout().playing_path(GAME)).unwrap();
+
+    amd.save("two");
+    let bad = NoMarkWrites(&w.remote);
+    let first = checkpoint(
+        &amd.session_dyn(&bad, NOW + 120),
+        &amd.game,
+        &amd.store,
+        None,
+    )
+    .unwrap();
+    assert_eq!(first.sync.action, Action::Pushed);
+    assert!(amd.store.mark_waiting(GAME));
+    assert_eq!(mark(&w.remote), None);
+
+    // No further save changes: the checkpoint is a Noop, writes the mark back, and clears the flag.
+    let second = amd.checkpoint(&w.remote, NOW + 180);
+    assert_eq!(second.sync.action, Action::Noop);
+    assert!(!amd.store.mark_waiting(GAME));
+    assert_eq!(mark(&w.remote), Some(mark_for(AMD, NOW + 180, Some(2))));
+}
+
+#[test]
+fn a_failed_or_unreachable_remark_keeps_the_mark_waiting_flag() {
+    let w = World::new();
+    let amd = w.machine(AMD);
+    amd.save("one");
+    amd.push(&w.remote, NOW);
+    amd.pull(&w.remote, NOW + 60, None, false);
+    w.remote.delete(&layout().playing_path(GAME)).unwrap();
+
+    amd.save("two");
+    let bad = NoMarkWrites(&w.remote);
+    checkpoint(
+        &amd.session_dyn(&bad, NOW + 120),
+        &amd.game,
+        &amd.store,
+        None,
+    )
+    .unwrap();
+    assert!(amd.store.mark_waiting(GAME));
+
+    w.remote.set_reachable(false);
+    let offline = remark(&amd.session(&w.remote, NOW + 150), GAME, &amd.store);
+    w.remote.set_reachable(true);
+    assert!(
+        matches!(offline, Err(save_relay::Error::Unreachable(_))),
+        "{offline:?}"
+    );
+    assert!(amd.store.mark_waiting(GAME));
+
+    let failed = remark(&amd.session_dyn(&bad, NOW + 180), GAME, &amd.store);
+    assert!(failed.is_err(), "{failed:?}");
+    assert!(amd.store.mark_waiting(GAME));
+
+    let ok = remark(&amd.session(&w.remote, NOW + 210), GAME, &amd.store).unwrap();
+    assert_eq!(ok, RemarkOutcome::Kept);
+    assert!(!amd.store.mark_waiting(GAME));
+    assert_eq!(mark(&w.remote), Some(mark_for(AMD, NOW + 210, Some(2))));
 }
