@@ -280,6 +280,39 @@ jobs:
           swiftc -target arm64-apple-ios15.0 -sdk "$sdk" -parse-as-library \
             -I bindings/ios -typecheck bindings/ios/SaveRelay.swift bindings/ios/example/RelayCheck.swift
 
+  threeds-host:
+    # The 3DS platform layer (#341, #614), its own workspace, so no other job builds it. Host
+    # tests only: nothing here builds for the console. Linux and macOS: the transport sets a
+    # TLS 1.2 floor on every handle, and libcurl refuses that option (error 48) in a build with no
+    # TLS backend, which is what curl-sys compiles from its bundled sources when it finds no system
+    # libcurl, as on the Windows image (a first run here failed that way on Windows, and on Linux
+    # until libcurl4-openssl-dev was installed). macOS links /usr/lib/libcurl. A Windows leg
+    # would need a libcurl with TLS from vcpkg first.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os == 'macos-latest' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS"]') || matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install libcurl with TLS (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libcurl4-openssl-dev
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-bin: false
+          workspaces: 3ds
+      - run: cargo fmt --check --manifest-path 3ds/Cargo.toml
+      - run: cargo clippy --locked --manifest-path 3ds/Cargo.toml --all-targets -- -D warnings
+      - run: cargo test --locked --manifest-path 3ds/Cargo.toml
+
   release-gates:
     # The release workflow's gate scripts (#374): shellcheck, then their tests, with a stub `gh`
     # and recorded codesign output, so they need neither GitHub nor a Mac.
