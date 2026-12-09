@@ -19,14 +19,14 @@
 //! file or the new one, never half a secret. A folder it has to make is `0700` on Unix. A file
 //! that does not read is an error that never carries its bytes.
 
-use super::{json_str, to_json, CredentialStore, Secret};
+use super::{json_str, read_whole, to_json, CredentialStore, Secret};
 use crate::error::{Error, Result};
 use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
 
 /// One change at a time within the process (a sign-in on one thread, a push on another).
 static FILE_STORE_LOCK: Mutex<()> = Mutex::new(());
@@ -80,7 +80,7 @@ impl FileStore {
     /// one buffer of its size, and each secret is unescaped from that buffer straight into its
     /// own exact-size string (`json_str`), never through serde_json's scratch buffer.
     fn load(&self) -> Result<Logins> {
-        let Some(bytes) = read_whole(&self.path)? else {
+        let Some(bytes) = read_whole(&self.path).map_err(|_| store_error("cannot be read"))? else {
             return Ok(Logins(BTreeMap::new()));
         };
         let raw: BTreeMap<String, &RawValue> =
@@ -109,27 +109,47 @@ impl FileStore {
             .map_err(|_| store_error("cannot be written"))?;
         make_private(&self.path)
     }
-}
 
-/// The whole file in one buffer of its size, wiped when dropped (`std::fs::read` sizes its
-/// buffer from the same length but grows it should the file be longer); `None` when there is no
-/// file. A file that changes length while it is read is an error.
-fn read_whole(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>> {
-    use std::io::Read;
-    let mut file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(store_error("cannot be read")),
-    };
-    let unreadable = |_| store_error("cannot be read");
-    let length = file.metadata().map_err(unreadable)?.len();
-    let length = usize::try_from(length).map_err(|_| store_error("cannot be read"))?;
-    let mut bytes = Zeroizing::new(vec![0u8; length]);
-    file.read_exact(&mut bytes).map_err(unreadable)?;
-    let mut more = Zeroizing::new([0u8; 1]);
-    match file.read(&mut more[..]) {
-        Ok(0) => Ok(Some(bytes)),
-        _ => Err(store_error("cannot be read")),
+    /// Keep only `accounts`, for "turn off save sync" over a file whose delete left something:
+    /// the game-files account stays. A removed secret is wiped (K8) before it drops, and a file
+    /// left empty is removed, as `delete` does. A file that does not read is an error here,
+    /// for the caller to remove (`FileStore::remove`).
+    pub fn retain(&self, accounts: &[&str]) -> Result<()> {
+        let _one = lock();
+        let mut all = self.load()?;
+        let before = all.0.len();
+        all.0.retain(|account, secret| {
+            if accounts.contains(&account.as_str()) {
+                true
+            } else {
+                secret.zeroize();
+                false
+            }
+        });
+        if all.0.len() == before {
+            return Ok(());
+        }
+        if all.0.is_empty() {
+            match std::fs::remove_file(&self.path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(_) => Err(store_error("cannot be removed")),
+            }
+        } else {
+            self.save(&all)
+        }
+    }
+
+    /// Remove the whole file (every secret in it); a missing file is fine. "Turn off save sync"
+    /// uses this when the file does not read, because a damaged file serves neither save sync
+    /// nor the game installs.
+    pub fn remove(&self) -> Result<()> {
+        let _one = lock();
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(store_error("cannot be removed")),
+        }
     }
 }
 
@@ -235,6 +255,14 @@ impl CredentialStore for FileStore {
     fn kind(&self) -> &'static str {
         "file"
     }
+
+    fn retain(&self, accounts: &[&str]) -> Result<()> {
+        FileStore::retain(self, accounts)
+    }
+
+    fn remove_file(&self) -> Result<()> {
+        FileStore::remove(self)
+    }
 }
 
 /// A `FileStore` over an older store (usually `KeyringStore`). A read looks in the file first; a
@@ -283,6 +311,14 @@ impl<K: CredentialStore> CredentialStore for MigratingStore<K> {
         self.file.delete(account)?;
         let _ = self.older.delete(account);
         Ok(())
+    }
+
+    fn retain(&self, accounts: &[&str]) -> Result<()> {
+        self.file.retain(accounts)
+    }
+
+    fn remove_file(&self) -> Result<()> {
+        self.file.remove_file()
     }
 
     fn kind(&self) -> &'static str {

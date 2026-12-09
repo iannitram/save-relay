@@ -19,6 +19,7 @@
 pub mod engine;
 pub(crate) mod fsx;
 pub mod manifest;
+pub mod publish;
 
 use crate::error::{Error, Result};
 use serde::Serialize;
@@ -89,9 +90,9 @@ pub enum Layout {
     Inline { manifest: Vec<u8>, prefix: String },
 }
 
-/// The operating system a host runs on, as the allowlisted legacy layout names it. The value
-/// comes from the host's own code (`HostOs::current`, or a token its code validated), never
-/// from a remote manifest.
+/// The operating system a host runs on: the standard layout's `<os>` folder and the OS the
+/// allowlisted legacy layout names. The value comes from the host's own code (`HostOs::current`,
+/// or a token its code validated), never from a remote manifest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostOs {
     Android,
@@ -462,6 +463,10 @@ pub struct Plan {
     /// standard layout), `game-files/<app-id>` (the flat layout of 1.0.0-rc.3, read in place)
     /// or the legacy root the host named.
     pub remote_root: String,
+    /// The manifest's publisher build label (`build_id`), or `null` when absent.
+    pub build_id: Option<String>,
+    /// The manifest's runtime ABI label (`nx_game_abi`), or `null` when absent.
+    pub nx_game_abi: Option<String>,
     pub files_total: u64,
     pub bytes_total: u64,
     /// Present with the manifest's size; the run still rehashes each before trusting it.

@@ -40,6 +40,33 @@ async function openAddGames(call: Bridge["call"]) {
 }
 
 describe("Add Games", () => {
+  it("says why the first load is slow and keeps Back usable while loading", () => {
+    let backed = false;
+    act(() => root.render(
+      <AddGamesView
+        games={null}
+        added={{}}
+        loading={true}
+        busy={false}
+        busyAppId={null}
+        error={null}
+        notice={null}
+        onRefresh={() => {}}
+        onAdd={() => {}}
+        onRemove={() => {}}
+        onAddMany={() => {}}
+        onBack={() => { backed = true; }}
+      />,
+    ));
+    expect(host.textContent).toContain(
+      "Checking Steam Store and save data for your games. The first time can take a minute or two.",
+    );
+    const back = host.querySelector<HTMLElement>('[data-focus="back"]');
+    expect(back).not.toBeNull();
+    act(() => back!.click());
+    expect(backed).toBe(true);
+  });
+
   it("keeps D-pad focus in order and Escape cancels the confirmation", () => {
     let backed = false;
     const onBack = () => { backed = true; };
@@ -144,5 +171,18 @@ describe("Add Games", () => {
     expect(host.querySelector('[data-focus="steam-game:42"]')?.textContent).toContain("Added");
     expect(host.querySelector('[data-focus="steam-game:45"]')?.textContent).not.toContain("Added");
     expect(host.textContent).toContain("1 of 2 added. Second No Cloud Game: no_saves_entry");
+  });
+
+  it("renders a disabled row without a .btn child and shows known saves folder copy", async () => {
+    const fixture = fixtureBridge();
+    await openAddGames(fixture.call);
+
+    const disabledRow = host.querySelector<HTMLElement>('[data-focus="steam-game:44"]');
+    expect(disabledRow?.hasAttribute("disabled")).toBe(true);
+    expect(disabledRow?.querySelector(".btn")).toBeNull();
+    expect(disabledRow?.textContent).toContain("Unavailable");
+    expect(host.textContent).toContain("Saves folder known");
+    expect(host.textContent).not.toContain("Saves: ludusavi");
+    expect(host.textContent).not.toContain("Saves: manifest");
   });
 });
