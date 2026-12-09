@@ -228,6 +228,28 @@ jobs:
           swiftc -target arm64-apple-ios15.0 -sdk "$sdk" -parse-as-library \
             -I bindings/ios -typecheck bindings/ios/SaveRelay.swift bindings/ios/example/RelayCheck.swift
 
+  threeds-host:
+    # The 3DS platform layer (#341, #614), its own workspace, so no other job builds it. Host
+    # tests only: nothing here builds for the console. Linux only on purpose: the crate links
+    # libcurl through curl-sys, and the `http` tests need libcurl's development files (headers
+    # and library) that the Windows and macOS images do not ship; the tests themselves use only
+    # std networking, and `ctr_fs` is behind `target_os = "horizon"`.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-bin: false
+          workspaces: 3ds
+      - run: cargo fmt --check --manifest-path 3ds/Cargo.toml
+      - run: cargo clippy --locked --manifest-path 3ds/Cargo.toml --all-targets -- -D warnings
+      - run: cargo test --locked --manifest-path 3ds/Cargo.toml
+
   release-gates:
     # The release workflow's gate scripts (#374): shellcheck, then their tests, with a stub `gh`
     # and recorded codesign output, so they need neither GitHub nor a Mac.
