@@ -43,6 +43,9 @@ class GameFilesWorker(
     private var restart = false
     private var running = false
 
+    /** False for a stop that relaunches (a network cancel), so its interrupted finish stays quiet. */
+    private var reportFinish = true
+
     private var activeSink: GameFilesProgressSink? = null
 
     /** When the current run last reported a new byte; a fresh run starts at [launch]. */
@@ -71,14 +74,19 @@ class GameFilesWorker(
         }
     }
 
-    /** Stops the current run from outside. The download call returns on its own; this waits not. */
-    fun stop() {
+    /**
+     * Stops the current run from outside. The download call returns on its own; this waits not.
+     * With [reportFinish] false the ended run stays quiet: a network cancel uses this, then
+     * starts the run again once the network is unmetered, so the service is not ended.
+     */
+    fun stop(reportFinish: Boolean = true) {
         synchronized(lock) {
             val current = worker
             if (current != null && current.isAlive) {
                 stopping = true
                 restart = false
                 running = false
+                this.reportFinish = reportFinish
                 engine.cancel()
             } else {
                 worker = null
@@ -86,6 +94,7 @@ class GameFilesWorker(
                 stopping = false
                 restart = false
                 running = false
+                this.reportFinish = true
                 release(this)
             }
         }
@@ -106,6 +115,7 @@ class GameFilesWorker(
             restart = true
             running = true
             progressAt = now
+            reportFinish = true
             engine.cancel()
             return true
         }
@@ -158,6 +168,7 @@ class GameFilesWorker(
     internal fun endRun(gen: Int, fail: String?, interrupted: Boolean) {
         var reportFail = fail
         var reportInterrupted = interrupted
+        var report = true
         val sink: GameFilesProgressSink?
         synchronized(lock) {
             if (generation.get() != gen) return
@@ -176,9 +187,11 @@ class GameFilesWorker(
             worker = null
             running = false
             sink = activeSink
+            report = reportFinish
+            reportFinish = true
             release(this)
         }
-        sink?.onFinish(reportFail, reportInterrupted)
+        if (report) sink?.onFinish(reportFail, reportInterrupted)
     }
 
     /** Caller holds [lock]. Starts a fresh run, or the one a start asked for while stopping. */
@@ -208,6 +221,7 @@ class GameFilesWorker(
             stopping = false
             restart = false
             running = true
+            reportFinish = true
             progressAt = now
             lastBytes = 0L
             worker = run

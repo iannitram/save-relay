@@ -11,7 +11,7 @@ Each release tag carries `save-relay-<version>-aarch64-linux-android.aar` (#375)
 | Entry | What |
 |---|---|
 | `AndroidManifest.xml` | package `org.saverelay`, `minSdkVersion` 29, the `INTERNET` permission |
-| `classes.jar` | the Kotlin wrapper: `SaveRelay`, `SaveRelayLibrary`, `SaveRelayHost`, `HttpUrlConnectionHost`, `FileCredentialStore`, `LoopbackSignIn`, `GameFilesWorker` |
+| `classes.jar` | the Kotlin wrapper: `SaveRelay`, `SaveRelayLibrary`, `SaveRelayHost`, `HttpUrlConnectionHost`, `FileCredentialStore`, `LoopbackSignIn`, `GameFilesWorker`, `GameFilesNetwork`, `GameFilesDownloadJob`, `GameFilesDownloadService` |
 | `jni/arm64-v8a/libsave_relay.so` | the JNI file and the C interface in one library, the name `System.loadLibrary("save_relay")` loads; 16 KB page aligned; only `JNI_OnLoad` and the `Java_org_saverelay_SaveRelay_*` entries are exported |
 | `R.txt` | empty: no resources |
 | `LICENSE`, `NOTICE` | save-relay's licence and the projects it uses |
@@ -85,23 +85,41 @@ Keep everything in the app's private files folder (`Context.getFilesDir()`), apa
 
 ### The game-file download in the background
 
-`gameFilesDownload` runs for minutes to hours. ACNH-Universal runs its download ([`2f72295`](https://github.com/iannitram/ACNH-Universal/commit/2f72295c), #230):
+`gameFilesDownload` runs for minutes to hours. The reference shells in `bindings/android/src/main/kotlin/org/saverelay/` wrap `GameFilesWorker` (#513):
 
-- on Android 14 and later (API 34+), as a **user-initiated data transfer job** (`JobInfo.Builder.setUserInitiated(true)`, permission `RUN_USER_INITIATED_JOBS`, a `JobService` whose `onStopJob` cancels and asks to be rescheduled), which is not held to the daily time limit Android 15 puts on `dataSync` foreground services;
-- before that, as a **foreground service** of type `dataSync` with a progress notification and a partial wake lock.
+- on Android 14 and later (API 34+), `GameFilesDownloadJob` is a **user-initiated data transfer job** (`setUserInitiated(true)`, `NETWORK_TYPE_UNMETERED`, `setPersisted(true)`), whose `onStopJob` cancels and reschedules; a timeout (`JobParameters.STOP_REASON_TIMEOUT`) stops with the host's `pauseMessage` on a separate notification and is not rescheduled. It attaches its progress notification with `JobService.setNotification(params, id, notification, JOB_END_NOTIFICATION_POLICY_REMOVE)` (Android 14+ requires this for user-initiated jobs) and leaves `onNetworkChanged` empty: JobScheduler calls it while the network still meets the constraints, and the unmetered constraint stops the job through `onStopJob` when the network really leaves it. It is not held to the daily time limit Android 15 puts on `dataSync` foreground services;
+- before that, `GameFilesDownloadService` is a **foreground service** of type `dataSync` with the host's progress notification and a partial wake lock, ended exactly once. A `ConnectivityManager.NetworkCallback` cancels the run when the network becomes metered and relaunches it, for the same sink, after the unmetered wait (Wi-Fi or Ethernet, VPN-aware, as ACNH's `awaitUnmetered`), so gigabytes never go over mobile data. The metered cancel does not end the service (the cancelled run's interrupted finish is suppressed) and an interrupt during the wait ends it quietly; Android 15's daily `dataSync` limit arrives in `onTimeout`, which stops with the host's `pauseMessage`, releases the wake lock and ends once. `GameFilesDownload.start(context)` picks the job on 14+ and otherwise the service.
 
-In both, call `gameFilesCancel` when the system stops the work, and `gameFilesDownload` again when it runs again: it continues where it stopped. Starting the download's service before the browser opens for the sign-in also keeps the app's network while the browser is in front (see Browser OAuth below).
+The host app declares the job, the service and these seven permissions. The `.aar` manifest is not changed; `scripts/android-aar.sh check` confirms that.
+
+```xml
+<uses-permission android:name="android.permission.RUN_USER_INITIATED_JOBS"/>
+<uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+<uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
+<uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+<uses-permission android:name="android.permission.WAKE_LOCK"/>
+<uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+
+<service android:name="org.saverelay.GameFilesDownloadService"
+         android:exported="false"
+         android:foregroundServiceType="dataSync"/>
+<service android:name="org.saverelay.GameFilesDownloadJob"
+         android:permission="android.permission.BIND_JOB_SERVICE"
+         android:exported="false"/>
+```
+
+`RECEIVE_BOOT_COMPLETED` is what `setPersisted(true)` needs. The shells build the notification from the host's `notificationTitle`, `notificationText`, `notificationIcon`, `tapScreen` and `pauseMessage`; no wording lives in save-relay. In both, call `gameFilesCancel` when the system stops the work, and `gameFilesDownload` again when it runs again: it continues where it stopped. Starting the download's service before the browser opens for the sign-in also keeps the app's network while the browser is in front (see Browser OAuth below).
 
 ### The download worker (`GameFilesWorker`)
 
-`bindings/android/src/main/kotlin/org/saverelay/GameFilesWorker.kt` is the pure-Kotlin state machine that keeps one download moving, with no Android class in it. The Android job and service shells are a later layer; this file only decides when to start, stop and restart the engine call.
+`bindings/android/src/main/kotlin/org/saverelay/GameFilesWorker.kt` is the pure-Kotlin state machine that keeps one download moving, with no Android class in it. The job and service shells above drive it; this file only decides when to start, stop and restart the engine call.
 
 ```kotlin
 val engine = SaveRelayGameFilesEngine(relay, appId, destDir, stateDir)
-val worker = GameFilesWorker(engine, Clock { SystemClock.elapsedRealtime() }, host)
-worker.start()          // reports to host.sink()
-worker.restartIfStuck() // call on a timer or when the UI opens
-worker.stop()           // the user pauses; the call returns cancelled
+val host = object : GameFilesWorkerHost { /* the app's strings and sink */ }
+GameFilesDownload.install(context, engine, host)
+GameFilesDownload.start(context) // the job on 14+, else the service
 ```
 
 - **One per process.** The worker's companion guard refuses a second live one; create it once, alongside the `SaveRelay` singleton, and keep it.
