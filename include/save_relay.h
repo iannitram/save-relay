@@ -194,7 +194,15 @@ char *save_relay_sign_in_finish(const char *redirect_url);
  * `game-files/<app_id>/`, and had no "storage_full". Version 2 adds, and changes no signature:
  * the `<os>` folder (LAYOUT), save_relay_game_files_plan_legacy and
  * save_relay_game_files_download_legacy (LEGACY ROOT), the free-space check and "storage_full"
- * (FREE SPACE), and `remote_root` and `bytes_free` in the plan's data.
+ * (FREE SPACE), and `remote_root` and `bytes_free` in the plan's data. Version 2 also adds
+ * the build id and ABI expectations: the functions below, save_relay_game_files_plan_expecting,
+ * save_relay_game_files_download_expecting, save_relay_game_files_plan_legacy_expecting and
+ * save_relay_game_files_download_legacy_expecting, take `expect_build_ids` (a JSON array of
+ * the build ids this host accepts, compared without regard to case, any one matching passes;
+ * null for none) and `expect_abi` (the runtime ABI this host accepts, compared exactly;
+ * null for none) after the arguments of the function they extend, and a manifest whose
+ * `build_id` or `nx_game_abi` is not one the caller expects is refused (error code
+ * "incompatible_game_files", class "fatal") before any range request.
  *
  * SERVICE. The files come from whichever service this device is signed in to or set up for, in
  * its folder: Dropbox's App folder, the Nextcloud account's WebDAV files root, or My Drive under
@@ -297,9 +305,15 @@ char *save_relay_sign_in_finish(const char *redirect_url);
  * in the service folder yet), "reauth_needed" (sign in again) or "fatal" (do not retry
  * unchanged). error.code is stable within a version: "busy", "not_set_up", "usage",
  * "not_yet_uploaded", "range_unsupported", "remote_changed", "integrity_failed",
- * "destination_conflict", "download_host_blocked", "manifest_invalid", "storage_full", "io" and the
- * usual network and sign-in codes, among them "token_not_stored" (cred_set refused a rotated
- * refresh token, class "fatal").
+ * "destination_conflict", "download_host_blocked", "manifest_invalid", "storage_full",
+ * "incompatible_game_files", "io" and the usual network and sign-in codes, among them
+ * "token_not_stored" (cred_set refused a rotated refresh token, class "fatal").
+ * The expecting game-files functions (save_relay_game_files_plan_expecting,
+ * save_relay_game_files_download_expecting, save_relay_game_files_plan_legacy_expecting and
+ * save_relay_game_files_download_legacy_expecting) check the manifest's `build_id` and
+ * `nx_game_abi` against `expect_build_ids` and `expect_abi` and refuse with
+ * "incompatible_game_files" (class "fatal") when they do not match, before any range request;
+ * the manifest must name a `build_id` and `nx_game_abi` when the caller expects one.
  * "remote_changed" is one code with two classes, so decide by class: a file that changed on the
  * service mid-download is "retryable" (the next call restarts that file); a total size that
  * differs from the manifest is "fatal".
@@ -373,6 +387,17 @@ char *save_relay_game_files_plan_legacy(const char *app_id, const char *dest_dir
                                         const char *state_dir, const char *legacy_root);
 char *save_relay_game_files_download_legacy(const char *app_id, const char *dest_dir,
                                             const char *state_dir, const char *legacy_root);
+
+/* Plan or download for an app, with build id and ABI expectations: `expect_build_ids` is a
+ * JSON array of the build ids this host accepts (compared without regard to case, any one
+ * matching passes), or null for none; `expect_abi` is the runtime ABI this host accepts
+ * (compared exactly), or null for none. A manifest whose `build_id` or `nx_game_abi` is not
+ * one the host accepts is refused (error code "incompatible_game_files", class "fatal")
+ * before any range request. Same as the function without the expectations. */
+char *save_relay_game_files_plan_expecting(const char *app_id, const char *dest_dir, const char *state_dir, const char *expect_build_ids, const char *expect_abi);
+char *save_relay_game_files_download_expecting(const char *app_id, const char *dest_dir, const char *state_dir, const char *expect_build_ids, const char *expect_abi);
+char *save_relay_game_files_plan_legacy_expecting(const char *app_id, const char *dest_dir, const char *state_dir, const char *legacy_root, const char *expect_build_ids, const char *expect_abi);
+char *save_relay_game_files_download_legacy_expecting(const char *app_id, const char *dest_dir, const char *state_dir, const char *legacy_root, const char *expect_build_ids, const char *expect_abi);
 
 /* Compatibility wrappers (#324), kept with the same signatures and envelope commands
  * ("game-files", "game-files-status"); they run the same engine as the functions above.
