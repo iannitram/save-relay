@@ -7,6 +7,7 @@
 
 pub mod cloud;
 pub mod launch;
+pub mod reg;
 pub mod vdf;
 
 use crate::error::{Error, Result};

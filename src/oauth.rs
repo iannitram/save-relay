@@ -46,6 +46,8 @@ pub struct Provider {
     pub service: Service,
     pub authorize_url: &'static str,
     pub token_url: &'static str,
+    /// The revocation endpoint; `None` when the service has no token to revoke.
+    pub revoke_url: Option<&'static str>,
     /// The device-code endpoint (Google only).
     pub device_url: Option<&'static str>,
     /// Space-separated scopes, sent in every sign-in request.
@@ -60,6 +62,7 @@ pub const GOOGLE: Provider = Provider {
     service: Service::Gdrive,
     authorize_url: "https://accounts.google.com/o/oauth2/v2/auth",
     token_url: "https://oauth2.googleapis.com/token",
+    revoke_url: Some("https://oauth2.googleapis.com/revoke"),
     device_url: Some("https://oauth2.googleapis.com/device/code"),
     scope: "https://www.googleapis.com/auth/drive.file",
     extra: &[("access_type", "offline"), ("prompt", "consent")],
@@ -71,6 +74,7 @@ pub const DROPBOX: Provider = Provider {
     service: Service::Dropbox,
     authorize_url: "https://www.dropbox.com/oauth2/authorize",
     token_url: "https://api.dropboxapi.com/oauth2/token",
+    revoke_url: Some("https://api.dropboxapi.com/2/auth/token/revoke"),
     device_url: None,
     scope: "account_info.read files.metadata.read files.metadata.write files.content.read files.content.write",
     extra: &[("token_access_type", "offline")],
@@ -177,6 +181,52 @@ pub fn form_encode(pairs: &[(&str, &str)]) -> String {
     }
     debug_assert_eq!(out.len(), total);
     out
+}
+
+/// Revoke `refresh_token` at the service, best effort (K20): the caller signs out whether or not
+/// this succeeds. Nextcloud keeps an app password and has no revocation endpoint, so it is
+/// `Error::Usage`. Google takes the token as a form; `400` with `invalid_token` means it was
+/// already revoked. Dropbox takes the token as a bearer; `401` means it was already invalid.
+/// Every buffer that held the token is wiped once the call returns (K8).
+pub fn revoke(service: Service, refresh_token: &Secret, transport: &dyn Transport) -> Result<()> {
+    let provider = provider(service).ok_or_else(|| {
+        Error::Usage("Nextcloud uses an app password, not a token to revoke".into())
+    })?;
+    let url = provider.revoke_url.ok_or_else(|| {
+        Error::Usage("Nextcloud uses an app password, not a token to revoke".into())
+    })?;
+
+    /// Wipes the request body, which carries the refresh token; `Request::drop` wipes the headers.
+    struct WipeRequest(Request);
+    impl Drop for WipeRequest {
+        fn drop(&mut self) {
+            self.0.body.zeroize();
+        }
+    }
+
+    let request = match service {
+        Service::Gdrive => WipeRequest(
+            Request::new("POST", url)
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .body(form_encode(&[("token", refresh_token.expose())]).into_bytes()),
+        ),
+        Service::Dropbox => WipeRequest(Request::new("POST", url).bearer(refresh_token.expose())),
+        Service::Nextcloud => unreachable!("Nextcloud has no revocation endpoint"),
+    };
+
+    let mut response = transport.send(&request.0)?;
+    drop(request);
+    let status = response.status;
+    let already_revoked = service == Service::Gdrive
+        && status == 400
+        && crate::creds::lossy_text(&response.body).contains("invalid_token");
+    response.body.zeroize();
+    match (service, status) {
+        (Service::Gdrive, 200) => Ok(()),
+        (Service::Gdrive, 400) if already_revoked => Ok(()),
+        (Service::Dropbox, 200 | 401) => Ok(()),
+        _ => Err(Error::Server(format!("token endpoint: {status}"))),
+    }
 }
 
 /// The sign-in URL: `<authorize_url>?` + `form_encode` of, in this order, `client_id`,

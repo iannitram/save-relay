@@ -176,3 +176,142 @@ fn title_id_spellings_and_families() {
     }
     assert_eq!(title_ids(&format!("{APP}{NOT_INVENTED}")).len(), 1);
 }
+
+// ---- the --all mode (#650): a black-box test of the standalone program ----
+
+/// Builds `scripts/no_game_data.rs` with `rustc` into a fresh scratch folder and returns the
+/// folder and the program.
+fn build_no_game_data(test: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+    let dir = scratch(test);
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/no_game_data.rs");
+    // `.exe` on every platform: Windows needs it, and the others do not mind it.
+    let exe = dir.join("no-game-data.exe");
+    let out = std::process::Command::new(rustc)
+        .args(["--edition", "2021"])
+        .arg(&script)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .expect("rustc runs");
+    assert!(
+        out.status.success(),
+        "rustc: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (dir, exe)
+}
+
+/// True when git is installed (the tracked-tree test's early return, for the git cases).
+fn git_available() -> bool {
+    std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+/// Runs a git command in `repo`, panicking if it fails.
+fn git(repo: &Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .current_dir(repo)
+        .args(args)
+        .output()
+        .expect("git runs");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// The built program's exit code, and its stdout and stderr together.
+struct Ran {
+    code: i32,
+    output: String,
+}
+
+fn run_program(exe: &Path, dir: &Path, args: &[&str]) -> Ran {
+    let out = std::process::Command::new(exe)
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("the built program runs");
+    Ran {
+        code: out.status.code().expect("the program exits"),
+        output: format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ),
+    }
+}
+
+#[test]
+fn the_all_flag_covers_untracked_but_not_ignored_files() {
+    if !git_available() {
+        eprintln!("no git here: the --all test needs git");
+        return;
+    }
+    let (dir, exe) = build_no_game_data("no-game-data-all");
+    let repo = dir.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init"]);
+    git(&repo, &["config", "user.name", "no-game-data test"]);
+    git(
+        &repo,
+        &["config", "user.email", "no-game-data@example.invalid"],
+    );
+    git(&repo, &["config", "commit.gpgsign", "false"]);
+    write(&repo.join("ok.txt"), b"just some plain text\n");
+    write(&repo.join(".gitignore"), b"ignored.cia\n");
+    git(&repo, &["add", "ok.txt", ".gitignore"]);
+    git(&repo, &["commit", "-m", "two files"]);
+    // A forbidden name that is untracked, and a game file the ignore rules hide.
+    write(&repo.join("boot9.bin"), &[1]);
+    write(&repo.join("ignored.cia"), &[2]);
+
+    // (a) No argument: the tracked files only, and the clean count.
+    let ran = run_program(&exe, &repo, &[]);
+    assert_eq!(ran.code, 0, "{}", ran.output);
+    assert!(
+        ran.output
+            .contains("no-game-data: 2 files checked, none looks like game data or keys"),
+        "{}",
+        ran.output
+    );
+
+    // (b) --all: the untracked forbidden name fails; the ignored game file is not seen.
+    let ran = run_program(&exe, &repo, &["--all"]);
+    assert_eq!(ran.code, 1, "{}", ran.output);
+    assert!(ran.output.contains("boot9.bin"), "{}", ran.output);
+    assert!(!ran.output.contains("ignored.cia"), "{}", ran.output);
+
+    // (c) A clean untracked file counts; the ignored file still does not.
+    fs::remove_file(repo.join("boot9.bin")).unwrap();
+    write(&repo.join("new.txt"), b"a clean note\n");
+    let ran = run_program(&exe, &repo, &["--all"]);
+    assert_eq!(ran.code, 0, "{}", ran.output);
+    assert!(
+        ran.output
+            .contains("no-game-data: 3 files checked, none looks like game data or keys"),
+        "{}",
+        ran.output
+    );
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_usage_line_names_all() {
+    let (dir, exe) = build_no_game_data("no-game-data-usage");
+    let ran = run_program(&exe, &dir, &["--bogus"]);
+    assert_eq!(ran.code, 2, "{}", ran.output);
+    assert!(
+        ran.output
+            .lines()
+            .any(|line| line.trim() == "usage: no-game-data [--all | --dir PATH]"),
+        "{}",
+        ran.output
+    );
+    fs::remove_dir_all(dir).unwrap();
+}

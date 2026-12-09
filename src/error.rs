@@ -259,8 +259,9 @@ const STATUS_PREFIXES: [&str; 6] = [
     "answer ",
 ];
 
-/// `Server("dropbox 503")`-style messages: true for 429 and 5xx right after a known prefix.
-fn retryable_status(message: &str) -> bool {
+/// The status a message carries right after a known prefix: the leading run of ASCII digits
+/// after the prefix, which counts only when that run is exactly three digits and parses.
+pub fn http_status(message: &str) -> Option<u16> {
     STATUS_PREFIXES
         .iter()
         .find_map(|prefix| message.strip_prefix(prefix))
@@ -270,7 +271,11 @@ fn retryable_status(message: &str) -> bool {
                 .then(|| rest[..3].parse::<u16>().ok())
                 .flatten()
         })
-        .is_some_and(|status| status == 429 || (500..=599).contains(&status))
+}
+
+/// `Server("dropbox 503")`-style messages: true for 429 and 5xx right after a known prefix.
+fn retryable_status(message: &str) -> bool {
+    http_status(message).is_some_and(|status| status == 429 || (500..=599).contains(&status))
 }
 
 /// A WebDAV write the server refused with 507 Insufficient Storage: the account's quota (or

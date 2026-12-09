@@ -4,6 +4,7 @@
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -44,6 +45,26 @@ impl SaveSet {
 
     pub fn is_empty(&self) -> bool {
         self.files.is_empty()
+    }
+
+    /// The entries of `self` whose path does not appear in `previous`, or whose `sha256` differs
+    /// from the `previous` entry with the same path. In `self.files` order. Paths that only
+    /// exist in `previous` (deleted) are not returned; `mtime` and `size` are ignored.
+    pub fn changed_since(&self, previous: &SaveSet) -> Vec<FileEntry> {
+        // Lookup by path: a repeated path in `previous` keeps the last occurrence.
+        let previous_hashes: std::collections::HashMap<String, String> = previous
+            .files
+            .iter()
+            .map(|file| (file.path.clone(), file.sha256.clone()))
+            .collect();
+        self.files
+            .iter()
+            .filter(|file| match previous_hashes.get(file.path.as_str()) {
+                None => true,
+                Some(previous_hash) => previous_hash != &file.sha256,
+            })
+            .cloned()
+            .collect()
     }
 }
 
@@ -220,8 +241,28 @@ pub fn scan_with_skipped_links(
     let mut skipped = Vec::new();
     scan_directory(dir, dir, include, exclude, &mut files, &mut skipped)?;
     files.sort_by(|a: &FileEntry, b| a.path.as_bytes().cmp(b.path.as_bytes()));
+    refuse_case_twins(&files)?;
     skipped.sort();
     Ok((SaveSet { files }, skipped))
+}
+
+/// Refuse a local set that holds two paths equal after case folding. Dropbox treats its paths as
+/// case-insensitive, and Windows and macOS fold case too, so a push of such a set would upload
+/// one remote path twice: one file could be lost. Named before anything is uploaded, so the
+/// server and `state.json` stay as they were.
+fn refuse_case_twins(files: &[FileEntry]) -> Result<()> {
+    let mut seen: BTreeMap<String, &str> = BTreeMap::new();
+    for file in files {
+        let folded = file.path.to_lowercase();
+        if let Some(first) = seen.get(&folded) {
+            return Err(Error::Io(format!(
+                "`{first}` and `{}` differ only in case: Dropbox, Windows and macOS would collide them into one file; rename or remove one, then push again",
+                file.path
+            )));
+        }
+        seen.insert(folded, &file.path);
+    }
+    Ok(())
 }
 
 fn scan_directory(
