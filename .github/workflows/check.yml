@@ -230,18 +230,25 @@ jobs:
 
   threeds-host:
     # The 3DS platform layer (#341, #614), its own workspace, so no other job builds it. Host
-    # tests only: nothing here builds for the console. All three OSes: the tests use only std
-    # networking against 127.0.0.1, `ctr_fs` is behind `target_os = "horizon"`, and curl-sys
-    # (default features off) links the system libcurl on macOS and builds its bundled sources
-    # where there is none (Windows).
+    # tests only: nothing here builds for the console. Linux and macOS: the transport sets a
+    # TLS 1.2 floor on every handle, and libcurl refuses that option (error 48) in a build with no
+    # TLS backend, which is what curl-sys compiles from its bundled sources when it finds no system
+    # libcurl, as on the Windows image (a first run here failed that way on Windows, and on Linux
+    # until libcurl4-openssl-dev was installed). macOS links /usr/lib/libcurl. A Windows leg
+    # would need a libcurl with TLS from vcpkg first.
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os == 'macos-latest' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS"]') || matrix.os }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install libcurl with TLS (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libcurl4-openssl-dev
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}

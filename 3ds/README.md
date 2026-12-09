@@ -19,7 +19,7 @@ cargo test --manifest-path 3ds/Cargo.toml
 cargo clippy --manifest-path 3ds/Cargo.toml --all-targets -- -D warnings
 ```
 
-This crate is its own workspace, so the root crate's `cargo build`, `cargo test` and clippy never build it. CI's `threeds-host` job runs these commands, plus `cargo fmt --check`, on Linux, Windows and macOS on every pull request and push to `main` (#614).
+This crate is its own workspace, so the root crate's `cargo build`, `cargo test` and clippy never build it. CI's `threeds-host` job runs these commands, plus `cargo fmt --check`, on Linux and macOS on every pull request and push to `main` (#614).
 
 **Console** (`armv6k-nintendo-3ds`): needs devkitPro at `/opt/devkitpro` with the `3ds-curl`, `3ds-mbedtls` and `3ds-zlib` portlibs, a nightly Rust with `rust-src`, and [`cargo-3ds`](https://github.com/rust3ds/cargo-3ds). Cloudpoint pins `nightly-2026-10-19`. `.cargo/config.toml` holds devkitPro's linker and pkg-config settings. The console build also needs Cloudpoint's `libz-sys` stand-in, which links devkitPro's zlib. It is in `patches/libz-sys/` but not wired in, because it breaks host builds. For a console build, add this to `3ds/Cargo.toml`:
 
