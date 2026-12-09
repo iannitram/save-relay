@@ -11,7 +11,7 @@ Each release tag carries `save-relay-<version>-aarch64-linux-android.aar` (#375)
 | Entry | What |
 |---|---|
 | `AndroidManifest.xml` | package `org.saverelay`, `minSdkVersion` 29, the `INTERNET` permission |
-| `classes.jar` | the Kotlin wrapper: `SaveRelay`, `SaveRelayHost`, `HttpUrlConnectionHost`, `FileCredentialStore`, `LoopbackSignIn` |
+| `classes.jar` | the Kotlin wrapper: `SaveRelay`, `SaveRelayLibrary`, `SaveRelayHost`, `HttpUrlConnectionHost`, `FileCredentialStore`, `LoopbackSignIn` |
 | `jni/arm64-v8a/libsave_relay.so` | the JNI file and the C interface in one library, the name `System.loadLibrary("save_relay")` loads; 16 KB page aligned; only `JNI_OnLoad` and the `Java_org_saverelay_SaveRelay_*` entries are exported |
 | `R.txt` | empty: no resources |
 | `LICENSE`, `NOTICE` | save-relay's licence and the projects it uses |
@@ -29,6 +29,36 @@ dependencies {
 Restrict the app's ABIs to `arm64-v8a` (`ndk { abiFilters += "arm64-v8a" }`), or the other ABIs install without the library and `SaveRelay` fails to load. Without Gradle's `.aar` support, unzip it: put `classes.jar` on the compile classpath and `libsave_relay.so` in the APK's `lib/arm64-v8a/`. An app that calls the C interface from its own native code builds from source instead: the `.so` keeps the `save_relay_*` symbols to itself.
 
 This note records host-integration guidance for Android 15 (API 35), including lessons from the linked ACNH-Universal work. There is no recorded Android device run in this repo; builds and automated tests do not establish device verification.
+
+## Embed in your own `.so`
+
+A native game port that links save-relay's C interface into its own shared library (for example `lib<yourlib>.so`) can still use the Kotlin wrapper (`classes.jar` or `sources/kotlin/org/saverelay/*.kt`) by compiling `save_relay_jni.c` directly into that library and telling `SaveRelay` which library to load.
+
+1. **Build the Rust static library** with no default features and the `ffi` feature:
+
+   ```sh
+   cargo build --release --target aarch64-linux-android --no-default-features --features ffi
+   ```
+
+2. **Compile `save_relay_jni.c` into your `.so` and link `libsave_relay.a`** (take `sources/cpp/save_relay_jni.c` and `sources/include/` from the `.aar`, or from `bindings/android/src/main/cpp/` and `include/` in this repo):
+
+   ```cmake
+   add_library(${YOUR_LIB} SHARED
+       # ... your game/runtime sources ...
+       path/to/save_relay_jni.c)
+   target_include_directories(${YOUR_LIB} PRIVATE
+       # ... your include dirs ...
+       path/to/save-relay/include)
+   target_link_libraries(${YOUR_LIB} PRIVATE /path/to/libsave_relay.a android log)
+   ```
+
+3. **Select your library before first use** in Kotlin/Java, before creating a `SaveRelay` or calling `SaveRelay.interfaceVersion()`:
+
+   ```kotlin
+   SaveRelay.useLibrary("<yourlib>")
+   ```
+
+**Never ship `libsave_relay.so` alongside your own `.so` that embeds save-relay:** two copies of the native library hold two separate hosts (credentials, locks, and download state).
 
 ## When a phone app pulls and pushes
 

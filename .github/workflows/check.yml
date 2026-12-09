@@ -162,6 +162,16 @@ jobs:
           "$RUNNER_TEMP/kotlin/kotlinc/bin/kotlinc" \
             bindings/android/src/main/kotlin/org/saverelay/*.kt \
             -d build/bindings/save-relay-android.jar
+      - name: Run the Kotlin library-name test (JVM)
+        if: matrix.name == 'android'
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          "$RUNNER_TEMP/kotlin/kotlinc/bin/kotlinc" \
+            bindings/android/src/main/kotlin/org/saverelay/SaveRelayLibrary.kt \
+            bindings/android/src/test/kotlin/org/saverelay/SaveRelayLibraryTest.kt \
+            -include-runtime -d build/bindings/library-test.jar
+          "$JAVA_HOME_17_X64/bin/java" -cp build/bindings/library-test.jar org.saverelay.SaveRelayLibraryTestKt
       - name: Build the Rust library (iOS)
         if: matrix.name == 'ios'
         run: cargo build --locked --lib --target aarch64-apple-ios --no-default-features --features ffi
