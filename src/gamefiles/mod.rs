@@ -20,6 +20,7 @@ pub mod engine;
 pub(crate) mod fsx;
 pub mod manifest;
 pub mod publish;
+pub mod swap;
 
 use crate::error::{Error, Result};
 use serde::Serialize;
