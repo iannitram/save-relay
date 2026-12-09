@@ -139,7 +139,7 @@ pub fn publish(
         return Err(error);
     }
 
-    let pruned = prune(&app_os, &build_name);
+    let pruned = prune(&app_os, app_id, &build_name);
     Ok(Published {
         build_dir: dest,
         build_name,
@@ -327,9 +327,12 @@ fn check_source(from: &Path, rel: &str) -> Result<()> {
     Ok(())
 }
 
-/// Best effort: the newest two build folders of this app and OS stay. Only folders this module
-/// named (16 hex digits) are ever removed, and the just-published one is never removed.
-fn prune(app_os: &Path, keep_name: &str) -> Vec<String> {
+/// Best effort: the newest two valid builds of this app and OS stay. Only valid builds rank
+/// toward those two: a broken build folder is not counted and is left alone (never deleted).
+/// Only folders this module named (16 hex digits) are ever considered, the just-published one is
+/// never removed, and a valid build is never removed while fewer than two valid builds exist.
+/// `pruned` lists only the folders that were actually deleted.
+fn prune(app_os: &Path, app_id: &str, keep_name: &str) -> Vec<String> {
     let Ok(entries) = fs::read_dir(app_os) else {
         return Vec::new();
     };
@@ -344,6 +347,11 @@ fn prune(app_os: &Path, keep_name: &str) -> Vec<String> {
             continue;
         };
         if !meta.is_dir() || is_link(&meta) {
+            continue;
+        }
+        // A broken build folder is left alone: it neither takes one of the two kept slots nor
+        // becomes a candidate for deletion.
+        if !valid_build(&path, app_id) {
             continue;
         }
         ours.push((published_at(&path).unwrap_or(0), name, path));
