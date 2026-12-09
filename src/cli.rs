@@ -2200,6 +2200,7 @@ fn sign_out(cx: &Context) -> Result<Outcome> {
     }
     clear_game_files_sign_in(cx.store, cx.creds)?;
     cx.store.clear_config()?;
+    cx.store.clear_all_mark_waiting()?;
     Ok(outcome(
         "sign-out",
         &serde_json::json!({}),
@@ -2271,6 +2272,7 @@ fn sync_off(cx: &Context) -> Result<Outcome> {
 
     cx.store.clear_config()?;
     cx.store.clear_all_push_waiting()?;
+    cx.store.clear_all_mark_waiting()?;
     cx.store.clear_all_sessions()?;
     cx.store.clear_all_pending()?;
 

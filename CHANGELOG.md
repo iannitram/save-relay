@@ -4,6 +4,7 @@ Newest first. One line per change of stage, release or decision that the next se
 
 ## Unreleased
 
+- 2026-12-08 I ported ACNH's conditional write-back and retry onto the checkpoint's mark (#490): `keep_mark` now writes `playing.json` with `Precondition::Absent`, reading and retrying twice so a mark another device writes between the read and the write survives; a moved-on check against `load_last` skips a delayed write; a per-game `mark_waiting` flag and a new Rust `sync::remark` retry it and clear it on kept, elsewhere or moved-on; a quit push, sign-out and `forget_state` clear it; `status` reports `mark_waiting`.
 - 2026-12-08 CHANGELOG.md merges with git's union driver (`.gitattributes`), so parallel PRs that each add a line at the top no longer conflict.
 - 2026-12-08 C interface: `save_relay_sync_off()` turns save sync off while keeping game-file installs working through the kept game-files setup record and account, with JNI, Kotlin and Swift wrappers (#506).
 
