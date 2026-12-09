@@ -19,7 +19,9 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -27,6 +29,36 @@ const FIXTURE: &str = concat!(
 );
 /// 2026-10-31T19:51:00Z.
 const NOW: u64 = 1_793_476_260;
+
+/// Rust runs the tests of one file as threads in one process, and `which` reads
+/// `STEAM_COMPAT_DATA_PATH` from the process environment. This lock keeps a test that sets the
+/// variable from being seen by a `which` test running at the same moment.
+static STEAM_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn steam_env() -> std::sync::MutexGuard<'static, ()> {
+    STEAM_ENV.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Removes `STEAM_COMPAT_DATA_PATH` for the test, restoring the previous value when dropped, so
+/// the test is independent of a variable set by the harness on a Steam Deck.
+struct SteamCompat(Option<std::ffi::OsString>);
+
+impl SteamCompat {
+    fn clear() -> SteamCompat {
+        let previous = std::env::var_os("STEAM_COMPAT_DATA_PATH");
+        std::env::remove_var("STEAM_COMPAT_DATA_PATH");
+        SteamCompat(previous)
+    }
+}
+
+impl Drop for SteamCompat {
+    fn drop(&mut self) {
+        match self.0.take() {
+            Some(val) => std::env::set_var("STEAM_COMPAT_DATA_PATH", val),
+            None => std::env::remove_var("STEAM_COMPAT_DATA_PATH"),
+        }
+    }
+}
 
 /// Answers the scripted replies in order and records every request; a request with no reply
 /// left panics, so a test also proves that nothing was fetched.
@@ -84,13 +116,54 @@ fn newer() -> String {
     )
 }
 
-/// An empty folder under the system temp folder, named for this test.
-fn scratch(name: &str) -> PathBuf {
-    let dir =
-        std::env::temp_dir().join(format!("save-relay-ludusavi-{}-{name}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
+/// An empty folder under the system temp folder, unique to this call, removed when the guard
+/// is dropped.
+struct Scratch(PathBuf);
+
+impl std::ops::Deref for Scratch {
+    type Target = PathBuf;
+
+    fn deref(&self) -> &PathBuf {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn scratch(name: &str) -> Scratch {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "save-relay-ludusavi-{}-{name}-{count}-{nanos}",
+        std::process::id()
+    ));
     fs::create_dir_all(&dir).unwrap();
-    dir
+    Scratch(dir)
+}
+
+#[test]
+fn scratch_folders_differ_on_every_call() {
+    let first = scratch("same");
+    let second = scratch("same");
+    let first_path = (*first).clone();
+    let second_path = (*second).clone();
+    assert_ne!(first_path, second_path);
+    for dir in [&first_path, &second_path] {
+        assert!(dir.is_dir());
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
+    }
+
+    drop(first);
+    assert!(!first_path.exists());
+    assert!(second_path.is_dir());
 }
 
 fn cache_in(root: &Path) -> Cache {
@@ -405,6 +478,8 @@ fn run_which(
 fn which_prints_the_one_saves_folder_from_the_cached_data() {
     use save_relay::api::{WhichData, WhichSource};
 
+    let _env = steam_env();
+    let _steam = SteamCompat::clear();
     let root = scratch("which");
     let vars = PathVars {
         home: root.join("home"),
@@ -502,6 +577,8 @@ fn which_prints_the_one_saves_folder_from_the_cached_data() {
 
 #[test]
 fn which_uses_the_players_own_manifest_before_the_data() {
+    let _env = steam_env();
+    let _steam = SteamCompat::clear();
     let root = scratch("own");
     let vars = PathVars {
         home: root.join("home"),
@@ -552,6 +629,8 @@ fn which_uses_the_players_own_manifest_before_the_data() {
 #[cfg(target_os = "linux")]
 #[test]
 fn which_for_proton_game_explains_without_steam_compat_data_path_and_resolves_with_it() {
+    let _env = steam_env();
+    let _steam = SteamCompat::clear();
     let root = scratch("which-proton");
     let vars = PathVars {
         home: root.join("home"),
@@ -586,8 +665,6 @@ Proton Quest:
     let mut stdin = std::io::empty();
     let fake = Fake::new(vec![body(yaml, "\"v1\"")]);
 
-    let previous = std::env::var_os("STEAM_COMPAT_DATA_PATH");
-    std::env::remove_var("STEAM_COMPAT_DATA_PATH");
     let mut out = Vec::new();
     let code = run_which(
         &args(&["which", "1000002"]),
@@ -621,10 +698,6 @@ Proton Quest:
         NOW + 60,
         Fake::new(Vec::new()),
     );
-    match previous {
-        Some(val) => std::env::set_var("STEAM_COMPAT_DATA_PATH", val),
-        None => std::env::remove_var("STEAM_COMPAT_DATA_PATH"),
-    }
     let text = String::from_utf8_lossy(&out);
     assert_eq!(code, 0, "{text}");
     let want = prefix.join("pfx/drive_c/users/steamuser/Documents/ProtonQuest");

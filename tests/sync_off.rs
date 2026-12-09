@@ -545,6 +545,27 @@ fn sync_off_clears_push_waiting_sessions_and_pending_choices() {
     assert!(store.load_pending("game-a").unwrap().is_none());
 }
 
+#[test]
+fn sync_off_and_sign_out_clear_the_mark_waiting_flag() {
+    let (_root, store, vars) = dirs();
+    let creds = MemoryStore::new();
+    sign_in_dropbox(&store, &creds);
+    store.mark_mark_waiting("game-a", T0).unwrap();
+    assert!(store.mark_waiting("game-a"));
+
+    let (code, out) = run(&store, &vars, Arc::new(Silent), &creds, "sync-off");
+    assert_eq!(code, 0, "{out}");
+    assert!(!store.mark_waiting("game-a"));
+
+    // A fresh sign-in, then signing out, clears it too.
+    sign_in_dropbox(&store, &creds);
+    store.mark_mark_waiting("game-a", T0).unwrap();
+    assert!(store.mark_waiting("game-a"));
+    let (code, out) = run(&store, &vars, Arc::new(Silent), &creds, "sign-out");
+    assert_eq!(code, 0, "{out}");
+    assert!(!store.mark_waiting("game-a"));
+}
+
 // ---------------------------------------------------------------------------------------
 // Nothing to turn off
 // ---------------------------------------------------------------------------------------

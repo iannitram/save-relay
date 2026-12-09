@@ -6,6 +6,7 @@
 //! save-relay push    <game> [--manifest <file>] [--saves-dir <dir>] [--slot <n>] [--resolve keep-server|keep-local] [--json]
 //! save-relay push    <game> --checkpoint [...]   (the game goes on: keep the open-elsewhere mark)
 //! save-relay status  <game> [--manifest <file>] [--saves-dir <dir>] [--slot <n>] [--slot <n>] [--json]
+//! save-relay remark  <game> [--slot <n>] [--json]   (retry a mark a checkpoint could not write)
 //! save-relay history <game> [--slot <n>] [--json]
 //! save-relay restore <game> <entry> [--manifest <file>] [--saves-dir <dir>] [--slot <n>] [--slot <n>] [--json]
 //! save-relay pull    <game> --anyway [...]       (play past another machine's open-elsewhere mark)
@@ -26,6 +27,7 @@
 //!                    (no --service, --server or --user: asks which service on standard input)
 //! save-relay game-files plan     <app-id> --dest <dir> --state <dir> [--legacy-root <root>] [--json]
 //! save-relay game-files download <app-id> --dest <dir> --state <dir> [--chunk <bytes>] [--retries <n>] [--legacy-root <root>] [--json]
+//! save-relay game-files installed <app-id> --dest <dir> --state <dir> [--json]
 //! save-relay game-files cleanup  --state <dir> [--json]
 //! save-relay game-files manifest <app-id> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>] [--json]
 //! save-relay game-files publish  <app-id> <os> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>] [--json]
@@ -169,6 +171,11 @@ pub enum Command {
     Checkpoint {
         game: GameArg,
         resolve: Option<Resolve>,
+    },
+    /// `remark <game>` (#504): a delayed write of this machine's open-elsewhere mark that a
+    /// checkpoint could not write back. Only the game id is used (`sync::remark`).
+    Remark {
+        game: String,
     },
     Status {
         game: GameArg,
@@ -408,6 +415,16 @@ pub fn parse(args: &[String]) -> Result<Args> {
                 Command::Checkpoint { game, resolve }
             } else {
                 Command::Push { game, resolve }
+            }
+        }
+        "remark" => {
+            let flags = split(&args[1..], &["--slot"], &[])?;
+            require(&flags.positionals, 1, &["<game>"])?;
+            if !is_game_id(flags.positionals[0]) {
+                return Err(Error::Usage("invalid <game> id".into()));
+            }
+            Command::Remark {
+                game: selected_game(flags.positionals[0], &flags)?,
             }
         }
         "status" => {
@@ -970,6 +987,7 @@ pub fn needs_server(command: &Command) -> bool {
             | Command::PullAnyway { .. }
             | Command::Push { .. }
             | Command::Checkpoint { .. }
+            | Command::Remark { .. }
             | Command::Status { .. }
             | Command::History { .. }
             | Command::Repair { .. }
@@ -1023,6 +1041,7 @@ pub fn command_name(command: &Command) -> &'static str {
     match command {
         Command::Pull { .. } | Command::PullAnyway { .. } => "pull",
         Command::Push { .. } | Command::Checkpoint { .. } => "push",
+        Command::Remark { .. } => "remark",
         Command::Status { .. } | Command::GlobalStatus => "status",
         Command::SignOut => "sign-out",
         Command::SyncOff => "sync-off",
@@ -1054,6 +1073,7 @@ Commands:
   pull    <game> [--manifest <file>] [--saves-dir <dir>] [--slot <n>] [--resolve keep-server|keep-local]
   push    <game> [--manifest <file>] [--saves-dir <dir>] [--slot <n>] [--resolve keep-server|keep-local] [--checkpoint]
   status  [<game> [--manifest <file>] [--saves-dir <dir>] [--slot <n>]]
+  remark  <game> [--slot <n>]
   sign-out
   sync-off
   history <game> [--slot <n>]
@@ -1073,6 +1093,7 @@ Commands:
   panel   [--port <n>] [--no-open]
   game-files plan     <app-id> --dest <dir> --state <dir> [--legacy-root <root>]
   game-files download <app-id> --dest <dir> --state <dir> [--chunk <bytes>] [--retries <n>] [--legacy-root <root>]
+  game-files installed <app-id> --dest <dir> --state <dir>
   game-files cleanup  --state <dir>
   game-files manifest <app-id> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>]
   game-files publish  <app-id> <os> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>]
@@ -1513,10 +1534,11 @@ fn guess_command(args: &[String]) -> String {
     {
         return game_files::guess_name(args);
     }
-    const NAMES: [&str; 21] = [
+    const NAMES: [&str; 22] = [
         "pull",
         "push",
         "status",
+        "remark",
         "history",
         "repair",
         "restore",
@@ -1583,6 +1605,7 @@ fn execute(command: Command, stdin: &mut dyn Read, cx: &Context) -> Result<Outco
         Command::Checkpoint { game, resolve } => {
             sync_command("checkpoint", &game, resolve, false, cx)
         }
+        Command::Remark { game } => remark_command(&game, cx),
         Command::Status { game } => status(&game, cx),
         Command::GlobalStatus => global_status(cx),
         Command::SignOut => sign_out(cx),
@@ -1638,9 +1661,9 @@ fn panel_command(port: Option<u16>, open: bool, json: bool, stdout: &mut dyn Wri
         let mut sink = out.borrow_mut();
         let _ = writeln!(sink, "{line}");
     };
-    let run_line = |args: &[String]| -> (i32, Vec<u8>) {
+    let run_line = |args: &[String], mut stdin: &[u8]| -> (i32, Vec<u8>) {
         let mut captured = Vec::new();
-        let code = run(args, &mut std::io::empty(), &mut captured);
+        let code = run(args, &mut stdin, &mut captured);
         (code, captured)
     };
     match crate::panel::serve(port, open, &announce, &run_line) {
@@ -1940,6 +1963,35 @@ fn sync_command(
     Ok(outcome(command, &report, text, code))
 }
 
+/// `remark <game>` (#504): retry the open-elsewhere mark a checkpoint could not write back. The
+/// game id alone is used; when the mark-waiting flag is not set `sync::remark` touches no server.
+fn remark_command(game: &str, cx: &Context) -> Result<Outcome> {
+    let config = load_config(cx)?;
+    let result = with_remote(&config, cx, |remote| {
+        let s = session(&config, remote, cx)?;
+        sync::remark(&s, game, cx.store)
+    })?;
+    let data = api::RemarkData {
+        outcome: match result {
+            sync::RemarkOutcome::NotWaiting => api::RemarkOutcome::NothingToDo,
+            sync::RemarkOutcome::Kept => api::RemarkOutcome::Kept,
+            sync::RemarkOutcome::Elsewhere => api::RemarkOutcome::Elsewhere,
+            sync::RemarkOutcome::MovedOn => api::RemarkOutcome::MovedOn,
+        },
+    };
+    let text = match data.outcome {
+        api::RemarkOutcome::NothingToDo => "No mark is waiting.".to_string(),
+        api::RemarkOutcome::Kept => "Wrote this device's open-elsewhere mark.".to_string(),
+        api::RemarkOutcome::Elsewhere => {
+            "Another device has the game open; its mark was left alone.".to_string()
+        }
+        api::RemarkOutcome::MovedOn => {
+            "Another device pushed a newer revision; no mark was written.".to_string()
+        }
+    };
+    Ok(outcome("remark", &data, text, 0))
+}
+
 fn status(arg: &GameArg, cx: &Context) -> Result<Outcome> {
     let config = load_config(cx)?;
     let game = load_game(arg, cx)?;
@@ -2197,11 +2249,24 @@ fn sign_in_accounts(cx: &Context) -> Result<BTreeSet<String>> {
 }
 
 fn sign_out(cx: &Context) -> Result<Outcome> {
+    let mut leftover: Vec<String> = Vec::new();
     for account in sign_in_accounts(cx)? {
-        cx.creds.delete(&account)?;
+        if cx.creds.delete(&account).is_err() {
+            leftover.push(account);
+        }
     }
-    clear_game_files_sign_in(cx.store, cx.creds)?;
+    if let Some(account) = clear_game_files_sign_in(cx.store, cx.creds)? {
+        leftover.push(account);
+    }
+    if !leftover.is_empty() {
+        return Err(Error::Credentials(format!(
+            "signed out, but the {} credential store still holds: {}",
+            cx.creds.kind(),
+            leftover.join(", ")
+        )));
+    }
     cx.store.clear_config()?;
+    cx.store.clear_all_mark_waiting()?;
     Ok(outcome(
         "sign-out",
         &serde_json::json!({}),
@@ -2273,6 +2338,7 @@ fn sync_off(cx: &Context) -> Result<Outcome> {
 
     cx.store.clear_config()?;
     cx.store.clear_all_push_waiting()?;
+    cx.store.clear_all_mark_waiting()?;
     cx.store.clear_all_sessions()?;
     cx.store.clear_all_pending()?;
 
@@ -2296,16 +2362,25 @@ fn sync_off_outcome() -> Outcome {
 }
 
 /// A new sign-in, or a sign-out, replaces what "turn off save sync" kept for game installs: the
-/// record's game-files account and the record. The delete is best effort, like ACNH's `signedIn`.
-fn clear_game_files_sign_in(store: &LocalStore, creds: &dyn CredentialStore) -> Result<()> {
+/// record's game-files account and the record. The delete is best effort, like ACNH's
+/// `signedIn`; the record is cleared regardless, and the account whose delete failed is
+/// returned, if any.
+fn clear_game_files_sign_in(
+    store: &LocalStore,
+    creds: &dyn CredentialStore,
+) -> Result<Option<String>> {
+    let mut leftover = None;
     if let Some(setup) = store.load_game_files_setup()? {
         if let Ok(service) = Service::from_server(&setup.server) {
             if let Ok(account) = service::game_files_account(service, &setup.user) {
-                let _ = creds.delete(&account);
+                if creds.delete(&account).is_err() {
+                    leftover = Some(account);
+                }
             }
         }
     }
-    store.clear_game_files_setup()
+    store.clear_game_files_setup()?;
+    Ok(leftover)
 }
 
 /// Switching service or account starts fresh (docs/adr/0002-storage-backends.md): the credentials
@@ -2517,7 +2592,7 @@ fn sign_in_client(
 fn sign_in_message(service: Service, pending: &Pending) -> String {
     match (service, &pending.user_code) {
         (Service::Gdrive, Some(code)) => format!(
-            "On a phone or computer, open {} and enter {code}. Then run setup --service gdrive --finish.",
+            "On a phone or computer, open {} and enter {code}. Then the panel finishes sign-in by itself; on the command line, run save-relay setup --service gdrive --finish.",
             pending.url
         ),
         _ => format!(

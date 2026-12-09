@@ -66,6 +66,15 @@ class SaveRelay(
         take(nativeCheckpoint(manifestJson, savesDir, resolve))
 
     /**
+     * Retries this device's open-elsewhere mark when a checkpoint could not write it back
+     * (#504). Call it on resume (the app is back in front), before [pull], with the game id. When
+     * [status]'s `data.mark_waiting` is false it does nothing and touches no server. The `remark`
+     * envelope's `data.outcome` is `nothing_to_do`, `kept`, `elsewhere` or `moved_on`; a failed
+     * write or an unreachable server keeps the flag for the next try.
+     */
+    fun remark(game: String?): String = take(nativeRemark(game))
+
+    /**
      * The final push of an activity that is being destroyed: [push] on a worker, waited for at
      * most [timeoutMs] (more than 0; defaults to [FINAL_PUSH_TIMEOUT_MS], 3000 ms), so the caller
      * never hangs. Returns a `push` envelope (`ok: true`) with `data.state`:
@@ -216,6 +225,18 @@ class SaveRelay(
         trackedDownload("game-files-download") {
             take(nativeGameFilesDownload(appId, destDir, stateDir))
         }
+
+    /**
+     * Whether [appId] is installed in [destDir] with its state in [stateDir]. Offline: reads
+     * those two folders only and makes no network request. It takes the state lock, so it may
+     * block while it finishes an interrupted update; a download holding the lock answers `busy`.
+     * Without an interrupted update it checks file sizes only (never contents), so it is safe on
+     * the UI thread. `data` is `app_id`, `ready`, `busy`, `missing` (the first missing or
+     * wrong-size file, when one is) and `hint` (a missing record points at one complete run to
+     * adopt the files).
+     */
+    fun gameFilesInstalled(appId: String?, destDir: String?, stateDir: String?): String =
+        take(nativeGameFilesInstalled(appId, destDir, stateDir))
 
     /**
      * [gameFilesPlan] for an app whose files sit in a legacy folder (`legacyRoot`, for ACNH
@@ -449,6 +470,8 @@ class SaveRelay(
         resolve: String?,
     ): Long
 
+    private external fun nativeRemark(game: String?): Long
+
     private external fun nativePushBounded(
         manifestJson: String?,
         savesDir: String?,
@@ -504,6 +527,12 @@ class SaveRelay(
     ): Long
 
     private external fun nativeGameFilesDownload(
+        appId: String?,
+        destDir: String?,
+        stateDir: String?,
+    ): Long
+
+    private external fun nativeGameFilesInstalled(
         appId: String?,
         destDir: String?,
         stateDir: String?,
@@ -574,7 +603,7 @@ class SaveRelay(
         const val INTERFACE_VERSION = 1
 
         /** The game-file interface version this wrapper was written against (`save_relay_game_files_version`). */
-        const val GAME_FILES_VERSION = 2
+        const val GAME_FILES_VERSION = 3
 
         /** The wait [pushBounded] uses by default: what a destroyed activity can spare. */
         const val FINAL_PUSH_TIMEOUT_MS = 3000

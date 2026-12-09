@@ -58,6 +58,12 @@ pub enum GameFilesCommand {
         expect_build_ids: Vec<String>,
         expect_abi: Option<String>,
     },
+    /// `game-files installed <app-id> --dest <dir> --state <dir>`
+    Installed {
+        app_id: String,
+        dest: PathBuf,
+        state: PathBuf,
+    },
     /// `game-files cleanup --state <dir>`
     Cleanup { state: PathBuf },
     /// `game-files manifest <app-id> --folder <dir> [--build-id <label>] [--abi <label>]
@@ -87,6 +93,7 @@ impl GameFilesCommand {
         match self {
             GameFilesCommand::Plan { .. } => "game-files-plan",
             GameFilesCommand::Download { .. } => "game-files-download",
+            GameFilesCommand::Installed { .. } => "game-files-installed",
             GameFilesCommand::Cleanup { .. } => "game-files-cleanup",
             GameFilesCommand::Manifest { .. } => "game-files-manifest",
             GameFilesCommand::Publish { .. } => "game-files-publish",
@@ -100,7 +107,7 @@ pub(super) fn guess_name(args: &[String]) -> String {
     let mut words = args.iter().filter(|a| a.as_str() != "--json");
     words.next();
     match words.next().map(String::as_str) {
-        Some(sub @ ("plan" | "download" | "cleanup" | "manifest" | "publish")) => {
+        Some(sub @ ("plan" | "download" | "installed" | "cleanup" | "manifest" | "publish")) => {
             format!("game-files-{sub}")
         }
         _ => "game-files".to_string(),
@@ -111,7 +118,7 @@ pub(super) fn guess_name(args: &[String]) -> String {
 pub(super) fn parse(args: &[&str]) -> Result<GameFilesCommand> {
     let Some((sub, rest)) = args.split_first() else {
         return Err(Error::Usage(
-            "game-files needs plan, download, cleanup, manifest or publish".into(),
+            "game-files needs plan, download, installed, cleanup, manifest or publish".into(),
         ));
     };
     match *sub {
@@ -187,6 +194,15 @@ pub(super) fn parse(args: &[&str]) -> Result<GameFilesCommand> {
                 expect_abi: expect_abi(&flags)?,
             })
         }
+        "installed" => {
+            let flags = super::split(rest, &["--dest", "--state"], &[])?;
+            super::require(&flags.positionals, 1, &["<app-id>"])?;
+            Ok(GameFilesCommand::Installed {
+                app_id: app_id(flags.positionals[0])?,
+                dest: folder(&flags, "--dest")?,
+                state: folder(&flags, "--state")?,
+            })
+        }
         "cleanup" => {
             let flags = super::split(rest, &["--state"], &[])?;
             super::require(&flags.positionals, 0, &[])?;
@@ -232,7 +248,7 @@ pub(super) fn parse(args: &[&str]) -> Result<GameFilesCommand> {
             })
         }
         other => Err(Error::Usage(format!(
-            "unknown game-files command '{other}': use plan, download, cleanup, manifest or publish"
+            "unknown game-files command '{other}': use plan, download, installed, cleanup, manifest or publish"
         ))),
     }
 }
@@ -921,6 +937,33 @@ pub(super) fn execute(
                 bytes_fetched: report.bytes_fetched,
             };
             Ok(outcome("game-files-download", &data, text, code))
+        }
+        GameFilesCommand::Installed {
+            app_id,
+            dest,
+            state,
+        } => {
+            // An offline answer: the engine reads the state folder and the game folder only.
+            refuse_overlaps(Some(dest), state, cx.store, cx)?;
+            let installed = engine::installed(app_id, dest, state)?;
+            let text = if installed.busy {
+                format!(
+                    "{}: busy: another download is using this state folder; ask again when it finishes.",
+                    installed.app_id
+                )
+            } else if installed.ready {
+                format!("{}: ready.", installed.app_id)
+            } else if let Some(path) = installed.missing.as_deref() {
+                format!(
+                    "{}: not ready: {path} is missing or the wrong size.",
+                    installed.app_id
+                )
+            } else if let Some(hint) = installed.hint.as_deref() {
+                format!("{}: not ready: {hint}.", installed.app_id)
+            } else {
+                format!("{}: not ready.", installed.app_id)
+            };
+            Ok(outcome("game-files-installed", &installed, text, 0))
         }
         GameFilesCommand::Cleanup { state } => {
             refuse_overlaps(None, state, cx.store, cx)?;

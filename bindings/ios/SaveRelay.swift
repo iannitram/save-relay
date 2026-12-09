@@ -287,7 +287,7 @@ public final class SaveRelay {
 
     /// The game-file interface version this wrapper was written against
     /// (`save_relay_game_files_version`).
-    public static let gameFilesVersion: Int32 = 2
+    public static let gameFilesVersion: Int32 = 3
     /// The `error.code` of a game-files answer when the service answers but this network blocks
     /// the host that serves the file bytes (class "fatal"; `error.message` ends with the host
     /// name). A device that is only offline gets "server_unreachable" (class "retryable").
@@ -402,6 +402,17 @@ public final class SaveRelay {
                     )
                 }
             }
+        }
+    }
+
+    /// Retry this device's open-elsewhere mark when a checkpoint could not write it back (#504).
+    /// Call it on resume (the app is back in front), before `pull`, with the game id. When
+    /// `status`'s `data.mark_waiting` is false it does nothing and touches no server. The `remark`
+    /// envelope's `data.outcome` is `nothing_to_do`, `kept`, `elsewhere` or `moved_on`; a failed
+    /// write or an unreachable server keeps the flag for the next try.
+    public func remark(game: String?) -> String {
+        withOptionalCString(game) { gamePointer in
+            takeString(save_relay_remark(gamePointer))
         }
     }
 
@@ -644,6 +655,23 @@ public final class SaveRelay {
             withOptionalCString(destDir) { destPointer in
                 withOptionalCString(stateDir) { statePointer in
                     takeString(save_relay_game_files_download(appPointer, destPointer, statePointer))
+                }
+            }
+        }
+    }
+
+    /// Whether `appId` is installed in `destDir` with its state in `stateDir`. Offline: reads
+    /// those two folders only and makes no network request. It takes the state lock, so it may
+    /// block while it finishes an interrupted update; a download holding the lock answers `busy`.
+    /// Without an interrupted update it checks file sizes only (never contents), so it is safe on
+    /// the UI thread. `data` is `app_id`, `ready`, `busy`, `missing` (the first missing or
+    /// wrong-size file, when one is) and `hint` (a missing record points at one complete run to
+    /// adopt the files).
+    public func gameFilesInstalled(appId: String?, destDir: String?, stateDir: String?) -> String {
+        withOptionalCString(appId) { appPointer in
+            withOptionalCString(destDir) { destPointer in
+                withOptionalCString(stateDir) { statePointer in
+                    takeString(save_relay_game_files_installed(appPointer, destPointer, statePointer))
                 }
             }
         }

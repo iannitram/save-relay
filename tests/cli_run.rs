@@ -427,6 +427,7 @@ fn push_pull_status_history_restore_envelopes() {
             "held",
             "pending",
             "push_waiting",
+            "mark_waiting",
         ])
     );
     assert_eq!(data["service"], "nextcloud");
@@ -434,6 +435,7 @@ fn push_pull_status_history_restore_envelopes() {
     assert_eq!(data["would"], "noop");
     assert_eq!(data["last_synced_revision"], 1);
     assert_eq!(data["local_changed"], false);
+    assert_eq!(data["mark_waiting"], false);
 
     machine.store.save_pending(&waiting_conflict()).unwrap();
     let (code, envelope) = machine.json(&format!("status {flags}"), T0 + 60);
@@ -475,12 +477,17 @@ fn push_pull_status_history_restore_envelopes() {
             "new_entry",
             "backup",
             "counts",
-            "message"
+            "message",
+            "safety_copy"
         ])
     );
     assert_eq!(data["entry"], "20261031T195100Z-tablet");
     assert_eq!(data["revision"], 2);
     assert!(data["backup"].is_string());
+    assert!(
+        data["safety_copy"].is_string(),
+        "a restore names the copy of the files it replaced"
+    );
     assert_eq!(
         fs::read_to_string(machine.root.join("saves/slot1.sav")).unwrap(),
         "chapter one"

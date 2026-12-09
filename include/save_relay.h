@@ -100,7 +100,7 @@ char *save_relay_init(const SaveRelayHost *host);
  * lpt0-9). There is no separate slot argument in this interface: for a game with save slots,
  * put "<game id>-slot-<n>" (n from 1 to 10; the desktop CLI's `--slot <n>` makes the same
  * form) directly in `manifest_json`'s `id`, pass that slot's folder as `saves_dir`, and pass
- * the same "<game id>-slot-<n>" to save_relay_history. The full suffixed id must still fit the
+ * the same "<game id>-slot-<n>" to save_relay_history and save_relay_remark. The full suffixed id must still fit the
  * 64-character limit (so a base id used with slots 1-10 is at most 56 characters, or 57 for
  * 1-9). Each slot then has its own server folder, revision, history, open-elsewhere mark and
  * local record. Check that `data.game` in sync/history reports (including conflict and held)
@@ -108,8 +108,8 @@ char *save_relay_init(const SaveRelayHost *host);
  *
  * Save sync holds one OS file lock per game (<data>/locks/<game>.lock) for the length of
  * save_relay_pull, save_relay_pull_anyway, save_relay_push, save_relay_push_bounded,
- * save_relay_checkpoint and save_relay_restore. A second sync of the same game waits up to
- * 10 seconds and then answers error code "busy" (class "retryable"; CLI exit code 1).
+ * save_relay_checkpoint, save_relay_remark and save_relay_restore. A second sync of the same game
+ * waits up to 10 seconds and then answers error code "busy" (class "retryable"; CLI exit code 1).
  * Calls for different games never wait on each other. See THREADING below.
  *
  * `resolve` is NULL, "keep-server" or "keep-local" (the answer to a `conflict`). Before a pull
@@ -130,6 +130,19 @@ char *save_relay_status(const char *manifest_json, const char *saves_dir);
  * session (owner ruling 2026-12-05, "Keep the lock until quit"). Only save_relay_push, the real
  * quit, clears the mark. Arguments and envelope as save_relay_push (command "push"). */
 char *save_relay_checkpoint(const char *manifest_json, const char *saves_dir, const char *resolve);
+
+/* A delayed write of this device's open-elsewhere mark (#504): a phone app's retry. A checkpoint
+ * that could not write the mark back (the write failed, or the server was unreachable) leaves
+ * save_relay_status's data.mark_waiting true. Call save_relay_remark on resume (the app is back in
+ * front), before save_relay_pull, with the game id. When the flag is not set it does nothing and
+ * touches no server. Returns the `remark` envelope; data.outcome is:
+ *   - "nothing_to_do": the mark-waiting flag was not set.
+ *   - "kept": this device's mark is on the server (written now, or already there).
+ *   - "elsewhere": another device's mark is there; it was left alone.
+ *   - "moved_on": another device pushed a newer revision; nothing was written.
+ * A failed write or an unreachable server keeps the flag for the next try. Adding a function does
+ * not change the interface version (docs/adr/0007-compatibility-rule.md). */
+char *save_relay_remark(const char *game);
 
 /* The final push of an app that is ending (an Android activity being destroyed, an iOS app in
  * applicationWillTerminate): save_relay_push on a worker thread, waited for at most `timeout_ms`
@@ -163,7 +176,10 @@ char *save_relay_history(const char *game);
 
 /* `restore <game> <entry>` (command "restore"): the saves of history entry `entry` become the
  * server's newest revision and are written into `saves_dir`; unsynced local changes are kept
- * first as an entry (data.backup). */
+ * first as an entry (data.backup). Before it replaces a save it copies it into
+ * `<data>/save-relay/safety/<game>/<UTC stamp>/` and `data.safety_copy` names that folder, as a
+ * pull's does; a failed copy, or a save the game wrote since the scan, answers error code "io"
+ * with nothing replaced and the server unchanged (K6, #459). */
 char *save_relay_restore(const char *manifest_json, const char *saves_dir, const char *entry);
 
 /* `where` (command "where"): every game this device remembers, with the device that has it open
@@ -207,7 +223,7 @@ char *save_relay_sign_in_finish(const char *redirect_url);
  * Game files (docs/assets.md, #305, #309, #310): resumable download of an app's files.
  *
  * VERSION. save_relay_game_files_version() returns the version of this part of the interface
- * (2). Within one version no signature, envelope command or error code listed here changes; a
+ * (3). Within one version no signature, envelope command or error code listed here changes; a
  * host built against this header may compare the number at start-up and refuse a library that
  * answers something else. Version 1 (1.0.0-rc.3) had the first seven functions below, read only
  * `game-files/<app_id>/`, and had no "storage_full". Version 2 adds, and changes no signature:
@@ -221,7 +237,10 @@ char *save_relay_sign_in_finish(const char *redirect_url);
  * null for none) and `expect_abi` (the runtime ABI this host accepts, compared exactly;
  * null for none) after the arguments of the function they extend, and a manifest whose
  * `build_id` or `nx_game_abi` is not one the caller expects is refused (error code
- * "incompatible_game_files", class "fatal") before any range request.
+ * "incompatible_game_files", class "fatal") before any range request. Version 3 adds, and
+ * changes no signature: save_relay_game_files_installed, an offline check of whether a game is
+ * installed (the same data as `save-relay game-files installed`); it may block while it finishes
+ * an interrupted update, but without one it reads only file sizes.
  *
  * SERVICE. The files come from whichever service this device is signed in to or set up for, in
  * its folder: Dropbox's App folder, the Nextcloud account's WebDAV files root, or My Drive under
@@ -267,7 +286,7 @@ char *save_relay_sign_in_finish(const char *redirect_url);
  * on a game lock); call them from a worker thread (a foreground service on Android, a background
  * queue or task on iOS), never from the UI thread.
  * Save sync (save_relay_pull, save_relay_pull_anyway, save_relay_push, save_relay_push_bounded,
- * save_relay_checkpoint, save_relay_restore): two calls for one game serialize through the
+ * save_relay_checkpoint, save_relay_remark, save_relay_restore): two calls for one game serialize through the
  * per-game OS file lock (<data>/locks/<game>.lock); a second call waits up to 10 seconds and
  * then answers error code "busy" (class "retryable"; CLI exit code 1). Calls for different
  * games do not wait on each other and may run at once. Aside from save_relay_push_bounded
@@ -368,7 +387,7 @@ char *save_relay_sign_in_finish(const char *redirect_url);
  * one chunk in memory (4 MiB by default), never a file.
  * ------------------------------------------------------------------------------------------- */
 
-/* The version of the game-files interface above: 2. Not an envelope; no allocation. */
+/* The version of the game-files interface above: 3. Not an envelope; no allocation. */
 int save_relay_game_files_version(void);
 
 /* What a download would do, from file sizes only; changes nothing. data: remote_root (the
@@ -382,6 +401,18 @@ char *save_relay_game_files_plan(const char *app_id, const char *dest_dir, const
  * One download runs at a time per process (error code "busy"). */
 char *save_relay_game_files_download(const char *app_id, const char *dest_dir,
                                      const char *state_dir);
+
+/* Whether `app_id` is installed in `dest_dir` with its state in `state_dir`. Offline: it reads
+ * those two folders only and makes no network request. data: app_id, ready, busy, missing (the
+ * first recorded file missing or the wrong size, when one is) and hint (when there is one; a
+ * missing record points at one complete run to adopt the files). It takes the state lock, so it
+ * may block while it finishes an interrupted update, and a download in this process holding the
+ * lock answers busy without waiting. Without an interrupted update it checks file sizes only
+ * (never a file's contents), so it is safe on a UI thread. This differs from the compatibility
+ * call save_relay_game_files_status below, which hashes every file against an inline manifest.
+ * Since version 3 (#502). */
+char *save_relay_game_files_installed(const char *app_id, const char *dest_dir,
+                                      const char *state_dir);
 
 /* data: the latest progress of the running or last download (state, app_id, files_done,
  * files_total, bytes_done, bytes_total, current), or null before any. Cheap; poll it twice a

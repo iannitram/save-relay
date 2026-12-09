@@ -898,6 +898,141 @@ fn a_checkpoint_keeps_the_mark_and_the_push_clears_it() {
     assert_eq!(bad["ok"], false, "{bad}");
 }
 
+/// A `MemoryRemote` that fails writes to a game's `playing.json` while `fail_marks` is set, as a
+/// checkpoint's write-back may fail (#504).
+struct FailMarkWrites {
+    inner: Arc<MemoryRemote>,
+    fail_marks: std::sync::atomic::AtomicBool,
+}
+
+impl FailMarkWrites {
+    fn new(inner: Arc<MemoryRemote>) -> Self {
+        Self {
+            inner,
+            fail_marks: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn set_failing(&self, failing: bool) {
+        self.fail_marks
+            .store(failing, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl save_relay::remote::Remote for FailMarkWrites {
+    fn list(&self, dir: &str) -> save_relay::error::Result<Vec<save_relay::remote::RemoteEntry>> {
+        self.inner.list(dir)
+    }
+    fn get(&self, path: &str) -> save_relay::error::Result<(Vec<u8>, String)> {
+        self.inner.get(path)
+    }
+    fn put(
+        &self,
+        path: &str,
+        bytes: &[u8],
+        pre: &save_relay::remote::Precondition,
+    ) -> save_relay::error::Result<String> {
+        if self.fail_marks.load(std::sync::atomic::Ordering::SeqCst)
+            && path.ends_with("/playing.json")
+        {
+            return Err(save_relay::Error::Unreachable("mark write failed".into()));
+        }
+        self.inner.put(path, bytes, pre)
+    }
+    fn mkcol(&self, dir: &str) -> save_relay::error::Result<()> {
+        self.inner.mkcol(dir)
+    }
+    fn copy(&self, from: &str, to: &str) -> save_relay::error::Result<()> {
+        self.inner.copy(from, to)
+    }
+    fn move_to(&self, from: &str, to: &str) -> save_relay::error::Result<()> {
+        self.inner.move_to(from, to)
+    }
+    fn delete(&self, path: &str) -> save_relay::error::Result<()> {
+        self.inner.delete(path)
+    }
+}
+
+/// #504: a checkpoint whose mark write-back fails sets `mark_waiting` in status; the app's
+/// `save_relay_remark` on resume writes the mark and clears the flag, and answers `nothing_to_do`
+/// when nothing waits.
+#[test]
+fn a_checkpoint_that_cannot_write_the_mark_is_remarked_and_cleared() {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let memory = Arc::new(MemoryRemote::new());
+    let server = Arc::new(FailMarkWrites::new(memory.clone()));
+    let phone = Device::new("phone-remark");
+    let playing = save_relay::layout::Layout::new("save-relay")
+        .unwrap()
+        .playing_path("ffi-game");
+
+    assert_eq!(phone.init_remote(server.clone())["ok"], true);
+    assert_eq!(setup("phone")["ok"], true);
+
+    // A quit push of the first revision leaves no mark (only a launch writes one).
+    std::fs::write(phone.saves().join("slot1.sav"), b"chapter one").unwrap();
+    assert_eq!(action(&push(&phone.saves(), None)), "pushed");
+    assert!(
+        memory.read(&playing).is_none(),
+        "a quit push clears the mark"
+    );
+
+    // The checkpoint uploads but cannot write the mark back; status reports it as waiting.
+    std::fs::write(phone.saves().join("slot1.sav"), b"chapter two").unwrap();
+    server.set_failing(true);
+    let saved = checkpoint(&phone.saves(), None);
+    assert_eq!(saved["command"], "push");
+    assert_eq!(action(&saved), "pushed");
+    assert!(
+        memory.read(&playing).is_none(),
+        "the failed write left no mark"
+    );
+    let status = envelope(unsafe {
+        save_relay_status(
+            c(MANIFEST).as_ptr(),
+            c(phone.saves().to_str().unwrap()).as_ptr(),
+        )
+    });
+    assert_eq!(status["data"]["mark_waiting"], true, "{status}");
+
+    // A remark while writes still fail reports the failure and keeps mark_waiting set.
+    let failed = envelope(unsafe { save_relay_remark(c("ffi-game").as_ptr()) });
+    assert_eq!(failed["ok"], false, "{failed}");
+    assert_eq!(failed["command"], "remark", "{failed}");
+    assert_eq!(failed["error"]["code"], "server_unreachable", "{failed}");
+    let still_waiting = envelope(unsafe {
+        save_relay_status(
+            c(MANIFEST).as_ptr(),
+            c(phone.saves().to_str().unwrap()).as_ptr(),
+        )
+    });
+    assert_eq!(
+        still_waiting["data"]["mark_waiting"], true,
+        "{still_waiting}"
+    );
+
+    // On resume, remark writes the mark and clears the flag.
+    server.set_failing(false);
+    let remarked = envelope(unsafe { save_relay_remark(c("ffi-game").as_ptr()) });
+    assert_eq!(remarked["ok"], true, "{remarked}");
+    assert_eq!(remarked["command"], "remark", "{remarked}");
+    assert_eq!(remarked["data"]["outcome"], "kept", "{remarked}");
+    assert!(memory.read(&playing).is_some(), "remark writes the mark");
+    let status = envelope(unsafe {
+        save_relay_status(
+            c(MANIFEST).as_ptr(),
+            c(phone.saves().to_str().unwrap()).as_ptr(),
+        )
+    });
+    assert_eq!(status["data"]["mark_waiting"], false, "{status}");
+
+    // Nothing waits now: nothing to do, and no server is touched.
+    let again = envelope(unsafe { save_relay_remark(c("ffi-game").as_ptr()) });
+    assert_eq!(again["ok"], true, "{again}");
+    assert_eq!(again["command"], "remark", "{again}");
+    assert_eq!(again["data"]["outcome"], "nothing_to_do", "{again}");
+}
+
 fn push_bounded(dir: &Path, timeout_ms: u32) -> Value {
     envelope(unsafe {
         save_relay_push_bounded(
@@ -1630,6 +1765,7 @@ fn the_new_calls_refuse_null_arguments_with_their_own_command() {
             "pull",
         ),
         (envelope(unsafe { save_relay_history(null) }), "history"),
+        (envelope(unsafe { save_relay_remark(null) }), "remark"),
         (
             envelope(unsafe { save_relay_restore(c(MANIFEST).as_ptr(), dir.as_ptr(), null) }),
             "restore",
@@ -1698,6 +1834,13 @@ fn the_new_calls_refuse_flag_shaped_arguments_as_usage() {
         let result = envelope(unsafe { save_relay_history(c(game).as_ptr()) });
         assert_eq!(result["ok"], false, "{game}: {result}");
         assert_eq!(result["command"], "history", "{game}: {result}");
+        assert_eq!(result["error"]["code"], "usage", "{game}: {result}");
+    }
+
+    for game in ["--json", "--slot", "-h", "Not A Game"] {
+        let result = envelope(unsafe { save_relay_remark(c(game).as_ptr()) });
+        assert_eq!(result["ok"], false, "{game}: {result}");
+        assert_eq!(result["command"], "remark", "{game}: {result}");
         assert_eq!(result["error"]["code"], "usage", "{game}: {result}");
     }
 }

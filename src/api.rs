@@ -127,6 +127,30 @@ pub struct StatusData {
     /// sends them first, or asks (#365).
     #[serde(default)]
     pub push_waiting: bool,
+    /// A checkpoint could not write this machine's open-elsewhere mark back (the write failed,
+    /// or the server was unreachable), so a later `remark` or checkpoint writes it (#490).
+    #[serde(default)]
+    pub mark_waiting: bool,
+}
+
+/// What `remark` did with this machine's open-elsewhere mark (#504).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemarkOutcome {
+    /// The mark-waiting flag was not set: nothing to do, and no server was touched.
+    NothingToDo,
+    /// This machine's mark is on the server.
+    Kept,
+    /// Another machine's mark is there; it was left alone.
+    Elsewhere,
+    /// Another machine pushed a newer revision; nothing was written.
+    MovedOn,
+}
+
+/// `data` of `remark`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemarkData {
+    pub outcome: RemarkOutcome,
 }
 
 /// One row of `history`.
@@ -192,6 +216,10 @@ pub struct RestoreData {
     pub backup: Option<String>,
     pub counts: Counts,
     pub message: String,
+    /// The folder holding the local files this restore replaced, as they were (K6:
+    /// `<data>/save-relay/safety/<game>/<UTC stamp>/`); `null` when nothing was replaced.
+    #[serde(default)]
+    pub safety_copy: Option<String>,
 }
 
 /// `data` of `setup`. Never the password or a token.
@@ -233,7 +261,7 @@ pub struct WhereGame {
     pub held: Option<Held>,
     /// The server's current saves; `null` when nothing was pushed yet.
     pub server: Option<Side>,
-    /// This machine's safety copies of the files pulls replaced (K6), newest first.
+    /// This machine's safety copies of the files pulls and restores replaced (K6), newest first.
     #[serde(default)]
     pub safety_copies: Vec<String>,
 }

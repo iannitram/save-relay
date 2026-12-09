@@ -673,6 +673,29 @@ pub unsafe extern "C" fn save_relay_checkpoint(
     })
 }
 
+/// Retry the open-elsewhere mark a checkpoint could not write back (#504). Call it on resume (the
+/// app is back in front), before `save_relay_pull`, with the game id. When `save_relay_status`'s
+/// `data.mark_waiting` is false it does nothing and touches no server. Returns the `--json`
+/// envelope (`remark`); `data.outcome` is `nothing_to_do`, `kept`, `elsewhere` or `moved_on`.
+///
+/// # Safety
+/// `game` is null (refused) or a NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn save_relay_remark(game: *const c_char) -> *mut c_char {
+    guard("remark", || {
+        let game = text(game, "game")?;
+        // The CLI's own check and words, before the id can be read as a flag.
+        if crate::manifest::check_id(game).is_err() {
+            return Err(Error::Usage("invalid <game> id".into()));
+        }
+        run_json(
+            "remark",
+            vec!["remark".into(), game.into(), "--json".into()],
+            None,
+        )
+    })
+}
+
 /// Set while a `save_relay_push_bounded` push runs, so a second one does not queue behind it.
 static FINAL_PUSH: AtomicBool = AtomicBool::new(false);
 
@@ -867,7 +890,9 @@ pub unsafe extern "C" fn save_relay_history(game: *const c_char) -> *mut c_char 
 
 /// Restore `manifest_json`'s game from the history entry `entry` into `saves_dir`: the `--json`
 /// envelope of `restore` (`restore`, `RestoreData`). Unsynced local changes are kept first as a
-/// history entry (`data.backup`).
+/// history entry (`data.backup`); a safety copy of the local files it replaces is named in
+/// `data.safety_copy`, and a save the game wrote since the scan answers `io` with nothing
+/// replaced and the server unchanged (K6).
 ///
 /// # Safety
 /// Each pointer is null (refused) or a NUL-terminated string.
@@ -1144,8 +1169,10 @@ pub const INTERFACE_VERSION: c_int = 1;
 /// Raised only for a change a host must notice; existing signatures never change within one.
 /// 1 shipped in 1.0.0-rc.3. 2 (#371): the standard layout is `game-files/<app_id>/<os>/` (the
 /// flat folder of version 1 is still read in place), the two `_legacy` calls exist, plan data
-/// carries `remote_root` and `bytes_free`, and the error code `storage_full` exists.
-pub const GAME_FILES_ABI_VERSION: c_int = 2;
+/// carries `remote_root` and `bytes_free`, and the error code `storage_full` exists. 3 (#502)
+/// adds `save_relay_game_files_installed`, the offline installed check behind the engine's
+/// `installed`, which may finish an interrupted update but otherwise reads only file sizes.
+pub const GAME_FILES_ABI_VERSION: c_int = 3;
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
@@ -1421,6 +1448,41 @@ pub unsafe extern "C" fn save_relay_game_files_download(
     })
 }
 
+/// Whether `app_id` is installed in `dest_dir` with its state in `state_dir`: the envelope
+/// `game-files-installed` whose `data` is the engine's `Installed` (`app_id`, `ready`, `busy`,
+/// the first missing or wrong-size file as `missing`, and the adopt `hint`). Offline: it reads
+/// the state and game folders only and makes no network request. It takes the state lock, so it
+/// may block while it finishes an interrupted update; a download in this process holding the
+/// lock answers `busy` without waiting. Without an interrupted update it checks sizes only and
+/// never a file's contents, so it is safe on a UI thread. This differs from the compatibility
+/// call `save_relay_game_files_status`, which hashes every file and takes an inline manifest.
+///
+/// # Safety
+/// Each pointer is null (refused) or a NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn save_relay_game_files_installed(
+    app_id: *const c_char,
+    dest_dir: *const c_char,
+    state_dir: *const c_char,
+) -> *mut c_char {
+    guard("game-files-installed", || {
+        let (app_id, dest, state) = (
+            text(app_id, "app_id")?,
+            text(dest_dir, "dest_dir")?,
+            text(state_dir, "state_dir")?,
+        );
+        // The host must be initialised like every other game-files call, but its folders and
+        // network are not used: the engine reads the two given folders only.
+        let _host = host()?;
+        let installed = engine::installed(
+            app_id,
+            std::path::Path::new(dest),
+            std::path::Path::new(state),
+        )?;
+        Ok(api::success("game-files-installed", &installed))
+    })
+}
+
 /// `save_relay_game_files_download` for an app whose files sit in a legacy folder the host
 /// names (see `save_relay_game_files_plan_legacy`). The same rules: it blocks, one download
 /// runs at a time per process, a cancel keeps the checkpoint and a later call continues. A
@@ -1661,7 +1723,7 @@ pub extern "C" fn save_relay_interface_version() -> c_int {
     INTERFACE_VERSION
 }
 
-/// The version of the game-files functions (`GAME_FILES_ABI_VERSION`, 2 today): a host built
+/// The version of the game-files functions (`GAME_FILES_ABI_VERSION`, 3 today): a host built
 /// against one header can check at start-up that the library it loaded speaks the same one.
 #[no_mangle]
 pub extern "C" fn save_relay_game_files_version() -> c_int {

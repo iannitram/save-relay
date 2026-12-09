@@ -70,6 +70,7 @@ These are the moments an Android app calls save-relay, as ACNH-Universal's Andro
 | App goes to the background (`onPause` / `APP_CMD_PAUSE`) | `checkpoint` on a worker thread; return at once | The saves go up, but this device keeps its mark and its play session: another device still sees the game as open here (#364). The process may be frozen or killed right after, so never block the main thread on it. |
 | Game quits, or the activity is destroyed | `pushBounded`, default wait 3000 ms | The real quit: a successful push clears the mark. The library raises `push_waiting` before starting its worker; if the wait runs out, the worker continues while the process lives. See the bounded final push section below. |
 | Next start | `status`, then `pull` | If `data.push_waiting` is true, `pull` uploads the local saves first. The library's durable flag records an unfinished push. |
+| The app is back in front (resume), before a pull | `remark(game)` on a worker thread | If a checkpoint could not write this device's open-elsewhere mark back, `data.mark_waiting` in `status` is true; `remark` retries the write and clears it (`data.outcome` is `kept`, `elsewhere`, `moved_on` or `nothing_to_do`, #504). When the flag is not set it does nothing and touches no server. |
 | A restart or "back to the start screen" inside the app | the bounded push above, after saying "Saving..." on screen | Draw the notice before the push starts: a blank pause of seconds reads as a crash. |
 
 - **One sync at a time.** Run the pull, the background push and the final push through one lock in the app, and let only the first caller run the final push (the others return at once).
@@ -205,3 +206,31 @@ Inner push failures within `timeoutMs` and invalid arguments (such as `timeoutMs
 ### `push_waiting` flag
 
 Before `pushBounded` spawns its worker (and before `push` or `checkpoint` sends any request), the library writes a durable `push-waiting/<game>.json` marker in the app's data folder; it clears the marker once a sync leaves the saves in step with the server. `status` reports it as `data.push_waiting`. If the OS kills the process after `late` or mid-push, the next launch sees `push_waiting: true` in `status` and its `pull` uploads the local saves first. Keep the application-level `SaveRelay` singleton alive across shutdown rather than calling `close()` while a `late` push may still be running.
+
+## The debug harness (device checks over adb)
+
+`bindings/android/example/` is a test-only app for running save-relay calls on a real phone or tablet from adb, without a game app. Its first users are the hub's device check (#536) and the download job's (#518). CI's `bindings` job builds it in its "Build the debug harness APK (Android)" step, from the Kotlin binding and the `.aar`, with `bindings/android/example/build.sh` (kotlinc, `d8`, `aapt2`, `zipalign`, `apksigner`; no Gradle); the APK lands at `build/example/save-relay-check.apk` (download the job's artifact if the workflow uploads one, or run the script from a checkout).
+
+Never shipped in a release; debug key; no recorded device run yet.
+
+```sh
+# Install it over an arm64 device, then run one check; the activity finishes by itself.
+adb install -r save-relay-check.apk
+adb shell am start -n org.saverelay.example/.CheckActivity --es check interfaceVersion
+
+# Read the answer: one logcat line, or the file in the app's private folder.
+adb logcat -d -s SaveRelayCheck
+adb shell run-as org.saverelay.example cat files/results/interfaceVersion.json
+```
+
+Checks: `interfaceVersion`, `status`, `where`, `syncOff`, `list`.
+
+Each check returns the library's own JSON envelope and writes it to `<filesDir>/results/<check>.json` and one logcat line `RESULT <check> <json>`:
+
+- `interfaceVersion`: `{"ok":true,"command":"interface-version","data":{"version":N}}` from `SaveRelay.interfaceVersion()`.
+- `status`: `SaveRelay.accountStatus()` (whether this device is set up, and for which service and account).
+- `where`: `SaveRelay.whereOpen()` (every game this device remembers and who has it open).
+- `syncOff`: `SaveRelay.syncOff()` (turns save sync off but keeps a game-files setup).
+- `list`: names the checks, as `{"ok":true,"command":"list","data":{"checks":[...]}}`.
+
+An unknown check answers `{"ok":false,"error":{"code":"usage",...}}`. The extra `arg` is reserved for checks that take one; none do yet, so it is accepted and ignored. No secret is written to a result or a log line.

@@ -10,7 +10,9 @@ import types
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-spec = importlib.util.spec_from_file_location("save_relay_decky", Path(__file__).with_name("main.py"))
+spec = importlib.util.spec_from_file_location(
+    "save_relay_decky", Path(__file__).with_name("main.py")
+)
 backend = importlib.util.module_from_spec(spec)
 with patch.dict(sys.modules, {"decky": types.ModuleType("decky")}):
     spec.loader.exec_module(backend)
@@ -39,6 +41,7 @@ class TransferProgressTests(unittest.IsolatedAsyncioTestCase):
 
     def setUp(self):
         import tempfile
+
         self.folder = tempfile.mkdtemp()
         self.addCleanup(__import__("shutil").rmtree, self.folder, True)
         fake = Path(self.folder) / "save-relay"
@@ -48,13 +51,19 @@ class TransferProgressTests(unittest.IsolatedAsyncioTestCase):
             ("shutil.which", Mock(return_value=str(fake))),
             ("os.access", Mock(return_value=False)),
         ]:
-            patcher = patch.object(getattr(backend, target.split(".")[0]), target.split(".")[1], value)
+            patcher = patch.object(
+                getattr(backend, target.split(".")[0]), target.split(".")[1], value
+            )
             patcher.start()
             self.addCleanup(patcher.stop)
         env = patch.dict(os.environ, {"FAKE_DIR": self.folder})
         env.start()
         self.addCleanup(env.stop)
-        for name, value in [("STALL_TIMEOUT", 0.5), ("TRANSFER_CEILING", 20), ("PROGRESS_POLL", 0.05)]:
+        for name, value in [
+            ("STALL_TIMEOUT", 0.5),
+            ("TRANSFER_CEILING", 20),
+            ("PROGRESS_POLL", 0.05),
+        ]:
             patcher = patch.object(backend, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -70,7 +79,9 @@ class TransferProgressTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(envelope["error"]["message"], "save-relay timed out")
         self.assertLess(loop.time() - started, 10)
         pid = int((Path(self.folder) / "pid").read_text())
-        self.assertFalse(os.path.exists(f"/proc/{pid}"), "the stalled child was not reaped")
+        self.assertFalse(
+            os.path.exists(f"/proc/{pid}"), "the stalled child was not reaped"
+        )
 
 
 class BackendTests(unittest.IsolatedAsyncioTestCase):
@@ -85,15 +96,20 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
             ("shutil.which", Mock(return_value="/fake/save-relay")),
             ("os.access", Mock(return_value=False)),
         ]:
-            patcher = patch.object(getattr(backend, target.split(".")[0]), target.split(".")[1], value)
+            patcher = patch.object(
+                getattr(backend, target.split(".")[0]), target.split(".")[1], value
+            )
             patcher.start()
             self.addCleanup(patcher.stop)
 
     async def test_happy_path_preserves_exact_line_and_future_fields(self):
         self.assertEqual(await self.plugin.run("where", {}), self.line)
         self.spawn.assert_awaited_once_with(
-            "/fake/save-relay", "where", "--json",
-            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+            "/fake/save-relay",
+            "where",
+            "--json",
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
         )
 
@@ -107,24 +123,66 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
             ("pull", {"game": "g", "anyway": False}, ["g"]),
             ("answer", {"game": "g", "answer": "play-anyway"}, ["g", "play-anyway"]),
             ("steam-games", {"refresh": True}, ["--refresh"]),
-            ("install-wrap", {"app-ids": [42, 43], "remove": True}, ["42", "43", "--remove"]),
-            ("launch-option", {"appid": 42, "remove": True, "current": "-novid %command%"},
-             ["42", "--remove", "--current=-novid %command%"]),
-            ("setup", {"service": "gdrive", "no-browser": True}, ["--service", "gdrive", "--no-browser"]),
-            ("setup", {"service": "dropbox", "no-browser": True}, ["--service", "dropbox", "--no-browser"]),
-            ("picture", {"game": "g", "entry": "e"}, ["g", "e", "--out", "owned-output"]),
+            (
+                "install-wrap",
+                {"app-ids": [42, 43], "remove": True},
+                ["42", "43", "--remove"],
+            ),
+            (
+                "launch-option",
+                {"appid": 42, "remove": True, "current": "-novid %command%"},
+                ["42", "--remove", "--current=-novid %command%"],
+            ),
+            (
+                "setup",
+                {"service": "gdrive", "no-browser": True},
+                ["--service", "gdrive", "--no-browser"],
+            ),
+            (
+                "setup",
+                {"service": "gdrive", "no-browser": True, "finish": False},
+                ["--service", "gdrive", "--no-browser"],
+            ),
+            (
+                "setup",
+                {"service": "dropbox", "no-browser": True},
+                ["--service", "dropbox", "--no-browser"],
+            ),
+            (
+                "setup",
+                {"service": "gdrive", "finish": True},
+                ["--service", "gdrive", "--finish"],
+            ),
+            (
+                "setup",
+                {"service": "dropbox", "finish": True, "code": "abc"},
+                ["--service", "dropbox", "--finish"],
+            ),
+            (
+                "picture",
+                {"game": "g", "entry": "e"},
+                ["g", "e", "--out", "owned-output"],
+            ),
         ]
         for command, args, expected in cases:
             with self.subTest(command=command, args=args):
-                self.process.communicate.return_value = (json.dumps({"ok": True, "command": command, "data": {}}).encode(), None)
+                self.process.communicate.return_value = (
+                    json.dumps({"ok": True, "command": command, "data": {}}).encode(),
+                    None,
+                )
                 await self.plugin._run(command, args, "owned-output")
-                self.assertEqual(self.spawn.call_args.args, ("/fake/save-relay", command, *expected, "--json"))
+                self.assertEqual(
+                    self.spawn.call_args.args,
+                    ("/fake/save-relay", command, *expected, "--json"),
+                )
                 self.assertNotIn("shell", self.spawn.call_args.kwargs)
 
     async def test_bundled_binary_precedes_path(self):
         with patch.object(backend.os, "access", return_value=True):
             await self.plugin.run("where", {})
-        self.assertEqual(self.spawn.call_args.args[0], str(backend.PLUGIN_DIR / "bin" / "save-relay"))
+        self.assertEqual(
+            self.spawn.call_args.args[0], str(backend.PLUGIN_DIR / "bin" / "save-relay")
+        )
         backend.shutil.which.assert_not_called()
 
     async def test_missing_binary_and_start_failure_are_io(self):
@@ -144,22 +202,37 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
         self.process.returncode = None
         self.process.communicate.side_effect = hang
         self.process.kill.side_effect = finished.set
-        with patch.object(backend, "STALL_TIMEOUT", 0.05), patch.object(backend, "PROGRESS_POLL", 0.01):
+        with (
+            patch.object(backend, "STALL_TIMEOUT", 0.05),
+            patch.object(backend, "PROGRESS_POLL", 0.01),
+        ):
             self.assert_error(await self.plugin.run("where", {}), "io")
         self.process.kill.assert_called_once()
         self.assertEqual(self.process.communicate.await_count, 1)
 
     async def test_bad_json_empty_multiple_objects_and_wrong_envelopes(self):
-        for stdout in [b"bad", b"", b"{}\n{}", b"null", b"[]", b"{}", b'\xff',
-                       b'{"ok":true,"command":"push","data":{}}',
-                       b'{"ok":false,"command":"where","error":{}}']:
+        for stdout in [
+            b"bad",
+            b"",
+            b"{}\n{}",
+            b"null",
+            b"[]",
+            b"{}",
+            b"\xff",
+            b'{"ok":true,"command":"push","data":{}}',
+            b'{"ok":false,"command":"where","error":{}}',
+        ]:
             with self.subTest(stdout=stdout):
                 self.process.communicate.return_value = (stdout, None)
                 self.assert_error(await self.plugin.run("where", {}), "io")
 
     async def test_cli_error_and_nonzero_success_pass_through(self):
         for envelope in [
-            {"ok": False, "command": "pull", "error": {"code": "auth_failed", "message": "Sign in"}},
+            {
+                "ok": False,
+                "command": "pull",
+                "error": {"code": "auth_failed", "message": "Sign in"},
+            },
             {"ok": True, "command": "pull", "data": {"action": "held"}},
         ]:
             line = json.dumps(envelope)
@@ -168,38 +241,146 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await self.plugin.run("pull", {"game": "g"}), line)
 
     async def test_invalid_input_never_spawns(self):
-        for command, args in [("wrap", {}), ("status", {}), ("where", {"game": "g"}),
-                              ("pull", {"game": "g; echo unsafe"}), ("status", {"game": "Hades"}),
-                              ("status", {"game": "con"}), ("status", {"game": "x" * 65}),
-                              ("pull", {"game": "g", "anyway": "yes"}),
-                              ("status", {"game": "--json"}), ("setup", {}),
-                              ("status", {"game": "g\0"}), ("where", [])]:
+        for command, args in [
+            ("wrap", {}),
+            ("status", {}),
+            ("where", {"game": "g"}),
+            ("pull", {"game": "g; echo unsafe"}),
+            ("status", {"game": "Hades"}),
+            ("status", {"game": "con"}),
+            ("status", {"game": "x" * 65}),
+            ("pull", {"game": "g", "anyway": "yes"}),
+            ("status", {"game": "--json"}),
+            ("setup", {}),
+            ("status", {"game": "g\0"}),
+            ("where", []),
+        ]:
             with self.subTest(command=command, args=args):
                 self.assert_error(await self.plugin.run(command, args), "usage")
         self.spawn.assert_not_awaited()
+
+    async def test_dropbox_finish_code_goes_to_stdin_never_argv(self):
+        # #440: the panel finishes a Dropbox sign-in with the code typed on the controller.
+        self.process.communicate.return_value = (
+            json.dumps({"ok": True, "command": "setup", "data": {}}).encode(),
+            None,
+        )
+        await self.plugin._run(
+            "setup",
+            {"service": "dropbox", "finish": True, "code": "  abc-123 "},
+            "owned-output",
+        )
+        self.assertEqual(
+            self.spawn.call_args.args[1:],
+            ("setup", "--service", "dropbox", "--finish", "--json"),
+        )
+        self.assertEqual(self.spawn.call_args.kwargs["stdin"], asyncio.subprocess.PIPE)
+        self.process.communicate.assert_awaited_with(b"abc-123\n")
+        for args in [
+            {"service": "dropbox", "finish": True},
+            {"service": "dropbox", "finish": True, "no-browser": True, "code": "abc"},
+            {"service": "dropbox", "finish": True, "code": ""},
+            {"service": "dropbox", "finish": True, "code": "a\nb"},
+            {"service": "dropbox", "finish": True, "code": 7},
+            {"service": "dropbox", "finish": True, "code": "x" * 513},
+            {"service": "dropbox", "no-browser": True, "code": "abc"},
+            {"service": "gdrive", "finish": True, "code": "abc"},
+            {"game": "g", "code": "abc"},
+        ]:
+            with self.subTest(args=args):
+                self.spawn.reset_mock()
+                command = "status" if "game" in args else "setup"
+                self.assert_error(await self.plugin.run(command, args), "usage")
+                self.spawn.assert_not_awaited()
+
+    async def test_sign_in_finish_waits_past_the_stall_timeout(self):
+        finished = asyncio.Event()
+        line = json.dumps({"ok": True, "command": "setup", "data": {}}).encode()
+
+        async def slow():
+            await asyncio.sleep(0.2)
+            return (line, None)
+
+        self.process.communicate.side_effect = slow
+        with (
+            patch.object(backend, "STALL_TIMEOUT", 0.05),
+            patch.object(backend, "PROGRESS_POLL", 0.01),
+        ):
+            envelope = json.loads(
+                await self.plugin.run("setup", {"service": "gdrive", "finish": True})
+            )
+        self.assertTrue(envelope["ok"], envelope)
+        self.assertEqual(
+            self.spawn.call_args.kwargs["stdin"], asyncio.subprocess.DEVNULL
+        )
+        with (
+            patch.object(backend, "SIGN_IN_CEILING", 0.05),
+            patch.object(backend, "PROGRESS_POLL", 0.01),
+        ):
+            self.process.returncode = None
+            self.process.kill.side_effect = finished.set
+            self.assert_error(
+                await self.plugin.run("setup", {"service": "gdrive", "finish": True}),
+                "io",
+            )
+
+    async def test_dropbox_code_validation_matches_rust_unicode_and_byte_limits(self):
+        for code in ["x" * 512, "é" * 256, "\u2003abc\u3000", "\x1cabc\x1f"]:
+            with self.subTest(code=repr(code)):
+                _, stdin = backend.sign_in_code(
+                    "setup", {"service": "dropbox", "finish": True, "code": code}
+                )
+                expected = "abc" if code.startswith("\u2003") else code
+                self.assertEqual(stdin, (expected + "\n").encode("utf-8"))
+        for code in ["é" * 257, "😀" * 129, "a\rb", "a\nb", "a\0b", "\u2003"]:
+            with self.subTest(code=repr(code)):
+                self.spawn.reset_mock()
+                self.assert_error(
+                    await self.plugin.run(
+                        "setup", {"service": "dropbox", "finish": True, "code": code}
+                    ),
+                    "usage",
+                )
+                self.spawn.assert_not_awaited()
 
     async def test_commands_and_flags_the_panel_does_not_use_are_refused(self):
         """K10: the backend allows only what src/panel.rs `fields_of` allows."""
         refused = [
             # Commands the panel never sends, and picture outside Plugin.picture.
-            ("push", {"game": "g"}), ("which", {"appid": 42}), ("picture", {"game": "g", "entry": "e"}),
-            ("repair", {"game": "g"}), ("sign-out", {}), ("panel", {}),
+            ("push", {"game": "g"}),
+            ("which", {"appid": 42}),
+            ("picture", {"game": "g", "entry": "e"}),
+            ("repair", {"game": "g"}),
+            ("sign-out", {}),
+            ("panel", {}),
             # Flags the panel audit removed.
-            ("status", {"game": "g", "manifest": "m"}), ("status", {"game": "g", "saves-dir": "s"}),
+            ("status", {"game": "g", "manifest": "m"}),
+            ("status", {"game": "g", "saves-dir": "s"}),
             ("restore", {"game": "g", "entry": "e", "manifest": "m"}),
             ("restore", {"game": "g", "entry": "e", "saves-dir": "s"}),
-            ("pull", {"game": "g", "manifest": "m"}), ("pull", {"game": "g", "saves-dir": "s"}),
+            ("pull", {"game": "g", "manifest": "m"}),
+            ("pull", {"game": "g", "saves-dir": "s"}),
             ("pull", {"game": "g", "resolve": "keep-server"}),
             ("setup", {"service": "gdrive", "no-browser": True, "finish": True}),
-            ("setup", {"service": "gdrive", "no-browser": True, "finish": False}),
             ("setup", {"service": "gdrive", "no-browser": True, "root": "r"}),
             ("setup", {"service": "gdrive", "no-browser": True, "device": "d"}),
-            ("setup", {"service": "nextcloud", "no-browser": True, "server": "https://example.invalid", "user": "u"}),
+            (
+                "setup",
+                {
+                    "service": "nextcloud",
+                    "no-browser": True,
+                    "server": "https://example.invalid",
+                    "user": "u",
+                },
+            ),
             ("setup", {"service": "nextcloud", "no-browser": True}),
-            ("setup", {"service": "gdrive"}), ("setup", {"service": "gdrive", "no-browser": False}),
-            ("steam-games", {"no-steam-cloud": True}), ("install-wrap", {"app-ids": [42], "no-steam-cloud": True}),
+            ("setup", {"service": "gdrive"}),
+            ("setup", {"service": "gdrive", "no-browser": False}),
+            ("steam-games", {"no-steam-cloud": True}),
+            ("install-wrap", {"app-ids": [42], "no-steam-cloud": True}),
             ("install-wrap", {"app-ids": [42], "dry-run": True}),
-            ("launch-option", {"appid": 0}), ("launch-option", {"appid": "42"}),
+            ("launch-option", {"appid": 0}),
+            ("launch-option", {"appid": "42"}),
         ]
         for command, args in refused:
             with self.subTest(command=command, args=args):
@@ -211,12 +392,27 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
             ("launch-option", {"appid": 42, "current": ""}, ["42", "--current="]),
             ("install-wrap", {"app-ids": [42]}, ["42"]),
         ]:
-            self.process.communicate.return_value = (json.dumps({"ok": True, "command": command, "data": {}}).encode(), None)
+            self.process.communicate.return_value = (
+                json.dumps({"ok": True, "command": command, "data": {}}).encode(),
+                None,
+            )
             await self.plugin._run(command, args, "owned-output")
-            self.assertEqual(self.spawn.call_args.args[1:], (command, *expected, "--json"))
-        for args in [{"appid": 42, "current": "two\nlines"}, {"app-ids": ["42"]},
-                     {"app-ids": None}, {"app-ids": 42}, {"app-ids": [4294967296]}]:
-            self.assert_error(await self.plugin.run("launch-option" if "appid" in args else "install-wrap", args), "usage")
+            self.assertEqual(
+                self.spawn.call_args.args[1:], (command, *expected, "--json")
+            )
+        for args in [
+            {"appid": 42, "current": "two\nlines"},
+            {"app-ids": ["42"]},
+            {"app-ids": None},
+            {"app-ids": 42},
+            {"app-ids": [4294967296]},
+        ]:
+            self.assert_error(
+                await self.plugin.run(
+                    "launch-option" if "appid" in args else "install-wrap", args
+                ),
+                "usage",
+            )
 
     async def test_picture_data_url_owned_output_and_cleanup(self):
         paths = []
@@ -226,10 +422,19 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
             path = Path(argv[argv.index("--out") + 1])
             paths.append(path)
             path.write_bytes(b"\x89PNG\r\n\x1a\nimage")
-            return json.dumps({"ok": True, "command": "picture", "data": {"path": str(path), "bytes": 13}}).encode(), None
+            return json.dumps(
+                {
+                    "ok": True,
+                    "command": "picture",
+                    "data": {"path": str(path), "bytes": 13},
+                }
+            ).encode(), None
 
         self.process.communicate.side_effect = communicate
-        self.assertEqual(await self.plugin.picture("g", "e"), "data:image/png;base64,iVBORw0KGgppbWFnZQ==")
+        self.assertEqual(
+            await self.plugin.picture("g", "e"),
+            "data:image/png;base64,iVBORw0KGgppbWFnZQ==",
+        )
         self.assertFalse(paths[0].exists())
         self.spawn.side_effect = OSError()
         self.assertIsNone(await self.plugin.picture("g", "e"))
