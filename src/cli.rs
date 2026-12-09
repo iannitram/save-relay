@@ -2290,7 +2290,34 @@ fn sign_in_accounts(cx: &Context) -> Result<BTreeSet<String>> {
     Ok(accounts)
 }
 
+/// Revoke the configured OAuth service's stored token before it is deleted (K20): `"revoked"`
+/// when the provider accepted it, `"failed"` when it did not, and `"not_applicable"` for
+/// Nextcloud, no config, no stored token, or a store that does not read. Best effort: the
+/// sign-out carries on whatever this answers.
+fn revoke_on_sign_out(cx: &Context) -> &'static str {
+    let Some(config) = cx.store.load_config().ok().flatten() else {
+        return "not_applicable";
+    };
+    let Ok(service) = Service::from_server(&config.server) else {
+        return "not_applicable";
+    };
+    if !service.uses_oauth() {
+        return "not_applicable";
+    }
+    let Ok(account) = service::token_account(service, &config.user) else {
+        return "not_applicable";
+    };
+    let Ok(Some(token)) = cx.creds.get(&account) else {
+        return "not_applicable";
+    };
+    match oauth::revoke(service, &token, cx.net.transport.as_ref()) {
+        Ok(()) => "revoked",
+        Err(_) => "failed",
+    }
+}
+
 fn sign_out(cx: &Context) -> Result<Outcome> {
+    let revocation = revoke_on_sign_out(cx);
     let mut leftover: Vec<String> = Vec::new();
     for account in sign_in_accounts(cx)? {
         if cx.creds.delete(&account).is_err() {
@@ -2311,7 +2338,7 @@ fn sign_out(cx: &Context) -> Result<Outcome> {
     cx.store.clear_all_mark_waiting()?;
     Ok(outcome(
         "sign-out",
-        &serde_json::json!({}),
+        &serde_json::json!({ "revocation": revocation }),
         "Signed out.".into(),
         0,
     ))
