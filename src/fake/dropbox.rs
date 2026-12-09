@@ -18,8 +18,11 @@ const ACCOUNT_EMAIL: &str = "fake@example.com";
 const SERVER_MODIFIED: &str = "2026-10-31T19:51:00Z";
 
 /// One file or folder in the App folder. A folder has no bytes and no rev, as on Dropbox.
+/// `path` keeps the spelling it was first written with, for `path_display` and `name`; the
+/// map that holds the node is keyed by its lowercased form, as Dropbox folds case.
 #[derive(Debug, Clone)]
 struct Node {
+    path: String,
     is_dir: bool,
     bytes: Vec<u8>,
     rev: String,
@@ -27,8 +30,9 @@ struct Node {
 }
 
 impl Node {
-    fn dir(id: String) -> Node {
+    fn dir(path: String, id: String) -> Node {
         Node {
+            path,
             is_dir: true,
             bytes: Vec::new(),
             rev: String::new(),
@@ -36,14 +40,20 @@ impl Node {
         }
     }
 
-    fn file(id: String, rev: String, bytes: Vec<u8>) -> Node {
+    fn file(path: String, id: String, rev: String, bytes: Vec<u8>) -> Node {
         Node {
+            path,
             is_dir: false,
             bytes,
             rev,
             id,
         }
     }
+}
+
+/// The key a path is stored under: Dropbox treats paths as case-insensitive.
+fn fold(path: &str) -> String {
+    path.to_lowercase()
 }
 
 /// An access token and whether `expire_access_tokens` has retired it.
@@ -328,11 +338,11 @@ impl Inner {
     }
 
     fn is_dir(&self, path: &str) -> bool {
-        path.is_empty() || matches!(self.nodes.get(path), Some(node) if node.is_dir)
+        path.is_empty() || matches!(self.nodes.get(&fold(path)), Some(node) if node.is_dir)
     }
 
     fn is_file(&self, path: &str) -> bool {
-        matches!(self.nodes.get(path), Some(node) if !node.is_dir)
+        matches!(self.nodes.get(&fold(path)), Some(node) if !node.is_dir)
     }
 
     fn metadata(&self, path: &str) -> Option<Value> {
@@ -345,9 +355,9 @@ impl Inner {
                 "id": "id:root",
             }));
         }
-        let node = self.nodes.get(path)?;
-        let name = name_of(path);
-        let display = format!("/{path}");
+        let node = self.nodes.get(&fold(path))?;
+        let name = name_of(&node.path);
+        let display = format!("/{}", node.path);
         let lower = display.to_lowercase();
         if node.is_dir {
             Some(json!({
@@ -377,19 +387,21 @@ impl Inner {
     }
 
     fn write_file(&mut self, path: &str, bytes: &[u8]) -> String {
-        let id = match self.nodes.get(path) {
-            Some(node) if !node.is_dir => node.id.clone(),
-            _ => self.next_id(),
+        let key = fold(path);
+        // A file already there keeps the name it was first written with, whatever case the
+        // overwrite used, as Dropbox keeps a path's display spelling.
+        let (id, display) = match self.nodes.get(&key) {
+            Some(node) if !node.is_dir => (node.id.clone(), node.path.clone()),
+            _ => (self.next_id(), path.to_string()),
         };
         let rev = self.next_rev();
-        self.nodes.insert(
-            path.to_string(),
-            Node::file(id, rev.clone(), bytes.to_vec()),
-        );
+        self.nodes
+            .insert(key, Node::file(display, id, rev.clone(), bytes.to_vec()));
         rev
     }
 
     fn children(&self, dir: &str) -> Vec<String> {
+        let dir = fold(dir);
         self.nodes
             .keys()
             .filter(|path| parent_of(path) == dir)
@@ -398,18 +410,20 @@ impl Inner {
     }
 
     fn tree_paths(&self, from: &str) -> Vec<String> {
+        let from = fold(from);
         let prefix = format!("{from}/");
         self.nodes
             .keys()
-            .filter(|path| *path == from || path.starts_with(&prefix))
+            .filter(|path| **path == from || path.starts_with(&prefix))
             .cloned()
             .collect()
     }
 
     fn remove_tree(&mut self, path: &str) {
+        let path = fold(path);
         let prefix = format!("{path}/");
         self.nodes
-            .retain(|key, _| key != path && !key.starts_with(&prefix));
+            .retain(|key, _| *key != path && !key.starts_with(&prefix));
     }
 
     /// Make every folder above `path`; an upload creates what it needs, as Dropbox does.
@@ -421,13 +435,14 @@ impl Inner {
                 current.push('/');
             }
             current.push_str(part);
-            let existing = self.nodes.get(&current).map(|node| node.is_dir);
+            let existing = self.nodes.get(&fold(&current)).map(|node| node.is_dir);
             match existing {
                 Some(true) => {}
                 Some(false) => return Err(path_conflict_file()),
                 None => {
                     let id = self.next_id();
-                    self.nodes.insert(current.clone(), Node::dir(id));
+                    self.nodes
+                        .insert(fold(&current), Node::dir(current.clone(), id));
                 }
             }
         }
@@ -435,17 +450,22 @@ impl Inner {
     }
 
     fn clone_tree(&mut self, from: &str, to: &str, fresh: bool) {
-        let tree: Vec<(String, Node)> = self
+        let from_key = fold(from);
+        let depth = from_key.split('/').count();
+        let tree: Vec<Node> = self
             .tree_paths(from)
             .into_iter()
-            .map(|path| {
-                let node = self.nodes.get(&path).cloned().expect("tree path exists");
-                (path, node)
-            })
+            .map(|path| self.nodes.get(&path).cloned().expect("tree path exists"))
             .collect();
         let mut inserts = Vec::new();
-        for (path, mut node) in tree {
-            let rest = &path[from.len()..];
+        for mut node in tree {
+            // Keep each node's own spelling, only replacing the part above `from` with `to`.
+            let below: Vec<&str> = node.path.split('/').skip(depth).collect();
+            let rest = if below.is_empty() {
+                String::new()
+            } else {
+                format!("/{}", below.join("/"))
+            };
             let new_path = format!("{to}{rest}");
             if fresh {
                 node.id = self.next_id();
@@ -453,7 +473,8 @@ impl Inner {
                     node.rev = self.next_rev();
                 }
             }
-            inserts.push((new_path, node));
+            node.path = new_path.clone();
+            inserts.push((fold(&new_path), node));
         }
         for (path, node) in inserts {
             self.nodes.insert(path, node);
@@ -630,20 +651,21 @@ impl Inner {
         }
         // The backend always sends `autorename: false` and `strict_conflict: true`; the fake
         // treats every existing or mismatched target as a conflict rather than reproducing
-        // Dropbox's autorename.
+        // Dropbox's autorename. Paths are found in any case, as Dropbox does.
+        let key = fold(&path);
         match &mode {
-            UploadMode::Add => match self.nodes.get(&path) {
+            UploadMode::Add => match self.nodes.get(&key) {
                 Some(node) if node.is_dir => return path_conflict_folder(),
                 Some(_) => return path_conflict_file(),
                 None => {}
             },
-            UploadMode::Update(rev) => match self.nodes.get(&path) {
+            UploadMode::Update(rev) => match self.nodes.get(&key) {
                 Some(node) if node.is_dir => return path_conflict_folder(),
                 Some(node) if node.rev != rev.as_str() => return path_conflict_file(),
                 Some(_) => {}
                 None => return path_not_found(),
             },
-            UploadMode::Overwrite => match self.nodes.get(&path) {
+            UploadMode::Overwrite => match self.nodes.get(&key) {
                 Some(node) if node.is_dir => return path_conflict_folder(),
                 _ => {}
             },
@@ -737,7 +759,7 @@ impl Inner {
             Err(response) => return response,
         };
         let path = normalize(arg.get("path").and_then(Value::as_str).unwrap_or(""));
-        let node = match self.nodes.get(&path) {
+        let node = match self.nodes.get(&fold(&path)) {
             Some(node) => node.clone(),
             None => return path_not_found(),
         };
@@ -762,7 +784,7 @@ impl Inner {
         if path.is_empty() {
             return path_conflict_folder();
         }
-        match self.nodes.get(&path) {
+        match self.nodes.get(&fold(&path)) {
             Some(node) if node.is_dir => return path_conflict_folder(),
             Some(_) => return path_conflict_file(),
             None => {}
@@ -775,7 +797,7 @@ impl Inner {
             return path_not_found();
         }
         let id = self.next_id();
-        self.nodes.insert(path.clone(), Node::dir(id));
+        self.nodes.insert(fold(&path), Node::dir(path.clone(), id));
         match self.metadata(&path) {
             Some(metadata) => Response::new(200, json!({"metadata": metadata}).to_string()),
             None => path_not_found(),
@@ -789,13 +811,15 @@ impl Inner {
         };
         let from = normalize(body.get("from_path").and_then(Value::as_str).unwrap_or(""));
         let to = normalize(body.get("to_path").and_then(Value::as_str).unwrap_or(""));
-        if !self.nodes.contains_key(&from) {
+        let from_key = fold(&from);
+        let to_key = fold(&to);
+        if !self.nodes.contains_key(&from_key) {
             return from_lookup_not_found();
         }
         if to.is_empty() {
             return to_conflict(true);
         }
-        if let Some(target) = self.nodes.get(&to) {
+        if let Some(target) = self.nodes.get(&to_key) {
             return to_conflict(target.is_dir);
         }
         let parent = parent_of(&to);
@@ -805,7 +829,7 @@ impl Inner {
         if !self.is_dir(parent) {
             return path_not_found();
         }
-        if from != to && to.starts_with(&format!("{from}/")) {
+        if from_key != to_key && to_key.starts_with(&format!("{from_key}/")) {
             return path_conflict_folder();
         }
         self.clone_tree(&from, &to, !moving);
@@ -824,7 +848,7 @@ impl Inner {
             Err(response) => return response,
         };
         let path = normalize(body.get("path").and_then(Value::as_str).unwrap_or(""));
-        if path.is_empty() || !self.nodes.contains_key(&path) {
+        if path.is_empty() || !self.nodes.contains_key(&fold(&path)) {
             return path_lookup_not_found();
         }
         let metadata = match self.metadata(&path) {
@@ -947,17 +971,15 @@ impl FakeDropbox {
 
     /// Every file path in the App folder, `Remote` form, sorted. Works while unreachable.
     pub fn file_paths(&self) -> Vec<String> {
-        self.lock()
+        let mut paths: Vec<String> = self
+            .lock()
             .nodes
-            .iter()
-            .filter_map(|(path, node)| {
-                if node.is_dir {
-                    None
-                } else {
-                    Some(path.clone())
-                }
-            })
-            .collect()
+            .values()
+            .filter(|node| !node.is_dir)
+            .map(|node| node.path.clone())
+            .collect();
+        paths.sort();
+        paths
     }
 
     /// Carry out the next request to `route` (`"/2/files/upload_session/append_v2"`, say),
