@@ -702,6 +702,9 @@ pub fn remark(s: &Session, game: &str, store: &LocalStore) -> Result<RemarkOutco
         return Ok(RemarkOutcome::NotWaiting);
     }
     let _lock = crate::lock::acquire(&store.dirs().data, game)?;
+    if !store.mark_waiting(game) {
+        return Ok(RemarkOutcome::NotWaiting);
+    }
     let revision_read = store.load_last(game)?.map(|last| last.revision);
     let hold = keep_or_write_mark(s, store, game, revision_read)?;
     store.clear_mark_waiting(game)?;
@@ -754,60 +757,65 @@ fn keep_or_write_mark(
             if moved_on(s, game, store)? {
                 return Ok(MarkHold::MovedOn);
             }
-            if write_mark_absent(s, game, revision_read)? {
-                Ok(MarkHold::Kept)
-            } else {
-                Ok(MarkHold::Elsewhere)
-            }
+            write_mark_absent(s, game, revision_read)
         }
     }
 }
 
 /// ACNH's moved-on check (#490): another machine has pushed a revision newer than the one this
-/// machine last synced, so a delayed mark write must not happen. An unreachable server is an
-/// error, so the caller keeps the mark-waiting flag.
+/// machine last synced (or any revision when this machine has never synced), so a delayed mark
+/// write must not happen. An unreachable server is an error, so the caller keeps the mark-waiting
+/// flag.
 fn moved_on(s: &Session, game: &str, store: &LocalStore) -> Result<bool> {
-    let Some(last) = store.load_last(game)? else {
-        return Ok(false);
-    };
+    let last_rev = store.load_last(game)?.map_or(0, |last| last.revision);
     let (state, _, reachable) = read_server(s, game)?;
     if !reachable {
         return Err(Error::Unreachable(format!(
             "cannot check whether {game} moved on"
         )));
     }
-    Ok(state.is_some_and(|state| state.revision > last.revision))
+    Ok(state.is_some_and(|state| state.revision > last_rev))
 }
 
-/// ACNH's conditional write (#490): `ensure_dir`, then `put` with `Precondition::Absent`, tried
-/// twice and re-reading `playing.json` each time, so a mark another machine writes between the
-/// read and the write survives and two devices racing leave exactly one mark. Returns true when
-/// this device's mark was written; false when another machine's mark appeared first (left alone).
-fn write_mark_absent(s: &Session, game: &str, revision_read: Option<u64>) -> Result<bool> {
+/// ACNH's conditional write (#490): read `playing.json`, `ensure_dir`, then `put` with
+/// `Precondition::Absent`, tried twice and re-reading each time, so a mark another machine writes
+/// between the read and the write survives and two devices racing leave exactly one mark.
+fn write_mark_absent(s: &Session, game: &str, revision_read: Option<u64>) -> Result<MarkHold> {
     let mark = Mark {
         format: presence::FORMAT,
         device: s.device.clone(),
         since: stamp::rfc3339(s.now),
         revision_read,
     };
-    ensure_dir(s.remote, &s.layout.game_dir(game))?;
     let path = s.layout.playing_path(game);
     for _ in 0..2 {
         match s.remote.get(&path) {
-            Ok(_) => return Ok(false),
+            Ok((bytes, _)) => {
+                let parsed = std::str::from_utf8(&bytes)
+                    .ok()
+                    .and_then(|text| Mark::from_json(text).ok());
+                return Ok(
+                    if presence::check(parsed.as_ref(), &s.device) == Hold::Mine {
+                        MarkHold::Kept
+                    } else {
+                        MarkHold::Elsewhere
+                    },
+                );
+            }
             Err(Error::NotFound(_)) => {}
             Err(error) => return Err(error),
         }
+        ensure_dir(s.remote, &s.layout.game_dir(game))?;
         match s
             .remote
             .put(&path, mark.to_json().as_bytes(), &Precondition::Absent)
         {
-            Ok(_) => return Ok(true),
+            Ok(_) => return Ok(MarkHold::Kept),
             Err(Error::Changed) => continue,
             Err(error) => return Err(error),
         }
     }
-    Ok(false)
+    Ok(MarkHold::Elsewhere)
 }
 
 fn server_side(state: &ServerState) -> Side {

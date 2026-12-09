@@ -128,15 +128,9 @@ pub struct StatusData {
     #[serde(default)]
     pub push_waiting: bool,
     /// A checkpoint could not write this machine's open-elsewhere mark back (the write failed,
-    /// or the server was unreachable), so a later `remark` or checkpoint writes it (#490). Left
-    /// out of the JSON when false, so the existing `status` fixtures and key sets stay valid.
-    #[serde(default, skip_serializing_if = "is_false")]
+    /// or the server was unreachable), so a later `remark` or checkpoint writes it (#490).
+    #[serde(default)]
     pub mark_waiting: bool,
-}
-
-/// `skip_serializing_if` helper: a false flag is left out of the JSON.
-fn is_false(value: &bool) -> bool {
-    !*value
 }
 
 /// One row of `history`.

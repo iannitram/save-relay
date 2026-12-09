@@ -89,6 +89,8 @@ export interface StatusData {
   pending: PendingChoice | null;
   /** A push on this machine has not yet left the saves in step (#365). */
   push_waiting?: boolean;
+  /** A checkpoint could not write this machine's open-elsewhere mark back (#490). */
+  mark_waiting?: boolean;
 }
 
 export interface HistoryEntry {

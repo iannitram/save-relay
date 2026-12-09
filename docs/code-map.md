@@ -173,7 +173,7 @@ On each machine, with no password or token in any of them:
 | `<data>/save-relay/pending/<game>.json` | a pending choice a wrapped game waits on |
 | `<data>/save-relay/waiting/<game>` | the "wait" answer to a held choice |
 | `<data>/save-relay/drive-claim-evidence/<game>.json` | evidence for Drive claim recovery in `repair` |
-| `<data>/save-relay/locks/<game>.lock` | per-game OS file lock held across `pull`, `push`, `checkpoint` and `restore` |
+| `<data>/save-relay/locks/<game>.lock` | per-game OS file lock held across `pull`, `push`, `checkpoint`, `remark` and `restore` |
 | `<data>/save-relay/ludusavi/` | cached ludusavi data, its ETag, `steam-index.json` |
 | `<data>/save-relay/steam/cloud.json`, `cloud.lock` | cached Steam Cloud answers |
 | `<data>/save-relay/ffi/<id>.manifest.json` | the manifest a C call passed as text |
