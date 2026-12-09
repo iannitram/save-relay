@@ -155,9 +155,11 @@ dependencies = [
 [[package]]
 name = "craft-atomic"
 version = "0.1.0"
-source = "git+https://github.com/iannitram/craft-libs?rev=72ae8f3640bc605f489a5eb46bcc0f4aa9dc649c#72ae8f3640bc605f489a5eb46bcc0f4aa9dc649c"
+source = "git+https://github.com/iannitram/craft-libs?rev=9735436ab8299e2631bec99bb497d420a0b4ad6e#9735436ab8299e2631bec99bb497d420a0b4ad6e"
 dependencies = [
+ "portable-atomic",
  "rustix",
+ "winapi-util",
 ]
 
 [[package]]
@@ -504,6 +506,12 @@ name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
+
+[[package]]
+name = "portable-atomic"
+version = "1.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05c8b63e8d9609db387f0324918f81d68fe27748f084ef092fb35954d0539a85"
 
 [[package]]
 name = "prettyplease"
@@ -909,6 +917,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "02dcfab1bfc27ac683a5d3575510a6790986484b7ff56ccfc0aece0ec490f7db"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "winapi-util"
+version = "0.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
+dependencies = [
+ "windows-sys",
 ]
 
 [[package]]
