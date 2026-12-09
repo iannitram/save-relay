@@ -11,7 +11,7 @@ Each release tag carries `save-relay-<version>-aarch64-linux-android.aar` (#375)
 | Entry | What |
 |---|---|
 | `AndroidManifest.xml` | package `org.saverelay`, `minSdkVersion` 29, the `INTERNET` permission |
-| `classes.jar` | the Kotlin wrapper: `SaveRelay`, `SaveRelayLibrary`, `SaveRelayHost`, `HttpUrlConnectionHost`, `FileCredentialStore`, `LoopbackSignIn` |
+| `classes.jar` | the Kotlin wrapper: `SaveRelay`, `SaveRelayLibrary`, `SaveRelayHost`, `HttpUrlConnectionHost`, `FileCredentialStore`, `LoopbackSignIn`, `GameFilesWorker` |
 | `jni/arm64-v8a/libsave_relay.so` | the JNI file and the C interface in one library, the name `System.loadLibrary("save_relay")` loads; 16 KB page aligned; only `JNI_OnLoad` and the `Java_org_saverelay_SaveRelay_*` entries are exported |
 | `R.txt` | empty: no resources |
 | `LICENSE`, `NOTICE` | save-relay's licence and the projects it uses |
@@ -98,7 +98,7 @@ In both, call `gameFilesCancel` when the system stops the work, and `gameFilesDo
 
 ```kotlin
 val engine = SaveRelayGameFilesEngine(relay, appId, destDir, stateDir)
-val worker = GameFilesWorker(engine, Clock { System.currentTimeMillis() }, host)
+val worker = GameFilesWorker(engine, Clock { SystemClock.elapsedRealtime() }, host)
 worker.start()          // reports to host.sink()
 worker.restartIfStuck() // call on a timer or when the UI opens
 worker.stop()           // the user pauses; the call returns cancelled

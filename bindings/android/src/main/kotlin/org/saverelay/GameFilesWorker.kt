@@ -36,6 +36,7 @@ class GameFilesWorker(
     private val lock = Any()
 
     private var worker: Thread? = null
+    private var poller: Thread? = null
 
     /** Set by [stop] while the download call winds down; a start in that window sets [restart]. */
     private var stopping = false
@@ -46,7 +47,7 @@ class GameFilesWorker(
 
     /** When the current run last reported a new byte; a fresh run starts at [launch]. */
     private var progressAt = 0L
-    private var lastBytes = -1L
+    private var lastBytes = 0L
 
     /** One counter for every run: a stale run's number no longer matches. */
     private val generation = java.util.concurrent.atomic.AtomicInteger()
@@ -72,22 +73,22 @@ class GameFilesWorker(
 
     /** Stops the current run from outside. The download call returns on its own; this waits not. */
     fun stop() {
-        var live = false
         synchronized(lock) {
             val current = worker
             if (current != null && current.isAlive) {
                 stopping = true
                 restart = false
                 running = false
-                live = true
+                engine.cancel()
             } else {
                 worker = null
+                poller = null
                 stopping = false
                 restart = false
                 running = false
+                release(this)
             }
         }
-        if (live) engine.cancel()
     }
 
     /**
@@ -105,20 +106,27 @@ class GameFilesWorker(
             restart = true
             running = true
             progressAt = now
+            engine.cancel()
+            return true
         }
-        engine.cancel()
-        return true
     }
 
     /** Whether a run has been started and has not been stopped or finished. */
     val isRunning: Boolean
         get() = synchronized(lock) { running }
 
-    /** Waits at most [timeoutMs] for the current run to end; true when no run remains. */
+    /** Waits at most [timeoutMs] for the current run (and any restart) to end; true when idle. */
     fun awaitIdle(timeoutMs: Long): Boolean {
-        val current = synchronized(lock) { worker } ?: return true
-        current.join(timeoutMs)
-        return synchronized(lock) { worker == null }
+        if (timeoutMs <= 0L) return synchronized(lock) { worker == null }
+        val timeoutNanos = java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        val deadline = System.nanoTime() + timeoutNanos
+        while (true) {
+            val current = synchronized(lock) { worker } ?: return true
+            val remainingNanos = deadline - System.nanoTime()
+            if (remainingNanos <= 0L) return synchronized(lock) { worker == null }
+            val remainingMs = (remainingNanos + 999_999L) / 1_000_000L
+            current.join(remainingMs)
+        }
     }
 
     /** The generation of the current or last run, for the generation test. */
@@ -126,12 +134,14 @@ class GameFilesWorker(
 
     /**
      * Reports one poll to the run [gen] and updates the stuck clock on a new byte count. A stale
-     * run (its generation no longer current) or a stopping run is ignored.
+     * run (its generation no longer current), a stopping run, or a non-running snapshot (such as
+     * `data: null` or a previous run's terminal state) is ignored.
      */
     internal fun reportProgress(gen: Int, progress: GameFilesProgress) {
         val sink: GameFilesProgressSink?
         synchronized(lock) {
             if (generation.get() != gen || stopping) return
+            if (progress.state != "running") return
             if (progress.bytesDone > lastBytes) {
                 lastBytes = progress.bytesDone
                 progressAt = clock.millis()
@@ -146,19 +156,29 @@ class GameFilesWorker(
      * that was restarted is discarded so the fresh run reports instead.
      */
     internal fun endRun(gen: Int, fail: String?, interrupted: Boolean) {
+        var reportFail = fail
         var reportInterrupted = interrupted
         val sink: GameFilesProgressSink?
         synchronized(lock) {
             if (generation.get() != gen) return
             if (stopping) reportInterrupted = true
-            if (relaunched()) return
+            val restarted = try {
+                relaunched()
+            } catch (t: Throwable) {
+                reportFail = t.message ?: t.toString()
+                false
+            }
+            if (restarted) return
             generation.incrementAndGet()
+            val oldPoller = poller
+            poller = null
+            oldPoller?.interrupt()
             worker = null
             running = false
             sink = activeSink
             release(this)
         }
-        sink?.onFinish(fail, reportInterrupted)
+        sink?.onFinish(reportFail, reportInterrupted)
     }
 
     /** Caller holds [lock]. Starts a fresh run, or the one a start asked for while stopping. */
@@ -173,23 +193,56 @@ class GameFilesWorker(
 
     /** Caller holds [lock]. */
     private fun launch() {
-        claim(this)
-        stopping = false
-        restart = false
-        running = true
-        progressAt = clock.millis()
-        lastBytes = -1L
-        val gen = generation.incrementAndGet()
-        val run = Thread({ runLoop(gen) }, "game-files-download")
-        run.isDaemon = true
-        worker = run
-        run.start()
-        val poll = Thread({ progressLoop(gen) }, "game-files-download-progress")
-        poll.isDaemon = true
-        poll.start()
+        val oldPoller = poller
+        poller = null
+        oldPoller?.interrupt()
+        var runStarted = false
+        try {
+            val now = clock.millis()
+            claim(this)
+            val gen = generation.incrementAndGet()
+            val run = Thread({ runLoop(gen) }, "game-files-download")
+            run.isDaemon = true
+            val poll = Thread({ progressLoop(gen) }, "game-files-download-progress")
+            poll.isDaemon = true
+            stopping = false
+            restart = false
+            running = true
+            progressAt = now
+            lastBytes = 0L
+            worker = run
+            poller = poll
+            run.start()
+            runStarted = true
+            try {
+                poll.start()
+            } catch (t: Throwable) {
+                poller = null
+                throw t
+            }
+        } catch (t: Throwable) {
+            if (!runStarted) {
+                generation.incrementAndGet()
+                worker = null
+                poller = null
+                running = false
+                stopping = false
+                restart = false
+                release(this)
+            }
+            throw t
+        }
     }
 
     private fun runLoop(gen: Int) {
+        val cancelledBeforeStart = synchronized(lock) {
+            if (generation.get() != gen) return
+            stopping
+        }
+        if (cancelledBeforeStart) {
+            endRun(gen, null, true)
+            return
+        }
         var fail: String? = null
         var interrupted = false
         try {
@@ -289,29 +342,42 @@ class SaveRelayGameFilesEngine(
     private val destDir: String?,
     private val stateDir: String?,
 ) : GameFilesEngine {
-    override fun download(): GameFilesOutcome {
-        val json = relay.gameFilesDownload(appId, destDir, stateDir)
-        return GameFilesOutcome(
-            ok = jsonBool(json, "ok") ?: false,
-            state = jsonString(json, "state"),
-            errorCode = jsonString(json, "code"),
-            errorMessage = jsonString(json, "message"),
-        )
-    }
+    override fun download(): GameFilesOutcome =
+        parseDownloadOutcome(relay.gameFilesDownload(appId, destDir, stateDir))
 
-    override fun progress(): GameFilesProgress {
-        val json = relay.gameFilesProgress()
-        return GameFilesProgress(
-            state = jsonString(json, "state") ?: "",
-            bytesDone = jsonLong(json, "bytes_done") ?: 0L,
-            bytesTotal = jsonLong(json, "bytes_total") ?: 0L,
-            filesDone = (jsonLong(json, "files_done") ?: 0L).toInt(),
-            filesTotal = (jsonLong(json, "files_total") ?: 0L).toInt(),
-        )
-    }
+    override fun progress(): GameFilesProgress =
+        parseProgress(relay.gameFilesProgress())
 
     override fun cancel() {
         relay.gameFilesCancel()
+    }
+
+    companion object {
+        internal fun parseDownloadOutcome(json: String): GameFilesOutcome {
+            val root = parseJsonObject(json) ?: return GameFilesOutcome(false, null, null, null)
+            val ok = root["ok"] as? Boolean ?: false
+            val data = root["data"] as? Map<*, *>
+            val error = root["error"] as? Map<*, *>
+            return GameFilesOutcome(
+                ok = ok,
+                state = data?.get("state") as? String,
+                errorCode = error?.get("code") as? String,
+                errorMessage = error?.get("message") as? String,
+            )
+        }
+
+        internal fun parseProgress(json: String): GameFilesProgress {
+            val root = parseJsonObject(json) ?: return GameFilesProgress("", 0L, 0L, 0, 0)
+            if (root["ok"] != true) return GameFilesProgress("", 0L, 0L, 0, 0)
+            val data = root["data"] as? Map<*, *> ?: return GameFilesProgress("", 0L, 0L, 0, 0)
+            return GameFilesProgress(
+                state = data["state"] as? String ?: "",
+                bytesDone = (data["bytes_done"] as? Long) ?: 0L,
+                bytesTotal = (data["bytes_total"] as? Long) ?: 0L,
+                filesDone = ((data["files_done"] as? Long) ?: 0L).toInt(),
+                filesTotal = ((data["files_total"] as? Long) ?: 0L).toInt(),
+            )
+        }
     }
 }
 
@@ -344,76 +410,233 @@ fun interface Clock {
     fun millis(): Long
 }
 
-private fun jsonValue(json: String, key: String): String? {
-    val token = "\"$key\""
-    var from = 0
-    while (true) {
-        val at = json.indexOf(token, from)
-        if (at < 0) return null
-        var i = at + token.length
-        while (i < json.length && json[i].isWhitespace()) i++
-        if (i < json.length && json[i] == ':') {
-            i++
-            while (i < json.length && json[i].isWhitespace()) i++
-            if (i >= json.length) return null
-            if (json[i] != '"') {
-                var end = i
-                while (end < json.length && json[end] != ',' && json[end] != '}') end++
-                return json.substring(i, end).trim()
-            }
-            return jsonStringAt(json, i)
-        }
-        from = at + token.length
-    }
+private fun parseJsonObject(json: String): Map<String, Any?>? {
+    val reader = JsonReader(json)
+    val value = reader.parse() ?: return null
+    @Suppress("UNCHECKED_CAST")
+    return value as? Map<String, Any?>
 }
 
-private fun jsonStringAt(json: String, start: Int): String? {
-    val out = StringBuilder()
-    var i = start + 1
-    while (i < json.length) {
-        val c = json[i++]
-        if (c == '"') return out.toString()
-        if (c == '\\' && i < json.length) {
-            when (val escaped = json[i++]) {
-                '"' -> out.append('"')
-                '\\' -> out.append('\\')
-                '/' -> out.append('/')
-                'b' -> out.append('\b')
-                'f' -> out.append('\u000C')
-                'n' -> out.append('\n')
-                'r' -> out.append('\r')
-                't' -> out.append('\t')
-                'u' -> {
-                    if (i + 4 <= json.length) {
-                        out.append(json.substring(i, i + 4).toInt(16).toChar())
+private class JsonReader(private val s: String) {
+    private var i = 0
+    private var failed = false
+
+    fun parse(): Any? {
+        skipWs()
+        val value = readValue(0)
+        if (failed) return null
+        skipWs()
+        return if (i == s.length) value else null
+    }
+
+    private fun readValue(depth: Int): Any? {
+        if (failed || depth > MAX_DEPTH) {
+            failed = true
+            return null
+        }
+        skipWs()
+        if (i >= s.length) {
+            failed = true
+            return null
+        }
+        return when (s[i]) {
+            '{' -> readObject(depth + 1)
+            '[' -> readArray(depth + 1)
+            '"' -> readString()
+            't' -> readLiteral("true", true)
+            'f' -> readLiteral("false", false)
+            'n' -> readLiteral("null", null)
+            '-', in '0'..'9' -> readNumber()
+            else -> {
+                failed = true
+                null
+            }
+        }
+    }
+
+    private fun readObject(depth: Int): Map<String, Any?>? {
+        i++ // '{'
+        skipWs()
+        val out = LinkedHashMap<String, Any?>()
+        if (i < s.length && s[i] == '}') {
+            i++
+            return out
+        }
+        while (i < s.length) {
+            skipWs()
+            if (i >= s.length || s[i] != '"') {
+                failed = true
+                return null
+            }
+            val key = readString() ?: return null
+            skipWs()
+            if (i >= s.length || s[i] != ':') {
+                failed = true
+                return null
+            }
+            i++
+            val value = readValue(depth)
+            if (failed) return null
+            out[key] = value
+            skipWs()
+            if (i >= s.length) {
+                failed = true
+                return null
+            }
+            when (s[i]) {
+                ',' -> i++
+                '}' -> {
+                    i++
+                    return out
+                }
+                else -> {
+                    failed = true
+                    return null
+                }
+            }
+        }
+        failed = true
+        return null
+    }
+
+    private fun readArray(depth: Int): List<Any?>? {
+        i++ // '['
+        skipWs()
+        val out = ArrayList<Any?>()
+        if (i < s.length && s[i] == ']') {
+            i++
+            return out
+        }
+        while (i < s.length) {
+            val value = readValue(depth)
+            if (failed) return null
+            out.add(value)
+            skipWs()
+            if (i >= s.length) {
+                failed = true
+                return null
+            }
+            when (s[i]) {
+                ',' -> i++
+                ']' -> {
+                    i++
+                    return out
+                }
+                else -> {
+                    failed = true
+                    return null
+                }
+            }
+        }
+        failed = true
+        return null
+    }
+
+    private fun readString(): String? {
+        i++ // '"'
+        val out = StringBuilder()
+        while (i < s.length) {
+            val c = s[i++]
+            if (c == '"') return out.toString()
+            if (c == '\\') {
+                if (i >= s.length) {
+                    failed = true
+                    return null
+                }
+                when (val escaped = s[i++]) {
+                    '"' -> out.append('"')
+                    '\\' -> out.append('\\')
+                    '/' -> out.append('/')
+                    'b' -> out.append('\b')
+                    'f' -> out.append('\u000C')
+                    'n' -> out.append('\n')
+                    'r' -> out.append('\r')
+                    't' -> out.append('\t')
+                    'u' -> {
+                        if (i + 4 > s.length) {
+                            failed = true
+                            return null
+                        }
+                        val unit = s.substring(i, i + 4).toIntOrNull(16)
+                        if (unit == null) {
+                            failed = true
+                            return null
+                        }
+                        out.append(unit.toChar())
                         i += 4
-                    } else {
-                        out.append(escaped)
+                    }
+                    else -> {
+                        failed = true
+                        return null
                     }
                 }
-                else -> out.append(escaped)
+            } else if (c < ' ') {
+                failed = true
+                return null
+            } else {
+                out.append(c)
             }
-        } else {
-            out.append(c)
+        }
+        failed = true
+        return null
+    }
+
+    private fun readLiteral(token: String, value: Any?): Any? {
+        if (!s.startsWith(token, i)) {
+            failed = true
+            return null
+        }
+        i += token.length
+        return value
+    }
+
+    private fun readNumber(): Number? {
+        val start = i
+        if (i < s.length && s[i] == '-') i++
+        val intStart = i
+        while (i < s.length && s[i] in '0'..'9') i++
+        if (i == intStart) {
+            failed = true
+            return null
+        }
+        var isFloat = false
+        if (i < s.length && s[i] == '.') {
+            isFloat = true
+            i++
+            val fracStart = i
+            while (i < s.length && s[i] in '0'..'9') i++
+            if (i == fracStart) {
+                failed = true
+                return null
+            }
+        }
+        if (i < s.length && (s[i] == 'e' || s[i] == 'E')) {
+            isFloat = true
+            i++
+            if (i < s.length && (s[i] == '+' || s[i] == '-')) i++
+            val expStart = i
+            while (i < s.length && s[i] in '0'..'9') i++
+            if (i == expStart) {
+                failed = true
+                return null
+            }
+        }
+        val raw = s.substring(start, i)
+        val num: Number? = if (isFloat) raw.toDoubleOrNull() else raw.toLongOrNull() ?: raw.toDoubleOrNull()
+        if (num == null) failed = true
+        return num
+    }
+
+    private fun skipWs() {
+        while (i < s.length) {
+            when (s[i]) {
+                ' ', '\t', '\r', '\n' -> i++
+                else -> return
+            }
         }
     }
-    return null
-}
 
-private fun jsonString(json: String, key: String): String? {
-    val raw = jsonValue(json, key) ?: return null
-    if (raw == "null") return null
-    return raw
-}
-
-private fun jsonLong(json: String, key: String): Long? =
-    jsonValue(json, key)?.toLongOrNull()
-
-private fun jsonBool(json: String, key: String): Boolean? {
-    val raw = jsonValue(json, key) ?: return null
-    return when (raw) {
-        "true" -> true
-        "false" -> false
-        else -> null
+    companion object {
+        private const val MAX_DEPTH = 64
     }
 }
