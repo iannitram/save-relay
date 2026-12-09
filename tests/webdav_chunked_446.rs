@@ -10,7 +10,7 @@
 use save_relay::creds::Secret;
 use save_relay::http::{Request, Response, Transport};
 use save_relay::remote::Precondition;
-use save_relay::webdav::{WebDav, MIN_CHUNK};
+use save_relay::webdav::{MIN_CHUNK, WebDav};
 use save_relay::{Error, Result};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -391,18 +391,17 @@ fn code_map_lists_upload_module_chunked_tests_file_count_and_integration_row() {
         "`integration` row in docs/code-map.md must mention `webdav_chunked_live`: {integration_row}"
     );
 
-    let actual_test_files = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/tests"))
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("rs"))
-        .count();
     let count_line = map
         .lines()
         .find(|l| l.contains("integration test files in `tests/`"))
         .expect("docs/code-map.md has the integration test files count line");
-    let expected_prefix = format!("{actual_test_files} integration test files in `tests/`");
+    let before = count_line
+        .split("integration test files in `tests/`")
+        .next()
+        .unwrap_or("")
+        .trim_end();
     assert!(
-        count_line.starts_with(&expected_prefix),
-        "docs/code-map.md must say `{expected_prefix}`, got: {count_line}"
+        !before.ends_with(|c: char| c.is_ascii_digit()),
+        "docs/code-map.md must not state an exact count of integration test files, got: {count_line}"
     );
 }
