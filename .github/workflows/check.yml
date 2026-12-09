@@ -415,7 +415,14 @@ jobs:
           set -euo pipefail
           apt-get update && apt-get install -y --no-install-recommends curl ca-certificates clang pkg-config git python3 build-essential
       - name: Install the portlibs
-        run: dkp-pacman -Sy --noconfirm 3ds-curl 3ds-mbedtls 3ds-zlib
+        # pkg.devkitpro.org sometimes answers 403 to a runner: retry before failing.
+        run: |
+          for attempt in 1 2 3 4; do
+            dkp-pacman -Sy --noconfirm 3ds-curl 3ds-mbedtls 3ds-zlib && exit 0
+            echo "dkp-pacman failed (attempt $attempt); retrying in 30 s"
+            sleep 30
+          done
+          exit 1
       - name: Install Rust
         run: |
           set -euo pipefail
