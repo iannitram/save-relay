@@ -672,22 +672,20 @@ fn options(
 }
 
 /// Run `work` with the game source of the configured service; a rotated refresh token is stored
-/// the moment it is issued (`service::storing_rotation`).
+/// the moment it is issued (`service::storing_game_rotation`). After "turn off save sync" this
+/// falls back to the game-files record and its own account, so installs keep working.
 fn with_source<T>(
     cx: &Context,
     work: impl FnOnce(&dyn crate::gamefiles::GameSource) -> Result<T>,
 ) -> Result<T> {
-    let config = super::load_config(cx)?;
-    let opened = service::open_game_source(
-        &config,
+    let opened = service::open_game_files_source(
+        cx.store,
         cx.creds,
         cx.net.transport.clone(),
         cx.net.clock,
         &cx.net.clients,
     )?;
-    service::storing_rotation(opened.tokens.as_ref(), &config, cx.creds, || {
-        work(opened.source.as_ref())
-    })
+    service::storing_game_rotation(&opened, cx.creds, || work(opened.source.as_ref()))
 }
 
 /// Run one `game-files` command. Text mode prints progress lines to `stdout` while a download
@@ -707,7 +705,6 @@ pub(super) fn execute(
             expect_build_ids,
             expect_abi,
         } => {
-            super::load_config(cx)?;
             let protected = refuse_overlaps(Some(dest), state, cx.store, cx)?;
             let plan = with_source(cx, |source| {
                 engine::plan(
@@ -759,7 +756,6 @@ pub(super) fn execute(
             expect_build_ids,
             expect_abi,
         } => {
-            super::load_config(cx)?;
             let protected = refuse_overlaps(Some(dest), state, cx.store, cx)?;
             refuse_foreign_state(state)?;
             // The real binary cleared it before installing its handler (`install_interrupt`);
