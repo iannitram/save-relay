@@ -483,6 +483,26 @@ fn host_of(url: &str) -> &str {
     rest.split(['/', '?', '#']).next().unwrap_or(rest)
 }
 
+/// `bytes 0-99/1000` as `(0, 99, 1000)`, the parts of the `Content-Range` header the game-file
+/// installer checks (docs/assets.md). The unit must be `bytes` (one space, case-sensitive) and
+/// the rest is split once at `/` and once at `-`; each of the first, last and total numbers is
+/// trimmed and read as a `u64`. Anything else -- a missing part, an empty part, a sign, a
+/// non-digit or a `*` total -- is `None`. The numbers come back as written; the caller applies
+/// the HTTP rules.
+pub fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
+    fn part(value: &str) -> &str {
+        value.trim_matches(|c: char| c.is_ascii_whitespace())
+    }
+    let rest = part(value).strip_prefix("bytes ")?;
+    let (range, total) = rest.split_once('/')?;
+    let (first, last) = range.split_once('-')?;
+    Some((
+        part(first).parse().ok()?,
+        part(last).parse().ok()?,
+        part(total).parse().ok()?,
+    ))
+}
+
 #[cfg(test)]
 mod wipe_tests {
     use super::*;
