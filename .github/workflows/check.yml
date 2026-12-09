@@ -44,8 +44,8 @@ env:
 jobs:
   no-game-data:
     # The owner's no-game-data rule (#394, docs/3ds-testing.md): no game files, saves, dumps or
-    # keys in this repo. One std-only file built with the runner's rustc, so it answers before
-    # any cargo build. `tests/no_game_data.rs` runs the same rules under `cargo test`.
+    # keys in this repo. One std-only file built with the runner's rustc, so it answers in seconds,
+    # with no cargo build. `tests/no_game_data.rs` runs the same rules under `cargo test`.
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
