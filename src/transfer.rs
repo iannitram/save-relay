@@ -1125,6 +1125,13 @@ fn commit(mut staged: Staged, safety: Option<Safety<'_>>) -> Result<Committed> {
         guard_point("set_aside");
     }
     guard_point("moved");
+    // K4 (a link below the saves folder) must be checked BEFORE the K6 answers;
+    // this order is a requirement.
+    for path in &to_move {
+        if let Err(err) = check_no_link(saves_dir, path) {
+            return Err(drop_copy(&copy, rollback(&[], &parts, &moved, guard), err));
+        }
+    }
     // A save written between the check above and its move aside is caught here, on the moved
     // file (a rename keeps the size and time), and the whole pull is rolled back.
     if safety.is_some() {
@@ -2552,6 +2559,98 @@ mod tests {
         .unwrap();
         assert!(leftovers.is_empty(), "{leftovers:?}");
         assert_eq!(names(&saves), ["a.sav"]);
+    }
+
+    #[test]
+    fn a_k4_link_refusal_wins_over_a_k6_change_on_another_file() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_file as symlink;
+        #[cfg(not(any(unix, windows)))]
+        fn symlink(_target: &Path, _link: impl AsRef<Path>) -> std::io::Result<()> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "this target has no symlink support",
+            ))
+        }
+
+        let outside = folder("link-priority-outside");
+        let target = outside.join("secret");
+        fs::write(&target, b"outside").unwrap();
+        let probe = outside.join("probe");
+        if let Err(error) = symlink(&target, &probe) {
+            eprintln!("skipped: symlinks unavailable: {error}");
+            return;
+        }
+        fs::remove_file(probe).unwrap();
+
+        let (result, saves, root) = guarded_pull("link-priority", None, move |point, saves| {
+            if point == "moved" {
+                symlink(&target, saves.join("a.sav")).unwrap();
+                fs::create_dir(saves.join("b.sav")).unwrap();
+                fs::write(saves.join("b.sav/x"), b"game-b").unwrap();
+            }
+        });
+        let copies = names(&root);
+        assert_eq!(copies.len(), 1, "incomplete rollback keeps the copy");
+        match result {
+            Err(Error::Io(message)) => {
+                assert!(message.contains("a.sav"), "{message}");
+                assert!(message.contains("symbolic link"), "{message}");
+                assert!(!message.contains("changed during the pull"), "{message}");
+                assert!(message.contains("NOT fully restored"), "{message}");
+                assert!(message.contains(&copies[0]), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(fs::read(saves.join("a.sav")).unwrap(), b"old-a");
+        assert_eq!(fs::read(saves.join("b.sav/x")).unwrap(), b"game-b");
+        assert_eq!(
+            fs::read(aside_path(&saves.join("b.sav"))).unwrap(),
+            b"old-b"
+        );
+        assert_eq!(
+            fs::read(root.join(&copies[0]).join("a.sav")).unwrap(),
+            b"old-a"
+        );
+        assert_eq!(
+            fs::read(root.join(&copies[0]).join("b.sav")).unwrap(),
+            b"old-b"
+        );
+        assert_eq!(fs::read(outside.join("secret")).unwrap(), b"outside");
+    }
+
+    /// With no link to refuse, the post-move K4 pass still leaves a recreated directory
+    /// to K6, preserving the game data, the unrestored aside and the safety copy.
+    #[test]
+    fn a_recreated_directory_without_a_link_still_returns_the_k6_answer() {
+        let (result, saves, root) = guarded_pull("directory-k6", None, |point, saves| {
+            if point == "moved" {
+                fs::create_dir(saves.join("b.sav")).unwrap();
+                fs::write(saves.join("b.sav/x"), b"game-b").unwrap();
+            }
+        });
+        let message = k6_message(result, "b.sav");
+        assert!(!message.contains("symbolic link"), "{message}");
+        assert!(message.contains("NOT fully restored"), "{message}");
+        assert_eq!(fs::read(saves.join("a.sav")).unwrap(), b"old-a");
+        assert_eq!(fs::read(saves.join("b.sav/x")).unwrap(), b"game-b");
+        assert_eq!(
+            fs::read(aside_path(&saves.join("b.sav"))).unwrap(),
+            b"old-b"
+        );
+        let copies = names(&root);
+        assert_eq!(copies.len(), 1);
+        assert!(message.contains(&copies[0]), "{message}");
+        assert_eq!(
+            fs::read(root.join(&copies[0]).join("a.sav")).unwrap(),
+            b"old-a"
+        );
+        assert_eq!(
+            fs::read(root.join(&copies[0]).join("b.sav")).unwrap(),
+            b"old-b"
+        );
     }
 
     /// K4 + K6: a symlink appearing after the safety copy (before set_aside) stops the pull,
