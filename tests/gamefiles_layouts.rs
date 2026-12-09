@@ -370,3 +370,56 @@ fn compat_download_refuses_a_destination_in_a_saves_folder() {
     assert_eq!(error.code(), "destination_conflict", "{error:?}");
     assert_eq!(fs::read_dir(&held).unwrap().count(), 0, "nothing written");
 }
+
+/// #486: the build/ABI refusal also holds through a legacy root (the shape the ACNH Linux port
+/// uploads, which carries `build_id` and `nx_game_abi`). Ported from ACNH-Universal (MIT),
+/// `crates/core/tests/appgame_download.rs` (`download_refuses_mismatched_build_id_or_abi`),
+/// commit d088071a0c69674ad3d38ca55c1cb2a9a44c6b2e.
+#[test]
+fn a_legacy_root_manifest_for_another_build_is_refused_before_any_payload() {
+    let a = body(1, 100);
+    let manifest = format!(
+        r#"{{"version":1,"build_id":"OTHER_BUILD","nx_game_abi":"abi-v1","files":[{{"path":"data/a.bin","size":{},"sha256":"{}"}}]}}"#,
+        a.len(),
+        sha(&a)
+    );
+    let source = source_at(ROOT, Some(manifest.into_bytes()), &[("data/a.bin", &a)]);
+    let base = folder("legacy-incompatible");
+    let layout = Layout::Legacy { root: ROOT.into() };
+    let options = Options {
+        chunk: 1000,
+        retries: 0,
+        sleep: Arc::new(|_| {}),
+        layout,
+        expect_build_ids: vec!["THE_BUILD".into()],
+        expect_abi: Some("abi-v1".into()),
+        ..Options::default()
+    };
+    let error = engine::run(
+        &source,
+        "acnh-universal",
+        &base.join("g"),
+        &base.join("s"),
+        &options,
+        &AtomicBool::new(false),
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, Error::IncompatibleGameFiles(_)),
+        "{error:?}"
+    );
+    assert_eq!(error.code(), "incompatible_game_files");
+    assert_eq!(error.class(), Class::Fatal);
+    let message = error.to_string();
+    assert!(message.contains("THE_BUILD"), "{message}");
+    assert!(message.contains("OTHER_BUILD"), "{message}");
+    assert!(source.fetches().is_empty(), "{:?}", source.fetches());
+    assert_eq!(
+        source.reads(),
+        vec![format!("{ROOT}/manifest.json")],
+        "only the manifest may be read"
+    );
+    assert!(!base.join("g").exists());
+    assert!(!base.join("s").exists());
+}

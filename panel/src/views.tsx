@@ -15,6 +15,7 @@ import type {
   SignInPrompt,
   SteamGame,
 } from "./api.ts";
+import { Control } from "./control.tsx";
 import { useFocusScope } from "./focus.ts";
 import { playtime, when } from "./format.ts";
 
@@ -32,14 +33,14 @@ export function Screen(props: {
     <section className="screen" ref={ref} onKeyDown={onKeyDown} aria-label={props.ariaLabel ?? props.title}>
       <header {...(props.inertBackground ? { inert: "" } : {})}>
         {props.onBack && (
-          <button
+          <Control
             data-focus={props.inertBackground ? undefined : "back"}
             tabIndex={props.inertBackground ? -1 : undefined}
             className="btn"
             onClick={props.onBack}
           >
             <svg className="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M20 12 H5" /><path d="M11 6 L5 12 L11 18" /></svg>Back
-          </button>
+          </Control>
         )}
         <h1>{props.title}</h1>
       </header>
@@ -108,7 +109,7 @@ export function GamesView(props: {
       <ul className="list">
         {props.games.map((g) => (
           <li key={g.game}>
-            <button
+            <Control
               data-focus={`game:${g.game}`}
               className="btn row"
               onClick={() => props.onOpen(g.game)}
@@ -119,22 +120,22 @@ export function GamesView(props: {
                 {g.server ? ` · saved by ${g.server.device}` : " · nothing saved yet"}
               </span>
               {g.pending && <span className="badge badge-warning">Choice waiting</span>}
-            </button>
+            </Control>
           </li>
         ))}
         {props.games.length === 0 && !props.error && <li className="meta">No games yet.</li>}
       </ul>
       <footer>
-        <button data-focus="pending" className="btn" onClick={props.onPending}>
+        <Control data-focus="pending" className="btn" onClick={props.onPending}>
           Pending choices ({waiting})
-        </button>
-        <button data-focus="signin" className="btn" onClick={props.onSignIn}>
+        </Control>
+        <Control data-focus="signin" className="btn" onClick={props.onSignIn}>
           Sign in…
-        </button>
+        </Control>
         {props.onAddGames && (
-          <button data-focus="add-games" className="btn" onClick={props.onAddGames}>
+          <Control data-focus="add-games" className="btn" onClick={props.onAddGames}>
             Add games…
-          </button>
+          </Control>
         )}
       </footer>
     </Screen>
@@ -174,28 +175,31 @@ export function AddGamesView(props: {
     >
       <ErrorBanner message={props.error} />
       {props.notice && <Banner tone="success">{props.notice}</Banner>}
-      {props.loading && <p className="meta">Loading installed games…</p>}
+      {props.loading && (
+        <p className="meta">Checking Steam Store and save data for your games. The first time can take a minute or two.</p>
+      )}
       {props.games && (
         <>
           <ul className="list" {...(confirming ? { inert: "" } : {})}>
             <li>
-              <button
-                data-focus="add-all"
+              <Control
+                data-focus={confirming ? undefined : "add-all"}
+                tabIndex={confirming ? -1 : undefined}
                 className="btn btn-primary"
                 disabled={props.busy || eligible.length === 0}
                 onClick={() => setConfirmIds(eligible.map((game) => game.app_id))}
               >
                 Add all without Steam Cloud ({eligible.length})
-              </button>
+              </Control>
             </li>
             {games.map((game) => {
               const isAdded = added(game);
               const canAdd = game.saves !== "none";
-              const label = isAdded ? "Remove" : canAdd ? "Add" : "Unavailable";
               return (
                 <li key={game.app_id}>
-                  <button
-                    data-focus={`steam-game:${game.app_id}`}
+                  <Control
+                    data-focus={confirming ? undefined : `steam-game:${game.app_id}`}
+                    tabIndex={confirming ? -1 : undefined}
                     className="btn row steam-game-row"
                     disabled={props.busy || (!isAdded && !canAdd)}
                     onClick={() => isAdded ? props.onRemove(game.app_id) : props.onAdd(game.app_id)}
@@ -203,24 +207,32 @@ export function AddGamesView(props: {
                     <span className="name label" style={{ minWidth: 0 }}>{game.name}</span>
                     <span className="meta">
                       {game.steam_cloud === "no" ? "No Steam Cloud" : game.steam_cloud === "yes" ? "Steam Cloud" : "Unknown"}
-                      {game.saves === "none" ? " · Saves folder not known" : ` · Saves: ${game.saves}`}
+                      {game.saves === "none" ? " · Saves folder not known" : " · Saves folder known"}
                     </span>
                     {isAdded ? <>
                       <span className="badge badge-success">Added</span>
                       <span className="btn">Remove</span>
-                    </> : (
-                      <span className={`btn ${canAdd ? "btn-primary" : ""}`}>{props.busyAppId === game.app_id ? "Working…" : label}</span>
+                    </> : canAdd ? (
+                      <span className="btn btn-primary">{props.busyAppId === game.app_id ? "Working…" : "Add"}</span>
+                    ) : (
+                      <span>Unavailable</span>
                     )}
-                  </button>
+                  </Control>
                 </li>
               );
             })}
             {games.length === 0 && !props.loading && <li className="meta">No installed games found.</li>}
           </ul>
           <footer {...(confirming ? { inert: "" } : {})}>
-            <button data-focus="refresh-games" className="btn" disabled={props.busy || props.loading} onClick={props.onRefresh}>
+            <Control
+              data-focus={confirming ? undefined : "refresh-games"}
+              tabIndex={confirming ? -1 : undefined}
+              className="btn"
+              disabled={props.busy || props.loading}
+              onClick={props.onRefresh}
+            >
               Refresh list
-            </button>
+            </Control>
           </footer>
         </>
       )}
@@ -230,8 +242,8 @@ export function AddGamesView(props: {
             <h2>Add {confirmIds.length} {confirmIds.length === 1 ? "game" : "games"}?</h2>
             <p>These {confirmIds.length} selected games have no Steam Cloud and known saves folders.</p>
             <div className="dialog-actions">
-              <button data-focus="bulk-cancel" className="btn" onClick={() => setConfirmIds(null)}>Cancel</button>
-              <button
+              <Control data-focus="bulk-cancel" className="btn" onClick={() => setConfirmIds(null)}>Cancel</Control>
+              <Control
                 data-focus="bulk-confirm"
                 className="btn btn-primary"
                 disabled={props.busy}
@@ -240,7 +252,7 @@ export function AddGamesView(props: {
                   setConfirmIds(null);
                   if (selected.length) props.onAddMany(selected);
                 }}
-              >Add {confirmIds.length}</button>
+              >Add {confirmIds.length}</Control>
             </div>
           </div>
         </div>
@@ -260,7 +272,7 @@ export function ChoiceCard(props: {
   const { side, card } = props;
   const time = playtime(card?.playtime_secs ?? null);
   return (
-    <button
+    <Control
       type="button"
       data-focus={props.focus}
       className="choice-card ds-choice-card"
@@ -282,7 +294,7 @@ export function ChoiceCard(props: {
       <span className="choice-action ds-choice-action">
         <span className="btn btn-primary ds-btn ds-btn-primary">{props.action}</span>
       </span>
-    </button>
+    </Control>
   );
 }
 
@@ -359,12 +371,12 @@ export function HeldView(props: {
         Playing anyway can lose the other machine's newest saves.
       </Banner>
       <footer>
-        <button data-focus="wait" className="btn btn-primary" onClick={() => props.onAnswer("wait")}>
+        <Control data-focus="wait" className="btn btn-primary" onClick={() => props.onAnswer("wait")}>
           Wait
-        </button>
-        <button data-focus="anyway" className="btn btn-danger" onClick={() => props.onAnswer("play_anyway")}>
+        </Control>
+        <Control data-focus="anyway" className="btn btn-danger" onClick={() => props.onAnswer("play_anyway")}>
           Play anyway
-        </button>
+        </Control>
       </footer>
     </Screen>
   );
@@ -380,7 +392,7 @@ export function PendingView(props: {
       <ul className="list">
         {props.choices.map((c) => (
           <li key={c.game}>
-            <button
+            <Control
               data-focus={`choice:${c.game}`}
               className="btn row"
               onClick={() => props.onOpen(c)}
@@ -393,7 +405,7 @@ export function PendingView(props: {
                 {" · "}
                 {when(c.time)}
               </span>
-            </button>
+            </Control>
           </li>
         ))}
         {props.choices.length === 0 && <li className="meta">Nothing is waiting for you.</li>}
@@ -462,7 +474,7 @@ export function TimelineView(props: {
                       Current
                     </span>
                   ) : (
-                    <button
+                    <Control
                       data-focus={confirm ? undefined : `restore:${e.entry}`}
                       tabIndex={confirm ? -1 : undefined}
                       className="btn"
@@ -470,7 +482,7 @@ export function TimelineView(props: {
                       onClick={() => props.onAsk(e.entry)}
                     >
                       Restore
-                    </button>
+                    </Control>
                   )}
                 </span>
               </div>
@@ -483,19 +495,19 @@ export function TimelineView(props: {
           <div className="dialog" role="dialog" aria-modal="true" aria-label="Restore these saves?">
             <h2>Restore these saves?</h2>
             <p className="dialog-entry" style={{ fontWeight: 700 }}>
-              {entry?.card?.place ?? confirm} · {entry ? when(entry.time) : ""}
+              {entry?.card?.place ?? "No place recorded"} · {entry ? when(entry.time) : ""}
             </p>
             <p className="muted">
               Your saves on the server become a copy of this entry. Unsynced changes on this machine
               are kept as a backup first.
             </p>
             <div className="dialog-actions">
-              <button data-focus="cancel" className="btn" disabled={props.restoring} onClick={props.onCancel}>
+              <Control data-focus="cancel" className="btn" disabled={props.restoring} onClick={props.onCancel}>
                 Cancel
-              </button>
-              <button data-focus="confirm" className="btn btn-primary" disabled={props.restoring} onClick={props.onConfirm}>
+              </Control>
+              <Control data-focus="confirm" className="btn btn-primary" disabled={props.restoring} onClick={props.onConfirm}>
                 {props.restoring ? "Restoring…" : "Restore"}
-              </button>
+              </Control>
             </div>
           </div>
         </div>
@@ -550,12 +562,12 @@ export function SignInView(props: {
         <ErrorBanner message={props.error} />
         <Banner tone="info">Nextcloud is set up on the command line, not here.</Banner>
         <footer>
-          <button data-focus="gdrive" className="btn" onClick={() => props.onPick("gdrive")}>
+          <Control data-focus="gdrive" className="btn" onClick={() => props.onPick("gdrive")}>
             Google Drive
-          </button>
-          <button data-focus="dropbox" className="btn" onClick={() => props.onPick("dropbox")}>
+          </Control>
+          <Control data-focus="dropbox" className="btn" onClick={() => props.onPick("dropbox")}>
             Dropbox
-          </button>
+          </Control>
         </footer>
       </Screen>
     );

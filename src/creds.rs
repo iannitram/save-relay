@@ -21,7 +21,9 @@ mod wipe;
 pub use file::{FileStore, MigratingStore};
 #[cfg(feature = "http")]
 pub(crate) use wipe::read_wiping;
-pub(crate) use wipe::{json_secret, json_str, line, lossy_text, secret_from_json_bytes, to_json};
+pub(crate) use wipe::{
+    json_secret, json_str, line, lossy_text, read_whole, secret_from_json_bytes, to_json,
+};
 
 /// The service name every stored password is filed under.
 pub const SERVICE: &str = "save-relay";

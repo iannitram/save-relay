@@ -795,6 +795,12 @@ fn fake_run_seen(
     }
 }
 
+/// How long the socket helpers wait for the panel: its announcement, and one request's answer.
+/// The panel answers in milliseconds, but a loaded runner (48 test threads beside a parallel
+/// release build) can leave its threads unscheduled for many seconds on Windows. A server that
+/// never answers still fails the test, here, and the message says so.
+const PANEL_DEADLINE: Duration = Duration::from_secs(60);
+
 /// Serve on port 0 in a thread; the announcement gives the port and the URL with the token.
 /// The thread serves until the test process ends.
 fn start(run: impl Fn(&[String], &[u8]) -> (i32, Vec<u8>) + Send + Sync + 'static) -> PanelData {
@@ -806,7 +812,7 @@ fn start(run: impl Fn(&[String], &[u8]) -> (i32, Vec<u8>) + Send + Sync + 'stati
         let _ = panel::serve(Some(0), false, &announce, &run);
     });
     receiver
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(PANEL_DEADLINE)
         .expect("the panel announces its URL")
 }
 
@@ -832,15 +838,31 @@ fn token_in(url: &str) -> String {
         .to_string()
 }
 
-/// Send `request` and read the answer to its end (the server closes the connection).
+/// Send `request` and read the answer to its end (the server closes the connection). The wait
+/// tolerates a loaded runner but not a server that never answers: that fails the test at
+/// `PANEL_DEADLINE` with a message naming the request.
 fn exchange(port: u16, request: &[u8]) -> Vec<u8> {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
     stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
+        .set_read_timeout(Some(PANEL_DEADLINE))
+        .expect("timeout");
+    stream
+        .set_write_timeout(Some(PANEL_DEADLINE))
         .expect("timeout");
     stream.write_all(request).expect("send");
     let mut answer = Vec::new();
-    stream.read_to_end(&mut answer).expect("read the answer");
+    if let Err(error) = stream.read_to_end(&mut answer) {
+        let request_line = String::from_utf8_lossy(request)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        panic!(
+            "the panel sent no complete answer within {PANEL_DEADLINE:?} ({error}; \
+             request line {request_line:?}; received {} bytes)",
+            answer.len()
+        );
+    }
     answer
 }
 

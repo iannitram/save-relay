@@ -1,0 +1,492 @@
+// SPDX-License-Identifier: MIT
+// Adapted from iannitram/ACNH-Universal at d088071a (MIT): crates/core/src/hub/service.rs lines
+// 1-87 (`ROUTE`, `REQUEST_TIMEOUT`, `Operation`, `name_ok`, `write_route`, `read_route`) and
+// 196-287 (`serve_request`, `serve_request_reported`, `connect`), leaving out the Bundle and
+// Report (fleet) operations and game-specific logic (routing originally adapted there from
+// iannitram/totk-universal at 80148e16). See NOTICE. Changes here: the 8-byte route magic comes
+// from a per-app `RouteWire`, targets map to `gamefiles::HostOs`, dispatch goes through the
+// `RequestHandler` trait, the request timeout is a parameter defaulting to `REQUEST_TIMEOUT`, and
+// errors are plain `Error::Hub` (or `Error::Pairing`) values.
+//! TCP hub request routing: one short header opens every hub connection and names the operation,
+//! target platform and device name.
+//!
+//! Header layout on the wire:
+//!
+//! - 8-byte per-app route magic (`RouteWire`);
+//! - 1-byte operation (`Pair = 1`, `Files = 3`);
+//! - 1-byte target platform (`Linux = 0`, `Windows = 1`, `Macos = 2`, `Ios = 3`, `Android = 4`);
+//! - 1-byte UTF-8 device name length (`1..=128`);
+//! - the UTF-8 device name (no control characters).
+//!
+//! Before reading the header, the server sets the socket's read and write timeouts to the request
+//! timeout (default [`REQUEST_TIMEOUT`], 10 seconds), so a silent peer is dropped promptly.
+//! [`Operation::Pair`] is dispatched whether or not the device is paired; [`Operation::Files`]
+//! checks that the claimed name is in `peers.json`, switches the socket to
+//! [`IO_TIMEOUT`](super::stream::IO_TIMEOUT), and only then calls the files handler.
+//!
+//! Wire values are per-app (`RouteWire`): an app that already shipped passes its own 8-byte magic
+//! (`RouteWire::new`), while a new one takes `RouteWire::for_app(app_id)`.
+
+use super::channel::transfer_error;
+use super::peers::find_peer;
+use super::stream::{Stream, TcpHubStream};
+use crate::error::{Error, Result};
+use crate::gamefiles::HostOs;
+use sha2_hub::{Digest, Sha256};
+use std::io;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::time::Duration;
+
+/// Default timeout for reading a connection's routing header before a transfer begins.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum UTF-8 byte length of a device name in the routing header.
+pub const MAX_DEVICE_NAME_LEN: usize = 128;
+
+/// The 4-byte prefix of every [`RouteWire::for_app`] magic, followed by four bytes derived from
+/// `SHA-256("save-relay/<app-id>/hub/route/v1")`.
+pub const SAVE_RELAY_ROUTE_PREFIX: [u8; 4] = *b"SRLY";
+
+/// Device label reported in [`RequestReport`] whenever the claimed name is not paired.
+pub const UNPAIRED_DEVICE: &str = "unpaired";
+
+/// What makes one app's hub request routing its own: the 8-byte magic at the start of every
+/// routing header.
+///
+/// An app that already shipped a hub passes its own 8-byte magic (`RouteWire::new`); a new app
+/// takes `RouteWire::for_app(app_id)`, which scopes the magic under `save-relay` and `app_id` so
+/// two apps never route each other's connections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RouteWire {
+    magic: [u8; 8],
+}
+
+impl RouteWire {
+    /// An app's own 8-byte routing header magic.
+    pub fn new(magic: [u8; 8]) -> RouteWire {
+        RouteWire { magic }
+    }
+
+    /// save-relay's default magic for `app_id`: `SAVE_RELAY_ROUTE_PREFIX` (`"SRLY"`) followed by
+    /// the first four bytes of `SHA-256("save-relay/<app-id>/hub/route/v1")`, so two apps never
+    /// route each other.
+    pub fn for_app(app_id: &str) -> RouteWire {
+        let mut hash = Sha256::new();
+        hash.update(format!("save-relay/{app_id}/hub/route/v1"));
+        let digest = hash.finalize();
+        let mut magic = [0u8; 8];
+        magic[..4].copy_from_slice(&SAVE_RELAY_ROUTE_PREFIX);
+        magic[4..].copy_from_slice(&digest[..4]);
+        RouteWire { magic }
+    }
+
+    /// The 8-byte magic written at the start of every routing header.
+    pub fn magic(&self) -> &[u8; 8] {
+        &self.magic
+    }
+}
+
+/// The operation requested in a hub routing header.
+///
+/// Wire byte values match the original protocol (`Pair = 1`, `Files = 3`); any other value is
+/// refused as an unknown operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Operation {
+    /// Pair this device with the hub (wire byte `1`).
+    Pair = 1,
+    /// Pull prepared game files from the hub (wire byte `3`).
+    Files = 3,
+}
+
+impl Operation {
+    /// Short stable name for logs and reports (`"pair"` or `"files"`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Operation::Pair => "pair",
+            Operation::Files => "files",
+        }
+    }
+
+    /// The operation byte sent on the wire (`1` for `Pair`, `3` for `Files`).
+    pub fn wire_byte(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Handlers invoked by [`serve_request_reported`] once a connection's header has been routed.
+///
+/// Each method receives the stream right after the routing header, the validated device name, and
+/// the target [`HostOs`].
+pub trait RequestHandler {
+    /// Handle an [`Operation::Pair`] request from `device` for `target`.
+    ///
+    /// Called whether or not `device` is already in `peers.json`, so an unpaired device can pair.
+    fn pair(&mut self, stream: &mut dyn Stream, device: &str, target: HostOs) -> Result<()>;
+
+    /// Handle an [`Operation::Files`] request from paired `device` for `target`.
+    ///
+    /// Only called after `device` is found in `peers.json` and the stream has been switched to
+    /// [`IO_TIMEOUT`](super::stream::IO_TIMEOUT).
+    fn files(&mut self, stream: &mut dyn Stream, device: &str, target: HostOs) -> Result<()>;
+}
+
+/// What a served connection asked for, returned by [`serve_request_reported`] once a valid routing
+/// header was read.
+///
+/// `device` holds the claimed name only if that device is paired in `peers.json` when the request
+/// finishes; otherwise `device` is `"unpaired"` (`UNPAIRED_DEVICE`), whatever name was claimed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestReport {
+    /// The routed operation.
+    pub operation: Operation,
+    /// The paired device's name, or `"unpaired"` if the claimed name is not paired.
+    pub device: String,
+}
+
+fn hub_error(message: &str) -> Error {
+    Error::Hub(message.into())
+}
+
+/// Keep plain hub errors (`Error::Hub` and `Error::Pairing`) and collapse any other error (such as
+/// `Error::Io` with OS paths or details) into a plain `Error::Hub`.
+fn route_error(error: Error) -> Error {
+    match error {
+        Error::Hub(_) | Error::Pairing(_) => error,
+        other => transfer_error(other),
+    }
+}
+
+fn read_io_error(error: io::Error) -> Error {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    ) {
+        hub_error("hub request timed out")
+    } else {
+        transfer_error(error.into())
+    }
+}
+
+fn target_to_byte(target: HostOs) -> Result<u8> {
+    let byte = match target {
+        HostOs::Linux => 0,
+        HostOs::Windows => 1,
+        HostOs::Macos => 2,
+        HostOs::Ios => 3,
+        HostOs::Android => 4,
+    };
+    Ok(byte)
+}
+
+fn byte_to_target(byte: u8) -> Result<HostOs> {
+    match byte {
+        0 => Ok(HostOs::Linux),
+        1 => Ok(HostOs::Windows),
+        2 => Ok(HostOs::Macos),
+        3 => Ok(HostOs::Ios),
+        4 => Ok(HostOs::Android),
+        _ => Err(hub_error("invalid target")),
+    }
+}
+
+/// Whether `name` is allowed in a routing header: non-empty, at most [`MAX_DEVICE_NAME_LEN`]
+/// (128) UTF-8 bytes, and containing no control characters (`char::is_control`).
+pub fn name_ok(name: &str) -> bool {
+    !name.is_empty() && name.len() <= MAX_DEVICE_NAME_LEN && !name.chars().any(char::is_control)
+}
+
+/// Write a routing header for `op`, `name`, and `target` under `wire` to `stream` and flush.
+///
+/// Refuses an invalid device name (or an unsupported `HostOs`) with `Error::Hub` before writing
+/// any byte.
+pub fn write_route(
+    stream: &mut dyn Stream,
+    wire: &RouteWire,
+    op: Operation,
+    name: &str,
+    target: HostOs,
+) -> Result<()> {
+    if !name_ok(name) {
+        return Err(hub_error("invalid device name"));
+    }
+    let target_byte = target_to_byte(target)?;
+    let name_len = u8::try_from(name.len()).map_err(|_| hub_error("invalid device name"))?;
+    let mut header = Vec::with_capacity(11 + name.len());
+    header.extend_from_slice(&wire.magic);
+    header.push(op.wire_byte());
+    header.push(target_byte);
+    header.push(name_len);
+    header.extend_from_slice(name.as_bytes());
+    stream
+        .write_all(&header)
+        .and_then(|()| stream.flush())
+        .map_err(|error| transfer_error(error.into()))
+}
+
+/// Read and validate a routing header under `wire` from `stream`.
+///
+/// Refuses a mismatched magic, any operation other than `Pair` (`1`) or `Files` (`3`), an unknown
+/// target byte, or an invalid device name (empty, longer than 128 bytes, invalid UTF-8, or
+/// containing control characters) with a plain `Error::Hub`.
+pub fn read_route(
+    stream: &mut dyn Stream,
+    wire: &RouteWire,
+) -> Result<(Operation, String, HostOs)> {
+    let mut prefix = [0u8; 11];
+    stream.read_exact(&mut prefix).map_err(read_io_error)?;
+    if prefix[..8] != wire.magic {
+        return Err(hub_error("unsupported hub request"));
+    }
+    let op = match prefix[8] {
+        1 => Operation::Pair,
+        3 => Operation::Files,
+        _ => return Err(hub_error("unsupported hub request")),
+    };
+    let target = byte_to_target(prefix[9])?;
+    let len = prefix[10] as usize;
+    if len == 0 || len > MAX_DEVICE_NAME_LEN {
+        return Err(hub_error("invalid device name"));
+    }
+    let mut bytes = vec![0u8; len];
+    stream.read_exact(&mut bytes).map_err(read_io_error)?;
+    let name = String::from_utf8(bytes).map_err(|_| hub_error("invalid device name"))?;
+    if !name_ok(&name) {
+        return Err(hub_error("invalid device name"));
+    }
+    Ok((op, name, target))
+}
+
+/// Handle one already-accepted home-network connection using [`REQUEST_TIMEOUT`] for the header.
+///
+/// Wraps [`serve_request_reported`] and returns only the outcome.
+pub fn serve_request(
+    stream: &mut dyn Stream,
+    wire: &RouteWire,
+    hub_dir: &Path,
+    handler: &mut dyn RequestHandler,
+) -> Result<()> {
+    serve_request_reported(stream, wire, hub_dir, REQUEST_TIMEOUT, handler).1
+}
+
+/// Handle one already-accepted home-network connection, returning a [`RequestReport`] alongside
+/// the result once a valid routing header has been read.
+///
+/// Before reading the header, sets `stream`'s read and write timeouts to `request_timeout`. A
+/// silent client is dropped with a plain `Error::Hub` once `request_timeout` expires.
+///
+/// - [`Operation::Pair`]: dispatched to [`RequestHandler::pair`] whether or not the device is
+///   paired, keeping `request_timeout` on the stream until the handler adjusts it.
+/// - [`Operation::Files`]: checks `hub_dir/peers.json` for the exact claimed device name; an
+///   unpaired name is refused with `Error::Hub` without calling [`RequestHandler::files`]. For a
+///   paired device, switches `stream` to [`IO_TIMEOUT`](super::stream::IO_TIMEOUT) via
+///   [`Stream::configure_transfer`] and calls [`RequestHandler::files`].
+///
+/// The returned [`RequestReport`] names the device only when it is paired in `hub_dir/peers.json`
+/// after the request; otherwise it reports [`UNPAIRED_DEVICE`] (`"unpaired"`).
+pub fn serve_request_reported(
+    stream: &mut dyn Stream,
+    wire: &RouteWire,
+    hub_dir: &Path,
+    request_timeout: Duration,
+    handler: &mut dyn RequestHandler,
+) -> (Option<RequestReport>, Result<()>) {
+    let mut learned: Option<(Operation, String)> = None;
+    let result = (|| {
+        stream.set_read_timeout(Some(request_timeout))?;
+        stream.set_write_timeout(Some(request_timeout))?;
+        let (op, device, target) = read_route(stream, wire)?;
+        learned = Some((op, device.clone()));
+        match op {
+            Operation::Pair => {
+                handler.pair(stream, &device, target)?;
+            }
+            Operation::Files => {
+                let paired = find_peer(hub_dir, &device)?.is_some();
+                if !paired {
+                    return Err(hub_error("this device is not paired"));
+                }
+                stream.configure_transfer()?;
+                handler.files(stream, &device, target)?;
+            }
+        }
+        Ok(())
+    })()
+    .map_err(route_error);
+
+    let report = learned.map(|(operation, device)| {
+        let paired = find_peer(hub_dir, &device).ok().flatten().is_some();
+        RequestReport {
+            operation,
+            device: if paired {
+                device
+            } else {
+                UNPAIRED_DEVICE.to_owned()
+            },
+        }
+    });
+    (report, result)
+}
+
+/// Connect to a hub on the home network at `addr` and write the routing header.
+///
+/// Refuses an invalid device name or a non-home-network address before opening a socket. Any
+/// failure is returned as a plain `Error::Hub`.
+pub fn connect(
+    addr: SocketAddr,
+    wire: &RouteWire,
+    op: Operation,
+    name: &str,
+    target: HostOs,
+) -> Result<TcpHubStream> {
+    if !name_ok(name) {
+        return Err(hub_error("invalid device name"));
+    }
+    let _ = target_to_byte(target)?;
+    let mut stream = TcpHubStream::connect(addr).map_err(route_error)?;
+    write_route(&mut stream, wire, op, name, target)?;
+    Ok(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::PairFailure;
+    use crate::hub::stream::MemoryHubStream;
+    use std::io::{Read, Write};
+
+    #[test]
+    fn route_wire_for_app_is_scoped_deterministic_and_distinct() {
+        let a = RouteWire::for_app("game-a");
+        let a_again = RouteWire::for_app("game-a");
+        let b = RouteWire::for_app("game-b");
+        assert_eq!(a, a_again);
+        assert_ne!(a, b);
+        assert_eq!(&a.magic()[..4], &SAVE_RELAY_ROUTE_PREFIX);
+        assert_eq!(&b.magic()[..4], &SAVE_RELAY_ROUTE_PREFIX);
+
+        let custom = RouteWire::new(*b"CUSTREQ1");
+        assert_eq!(custom.magic(), b"CUSTREQ1");
+        assert_ne!(custom, a);
+    }
+
+    #[test]
+    fn name_ok_enforces_length_and_control_character_rules() {
+        assert!(name_ok("a"));
+        assert!(name_ok("steam-deck"));
+        assert!(name_ok("handheld 01"));
+        assert!(name_ok("携帯機"));
+        assert!(name_ok(&"x".repeat(MAX_DEVICE_NAME_LEN)));
+
+        assert!(!name_ok(""));
+        assert!(!name_ok(&"x".repeat(MAX_DEVICE_NAME_LEN + 1)));
+        // 43 three-byte UTF-8 chars = 129 bytes (> 128 byte limit).
+        assert!(!name_ok(&"漢".repeat(43)));
+        // 42 three-byte UTF-8 chars = 126 bytes (<= 128 byte limit).
+        assert!(name_ok(&"漢".repeat(42)));
+        for bad in [
+            "a\0b",
+            "a\nb",
+            "a\rb",
+            "a\tb",
+            "a\x1fb",
+            "a\x7fb",
+            "a\u{0085}b",
+        ] {
+            assert!(!name_ok(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn write_and_read_route_round_trip_every_operation_and_target() {
+        let wire = RouteWire::for_app("example-game");
+        let targets = [
+            (HostOs::Linux, 0u8),
+            (HostOs::Windows, 1),
+            (HostOs::Macos, 2),
+            (HostOs::Ios, 3),
+            (HostOs::Android, 4),
+        ];
+        let ops = [
+            (Operation::Pair, 1u8, "pair"),
+            (Operation::Files, 3, "files"),
+        ];
+        for (op, op_byte, op_name) in ops {
+            assert_eq!(op.wire_byte(), op_byte);
+            assert_eq!(op.name(), op_name);
+            for (target, target_byte) in targets {
+                let (mut writer, mut reader) = MemoryHubStream::pair();
+                write_route(&mut writer, &wire, op, "handheld", target).unwrap();
+                drop(writer);
+
+                let mut raw = Vec::new();
+                reader.read_to_end(&mut raw).unwrap();
+                let mut expected = Vec::new();
+                expected.extend_from_slice(wire.magic());
+                expected.extend_from_slice(&[op_byte, target_byte, 8]);
+                expected.extend_from_slice(b"handheld");
+                assert_eq!(raw, expected);
+
+                let (mut feed, mut read_end) = MemoryHubStream::pair();
+                feed.write_all(&raw).unwrap();
+                drop(feed);
+                let parsed = read_route(&mut read_end, &wire).unwrap();
+                assert_eq!(parsed, (op, "handheld".to_string(), target));
+            }
+        }
+    }
+
+    #[test]
+    fn read_route_refuses_invalid_target_bytes() {
+        let wire = RouteWire::for_app("example-game");
+        for bad_target in [5u8, 6, 42, 255] {
+            let (mut writer, mut reader) = MemoryHubStream::pair();
+            let mut header = Vec::new();
+            header.extend_from_slice(wire.magic());
+            header.extend_from_slice(&[Operation::Pair.wire_byte(), bad_target, 5]);
+            header.extend_from_slice(b"phone");
+            writer.write_all(&header).unwrap();
+            drop(writer);
+            assert_eq!(
+                read_route(&mut reader, &wire).unwrap_err(),
+                Error::Hub("invalid target".into())
+            );
+        }
+    }
+
+    #[test]
+    fn route_error_preserves_hub_and_pairing_and_sanitizes_other_errors() {
+        let hub = Error::Hub("this device is not paired".into());
+        assert_eq!(route_error(hub.clone()), hub);
+
+        let pairing = Error::Pairing(PairFailure::Closed);
+        assert_eq!(route_error(pairing.clone()), pairing);
+
+        let leaked = Error::Io("/private/secret/peers.json: permission denied".into());
+        let sanitized = route_error(leaked);
+        assert_eq!(
+            sanitized,
+            Error::Hub("transfer interrupted or a build file is unavailable".into())
+        );
+        assert!(!sanitized.to_string().contains("peers.json"));
+        assert!(!sanitized.to_string().contains("/private"));
+    }
+
+    #[test]
+    fn connect_refuses_invalid_name_and_public_address_before_connecting() {
+        let wire = RouteWire::for_app("example-game");
+        let loopback: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        for bad in ["", "bad\nname", &"a".repeat(MAX_DEVICE_NAME_LEN + 1)] {
+            assert_eq!(
+                connect(loopback, &wire, Operation::Files, bad, HostOs::Linux).unwrap_err(),
+                Error::Hub("invalid device name".into())
+            );
+        }
+        // 192.0.2.1 is TEST-NET-1: never routed, outside home network.
+        let public: SocketAddr = "192.0.2.1:9".parse().unwrap();
+        let err = connect(public, &wire, Operation::Pair, "phone", HostOs::Android).unwrap_err();
+        assert!(matches!(err, Error::Hub(_)), "{err:?}");
+        assert_eq!(err.code(), "hub");
+    }
+}

@@ -222,6 +222,7 @@ fn report(action: Action, message: &str) -> SyncReport {
         held: None,
         server_card: None,
         local_card: None,
+        safety_copy: None,
     }
 }
 

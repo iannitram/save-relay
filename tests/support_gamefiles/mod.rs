@@ -88,11 +88,15 @@ type Hook = Box<dyn FnMut(&str, u64, u64, RangeAnswer) -> save_relay::Result<Ran
 pub struct MemorySource {
     pub files: Mutex<HashMap<String, Vec<u8>>>,
     pub revs: Mutex<HashMap<String, String>>,
+    /// Every whole-file read (the manifest): path.
+    pub reads: Mutex<Vec<String>>,
     /// Every fetch: (path, start, len).
     pub log: Mutex<Vec<(String, u64, u64)>>,
     pub hook: Mutex<Option<Hook>>,
     /// Fail the next n fetches with `Unreachable`.
     pub fail_next: Mutex<u32>,
+    /// Fail the next n whole-file reads (the manifest) with `Unreachable`.
+    pub fail_reads: Mutex<u32>,
     /// What `content_host` answers (`None`: one host serves everything).
     pub content_host: Mutex<Option<&'static str>>,
     /// What the API probe answers.
@@ -106,9 +110,11 @@ impl MemorySource {
         let source = MemorySource {
             files: Mutex::new(HashMap::new()),
             revs: Mutex::new(HashMap::new()),
+            reads: Mutex::new(Vec::new()),
             log: Mutex::new(Vec::new()),
             hook: Mutex::new(None),
             fail_next: Mutex::new(0),
+            fail_reads: Mutex::new(0),
             content_host: Mutex::new(None),
             api_up: Mutex::new(false),
             probes: Mutex::new(0),
@@ -136,6 +142,9 @@ impl MemorySource {
     pub fn clear_hook(&self) {
         *self.hook.lock().unwrap() = None;
     }
+    pub fn reads(&self) -> Vec<String> {
+        self.reads.lock().unwrap().clone()
+    }
     pub fn fetches(&self) -> Vec<(String, u64, u64)> {
         self.log.lock().unwrap().clone()
     }
@@ -152,6 +161,14 @@ impl GameSource for MemorySource {
         "memory"
     }
     fn read_bounded(&self, path: &str, max: usize) -> save_relay::Result<Vec<u8>> {
+        self.reads.lock().unwrap().push(path.into());
+        {
+            let mut fail = self.fail_reads.lock().unwrap();
+            if *fail > 0 {
+                *fail -= 1;
+                return Err(Error::Unreachable("down".into()));
+            }
+        }
         let bytes = self
             .files
             .lock()

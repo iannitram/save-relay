@@ -27,6 +27,7 @@
 //! save-relay game-files plan     <app-id> --dest <dir> --state <dir> [--legacy-root <root>] [--json]
 //! save-relay game-files download <app-id> --dest <dir> --state <dir> [--chunk <bytes>] [--retries <n>] [--legacy-root <root>] [--json]
 //! save-relay game-files cleanup  --state <dir> [--json]
+//! save-relay game-files manifest <app-id> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>] [--json]
 //! save-relay help | --help | -h
 //! save-relay version | --version | -V
 //! ```
@@ -259,7 +260,8 @@ pub enum Command {
         port: Option<u16>,
         open: bool,
     },
-    /// #310: `game-files plan|download|cleanup`, the installer engine from the command line.
+    /// #310, #485: `game-files plan|download|cleanup|manifest`, the installer engine from the
+    /// command line.
     GameFiles(GameFilesCommand),
     Help,
     Version,
@@ -812,6 +814,14 @@ impl<'a> Flags<'a> {
         None
     }
 
+    fn all(&self, name: &str) -> Vec<&'a str> {
+        self.values
+            .iter()
+            .filter(|(flag, _)| *flag == name)
+            .map(|(_, value)| *value)
+            .collect()
+    }
+
     fn has(&self, name: &str) -> bool {
         self.switches.contains(&name)
     }
@@ -821,6 +831,17 @@ fn split<'a>(
     args: &[&'a str],
     allowed_values: &[&str],
     allowed_switches: &[&str],
+) -> Result<Flags<'a>> {
+    split_with(args, allowed_values, allowed_switches, &[])
+}
+
+/// `split`, with the flags in `repeatable` accepted more than once (their values are collected
+/// in order); every other flag still refuses a second use.
+fn split_with<'a>(
+    args: &[&'a str],
+    allowed_values: &[&str],
+    allowed_switches: &[&str],
+    repeatable: &[&str],
 ) -> Result<Flags<'a>> {
     let mut flags = Flags {
         positionals: Vec::new(),
@@ -840,7 +861,7 @@ fn split<'a>(
                 flags.switches.push(arg);
                 index += 1;
             } else if allowed_values.contains(&arg) {
-                if flags.values.iter().any(|(name, _)| *name == arg) {
+                if !repeatable.contains(&arg) && flags.values.iter().any(|(name, _)| *name == arg) {
                     return Err(Error::Usage(format!("flag '{arg}' given twice")));
                 }
                 let value = match args.get(index + 1) {
@@ -1042,6 +1063,7 @@ Commands:
   game-files plan     <app-id> --dest <dir> --state <dir> [--legacy-root <root>]
   game-files download <app-id> --dest <dir> --state <dir> [--chunk <bytes>] [--retries <n>] [--legacy-root <root>]
   game-files cleanup  --state <dir>
+  game-files manifest <app-id> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>]
   setup   [nextcloud] (--server|--url) <url> --user <name> [--password-stdin] [--device <name>] [--root <folder>]
           (reads the app password from the first line of standard input)
   setup   (gdrive|dropbox | --service gdrive|dropbox) [--no-browser | --finish] [--device <name>] [--root <folder>]
@@ -2031,10 +2053,21 @@ fn picture_command(
 fn where_command(cx: &Context) -> Result<Outcome> {
     let config = load_config(cx)?;
     let games = cx.store.list_games()?;
-    let data = with_remote(&config, cx, |remote| {
+    let mut data = with_remote(&config, cx, |remote| {
         let s = session(&config, remote, cx)?;
         sync::where_open(&s, &games)
     })?;
+    // K6: the safety copies are this machine's, so they are read here, not from the server;
+    // best effort: an unreadable safety folder lists none.
+    for row in &mut data.games {
+        row.safety_copies = cx
+            .store
+            .safety_copies(&row.game)
+            .unwrap_or_default()
+            .iter()
+            .map(|dir| dir.display().to_string())
+            .collect();
+    }
     let text = where_text(&data);
     Ok(outcome("where", &data, text, 0))
 }
@@ -3399,7 +3432,15 @@ fn where_text(data: &WhereData) -> String {
                 },
                 None => "nothing pushed".to_string(),
             };
-            format!("{}: {open}; {server}", row.game)
+            let mut line = format!("{}: {open}; {server}", row.game);
+            if let Some(newest) = row.safety_copies.first() {
+                let n = row.safety_copies.len();
+                let copies = if n == 1 { "copy" } else { "copies" };
+                line.push_str(&format!(
+                    "\n  {n} safety {copies} of replaced saves; newest: {newest}"
+                ));
+            }
+            line
         })
         .collect::<Vec<_>>()
         .join("\n")

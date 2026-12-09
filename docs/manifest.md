@@ -42,6 +42,13 @@ machine does not scan can still be in the revision another machine pushed:
 Keep the `include` and `exclude` lists the same on every machine that shares a game, so no file
 is ever left out of a push.
 
+Symbolic links in the saves folder are never followed or uploaded; `push` and `status` name each one
+skipped in `message` (`Symbolic links skipped: profile-link.`). The saves folder may itself be a link,
+but a pull refuses (`io`, naming the path) if anything below it is one. Before a pull replaces or
+deletes saves it copies them, paths kept, into `<data>/save-relay/safety/<game>/<UTC stamp>/` (in an
+app, the host's data folder): `safety_copy` in the report names it, `save-relay where` lists the newest
+three kept (K6). A failed copy, or a save the game wrote since the scan, stops it with nothing replaced.
+
 ## Placeholders
 
 The following placeholders are supported:
@@ -122,6 +129,7 @@ scanned set. With `strict_scope`, sync and restore refuse a current revision or 
 entry containing any path outside the patterns before transferring or publishing changes. They do
 not silently discard those paths. Inspect and migrate any existing broad or shared history first.
 Use the same patterns on every machine and keep the game ids and slot ids distinct.
+Each game id (`<id>` or `<id>-slot-<n>`) holds one OS file lock (`<data>/locks/<game>.lock`) across `pull`, `push`, `checkpoint` and `restore`: different games (and different slots) never wait on each other, while a second sync of the same game waits up to 10 seconds and then fails with `busy` (exit code `1`, class `retryable`).
 
 **Version requirement:** format 2 requires a build containing this feature on every client.
 Version `v1.0.0-rc.2` and earlier reject format 2 in manifest files. Remembered format 2 records
