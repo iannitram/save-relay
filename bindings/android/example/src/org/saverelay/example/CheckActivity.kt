@@ -41,7 +41,11 @@ class CheckActivity : Activity() {
     private fun envelopeFor(check: String, extras: Extras): String = when (check) {
         "list" -> LIST_ENVELOPE
         "interfaceVersion" -> interfaceVersionEnvelope()
-        "status", "where", "syncOff", "setup", "pull", "push" -> withRelay(check, extras)
+        "status" -> withRelay { it.accountStatus() }
+        "where" -> withRelay { it.whereOpen() }
+        "syncOff" -> withRelay { it.syncOff() }
+        "setup" -> setupEnvelope(extras)
+        "pull", "push" -> syncEnvelope(check, extras)
         else -> errorEnvelope("usage", "unknown check: ${safeName(check)}")
     }
 
@@ -51,35 +55,32 @@ class CheckActivity : Activity() {
     }
 
     /** Creates the one library instance over the app's private folders, as `docs/android.md` shows. */
-    private fun withRelay(check: String, extras: Extras): String {
+    private fun withRelay(block: (SaveRelay) -> String): String {
         val files = filesDir
         val host = CleartextTestHost(
             FileCredentialStore(File(files, "save-relay-credentials")),
             log = { line -> Log.w("SaveRelayCheck", line) },
         )
         val relay = SaveRelay(files.path, "$files/relay-data", "$files/relay-config", null, host)
-        return relay.use {
-            when (check) {
-                "status" -> it.accountStatus()
-                "where" -> it.whereOpen()
-                "syncOff" -> it.syncOff()
-                "setup" -> setupEnvelope(it, extras)
-                "pull", "push" -> syncEnvelope(it, check, extras)
-                else -> errorEnvelope("usage", "unknown check: ${safeName(check)}")
-            }
-        }
+        return relay.use { block(it) }
     }
 
-    /** `setup`: reads the three required extras by name and passes the password once, to the library. */
-    private fun setupEnvelope(relay: SaveRelay, extras: Extras): String {
+    /**
+     * `setup`: reads the three required extras by name first, so a missing one answers `usage`
+     * before any [SaveRelay] is created, then passes the password once, to the library.
+     */
+    private fun setupEnvelope(extras: Extras): String {
         val server = extras.server ?: return missingExtra("setup", "server")
         val user = extras.user ?: return missingExtra("setup", "user")
         val password = extras.password ?: return missingExtra("setup", "password")
-        return relay.setup(server, user, password, extras.device, extras.root)
+        return withRelay { relay -> relay.setup(server, user, password, extras.device, extras.root) }
     }
 
-    /** `pull` / `push`: the harness's own manifest and saves folder, built from the `game` extra. */
-    private fun syncEnvelope(relay: SaveRelay, check: String, extras: Extras): String {
+    /**
+     * `pull` / `push`: checks the `game` extra and its id first, so a bad one answers `usage`
+     * before any [SaveRelay] is created, then builds the harness's own manifest and saves folder.
+     */
+    private fun syncEnvelope(check: String, extras: Extras): String {
         val game = extras.game ?: return missingExtra(check, "game")
         if (!GAME_ID.matches(game)) {
             return errorEnvelope(
@@ -91,10 +92,12 @@ class CheckActivity : Activity() {
         saves.mkdirs()
         val manifest = "{\"format\":1,\"id\":\"$game\",\"name\":\"Harness test game\"," +
             "\"saves\":{},\"saves_from\":\"launcher\",\"include\":[\"**/*\"]}"
-        return if (check == "pull") {
-            relay.pull(manifest, saves.path, extras.resolve)
-        } else {
-            relay.push(manifest, saves.path, extras.resolve)
+        return withRelay { relay ->
+            if (check == "pull") {
+                relay.pull(manifest, saves.path, extras.resolve)
+            } else {
+                relay.push(manifest, saves.path, extras.resolve)
+            }
         }
     }
 

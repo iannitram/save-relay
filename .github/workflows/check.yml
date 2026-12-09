@@ -172,6 +172,20 @@ jobs:
             bindings/android/src/test/kotlin/org/saverelay/SaveRelayLibraryTest.kt \
             -include-runtime -d build/bindings/library-test.jar
           "$JAVA_HOME_17_X64/bin/java" -cp build/bindings/library-test.jar org.saverelay.SaveRelayLibraryTestKt
+      - name: Run the CleartextTestHost test (JVM)
+        # #594: CleartextTestHost imports no android.* class, so its loopback HTTP client is
+        # tested here against a java.net.ServerSocket before the harness APK is built.
+        if: matrix.name == 'android'
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          "$RUNNER_TEMP/kotlin/kotlinc/bin/kotlinc" \
+            bindings/android/src/main/kotlin/org/saverelay/SaveRelayHost.kt \
+            bindings/android/src/main/kotlin/org/saverelay/HttpUrlConnectionHost.kt \
+            bindings/android/example/src/org/saverelay/example/CleartextTestHost.kt \
+            bindings/android/example/src/test/kotlin/org/saverelay/example/CleartextTestHostTest.kt \
+            -include-runtime -d build/bindings/cleartext-test.jar
+          "$JAVA_HOME_17_X64/bin/java" -cp build/bindings/cleartext-test.jar org.saverelay.example.CleartextTestHostTestKt
       - name: Build the debug harness APK (Android)
         # #484: the Gradle-free harness in bindings/android/example. It builds the release .aar
         # (the way release.yml's `android` job does) and then the APK with the same pinned kotlinc
