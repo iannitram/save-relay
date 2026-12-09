@@ -34,6 +34,7 @@ pub mod platform;
 pub mod presence;
 pub mod remote;
 pub mod retention;
+pub mod safety;
 pub mod scan;
 pub mod service;
 pub mod stamp;
