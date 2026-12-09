@@ -1,5 +1,6 @@
 # The update bot (#376, K16): one weekly pull request per ecosystem, minor and patch updates
-# grouped, a major update on its own.
+# grouped. Major updates are skipped until after 1.0 (owner ruling, 2026-12-09); drop the
+# `ignore` blocks then.
 version: 2
 updates:
   # The crate, and the 3DS crate with its own lock file.
@@ -10,6 +11,9 @@ updates:
     groups:
       cargo:
         update-types: [minor, patch]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
   # The pnpm workspace: `panel/` and `decky/` are its two packages and share the root
   # pnpm-lock.yaml, so the root is the one directory to name.
   - package-ecosystem: npm
@@ -19,6 +23,9 @@ updates:
     groups:
       npm:
         update-types: [minor, patch]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
   # Actions are pinned to a commit with the version in a comment; the bot moves both.
   - package-ecosystem: github-actions
     directory: "/"
@@ -27,3 +34,6 @@ updates:
     groups:
       actions:
         update-types: [minor, patch]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]

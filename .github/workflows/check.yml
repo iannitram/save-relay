@@ -41,6 +41,29 @@ env:
   RUST_TOOLCHAIN: "1.100.1"
 
 jobs:
+  no-game-data:
+    # The owner's no-game-data rule (#394, docs/3ds-testing.md): no game files, saves, dumps or
+    # keys in this repo. One std-only file built with the runner's rustc, so it answers before
+    # any cargo build. `tests/no_game_data.rs` runs the same rules under `cargo test`.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Build the check
+        run: rustc --edition 2021 -O scripts/no_game_data.rs -o "$RUNNER_TEMP/no-game-data"
+      - name: Check every tracked file
+        run: '"$RUNNER_TEMP/no-game-data"'
+      - name: The check still fails on a planted movable.sed
+        run: |
+          set -euo pipefail
+          plant="$RUNNER_TEMP/plant"
+          mkdir -p "$plant/tests/fixtures"
+          printf 'made up' > "$plant/tests/fixtures/movable.sed"
+          if "$RUNNER_TEMP/no-game-data" --dir "$plant"; then
+            echo "::error::the no-game-data check passed a planted movable.sed"
+            exit 1
+          fi
+
   rust:
     # Linux, Windows and macOS are all 1.0 platforms (macOS is a Must, M17), so each one builds
     # and runs the whole suite. The macOS leg runs on the owner's Mac mini (see MAC_RUNNER below).
@@ -228,6 +251,34 @@ jobs:
             bindings/android/src/test/kotlin/org/saverelay/SaveRelayLibraryTest.kt \
             -include-runtime -d build/bindings/library-test.jar
           "$JAVA_HOME_17_X64/bin/java" -cp build/bindings/library-test.jar org.saverelay.SaveRelayLibraryTestKt
+      - name: Run the Kotlin game-files worker test (JVM)
+        if: matrix.name == 'android'
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          "$RUNNER_TEMP/kotlin/kotlinc/bin/kotlinc"             bindings/android/src/main/kotlin/org/saverelay/SaveRelay.kt             bindings/android/src/main/kotlin/org/saverelay/SaveRelayHost.kt             bindings/android/src/main/kotlin/org/saverelay/SaveRelayLibrary.kt             bindings/android/src/main/kotlin/org/saverelay/GameFilesWorker.kt             bindings/android/src/test/kotlin/org/saverelay/GameFilesWorkerTest.kt             -include-runtime -d build/bindings/game-files-worker-test.jar
+          "$JAVA_HOME_17_X64/bin/java" -cp build/bindings/game-files-worker-test.jar org.saverelay.GameFilesWorkerTestKt
+      - name: Run the CleartextTestHost test (JVM)
+        # #594: CleartextTestHost imports no android.* class, so its loopback HTTP client is
+        # tested here against a java.net.ServerSocket before the harness APK is built.
+        if: matrix.name == 'android'
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          "$RUNNER_TEMP/kotlin/kotlinc/bin/kotlinc"             bindings/android/src/main/kotlin/org/saverelay/SaveRelayHost.kt             bindings/android/src/main/kotlin/org/saverelay/HttpUrlConnectionHost.kt             bindings/android/example/src/org/saverelay/example/CleartextTestHost.kt             bindings/android/example/src/test/kotlin/org/saverelay/example/CleartextTestHostTest.kt             -include-runtime -d build/bindings/cleartext-test.jar
+          "$JAVA_HOME_17_X64/bin/java" -cp build/bindings/cleartext-test.jar org.saverelay.example.CleartextTestHostTestKt
+      - name: Run the Kotlin JSON build-id test (JVM)
+        if: matrix.name == 'android'
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          "$RUNNER_TEMP/kotlin/kotlinc/bin/kotlinc" \
+            bindings/android/src/main/kotlin/org/saverelay/SaveRelay.kt \
+            bindings/android/src/main/kotlin/org/saverelay/SaveRelayHost.kt \
+            bindings/android/src/main/kotlin/org/saverelay/SaveRelayLibrary.kt \
+            bindings/android/src/test/kotlin/org/saverelay/JsonStringArrayTest.kt \
+            -include-runtime -d build/bindings/json-string-array-test.jar
+          "$JAVA_HOME_17_X64/bin/java" -cp build/bindings/json-string-array-test.jar org.saverelay.JsonStringArrayTestKt
       - name: Build the debug harness APK (Android)
         # #484: the Gradle-free harness in bindings/android/example. It builds the release .aar
         # (the way release.yml's `android` job does) and then the APK with the same pinned kotlinc
