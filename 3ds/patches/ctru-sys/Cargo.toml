@@ -1,0 +1,66 @@
+# Altered copy, plainly marked as such (Zlib condition 2): from rust3ds/ctru-rs (Zlib licence,
+# LICENSE beside this file), ctru-sys at commit 618776d02995444b00b84a5518240f16ea9c2c5e.
+# Why it is here: `ctru-rs` pulls in `pthread-3ds` and `shim-3ds`, and each asks for `ctru-sys`
+# from the repository's default branch, which moves past the pin; two packages with
+# `links = "ctru"` cannot coexist and `ctru-sys` is on no registry, so 3ds/Cargo.toml redirects
+# every request for it from that repository to this copy. Changes from upstream: the two
+# `workspace = true` entries below carry the values of the upstream workspace at that commit,
+# and the author list drops a personal e-mail (this repo's rules). Nothing else is touched.
+[package]
+name = "ctru-sys"
+version = "0.5.0"
+authors = ["Rust3DS Org"]
+description = "Raw bindings to libctru"
+repository = "https://github.com/rust3ds/ctru-rs"
+documentation = "https://rust3ds.github.io/ctru-rs/crates/ctru_sys"
+keywords = ["3ds", "libctru"]
+categories = ["os", "external-ffi-bindings", "no-std", "hardware-support"]
+exclude = ["src/.gitattributes"]
+license = "Zlib"
+links = "ctru"
+edition = "2024"
+
+[features]
+default = []
+
+## Enables generating C++/Rust layout comparison tests.
+## Downstream users of `ctru-sys` shouldn't need to use this feature.
+layout-tests = [
+    "dep:cpp_build",
+    "dep:proc-macro2",
+    "dep:quote",
+    "dep:regex",
+    "dep:rust-format",
+]
+
+[[test]]
+name = "layout_test"
+required-features = ["layout-tests"]
+
+[dependencies]
+libc = { version = "0.2.153", default-features = false }
+
+[build-dependencies]
+bindgen = { version = "0.72", features = ["experimental"] }
+cc = "1.0"
+# Use git dependency so we can use https://github.com/mystor/rust-cpp/pull/111
+cpp_build = { optional = true, git = "https://github.com/mystor/rust-cpp.git" }
+doxygen-rs = "0.4.2"
+itertools = "0.14.0"
+proc-macro2 = { version = "1.0.81", optional = true }
+quote = { version = "1.0.36", optional = true }
+regex = { version = "1.10.4", optional = true }
+rust-format = { version = "0.3.4", optional = true, features = [
+    "token_stream",
+] }
+which = "8.0.0"
+
+[dev-dependencies]
+shim-3ds = { git = "https://github.com/rust3ds/shim-3ds.git" }
+test-runner = { git = "https://github.com/rust3ds/ctru-rs.git" }
+cpp = "0.5.9"
+
+[package.metadata.docs.rs]
+default-target = "armv6k-nintendo-3ds"
+targets = []
+cargo-args = ["-Z", "build-std"]
