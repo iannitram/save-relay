@@ -26,7 +26,7 @@ use crate::presence::{self, Hold, Mark};
 use crate::remote::{ensure_dir, Precondition, Remote, RemoteEntry};
 use crate::scan::{hash_bytes, scan, SaveSet};
 use crate::state::{LastSynced, ServerState, FORMAT};
-use crate::{glob, retention, stamp, transfer};
+use crate::{glob, retention, stamp, threeds, transfer};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -176,6 +176,7 @@ fn sync(
         &game.manifest.include,
         &game.manifest.exclude,
     )?;
+    check_threeds_set(game, &local, "local")?;
     let last = store.load_last(id)?;
     let view = server_view(state.as_ref(), reachable);
     // The sidecar's place and picture for the cards, and a note for each part left out.
@@ -465,6 +466,16 @@ fn check_strict_scope(game: &Game, set: &SaveSet) -> Result<()> {
                 file.path
             )));
         }
+    }
+    check_threeds_set(game, set, "remote")
+}
+
+/// A 3DS game's save set must keep to the 3DS contract (`threeds::layout::check_set`): checked on
+/// every remote read beside the strict scope, and on the local set before a sync.
+fn check_threeds_set(game: &Game, set: &SaveSet, side: &str) -> Result<()> {
+    if threeds::layout::is_title_game(&game.manifest.id) {
+        threeds::layout::check_set(set)
+            .map_err(|refused| Error::StateInvalid(format!("{side} 3DS save set: {refused}")))?;
     }
     Ok(())
 }
@@ -1213,6 +1224,7 @@ pub fn status(s: &Session, game: &Game, store: &LocalStore) -> Result<StatusData
         &game.manifest.include,
         &game.manifest.exclude,
     )?;
+    check_threeds_set(game, &local, "local")?;
     let (local, _) = match state.as_ref() {
         Some(state) => carry_left_out(local, &transfer::without_reserved(&state.save_set()), game),
         None => (local, Vec::new()),
@@ -1581,6 +1593,8 @@ pub fn restore(s: &Session, game: &Game, store: &LocalStore, entry: &str) -> Res
         &game.manifest.include,
         &game.manifest.exclude,
     )?;
+    // Before the backup upload: a local 3DS set outside the contract is never uploaded.
+    check_threeds_set(game, &local, "local")?;
     let last = store.load_last(id)?;
     // The entry's paths and file hashes are checked (the files downloaded into part files)
     // before the backup is uploaded or anything is published: a bad entry changes nothing.
