@@ -94,6 +94,7 @@ Record in `docs/device-gate.md` of the fork and on #399: app and fork versions, 
 ```sh
 rustc --edition 2021 -O scripts/no_game_data.rs -o no-game-data
 ./no-game-data              # the tracked files, from the repo root
+./no-game-data --all        # tracked and untracked files (not ignored ones), from the repo root: run it before you stage
 ./no-game-data --dir PATH   # every file under PATH
 ```
 
