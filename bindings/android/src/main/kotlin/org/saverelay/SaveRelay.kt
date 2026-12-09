@@ -392,15 +392,6 @@ class SaveRelay(
         releaseHost()
     }
 
-    /** The `expect_build_ids` argument of the `_expecting` externals: a JSON array of the
-     * build ids, or null when there are none. */
-    private fun jsonStringArray(items: List<String>?): String? {
-        if (items == null || items.isEmpty()) return null
-        return "[" + items.joinToString(",") { item ->
-            "\"" + item.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
-        } + "]"
-    }
-
     /** Runs a download call, counting it so [close] cannot release the host under it. */
     private fun trackedDownload(command: String, call: () -> String): String {
         synchronized(lifecycle) {
@@ -657,4 +648,39 @@ class SaveRelay(
         private val registry = Any()
         private var current: SaveRelay? = null
     }
+}
+
+private const val HEX_DIGITS = "0123456789abcdef"
+
+/** The `expect_build_ids` argument of the `_expecting` externals: a JSON array of the
+ * build ids, or null when there are none. */
+internal fun jsonStringArray(items: List<String>?): String? {
+    if (items == null || items.isEmpty()) return null
+    return items.joinToString(prefix = "[", separator = ",", postfix = "]") { jsonString(it) }
+}
+
+private fun jsonString(value: String): String {
+    val out = StringBuilder(value.length + 2)
+    out.append('"')
+    for (ch in value) {
+        when (ch) {
+            '\\' -> out.append("\\\\")
+            '"' -> out.append("\\\"")
+            '\n' -> out.append("\\n")
+            '\r' -> out.append("\\r")
+            '\t' -> out.append("\\t")
+            '\b' -> out.append("\\b")
+            '\u000C' -> out.append("\\u000c")
+            else ->
+                if (ch < '\u0020') {
+                    out.append("\\u00")
+                    out.append(HEX_DIGITS[(ch.code shr 4) and 0xF])
+                    out.append(HEX_DIGITS[ch.code and 0xF])
+                } else {
+                    out.append(ch)
+                }
+        }
+    }
+    out.append('"')
+    return out.toString()
 }

@@ -175,8 +175,8 @@ private func withOptionalCString<T>(
 /// build ids, or null when there are none.
 private func jsonStringArray(_ items: [String]?) -> String? {
     guard let items = items, !items.isEmpty else { return nil }
-    let quoted = items.map { "\"" + $0.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\"" }
-    return "[" + quoted.joined(separator: ",") + "]"
+    guard let data = try? JSONSerialization.data(withJSONObject: items) else { return nil }
+    return String(data: data, encoding: .utf8)
 }
 
 private func hostCredentialGet(
