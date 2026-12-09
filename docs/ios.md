@@ -46,7 +46,7 @@ Before creating a `SaveRelay` instance (which calls `save_relay_init`), check th
 precondition(SaveRelay.interfaceVersion() == SaveRelay.expectedInterfaceVersion) // 1
 ```
 
-If the app uses the game-file installer, also check `relay.nativeGameFilesVersion() == SaveRelay.gameFilesVersion` (`2`).
+If the app uses the game-file installer, also check `relay.nativeGameFilesVersion() == SaveRelay.gameFilesVersion` (`3`).
 
 ## Host callbacks and lifetime
 
