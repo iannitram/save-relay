@@ -2,7 +2,7 @@
 //! `/saves/game/save.sav` are one file. `FakeDropbox` must answer the same way, or no test over it
 //! can show a push colliding two save files whose names differ only in case.
 
-use save_relay::dropbox::{header_json, API};
+use save_relay::dropbox::header_json;
 use save_relay::fake::{FakeDropbox, REFRESH_TOKEN};
 use save_relay::http::{Request, Response, Transport};
 use serde_json::{json, Value};
