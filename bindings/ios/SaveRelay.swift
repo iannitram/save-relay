@@ -405,6 +405,17 @@ public final class SaveRelay {
         }
     }
 
+    /// Retry this device's open-elsewhere mark when a checkpoint could not write it back (#504).
+    /// Call it on resume (the app is back in front), before `pull`, with the game id. When
+    /// `status`'s `data.mark_waiting` is false it does nothing and touches no server. The `remark`
+    /// envelope's `data.outcome` is `nothing_to_do`, `kept`, `elsewhere` or `moved_on`; a failed
+    /// write or an unreachable server keeps the flag for the next try.
+    public func remark(game: String?) -> String {
+        withOptionalCString(game) { gamePointer in
+            takeString(save_relay_remark(gamePointer))
+        }
+    }
+
     /// The final push of an app that is ending (`applicationWillTerminate`): `push` on a worker,
     /// waited for at most `timeoutMs` (more than 0; defaults to 3000 ms), so the caller never
     /// hangs. Returns a `push` envelope (`ok: true`) with `data.state`:
