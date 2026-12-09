@@ -3,6 +3,8 @@
 //! - [`http::CurlTransport`]: save-relay's [`save_relay::http::Transport`] over libcurl and
 //!   mbedTLS, so the Dropbox backend runs on the console unchanged. Certificate and host-name
 //!   checks are always on.
+//! - [`signin`]: host-testable Dropbox OAuth (PKCE) sign-in with no browser on the console and
+//!   atomic SD-card refresh-token storage (#619).
 //! - `ctr_fs` (console only): a title's save data or extdata archive through the FS service:
 //!   list, read, write, delete and commit.
 //! - [`skip`]: titles whose saves must not be synced.
@@ -10,6 +12,7 @@
 //! Parts are adapted from dwalker109/cloudpoint (MIT); see `NOTICE` and each file's header.
 
 pub mod http;
+pub mod signin;
 pub mod skip;
 
 #[cfg_attr(not(target_os = "horizon"), allow(dead_code))]
