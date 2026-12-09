@@ -47,7 +47,7 @@ hub = ["dep:chacha20poly1305", "dep:curve25519-dalek", "dep:hkdf", "dep:hmac", "
 getrandom = "0.2"
 # Crash-safe file writes shared with my other repos (craft-libs, MIT OR Apache-2.0), pinned to a commit.
 craft-atomic = { git = "https://github.com/iannitram/craft-libs", rev = "72ae8f3640bc605f489a5eb46bcc0f4aa9dc649c" }
-quick-xml = "0.32"
+quick-xml = "0.42"
 serde = { version = "1", features = ["derive"] }
 # `raw_value`: a secret's JSON string is read from the input itself (`creds::json_str`), never
 # through serde_json's scratch buffer, which it frees unwiped (K8). A feature, no new crate.
