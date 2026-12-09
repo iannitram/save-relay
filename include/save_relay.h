@@ -95,7 +95,18 @@ int save_relay_http_respond(SaveRelayHttpSink *sink, uint16_t status, const char
  * game-file download runs: then it answers error code "busy" and keeps the first. */
 char *save_relay_init(const SaveRelayHost *host);
 
-/* Save sync holds one OS file lock per game (<data>/locks/<game>.lock) for the length of
+/* GAME IDS AND SLOTS. A manifest's `id` is 1-64 characters of a-z, 0-9 or '-', starting with
+ * a letter or digit, and not a Windows reserved device name (con, prn, aux, nul, com0-9,
+ * lpt0-9). There is no separate slot argument in this interface: for a game with save slots,
+ * put "<game id>-slot-<n>" (n from 1 to 10; the desktop CLI's `--slot <n>` makes the same
+ * form) directly in `manifest_json`'s `id`, pass that slot's folder as `saves_dir`, and pass
+ * the same "<game id>-slot-<n>" to save_relay_history. The full suffixed id must still fit the
+ * 64-character limit (so a base id used with slots 1-10 is at most 56 characters, or 57 for
+ * 1-9). Each slot then has its own server folder, revision, history, open-elsewhere mark and
+ * local record. Check that `data.game` in sync/history reports (including conflict and held)
+ * equals that suffixed id. Error envelopes have no `data.game`.
+ *
+ * Save sync holds one OS file lock per game (<data>/locks/<game>.lock) for the length of
  * save_relay_pull, save_relay_pull_anyway, save_relay_push, save_relay_push_bounded,
  * save_relay_checkpoint and save_relay_restore. A second sync of the same game waits up to
  * 10 seconds and then answers error code "busy" (class "retryable"; CLI exit code 1).
@@ -145,8 +156,9 @@ char *save_relay_push_bounded(const char *manifest_json, const char *saves_dir,
 char *save_relay_pull_anyway(const char *manifest_json, const char *saves_dir,
                              const char *resolve);
 
-/* `history <game>` (command "history"): the server's entries for `game` (a manifest id,
- * "<id>-slot-<n>" for a slot), newest first. An entry name is what save_relay_restore takes. */
+/* `history <game>` (command "history"): the server's entries for `game` (a manifest id, or
+ * "<game id>-slot-<n>" with n from 1 to 10 for a slot; 64 characters max), newest first. An
+ * entry name is what save_relay_restore takes. */
 char *save_relay_history(const char *game);
 
 /* `restore <game> <entry>` (command "restore"): the saves of history entry `entry` become the
