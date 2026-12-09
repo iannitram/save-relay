@@ -493,14 +493,17 @@ pub fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
     fn part(value: &str) -> &str {
         value.trim_matches(|c: char| c.is_ascii_whitespace())
     }
+    fn number(value: &str) -> Option<u64> {
+        let value = part(value);
+        if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        value.parse().ok()
+    }
     let rest = part(value).strip_prefix("bytes ")?;
     let (range, total) = rest.split_once('/')?;
     let (first, last) = range.split_once('-')?;
-    Some((
-        part(first).parse().ok()?,
-        part(last).parse().ok()?,
-        part(total).parse().ok()?,
-    ))
+    Some((number(first)?, number(last)?, number(total)?))
 }
 
 #[cfg(test)]
