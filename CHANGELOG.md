@@ -4,6 +4,7 @@ Newest first. One line per change of stage, release or decision that the next se
 
 ## Unreleased
 
+- 2026-12-09 CI and release: the `rust` job runs every `tests/hub_*.rs` and `tests/cli_hub*.rs` file and `scripts/check-hub-tests.sh` fails on an unlisted one; the desktop binary and the Android `.aar` build with `hub`, and `verify` checks `save-relay hub --help` on Linux, warning while the subcommand is not there yet (#613).
 - 2026-12-09 CI: every macOS job of `check` and of `release`'s pull-request and manual dry runs runs on the self-hosted Mac mini runner instead of GitHub's hosted macOS (five at a time per account), with job names unchanged; a `v*` tag build stays on hosted macOS so no signing key touches the Mac mini, and pull requests from forks stay on hosted macOS and outside contributors' runs wait for the owner's approval (owner ruling 2026-12-09).
 - 2026-12-09 Roadmap, code map and PIPELINE notes refreshed to main after the 2026-12-08 merges.
 - 2026-12-08 C interface: `save_relay_game_files_installed(app_id, dest_dir, state_dir)` puts #487's offline installed check behind the header and both wrappers, answering `ready`, `busy`, the first missing or wrong-size file and the adopt hint; the call may block while it finishes an interrupted update but otherwise only checks sizes, and differs from the compatibility `save_relay_game_files_status`, which hashes everything against an inline manifest. Game-files interface version 3, with JNI, Kotlin and Swift wrappers (#502).

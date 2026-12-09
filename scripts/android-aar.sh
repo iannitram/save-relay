@@ -18,7 +18,7 @@
 #
 # The .aar holds one shared library, jni/arm64-v8a/libsave_relay.so: the JNI file
 # (bindings/android/src/main/cpp/save_relay_jni.c) linked with the static C interface
-# (`--no-default-features --features ffi`), named for SaveRelayLibrary.kt's default library name ("save_relay").
+# (`--no-default-features --features ffi,hub`), named for SaveRelayLibrary.kt's default library name ("save_relay").
 # The Kotlin standard library is not inside: the app depends on it, as every Kotlin app does.
 set -euo pipefail
 
@@ -66,7 +66,7 @@ build() {
   CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$bin/${TARGET}${MIN_SDK}-clang" \
   CC_aarch64_linux_android="$bin/${TARGET}${MIN_SDK}-clang" \
   AR_aarch64_linux_android="$bin/llvm-ar" \
-    cargo build --locked --release --lib --target "$TARGET" --no-default-features --features ffi
+    cargo build --locked --release --lib --target "$TARGET" --no-default-features --features ffi,hub
   local staticlib="$target_dir/$TARGET/release/lib${LIB}.a"
   [ -f "$staticlib" ] || die "cargo did not write $staticlib"
 
