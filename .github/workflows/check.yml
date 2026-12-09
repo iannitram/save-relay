@@ -3,7 +3,8 @@ name: check
 # Every job here runs on each pull request and on each push to `main`; `main`'s branch protection
 # requires them by name (#376), so a renamed job or a changed matrix value needs the same change
 # in the repository's rule. The weekly run is for the `audit` job (a new advisory against an
-# unchanged Cargo.lock) and for runner-image drift.
+# unchanged Cargo.lock) and for runner-image drift. The nightly run is for `memcheck` (K13),
+# which also runs on every pull request and skips pushes to `main`.
 on:
   push:
     branches: [main]
@@ -11,6 +12,8 @@ on:
   workflow_dispatch:
   schedule:
     - cron: "17 5 * * 1"
+    # Nightly, for `memcheck` (K13); it also runs on every pull request.
+    - cron: "37 4 * * *"
 
 permissions:
   contents: read
@@ -70,6 +73,52 @@ jobs:
       - run: cargo clippy --all-targets --features hub -- -D warnings
       - run: 'cargo test --features hub --lib hub::'
       - run: cargo test --features hub --test hub_home_network --test hub_discover --test hub_pair --test hub_channel --test hub_service
+
+  memcheck:
+    # K13: the C interface (`src/ffi.rs`) and the installer's file code (`src/gamefiles/fsx.rs`)
+    # are the crate's unsafe and platform-specific parts, and nothing ran a memory checker over
+    # them. Two runs on Linux, on a pinned nightly (`MEMCHECK_NIGHTLY` below; the rest of the
+    # workflow stays on `RUST_TOOLCHAIN`): Miri over the library tests of the two modules, then
+    # AddressSanitizer over the C interface's integration tests. Miri has no network and no
+    # statfs, so a test it cannot run carries `#[cfg_attr(miri, ignore)]` with a one-line reason
+    # in the source (one today, in `src/gamefiles/fsx.rs`); none are silent. Runs on pull
+    # requests and on the nightly schedule, not on pushes to `main`.
+    if: github.event_name == 'pull_request' || github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # The pinned nightly Miri and AddressSanitizer need; raise by hand, like RUST_TOOLCHAIN.
+      MEMCHECK_NIGHTLY: "nightly-2026-12-04"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: ${{ env.MEMCHECK_NIGHTLY }}
+          components: rust-src, miri
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-bin: false
+          key: memcheck
+      - name: Miri over the unsafe modules' library tests
+        # The phone configuration the C interface builds for (no `http`, no `keyring`), over
+        # the two modules with unsafe code this job covers. The rest of what
+        # `git grep -n "unsafe" -- src` lists (cli::game_files, creds, http, hub::peers, oauth,
+        # platform, transfer, wrap) carry signals, sockets or Windows-only code and are
+        # follow-up.
+        run: |
+          set -euo pipefail
+          cargo miri test --locked --lib --no-default-features --features ffi ffi::
+          cargo miri test --locked --lib --no-default-features --features ffi gamefiles::fsx::
+      - name: AddressSanitizer over the C interface tests
+        # `tests/ffi.rs` and `tests/ffi_game_files.rs`: the C functions against the app's
+        # callbacks and a local server. Leak detection is off: the tests leak their app state on
+        # purpose (tests/ffi.rs, `Device::state`: the callbacks hold its address for the rest of
+        # the process), which LeakSanitizer would report at exit. Memory errors (overflows,
+        # use-after-free, invalid frees) are still caught.
+        env:
+          RUSTFLAGS: -Zsanitizer=address
+          ASAN_OPTIONS: detect_leaks=0
+        run: cargo test --locked --features ffi --target x86_64-unknown-linux-gnu --test ffi --test ffi_game_files
 
   msrv:
     # `rust-version` in Cargo.toml is the oldest toolchain the crate builds with. This job reads
