@@ -133,6 +133,26 @@ pub struct StatusData {
     pub mark_waiting: bool,
 }
 
+/// What `remark` did with this machine's open-elsewhere mark (#504).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemarkOutcome {
+    /// The mark-waiting flag was not set: nothing to do, and no server was touched.
+    NothingToDo,
+    /// This machine's mark is on the server.
+    Kept,
+    /// Another machine's mark is there; it was left alone.
+    Elsewhere,
+    /// Another machine pushed a newer revision; nothing was written.
+    MovedOn,
+}
+
+/// `data` of `remark`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemarkData {
+    pub outcome: RemarkOutcome,
+}
+
 /// One row of `history`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryEntry {

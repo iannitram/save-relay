@@ -100,7 +100,7 @@ char *save_relay_init(const SaveRelayHost *host);
  * lpt0-9). There is no separate slot argument in this interface: for a game with save slots,
  * put "<game id>-slot-<n>" (n from 1 to 10; the desktop CLI's `--slot <n>` makes the same
  * form) directly in `manifest_json`'s `id`, pass that slot's folder as `saves_dir`, and pass
- * the same "<game id>-slot-<n>" to save_relay_history. The full suffixed id must still fit the
+ * the same "<game id>-slot-<n>" to save_relay_history and save_relay_remark. The full suffixed id must still fit the
  * 64-character limit (so a base id used with slots 1-10 is at most 56 characters, or 57 for
  * 1-9). Each slot then has its own server folder, revision, history, open-elsewhere mark and
  * local record. Check that `data.game` in sync/history reports (including conflict and held)
@@ -108,8 +108,8 @@ char *save_relay_init(const SaveRelayHost *host);
  *
  * Save sync holds one OS file lock per game (<data>/locks/<game>.lock) for the length of
  * save_relay_pull, save_relay_pull_anyway, save_relay_push, save_relay_push_bounded,
- * save_relay_checkpoint and save_relay_restore. A second sync of the same game waits up to
- * 10 seconds and then answers error code "busy" (class "retryable"; CLI exit code 1).
+ * save_relay_checkpoint, save_relay_remark and save_relay_restore. A second sync of the same game
+ * waits up to 10 seconds and then answers error code "busy" (class "retryable"; CLI exit code 1).
  * Calls for different games never wait on each other. See THREADING below.
  *
  * `resolve` is NULL, "keep-server" or "keep-local" (the answer to a `conflict`). Before a pull
@@ -130,6 +130,19 @@ char *save_relay_status(const char *manifest_json, const char *saves_dir);
  * session (owner ruling 2026-12-05, "Keep the lock until quit"). Only save_relay_push, the real
  * quit, clears the mark. Arguments and envelope as save_relay_push (command "push"). */
 char *save_relay_checkpoint(const char *manifest_json, const char *saves_dir, const char *resolve);
+
+/* A delayed write of this device's open-elsewhere mark (#504): a phone app's retry. A checkpoint
+ * that could not write the mark back (the write failed, or the server was unreachable) leaves
+ * save_relay_status's data.mark_waiting true. Call save_relay_remark on resume (the app is back in
+ * front), before save_relay_pull, with the game id. When the flag is not set it does nothing and
+ * touches no server. Returns the `remark` envelope; data.outcome is:
+ *   - "nothing_to_do": the mark-waiting flag was not set.
+ *   - "kept": this device's mark is on the server (written now, or already there).
+ *   - "elsewhere": another device's mark is there; it was left alone.
+ *   - "moved_on": another device pushed a newer revision; nothing was written.
+ * A failed write or an unreachable server keeps the flag for the next try. Adding a function does
+ * not change the interface version (docs/adr/0007-compatibility-rule.md). */
+char *save_relay_remark(const char *game);
 
 /* The final push of an app that is ending (an Android activity being destroyed, an iOS app in
  * applicationWillTerminate): save_relay_push on a worker thread, waited for at most `timeout_ms`
@@ -267,7 +280,7 @@ char *save_relay_sign_in_finish(const char *redirect_url);
  * on a game lock); call them from a worker thread (a foreground service on Android, a background
  * queue or task on iOS), never from the UI thread.
  * Save sync (save_relay_pull, save_relay_pull_anyway, save_relay_push, save_relay_push_bounded,
- * save_relay_checkpoint, save_relay_restore): two calls for one game serialize through the
+ * save_relay_checkpoint, save_relay_remark, save_relay_restore): two calls for one game serialize through the
  * per-game OS file lock (<data>/locks/<game>.lock); a second call waits up to 10 seconds and
  * then answers error code "busy" (class "retryable"; CLI exit code 1). Calls for different
  * games do not wait on each other and may run at once. Aside from save_relay_push_bounded

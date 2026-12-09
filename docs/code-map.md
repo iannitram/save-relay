@@ -232,8 +232,8 @@ The JSON records `LocalStore` writes, and `steam/cloud.json` through the same wr
 | `src/gamefiles/publish.rs` | present (#328, #386) | the owner-side publisher `publish(remote, folder, manifest, layout, os, progress)`: puts each payload of a scanned, validated `Manifest` through `Remote::put_file` in path order, skipping a file whose size and SHA-256 match the `.publishing.json` resume record for this manifest digest or a published `manifest.json` of the same digest, then writes `manifest.json` last and removes the record; writes the standard `<os>` layout or an allowlisted legacy root | `gamefiles`, `remote` |
 | `src/cli/game_files.rs` | present | `save-relay game-files plan <app-id> --dest <dir> --state <dir> [--legacy-root <root>]`, `download` (adds `--chunk`, `--retries`), `cleanup --state <dir>`, `manifest <app-id> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>]` and `publish <app-id> <os> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>]`; envelopes `game-files-plan`, `game-files-download`, `game-files-cleanup`, `game-files-manifest` and `game-files-publish` (`PublishData`) with `error.class`; `EXIT_CANCELLED` (7); `storage_full` is exit 1; refuses a `--dest` or `--state` that holds or sits in a saves folder this machine syncs | `gamefiles`, `service`, `local` |
 | `src/lib.rs` | present | the module list | |
-| `bindings/android/` | present | `SaveRelay.kt`, `SaveRelayLibrary.kt` (`useLibrary` override, default `save_relay`, tested on JVM by `bindings/android/src/test/kotlin/org/saverelay/SaveRelayLibraryTest.kt`), `SaveRelayHost.kt`, `save_relay_jni.c`, `LoopbackSignIn.kt` (the loopback browser sign-in with the foreground wait of `docs/android.md`, #346; no Android SDK class), and `HttpUrlConnectionHost.kt` (a ready `SaveRelayHost`: `HttpURLConnection` transport and `FileCredentialStore`, #347; no Android SDK class): init, pull, push, checkpoint, status, setup, signInStart, signInFinish, close, plus static `useLibrary`, interfaceVersion and `INTERFACE_VERSION` (1), gameFilesVersion, gameFilesPlan, gameFilesDownload, gameFilesPlanLegacy, gameFilesDownloadLegacy, gameFilesProgress, gameFilesCancel, gameFilesCleanup, gameFilesStatus, downloadGameFiles (the #324 wrapper) and `GAME_FILES_VERSION` (2). `SaveRelayLibraryTest` runs on the JVM in CI; the Android wrapper itself is compiled in CI, never run | `include/save_relay.h` |
-| `bindings/ios/` | present | `SaveRelay.swift`, `module.modulemap`: init, pull, push, checkpoint, status, setup, signInStart, signInFinish; `SaveRelayKeychain`, a ready-made `SaveRelayCredentials` on the Keychain (after first unlock, this device only; #343); `deinit` instead of close, plus static `SaveRelay.interfaceVersion()` and `SaveRelay.expectedInterfaceVersion` (1), nativeGameFilesVersion, gameFilesPlan, gameFilesDownload, gameFilesPlanLegacy, gameFilesDownloadLegacy, gameFilesProgress, gameFilesCancel, gameFilesCleanup, gameFilesStatus, downloadGameFiles (the #324 wrapper) and `SaveRelay.gameFilesVersion` (2). Compiled and type-checked in CI, never run | `include/save_relay.h` |
+| `bindings/android/` | present | `SaveRelay.kt`, `SaveRelayLibrary.kt` (`useLibrary` override, default `save_relay`, tested on JVM by `bindings/android/src/test/kotlin/org/saverelay/SaveRelayLibraryTest.kt`), `SaveRelayHost.kt`, `save_relay_jni.c`, `LoopbackSignIn.kt` (the loopback browser sign-in with the foreground wait of `docs/android.md`, #346; no Android SDK class), and `HttpUrlConnectionHost.kt` (a ready `SaveRelayHost`: `HttpURLConnection` transport and `FileCredentialStore`, #347; no Android SDK class): init, pull, push, checkpoint, remark, status, setup, signInStart, signInFinish, close, plus static `useLibrary`, interfaceVersion and `INTERFACE_VERSION` (1), gameFilesVersion, gameFilesPlan, gameFilesDownload, gameFilesPlanLegacy, gameFilesDownloadLegacy, gameFilesProgress, gameFilesCancel, gameFilesCleanup, gameFilesStatus, downloadGameFiles (the #324 wrapper) and `GAME_FILES_VERSION` (2). `SaveRelayLibraryTest` runs on the JVM in CI; the Android wrapper itself is compiled in CI, never run | `include/save_relay.h` |
+| `bindings/ios/` | present | `SaveRelay.swift`, `module.modulemap`: init, pull, push, checkpoint, remark, status, setup, signInStart, signInFinish; `SaveRelayKeychain`, a ready-made `SaveRelayCredentials` on the Keychain (after first unlock, this device only; #343); `deinit` instead of close, plus static `SaveRelay.interfaceVersion()` and `SaveRelay.expectedInterfaceVersion` (1), nativeGameFilesVersion, gameFilesPlan, gameFilesDownload, gameFilesPlanLegacy, gameFilesDownloadLegacy, gameFilesProgress, gameFilesCancel, gameFilesCleanup, gameFilesStatus, downloadGameFiles (the #324 wrapper) and `SaveRelay.gameFilesVersion` (2). Compiled and type-checked in CI, never run | `include/save_relay.h` |
 | `bindings/ios/example/` | present | `RelayCheck.swift` and README: the device-only harness for #289 (Nextcloud); type-checked in CI, never run | `bindings/ios/` |
 | `bindings/android/example/` | present | `AndroidManifest.xml`, `CheckActivity.kt`, `build.sh`: the debug-only Android harness for device checks over adb (#484), built Gradle-free from the Kotlin binding and the `.aar`; CI `bindings` builds the APK, never run | `bindings/android/`, `scripts/android-aar.sh` |
 | `panel/` | present | React 18, Vite, vitest: `src/api.ts` (envelope types), `src/bridge.ts`, `src/App.tsx`, views, `src/theme.ts`, `tokens.css`, `app.css`, fixtures read by `tests/api_contract.rs`. No slot handling | `src/panel.rs`, `decky/` |
@@ -268,6 +268,7 @@ The JSON records `LocalStore` writes, and `steam/cloud.json` through the same wr
 | `save_relay_pull(manifest_json, saves_dir, resolve)` | `pull` | same |
 | `save_relay_push(manifest_json, saves_dir, resolve)` | `push` | same |
 | `save_relay_checkpoint(manifest_json, saves_dir, resolve)` | `push` | `push --checkpoint`; implemented, tested (`tests/ffi.rs`), not released (#364) |
+| `save_relay_remark(game)` | `remark` | `remark <game>`; a delayed write of the open-elsewhere mark a checkpoint could not write back, `data.outcome` `nothing_to_do`·`kept`·`elsewhere`·`moved_on`; implemented, tested (`tests/ffi.rs`), not released (#504) |
 | `save_relay_push_bounded(manifest_json, saves_dir, resolve, timeout_ms)` | `push` on a worker, waited for at most `timeout_ms`; `data.state` is `done` (with `SyncReport`), `late` or `taken` | not released (#365) |
 | `save_relay_status(manifest_json, saves_dir)` | `status` | same |
 | `save_relay_setup(server, user, password, device, root)` | `setup` | same |
@@ -301,6 +302,7 @@ The contract launchers code against (`src/api.rs`). Add fields freely; never ren
 save-relay pull    <game> [--manifest <file>] [--saves-dir <dir>] [--slot <n>] [--resolve keep-server|keep-local] [--anyway]
 save-relay push    <game> [--manifest <file>] [--saves-dir <dir>] [--slot <n>] [--resolve keep-server|keep-local] [--checkpoint]
 save-relay status  [<game> [--manifest <file>] [--saves-dir <dir>] [--slot <n>]]
+save-relay remark  <game> [--slot <n>]
 save-relay sign-out
 save-relay sync-off
 save-relay history <game> [--slot <n>]
@@ -342,6 +344,7 @@ Exactly one line on stdout with `--json`, and the return value of every C functi
 |---|---|---|
 | `pull`, `push` | `SyncReport` | `game`, `action`, `revision`, `server`, `local` (`Side`: device, time, revision), `backup`, `counts` (uploaded, downloaded, deleted), `message`, `held`, `server_card`, `local_card`, `safety_copy` (K6: the folder of the replaced local files) |
 | `status <game>` | `StatusData` | `game`, `service`, `reachable`, `would`, `server`, `local`, `last_synced_revision`, `local_changed`, `message`, `held`, `pending`, `push_waiting` (#365), `mark_waiting` (#490) |
+| `remark` | `RemarkData` | `outcome` (#504) |
 | `status` (no game) | built in `cli.rs` | `configured`, `service`, `account`; no network |
 | `sign-out` | built in `cli.rs` | `{}` |
 | `sync-off` | built in `cli.rs` | `{}` |
@@ -372,6 +375,7 @@ Values:
 | Field | Values |
 |---|---|
 | `status.would` | `noop` · `adopt` · `pull` · `push` · `conflict` · `offline` · `held` |
+| `remark.outcome` | `nothing_to_do` · `kept` · `elsewhere` · `moved_on` (#504) |
 | `repair.markers[].status` | `releasable` · `releasable_set_aside` · `released` · `set_aside` · `kept_later` · `unreadable` · `skipped_state_moved` |
 | `setup.service` | `nextcloud` · `gdrive` · `dropbox` |
 | `steam-games.games[].steam_cloud` | `yes` · `no` · `unknown` |
