@@ -55,6 +55,11 @@ d088071a0c69674ad3d38ca55c1cb2a9a44c6b2e, and the per-request hook (the
 reporting half of serve_request_reported there, lines 212-282); and
 tests/hub_service.rs. Used in src/hub/host.rs: the request records and host
 status, from crates/core/src/hub/host.rs lines 27-75 at the same commit.
+Used in src/hub/publish.rs (the hub's copied builds, the newest-two pruning and the building
+of the store layout, from crates/core/src/hub/publish.rs), src/cli/hub.rs (from
+crates/cli/src/hub.rs) and tests/hub_publish.rs and tests/cli_hub.rs, at commit
+d088071a0c69674ad3d38ca55c1cb2a9a44c6b2e; adapted to the gamefiles v1 `manifest.json`, the
+`<hub>/<app-id>/<os>/<build>/` store and save-relay's path rules (#500).
 Parts of that hub code were adapted there from totk-universal (below).
 
 totk-universal (https://github.com/iannitram/totk-universal), MIT licence

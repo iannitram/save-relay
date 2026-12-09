@@ -32,6 +32,9 @@
 //!   `RequestHandler` trait for pluggable handlers).
 //! - `host`: what a running hub reports (`RequestRecord` and its one-line display, never the
 //!   pairing digits; `HostStatus`), and the `RequestHook` a routed request is reported to once.
+//! - `publish`: a build computer offers a prepared game (`publish`: copy it into
+//!   `<hub>/<app-id>/<os>/<build>/` with the gamefiles v1 `manifest.json` written last, keep the
+//!   newest two, and `newest` to serve the newest valid one).
 //!
 //! Failures are `Error::Hub`, or `Error::Pairing(PairFailure)` for a pairing that ended without
 //! a peer; both are code `hub`, and a message never carries a key or a file's bytes.
@@ -42,6 +45,7 @@ pub mod host;
 pub mod net;
 pub mod pair;
 pub mod peers;
+pub mod publish;
 pub mod service;
 pub mod session;
 pub mod stream;
@@ -59,6 +63,7 @@ pub use pair::{
     SAVE_RELAY_MAGIC,
 };
 pub use peers::{add_peer, find_peer, peers_path, read_peers, remove_peer, Peer, PEERS_FILE};
+pub use publish::{is_build_name, newest, Published};
 pub use service::{
     connect, name_ok, read_route, serve_request, serve_request_hooked, serve_request_reported,
     write_route, Operation, RequestHandler, RequestReport, RouteWire, MAX_DEVICE_NAME_LEN,

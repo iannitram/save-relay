@@ -11,7 +11,7 @@ Each release tag carries `save-relay-<version>-aarch64-linux-android.aar` (#375)
 | Entry | What |
 |---|---|
 | `AndroidManifest.xml` | package `org.saverelay`, `minSdkVersion` 29, the `INTERNET` permission |
-| `classes.jar` | the Kotlin wrapper: `SaveRelay`, `SaveRelayLibrary`, `SaveRelayHost`, `HttpUrlConnectionHost`, `FileCredentialStore`, `LoopbackSignIn` |
+| `classes.jar` | the Kotlin wrapper: `SaveRelay`, `SaveRelayLibrary`, `SaveRelayHost`, `HttpUrlConnectionHost`, `FileCredentialStore`, `LoopbackSignIn`, `GameFilesWorker` |
 | `jni/arm64-v8a/libsave_relay.so` | the JNI file and the C interface in one library, the name `System.loadLibrary("save_relay")` loads; 16 KB page aligned; only `JNI_OnLoad` and the `Java_org_saverelay_SaveRelay_*` entries are exported |
 | `R.txt` | empty: no resources |
 | `LICENSE`, `NOTICE` | save-relay's licence and the projects it uses |
@@ -91,6 +91,26 @@ Keep everything in the app's private files folder (`Context.getFilesDir()`), apa
 - before that, as a **foreground service** of type `dataSync` with a progress notification and a partial wake lock.
 
 In both, call `gameFilesCancel` when the system stops the work, and `gameFilesDownload` again when it runs again: it continues where it stopped. Starting the download's service before the browser opens for the sign-in also keeps the app's network while the browser is in front (see Browser OAuth below).
+
+### The download worker (`GameFilesWorker`)
+
+`bindings/android/src/main/kotlin/org/saverelay/GameFilesWorker.kt` is the pure-Kotlin state machine that keeps one download moving, with no Android class in it. The Android job and service shells are a later layer; this file only decides when to start, stop and restart the engine call.
+
+```kotlin
+val engine = SaveRelayGameFilesEngine(relay, appId, destDir, stateDir)
+val worker = GameFilesWorker(engine, Clock { SystemClock.elapsedRealtime() }, host)
+worker.start()          // reports to host.sink()
+worker.restartIfStuck() // call on a timer or when the UI opens
+worker.stop()           // the user pauses; the call returns cancelled
+```
+
+- **One per process.** The worker's companion guard refuses a second live one; create it once, alongside the `SaveRelay` singleton, and keep it.
+- **Start, stop, restart in place.** A `start` while the old run is winding down marks a restart instead of launching a second run. A stopped run reports `interrupted` to its sink; a restarted run reports nothing so the fresh run speaks for it.
+- **The stuck rule.** A run that reports no new bytes for 60 s (`GameFilesWorker.STUCK_MILLIS`) is stuck. `restartIfStuck()` cancels it and relaunches for the same sink once its download call returns. A fresh run counts as moving before its first byte. Poll it while a download may be running; it answers `false` when the run is moving, already stopping, or gone (the caller then starts a run itself).
+- **The generation check.** Each run has a generation. A stale run, such as a progress poll still returning after its run ended, can neither report progress to nor end a newer run.
+- **Restart order.** A restart calls `gameFilesCancel`, waits for the old `gameFilesDownload` call to return, then launches the next one. It never calls download while the old call runs, so the engine never answers `busy`. Cancel stops after the current chunk is durable; a blocked read ends at the host's 60 s read timeout.
+
+The **`GameFilesWorkerHost`** supplies everything the user sees: `notificationTitle`, `notificationText`, `notificationIcon`, `tapScreen`, `pauseMessage`, and `sink()`, the `GameFilesProgressSink` that receives `onProgress(done, total)` and `onFinish(fail, interrupted)`. No notification wording lives in save-relay; `fail` comes from the library's error (or null) and the host chooses the message for an interrupted run.
 
 ## Browser OAuth (`signInStart` / `signInFinish`) on Android 15+
 
@@ -211,7 +231,7 @@ Before `pushBounded` spawns its worker (and before `push` or `checkpoint` sends 
 
 `bindings/android/example/` is a test-only app for running save-relay calls on a real phone or tablet from adb, without a game app. Its first users are the hub's device check (#536) and the download job's (#518). CI's `bindings` job builds it in its "Build the debug harness APK (Android)" step, from the Kotlin binding and the `.aar`, with `bindings/android/example/build.sh` (kotlinc, `d8`, `aapt2`, `zipalign`, `apksigner`; no Gradle); the APK lands at `build/example/save-relay-check.apk` (download the job's artifact if the workflow uploads one, or run the script from a checkout).
 
-Never shipped in a release; debug key; no recorded device run yet.
+Never shipped in a release; debug key; the first device run is recorded on #484.
 
 ```sh
 # Install it over an arm64 device, then run one check; the activity finishes by itself.
@@ -223,7 +243,9 @@ adb logcat -d -s SaveRelayCheck
 adb shell run-as org.saverelay.example cat files/results/interfaceVersion.json
 ```
 
-Checks: `interfaceVersion`, `status`, `where`, `syncOff`, `list`.
+Checks: `interfaceVersion`, `status`, `where`, `syncOff`, `setup`, `pull`, `push`, `list`.
+
+The harness builds `CleartextTestHost`, so an `http://` URL goes out over a plain socket with any method (WebDAV's PROPFIND, MKCOL, MOVE and COPY included); every other URL still goes through `HttpUrlConnectionHost`. It is for a local test container only.
 
 Each check returns the library's own JSON envelope and writes it to `<filesDir>/results/<check>.json` and one logcat line `RESULT <check> <json>`:
 
@@ -231,6 +253,11 @@ Each check returns the library's own JSON envelope and writes it to `<filesDir>/
 - `status`: `SaveRelay.accountStatus()` (whether this device is set up, and for which service and account).
 - `where`: `SaveRelay.whereOpen()` (every game this device remembers and who has it open).
 - `syncOff`: `SaveRelay.syncOff()` (turns save sync off but keeps a game-files setup).
+- `setup`: `SaveRelay.setup(server, user, password, device, root)` from `--es server`, `--es user` and `--es password` (all required) and optional `--es device` and `--es root`. A missing extra answers `usage` naming it. The password is read from the extra, passed to `setup`, and never logged or written to a result file or an envelope. `adb shell am start -n org.saverelay.example/.CheckActivity --es check setup --es server https://HOST --es user USER --es password PASS`
+
+  `adb` itself records the whole `am start ... --es password ...` command line in the device's log (`adbd` in logcat), so use a throwaway account and a throwaway app password only.
+- `pull`: `SaveRelay.pull(manifestJson, savesDir, resolve)` for the `--es game` id and optional `--es resolve` (`keep-server` or `keep-local`). The harness builds the manifest and uses `<filesDir>/saves/<game>` (created if missing). The id is 1 to 64 characters of `a-z`, `0-9` and `-`, starting with a letter or digit; anything else answers `usage` without calling the library. `adb shell am start -n org.saverelay.example/.CheckActivity --es check pull --es game demo --es resolve keep-server`
+- `push`: `SaveRelay.push(manifestJson, savesDir, resolve)` with the same `--es game` and `--es resolve` and the same manifest and saves folder as `pull`. `adb shell am start -n org.saverelay.example/.CheckActivity --es check push --es game demo`
 - `list`: names the checks, as `{"ok":true,"command":"list","data":{"checks":[...]}}`.
 
-An unknown check answers `{"ok":false,"error":{"code":"usage",...}}`. The extra `arg` is reserved for checks that take one; none do yet, so it is accepted and ignored. No secret is written to a result or a log line.
+An unknown check answers `{"ok":false,"error":{"code":"usage",...}}`. A missing required extra answers `usage` naming the extra, never its value. The extra `arg` is reserved and ignored. No secret is written to a result or a log line.
