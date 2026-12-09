@@ -142,13 +142,31 @@ impl Fixture {
     }
 
     fn restore_over(&self, entry: &str, now: u64) -> Result<save_relay::api::RestoreData> {
+        self.restore_with(&self.remote, entry, now)
+    }
+
+    fn restore_with(
+        &self,
+        remote: &dyn Remote,
+        entry: &str,
+        now: u64,
+    ) -> Result<save_relay::api::RestoreData> {
         let session = Session {
-            remote: &self.remote,
+            remote,
             layout: layout(),
             device: "this-device".into(),
             now,
         };
         restore(&session, &self.game, &self.store, entry)
+    }
+
+    /// Upload an extra history entry tagged `tag` at `at`, so a test can restore it.
+    fn add_entry_at(&self, at: u64, tag: &str) -> String {
+        let source = self.root.join(format!("source-{tag}"));
+        let set = write_saves(&source, tag);
+        let entry = entry_name(&stamp::entry_stamp(at), "other-device");
+        upload_entry(&self.remote, &layout(), GAME, &entry, &source, &set).unwrap();
+        entry
     }
 
     fn read(&self, name: &str) -> String {
@@ -700,4 +718,168 @@ fn a_symlinked_parent_appearing_after_scan_refuses_pull_without_copying_outside(
         "safety_copy never ran and copied nothing outside the saves folder"
     );
     assert_eq!(fixture.store.load_last(GAME).unwrap().unwrap().revision, 1);
+}
+
+/// A remote that, on the first save downloaded by a restore (after its scan), writes `a.sav` as a
+/// running game would, so the guard can catch it before the server is touched.
+struct GameWritesOnDownload<'a> {
+    inner: &'a MemoryRemote,
+    saves: PathBuf,
+    done: AtomicBool,
+}
+
+impl GameWritesOnDownload<'_> {
+    fn write_once(&self, path: &str) {
+        if path.contains("/history/") && !self.done.swap(true, Ordering::SeqCst) {
+            let mut file = fs::OpenOptions::new()
+                .append(true)
+                .open(self.saves.join("a.sav"))
+                .unwrap();
+            file.write_all(b" + progress").unwrap();
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(NOW))
+                .unwrap();
+        }
+    }
+}
+
+impl Remote for GameWritesOnDownload<'_> {
+    fn list(&self, dir: &str) -> Result<Vec<RemoteEntry>> {
+        self.inner.list(dir)
+    }
+    fn get(&self, path: &str) -> Result<(Vec<u8>, String)> {
+        self.inner.get(path)
+    }
+    fn get_to(&self, path: &str, out: &mut dyn Write, max: u64) -> Result<String> {
+        self.write_once(path);
+        self.inner.get_to(path, out, max)
+    }
+    fn put(&self, path: &str, bytes: &[u8], pre: &Precondition) -> Result<String> {
+        self.inner.put(path, bytes, pre)
+    }
+    fn mkcol(&self, dir: &str) -> Result<()> {
+        self.inner.mkcol(dir)
+    }
+    fn copy(&self, from: &str, to: &str) -> Result<()> {
+        self.inner.copy(from, to)
+    }
+    fn move_to(&self, from: &str, to: &str) -> Result<()> {
+        self.inner.move_to(from, to)
+    }
+    fn delete(&self, path: &str) -> Result<()> {
+        self.inner.delete(path)
+    }
+}
+
+/// K6/#459: a restore with the game idle keeps both old saves in a safety copy, names the folder,
+/// and leaves the restored files in place.
+#[test]
+fn a_restore_keeps_a_safety_copy_and_names_the_folder() {
+    let fixture = Fixture::new();
+    fixture.ready(2, "old", "new");
+    let entry = fixture.add_entry_at(NOW - 900, "older");
+    let data = fixture.restore_with(&fixture.remote, &entry, NOW).unwrap();
+    assert_eq!(fixture.read("a.sav"), "a.sav older");
+    assert_eq!(fixture.read("slot/b.sav"), "slot/b.sav older");
+
+    let expected = fixture.safety_root().join(stamp::entry_stamp(NOW));
+    assert_eq!(
+        data.safety_copy.as_deref(),
+        Some(expected.display().to_string().as_str())
+    );
+    assert_eq!(
+        fs::read_to_string(expected.join("a.sav")).unwrap(),
+        "a.sav old"
+    );
+    assert_eq!(
+        fs::read_to_string(expected.join("slot").join("b.sav")).unwrap(),
+        "slot/b.sav old"
+    );
+    assert_eq!(fixture.store.safety_copies(GAME).unwrap(), [expected]);
+    assert_eq!(fixture.saves_folder_files(), ["a.sav", "slot/b.sav"]);
+
+    // The JSON envelope names it too.
+    let json = serde_json::to_value(&data).unwrap();
+    assert!(json["safety_copy"].is_string(), "{json}");
+}
+
+/// K6/#459: a save written between the restore's scan and its commit stops it before the server
+/// is touched; the server state and history stay as they were and the local files are not
+/// replaced.
+#[test]
+fn a_save_written_during_the_restore_stops_it_with_the_server_unchanged() {
+    let fixture = Fixture::new();
+    fixture.ready(2, "old", "new");
+    let entry = fixture.add_entry_at(NOW - 900, "older");
+    let layout = layout();
+    let state_before = fixture.remote.get(&layout.state_path(GAME)).unwrap().0;
+    let mut history_before: Vec<String> = fixture
+        .remote
+        .list(&layout.history_dir(GAME))
+        .unwrap()
+        .into_iter()
+        .map(|child| child.name)
+        .collect();
+    history_before.sort();
+
+    let remote = GameWritesOnDownload {
+        inner: &fixture.remote,
+        saves: fixture.game.saves_dir.clone(),
+        done: AtomicBool::new(false),
+    };
+    let result = fixture.restore_with(&remote, &entry, NOW);
+    assert!(remote.done.load(Ordering::SeqCst), "the game wrote");
+    match result {
+        Err(Error::Io(message)) => {
+            assert!(
+                message.contains("a.sav changed during the pull"),
+                "{message}"
+            )
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        fixture.read("a.sav"),
+        "a.sav old + progress",
+        "the game's write stays"
+    );
+    assert_eq!(fixture.read("slot/b.sav"), "slot/b.sav old");
+    assert_eq!(fixture.saves_folder_files(), ["a.sav", "slot/b.sav"]);
+
+    let state_after = fixture.remote.get(&layout.state_path(GAME)).unwrap().0;
+    assert_eq!(state_after, state_before, "the server state is unchanged");
+    let mut history_after: Vec<String> = fixture
+        .remote
+        .list(&layout.history_dir(GAME))
+        .unwrap()
+        .into_iter()
+        .map(|child| child.name)
+        .collect();
+    history_after.sort();
+    assert_eq!(history_after, history_before, "the history is unchanged");
+    assert!(
+        fixture.store.safety_copies(GAME).unwrap().is_empty(),
+        "no copy is kept of a restore that did not happen"
+    );
+    assert_eq!(fixture.store.load_last(GAME).unwrap().unwrap().revision, 1);
+}
+
+/// K6/#459: a restore over a read-only save replaces it, and the copy it keeps is a writable file
+/// of our own; no part or moved-aside file is left in the saves folder.
+#[test]
+fn a_restore_over_a_read_only_save_keeps_a_writable_copy() {
+    let fixture = Fixture::new();
+    fixture.ready(2, "old", "new");
+    let entry = fixture.add_entry_at(NOW - 900, "older");
+    make_read_only(&fixture.game.saves_dir.join("a.sav"));
+
+    let data = fixture.restore_with(&fixture.remote, &entry, NOW).unwrap();
+    assert_eq!(fixture.read("a.sav"), "a.sav older");
+    assert_eq!(fixture.read("slot/b.sav"), "slot/b.sav older");
+
+    let copy = PathBuf::from(data.safety_copy.expect("a copy is named"));
+    assert!(copy.starts_with(fixture.safety_root()));
+    assert_eq!(fs::read_to_string(copy.join("a.sav")).unwrap(), "a.sav old");
+    let kept = fs::metadata(copy.join("a.sav")).unwrap();
+    assert!(!kept.permissions().readonly(), "the copy is our own file");
+    assert_eq!(fixture.saves_folder_files(), ["a.sav", "slot/b.sav"]);
 }

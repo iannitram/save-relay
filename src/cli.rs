@@ -6,6 +6,7 @@
 //! save-relay push    <game> [--manifest <file>] [--saves-dir <dir>] [--slot <n>] [--resolve keep-server|keep-local] [--json]
 //! save-relay push    <game> --checkpoint [...]   (the game goes on: keep the open-elsewhere mark)
 //! save-relay status  <game> [--manifest <file>] [--saves-dir <dir>] [--slot <n>] [--slot <n>] [--json]
+//! save-relay remark  <game> [--slot <n>] [--json]   (retry a mark a checkpoint could not write)
 //! save-relay history <game> [--slot <n>] [--json]
 //! save-relay restore <game> <entry> [--manifest <file>] [--saves-dir <dir>] [--slot <n>] [--slot <n>] [--json]
 //! save-relay pull    <game> --anyway [...]       (play past another machine's open-elsewhere mark)
@@ -26,6 +27,7 @@
 //!                    (no --service, --server or --user: asks which service on standard input)
 //! save-relay game-files plan     <app-id> --dest <dir> --state <dir> [--legacy-root <root>] [--json]
 //! save-relay game-files download <app-id> --dest <dir> --state <dir> [--chunk <bytes>] [--retries <n>] [--legacy-root <root>] [--json]
+//! save-relay game-files installed <app-id> --dest <dir> --state <dir> [--json]
 //! save-relay game-files cleanup  --state <dir> [--json]
 //! save-relay game-files manifest <app-id> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>] [--json]
 //! save-relay game-files publish  <app-id> <os> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>] [--json]
@@ -169,6 +171,11 @@ pub enum Command {
     Checkpoint {
         game: GameArg,
         resolve: Option<Resolve>,
+    },
+    /// `remark <game>` (#504): a delayed write of this machine's open-elsewhere mark that a
+    /// checkpoint could not write back. Only the game id is used (`sync::remark`).
+    Remark {
+        game: String,
     },
     Status {
         game: GameArg,
@@ -408,6 +415,16 @@ pub fn parse(args: &[String]) -> Result<Args> {
                 Command::Checkpoint { game, resolve }
             } else {
                 Command::Push { game, resolve }
+            }
+        }
+        "remark" => {
+            let flags = split(&args[1..], &["--slot"], &[])?;
+            require(&flags.positionals, 1, &["<game>"])?;
+            if !is_game_id(flags.positionals[0]) {
+                return Err(Error::Usage("invalid <game> id".into()));
+            }
+            Command::Remark {
+                game: selected_game(flags.positionals[0], &flags)?,
             }
         }
         "status" => {
@@ -970,6 +987,7 @@ pub fn needs_server(command: &Command) -> bool {
             | Command::PullAnyway { .. }
             | Command::Push { .. }
             | Command::Checkpoint { .. }
+            | Command::Remark { .. }
             | Command::Status { .. }
             | Command::History { .. }
             | Command::Repair { .. }
@@ -1023,6 +1041,7 @@ pub fn command_name(command: &Command) -> &'static str {
     match command {
         Command::Pull { .. } | Command::PullAnyway { .. } => "pull",
         Command::Push { .. } | Command::Checkpoint { .. } => "push",
+        Command::Remark { .. } => "remark",
         Command::Status { .. } | Command::GlobalStatus => "status",
         Command::SignOut => "sign-out",
         Command::SyncOff => "sync-off",
@@ -1054,6 +1073,7 @@ Commands:
   pull    <game> [--manifest <file>] [--saves-dir <dir>] [--slot <n>] [--resolve keep-server|keep-local]
   push    <game> [--manifest <file>] [--saves-dir <dir>] [--slot <n>] [--resolve keep-server|keep-local] [--checkpoint]
   status  [<game> [--manifest <file>] [--saves-dir <dir>] [--slot <n>]]
+  remark  <game> [--slot <n>]
   sign-out
   sync-off
   history <game> [--slot <n>]
@@ -1073,6 +1093,7 @@ Commands:
   panel   [--port <n>] [--no-open]
   game-files plan     <app-id> --dest <dir> --state <dir> [--legacy-root <root>]
   game-files download <app-id> --dest <dir> --state <dir> [--chunk <bytes>] [--retries <n>] [--legacy-root <root>]
+  game-files installed <app-id> --dest <dir> --state <dir>
   game-files cleanup  --state <dir>
   game-files manifest <app-id> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>]
   game-files publish  <app-id> <os> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>]
@@ -1513,10 +1534,11 @@ fn guess_command(args: &[String]) -> String {
     {
         return game_files::guess_name(args);
     }
-    const NAMES: [&str; 21] = [
+    const NAMES: [&str; 22] = [
         "pull",
         "push",
         "status",
+        "remark",
         "history",
         "repair",
         "restore",
@@ -1583,6 +1605,7 @@ fn execute(command: Command, stdin: &mut dyn Read, cx: &Context) -> Result<Outco
         Command::Checkpoint { game, resolve } => {
             sync_command("checkpoint", &game, resolve, false, cx)
         }
+        Command::Remark { game } => remark_command(&game, cx),
         Command::Status { game } => status(&game, cx),
         Command::GlobalStatus => global_status(cx),
         Command::SignOut => sign_out(cx),
@@ -1938,6 +1961,35 @@ fn sync_command(
     let text = sync_text(command, &arg.id, &report);
     let code = api::exit_code_for(report.sync.action);
     Ok(outcome(command, &report, text, code))
+}
+
+/// `remark <game>` (#504): retry the open-elsewhere mark a checkpoint could not write back. The
+/// game id alone is used; when the mark-waiting flag is not set `sync::remark` touches no server.
+fn remark_command(game: &str, cx: &Context) -> Result<Outcome> {
+    let config = load_config(cx)?;
+    let result = with_remote(&config, cx, |remote| {
+        let s = session(&config, remote, cx)?;
+        sync::remark(&s, game, cx.store)
+    })?;
+    let data = api::RemarkData {
+        outcome: match result {
+            sync::RemarkOutcome::NotWaiting => api::RemarkOutcome::NothingToDo,
+            sync::RemarkOutcome::Kept => api::RemarkOutcome::Kept,
+            sync::RemarkOutcome::Elsewhere => api::RemarkOutcome::Elsewhere,
+            sync::RemarkOutcome::MovedOn => api::RemarkOutcome::MovedOn,
+        },
+    };
+    let text = match data.outcome {
+        api::RemarkOutcome::NothingToDo => "No mark is waiting.".to_string(),
+        api::RemarkOutcome::Kept => "Wrote this device's open-elsewhere mark.".to_string(),
+        api::RemarkOutcome::Elsewhere => {
+            "Another device has the game open; its mark was left alone.".to_string()
+        }
+        api::RemarkOutcome::MovedOn => {
+            "Another device pushed a newer revision; no mark was written.".to_string()
+        }
+    };
+    Ok(outcome("remark", &data, text, 0))
 }
 
 fn status(arg: &GameArg, cx: &Context) -> Result<Outcome> {

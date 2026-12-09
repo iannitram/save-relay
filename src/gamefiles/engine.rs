@@ -1091,6 +1091,123 @@ pub fn plan(
     Ok(plan)
 }
 
+/// The answer to "is the game installed?" (`installed`), asked before a game starts: cheap, offline
+/// and with no service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Installed {
+    pub app_id: String,
+    /// Every file the record names is a plain file at its recorded size, and no unfinished run of
+    /// that same manifest is recorded.
+    pub ready: bool,
+    /// A download in this process holds the state lock; the question was not answered, so ask
+    /// again when it finishes.
+    pub busy: bool,
+    /// The first recorded file that is missing or the wrong size, when one is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missing: Option<String>,
+    /// Why the answer is not ready, for a person.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+/// What `installed` says when a state folder or record is missing: one complete run adopts the
+/// files and writes the record.
+const ADOPT_HINT: &str =
+    "this install has no ownership record; run one complete download to adopt the files";
+
+/// Whether `app_id` is installed in `dest` with its state in `state_dir`, without a network and
+/// without reading any recorded file's contents: only their kind and size are checked.
+///
+/// This is a port of ACNH-Universal's launch-time recover-then-check pattern (MIT, read at
+/// `d088071a0c69674ad3d38ca55c1cb2a9a44c6b2e`): `crates/cli/src/play.rs` recovers at every
+/// play, and `app/src/build_actions.rs` asks whether the install is ready. `check_sizes` there
+/// names the first file whose size is wrong; here the record (`installed.json`) supplies the
+/// expected sizes and paths.
+///
+/// The state lock is taken first; a download in this process holding it answers `busy` without
+/// waiting. An interrupted update (`update.json`) is finished or undone before the answer, as at
+/// the start of every run. `ready` requires the record for this app id and destination, every
+/// recorded file a plain file at its recorded size (reached through the engine's no-follow
+/// probe, never through a link), and no unfinished run of that same manifest recorded in
+/// `session.json`. An older record left whole by an interrupted update still answers ready.
+pub fn installed(app_id: &str, dest: &Path, state_dir: &Path) -> Result<Installed> {
+    manifest::check_app_id(app_id)?;
+    let mut answer = Installed {
+        app_id: app_id.to_string(),
+        ready: false,
+        busy: false,
+        missing: None,
+        hint: None,
+    };
+    let canonical_state = match std::fs::canonicalize(state_dir) {
+        Ok(path) => path,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            answer.hint = Some(ADOPT_HINT.into());
+            return Ok(answer);
+        }
+        Err(e) => return Err(io("cannot resolve", state_dir, e)),
+    };
+    let state = Dir::open(&canonical_state).map_err(|e| io("cannot open", &canonical_state, e))?;
+    if !owned(&state)? {
+        return Err(not_owned());
+    }
+    let _lock = match acquire(&state) {
+        Ok(lock) => lock,
+        Err(Error::Busy(_)) => {
+            answer.busy = true;
+            return Ok(answer);
+        }
+        Err(error) => return Err(error),
+    };
+    // Recover only when there is a journal: without one, no file contents are read.
+    if state
+        .stat(update::JOURNAL)
+        .map_err(|e| io_in("cannot read", update::JOURNAL, e))?
+        .is_some()
+    {
+        update::recover(&state, Some(app_id), &None)?;
+    }
+    let canonical_dest = match std::fs::canonicalize(dest) {
+        Ok(path) => path,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            answer.hint = Some("the game folder is missing; run the download again".into());
+            return Ok(answer);
+        }
+        Err(e) => return Err(io("cannot resolve", dest, e)),
+    };
+    let dest_id = canonical_dest.to_string_lossy().into_owned();
+    let Some(record) = update::read_record(&state, app_id, &dest_id) else {
+        answer.hint = Some(ADOPT_HINT.into());
+        return Ok(answer);
+    };
+    let dest_dir = Dir::open(&canonical_dest).ok();
+    for file in &record.files {
+        let intact = match &dest_dir {
+            Some(dir) => match probe(dir, &file.path) {
+                Ok(Found::Entry(meta)) => meta.kind == Kind::File && meta.len == file.sig.size,
+                _ => false,
+            },
+            None => false,
+        };
+        if !intact {
+            answer.missing = Some(file.path.clone());
+            break;
+        }
+    }
+    // A session for exactly this manifest that is not ready means a run was killed between
+    // writing the record and marking it ready; the record still names a whole set, but the run
+    // never finished. A session for another manifest is an interrupted update whose old set is
+    // whole, and that set counts as installed.
+    let pending_same_manifest = read_session(&state).is_some_and(|s| {
+        !s.ready
+            && s.app_id == app_id
+            && s.dest == dest_id
+            && s.manifest_sha256 == record.manifest_sha256
+    });
+    answer.ready = answer.missing.is_none() && !pending_same_manifest;
+    Ok(answer)
+}
+
 /// Remove this library's staging for a state folder (the `.part` files and checkpoints), never
 /// anything in the game folder and never in a folder the library does not own (one without its
 /// ownership marker is refused with `destination_conflict`). The next run starts every

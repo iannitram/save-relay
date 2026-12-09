@@ -106,6 +106,47 @@ describe("the Dropbox sign-in view", () => {
   });
 });
 
+describe("Finish stays unavailable until a code is typed (#477)", () => {
+  const finish = () => control("finish") as HTMLButtonElement;
+
+  it("is disabled with an empty code", () => {
+    act(() => root.render(<SignInView prompt={dropbox} error={null} onFinish={noop} onPick={noop} onBack={noop} />));
+    expect(finish().disabled).toBe(true);
+  });
+
+  it("is disabled with only spaces", () => {
+    act(() => root.render(<SignInView prompt={dropbox} error={null} onFinish={noop} onPick={noop} onBack={noop} />));
+    type(control("signin-code") as HTMLInputElement, "   ");
+    expect(finish().disabled).toBe(true);
+  });
+
+  it("is enabled once a code is typed", () => {
+    act(() => root.render(<SignInView prompt={dropbox} error={null} onFinish={noop} onPick={noop} onBack={noop} />));
+    type(control("signin-code") as HTMLInputElement, "abc");
+    expect(finish().disabled).toBe(false);
+  });
+
+  it("calls nothing when pressed while disabled", () => {
+    const onFinish = vi.fn();
+    act(() => root.render(<SignInView prompt={dropbox} error={null} onFinish={onFinish} onPick={noop} onBack={noop} />));
+    const button = finish();
+    expect(button.disabled).toBe(true);
+    act(() => {
+      button.click();
+      button.closest("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    expect(onFinish).not.toHaveBeenCalled();
+  });
+
+  it("is skipped by the D-pad while disabled", () => {
+    act(() => root.render(<SignInView prompt={dropbox} error={null} onFinish={noop} onPick={noop} onBack={noop} />));
+    press(document.activeElement!, "ArrowDown");
+    expect(focused()).toBe("signin-code");
+    press(document.activeElement!, "ArrowDown");
+    expect(focused()).not.toBe("finish");
+  });
+});
+
 describe("App: finishing a sign-in", () => {
   it("does not finish a late prompt after leaving Sign in", async () => {
     let answer!: (envelope: Envelope<SignInPrompt>) => void;

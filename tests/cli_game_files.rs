@@ -1457,3 +1457,78 @@ fn manifest_command_refuses_device_owned_and_install_metadata_before_writing() {
         assert!(!folder.join("manifest.json.tmp").exists());
     }
 }
+
+// ---------------------------------------------------------------------------------------
+// #487: the offline "installed?" check.
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn installed_is_ready_after_a_download_and_names_a_changed_file() {
+    let _turn = serial();
+    let (big, small) = two_files();
+    let m = Machine::signed_in(&[("data/big.bin", &big), ("small.bin", &small)]);
+    let (code, text) = m.line(&m.with("download", &format!("--chunk {CHUNK}")));
+    assert_eq!(code, 0, "{text}");
+
+    let line = m.with("installed", "");
+    let (code, e) = m.json(&line);
+    assert_eq!(code, 0, "{e}");
+    assert_eq!(e["command"], "game-files-installed");
+    assert_eq!(e["data"]["app_id"], APP);
+    assert_eq!(e["data"]["ready"], true);
+    assert_eq!(e["data"]["busy"], false);
+    assert!(e["data"].get("missing").is_none(), "{e}");
+    let (code, text) = m.line(&line);
+    assert_eq!(code, 0);
+    assert!(text.contains("ready"), "{text}");
+
+    fs::write(m.dir("game/small.bin"), &small[..10]).unwrap();
+    let (code, e) = m.json(&line);
+    assert_eq!(code, 0, "{e}");
+    assert_eq!(e["data"]["ready"], false);
+    assert_eq!(e["data"]["missing"], "small.bin");
+    let (code, text) = m.line(&line);
+    assert_eq!(code, 0);
+    assert!(text.contains("small.bin"), "{text}");
+}
+
+#[test]
+fn installed_without_a_record_points_at_one_complete_run() {
+    let _turn = serial();
+    let m = Machine::signed_in(&[("a.bin", b"abc")]);
+    let (code, text) = m.line(&m.with("download", ""));
+    assert_eq!(code, 0, "{text}");
+    fs::remove_file(m.dir("state/installed.json")).unwrap();
+
+    let line = m.with("installed", "");
+    let (code, e) = m.json(&line);
+    assert_eq!(code, 0, "{e}");
+    assert_eq!(e["data"]["ready"], false);
+    let hint = e["data"]["hint"].as_str().unwrap();
+    assert!(hint.contains("adopt"), "{e}");
+    let (code, text) = m.line(&line);
+    assert_eq!(code, 0);
+    assert!(text.contains("not ready"), "{text}");
+}
+
+#[test]
+fn installed_is_offline_and_answers_busy_with_exit_0_while_locked() {
+    let m = Machine::bare();
+    fs::create_dir_all(m.dir("state")).unwrap();
+    let held = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(m.dir("state/lock"))
+        .unwrap();
+    held.try_lock().unwrap();
+    let line = m.with("installed", "");
+    let (code, e) = m.json(&line);
+    assert_eq!(code, 0, "{e}");
+    assert_eq!(e["data"]["ready"], false);
+    assert_eq!(e["data"]["busy"], true);
+    let (code, text) = m.line(&line);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("busy"), "{text}");
+    drop(held);
+}

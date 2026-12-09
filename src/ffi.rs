@@ -673,6 +673,29 @@ pub unsafe extern "C" fn save_relay_checkpoint(
     })
 }
 
+/// Retry the open-elsewhere mark a checkpoint could not write back (#504). Call it on resume (the
+/// app is back in front), before `save_relay_pull`, with the game id. When `save_relay_status`'s
+/// `data.mark_waiting` is false it does nothing and touches no server. Returns the `--json`
+/// envelope (`remark`); `data.outcome` is `nothing_to_do`, `kept`, `elsewhere` or `moved_on`.
+///
+/// # Safety
+/// `game` is null (refused) or a NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn save_relay_remark(game: *const c_char) -> *mut c_char {
+    guard("remark", || {
+        let game = text(game, "game")?;
+        // The CLI's own check and words, before the id can be read as a flag.
+        if crate::manifest::check_id(game).is_err() {
+            return Err(Error::Usage("invalid <game> id".into()));
+        }
+        run_json(
+            "remark",
+            vec!["remark".into(), game.into(), "--json".into()],
+            None,
+        )
+    })
+}
+
 /// Set while a `save_relay_push_bounded` push runs, so a second one does not queue behind it.
 static FINAL_PUSH: AtomicBool = AtomicBool::new(false);
 
@@ -867,7 +890,9 @@ pub unsafe extern "C" fn save_relay_history(game: *const c_char) -> *mut c_char 
 
 /// Restore `manifest_json`'s game from the history entry `entry` into `saves_dir`: the `--json`
 /// envelope of `restore` (`restore`, `RestoreData`). Unsynced local changes are kept first as a
-/// history entry (`data.backup`).
+/// history entry (`data.backup`); a safety copy of the local files it replaces is named in
+/// `data.safety_copy`, and a save the game wrote since the scan answers `io` with nothing
+/// replaced and the server unchanged (K6).
 ///
 /// # Safety
 /// Each pointer is null (refused) or a NUL-terminated string.

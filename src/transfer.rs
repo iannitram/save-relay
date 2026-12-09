@@ -741,13 +741,166 @@ pub struct Safety<'a> {
 /// removed). Returns the counts, the copy's folder (`None` when nothing was replaced) and the
 /// leftover notes.
 pub fn commit_staged_guarded(staged: Staged, safety: Safety<'_>) -> Result<Committed> {
-    commit(staged, Some(safety))
+    commit(staged, Some(Guard::Make(safety)))
+}
+
+/// The guard work of a guarded commit: a pull makes it as part of the commit; a restore makes it
+/// first with `preflight`, so a refusal leaves the server untouched.
+#[derive(Debug)]
+pub(crate) enum Guard<'a> {
+    /// Make the safety copy and run the game-write checks as the commit begins (a pull).
+    Make(Safety<'a>),
+    /// The safety copy was already made and checked (a restore's `preflight`).
+    Done(Guarded),
+}
+
+/// A guarded commit's safety copy, made by `preflight` before the commit runs. Dropped without a
+/// commit, it removes the copy: a copy is kept only when the files were replaced (or a rollback
+/// could not put them back).
+#[derive(Debug)]
+pub(crate) struct Guarded {
+    copy: Option<PathBuf>,
+}
+
+impl Guarded {
+    /// Take the copy out, so dropping what is left removes nothing.
+    fn into_copy(mut self) -> Option<PathBuf> {
+        self.copy.take()
+    }
+}
+
+impl Drop for Guarded {
+    fn drop(&mut self) {
+        if let Some(dir) = &self.copy {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// The old files a commit moves aside and the ones it deletes.
+fn move_targets(
+    local: &SaveSet,
+    wanted: &SaveSet,
+    parts: &[(PathBuf, PathBuf)],
+    saves_dir: &Path,
+    fold: bool,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let same_name = |a: &str, b: &str| {
+        if fold {
+            a.to_lowercase() == b.to_lowercase()
+        } else {
+            a == b
+        }
+    };
+    let mut removed = Vec::new();
+    let mut to_move = Vec::new();
+    for old in &local.files {
+        let kept = wanted
+            .files
+            .iter()
+            .any(|w| w.path == old.path && w.sha256 == old.sha256);
+        if kept {
+            continue;
+        }
+        let path = local_path(saves_dir, &old.path);
+        if !wanted.files.iter().any(|w| same_name(&w.path, &old.path)) {
+            removed.push(path.clone());
+        }
+        to_move.push(path);
+    }
+    to_move.extend(parts.iter().map(|(_, target)| target.clone()));
+    (to_move, removed)
+}
+
+/// The check-and-copy half of a guarded commit: check moved and kept saves against the scan
+/// (size, modification time and SHA-256), check absent targets, and copy the files it would
+/// replace into a new folder under `safety.root`. Pulls and restores use the same checks.
+fn preflight_inner(
+    saves_dir: &Path,
+    local: &SaveSet,
+    wanted: &SaveSet,
+    parts: &[(PathBuf, PathBuf)],
+    fold: bool,
+    safety: Safety<'_>,
+) -> Result<Guarded> {
+    let (to_move, removed) = move_targets(local, wanted, parts, saves_dir, fold);
+    // K4: a symlink below the saves folder is refused before it can be followed for the copy.
+    for path in &to_move {
+        check_no_link(saves_dir, path)?;
+    }
+    let mut watched: Vec<(PathBuf, &FileEntry)> = local
+        .files
+        .iter()
+        .map(|entry| (local_path(saves_dir, &entry.path), entry))
+        .filter(|(path, _)| to_move.contains(path))
+        .collect();
+    watched.extend(kept_saves(saves_dir, local, wanted));
+    let absent = absent_targets(saves_dir, local, &to_move, fold);
+    // #459's preflight owns #458's before/after-copy checks for both pulls and restores.
+    // Only deletion targets may already be missing; use that same rule at set-aside, rather
+    // than running a second, stricter preflight. A prepared restore reuses this copy; the
+    // later commit checks cover writes during the intervening server work and placement.
+    let check = || {
+        check_before_set_aside(&watched, &removed)?;
+        check_still_absent(&absent)
+    };
+    let copy = check()
+        .and_then(|()| safety_copy(safety, saves_dir, &to_move))
+        .and_then(|dir| match check() {
+            Ok(()) => Ok(dir),
+            Err(error) => {
+                if let Some(dir) = dir {
+                    let _ = fs::remove_dir_all(dir);
+                }
+                Err(error)
+            }
+        })?;
+    Ok(Guarded { copy })
+}
+
+/// Do a guarded commit's check-and-copy without replacing anything. A restore runs this before
+/// it touches the server, so a game write or a failed copy refuses with the server unchanged;
+/// `commit_staged_prepared` then replaces the files. The `Guarded` keeps the copy until then, and
+/// removes it if it is dropped instead.
+pub(crate) fn preflight(staged: &Staged, safety: Safety<'_>) -> Result<Guarded> {
+    preflight_inner(
+        &staged.saves_dir,
+        &staged.local,
+        &staged.wanted,
+        &staged.parts,
+        staged.fold,
+        safety,
+    )
+}
+
+/// `commit_staged` for a restore (K6): `preflight` has already made and checked the copy.
+pub(crate) fn commit_staged_prepared(staged: Staged, prepared: Guarded) -> Result<Committed> {
+    commit(staged, Some(Guard::Done(prepared)))
 }
 
 fn changed_during_pull(relative: &str) -> Error {
     Error::Io(format!(
         "{relative} changed during the pull: the game may be writing its saves; nothing was replaced. Quit the game and pull again"
     ))
+}
+
+/// Scan entries kept as they are: a rewrite or deletion would mix old and new saves.
+fn kept_saves<'a>(
+    saves_dir: &Path,
+    local: &'a SaveSet,
+    wanted: &SaveSet,
+) -> Vec<(PathBuf, &'a FileEntry)> {
+    local
+        .files
+        .iter()
+        .filter(|entry| {
+            wanted
+                .files
+                .iter()
+                .any(|w| w.path == entry.path && w.sha256 == entry.sha256)
+        })
+        .map(|entry| (local_path(saves_dir, &entry.path), entry))
+        .collect()
 }
 
 /// Whether each old save still has the size, modification time and hash of `local`'s scan.
@@ -963,95 +1116,52 @@ fn drop_copy(copy: &Option<PathBuf>, rollback: RolledBack, error: Error) -> Erro
 /// could not be removed (a leftover does not fail a commit that replaced the save).
 type Committed = (Counts, Option<PathBuf>, Vec<String>);
 
-fn commit(mut staged: Staged, safety: Option<Safety<'_>>) -> Result<Committed> {
+fn commit(mut staged: Staged, guard: Option<Guard<'_>>) -> Result<Committed> {
     let parts = std::mem::take(&mut staged.parts);
     let (local, wanted) = (&staged.local, &staged.wanted);
     let saves_dir: &Path = &staged.saves_dir;
-    let guard = safety.map(|_| (saves_dir, wanted));
+    let rollback_guard = guard.as_ref().map(|_| (saves_dir, wanted));
     let fold = staged.fold;
-    let same_name = |a: &str, b: &str| {
-        if fold {
-            a.to_lowercase() == b.to_lowercase()
-        } else {
-            a == b
-        }
-    };
     // Set aside: each old file not kept as it is, then whatever sits on a download's target.
     let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let mut removed: Vec<PathBuf> = Vec::new();
-    let mut to_move: Vec<PathBuf> = Vec::new();
-    for old in &local.files {
-        let kept = wanted
-            .files
-            .iter()
-            .any(|w| w.path == old.path && w.sha256 == old.sha256);
-        if kept {
-            continue;
-        }
-        let path = local_path(saves_dir, &old.path);
-        if !wanted.files.iter().any(|w| same_name(&w.path, &old.path)) {
-            removed.push(path.clone());
-        }
-        to_move.push(path);
-    }
-    to_move.extend(parts.iter().map(|(_, target)| target.clone()));
+    let (to_move, removed) = move_targets(local, wanted, &parts, saves_dir, fold);
     // K4: refuse any symlink below `saves_dir` before copying or touching anything on disk.
     for path in &to_move {
         if let Err(err) = check_no_link(saves_dir, path) {
-            rollback(&[], &parts, &[], guard);
+            rollback(&[], &parts, &[], rollback_guard);
             return Err(err);
         }
     }
     // K6: keep what is about to be replaced, and refuse when the game wrote since the scan.
     let mut copy = None;
-    // Scan entries the pull keeps as they are: a rewrite of one would mix old and new saves.
-    let mut kept: Vec<(PathBuf, &FileEntry)> = Vec::new();
-    // Download targets that were absent in the scan: a file the game creates there would be
-    // replaced without a safety copy.
-    let mut absent: Vec<(PathBuf, String)> = Vec::new();
-    if let Some(safety) = safety {
-        let old: Vec<(PathBuf, &FileEntry)> = local
-            .files
-            .iter()
-            .map(|entry| (local_path(saves_dir, &entry.path), entry))
-            .filter(|(path, _)| to_move.contains(path))
-            .collect();
-        for entry in &local.files {
-            if wanted
-                .files
-                .iter()
-                .any(|w| w.path == entry.path && w.sha256 == entry.sha256)
-            {
-                kept.push((local_path(saves_dir, &entry.path), entry));
+    let mut guarded = false;
+    match guard {
+        None => {}
+        Some(Guard::Make(safety)) => {
+            guarded = true;
+            match preflight_inner(saves_dir, local, wanted, &parts, fold, safety) {
+                Ok(prepared) => copy = prepared.into_copy(),
+                Err(error) => {
+                    rollback(&[], &parts, &[], rollback_guard);
+                    return Err(error);
+                }
             }
         }
-        absent = absent_targets(saves_dir, local, &to_move, fold);
-        let mut watched = old;
-        watched.extend(kept.iter().cloned());
-        let guarded = check_before_set_aside(&watched, &removed)
-            .and_then(|()| check_still_absent(&absent))
-            .and_then(|()| safety_copy(safety, saves_dir, &to_move))
-            .and_then(|dir| {
-                match check_before_set_aside(&watched, &removed)
-                    .and_then(|()| check_still_absent(&absent))
-                {
-                    Ok(()) => Ok(dir),
-                    Err(error) => {
-                        if let Some(dir) = dir {
-                            let _ = fs::remove_dir_all(dir);
-                        }
-                        Err(error)
-                    }
-                }
-            });
-        match guarded {
-            Ok(dir) => copy = dir,
-            Err(error) => {
-                rollback(&[], &parts, &[], guard);
-                return Err(error);
-            }
+        Some(Guard::Done(prepared)) => {
+            guarded = true;
+            copy = prepared.into_copy();
         }
     }
+    let kept = if guarded {
+        kept_saves(saves_dir, local, wanted)
+    } else {
+        Vec::new()
+    };
+    let absent = if guarded {
+        absent_targets(saves_dir, local, &to_move, fold)
+    } else {
+        Vec::new()
+    };
     // Leftovers of earlier runs go first, in every folder this commit touches (nothing is set aside
     // yet, so each name found is an earlier run's).
     let mut leftovers = Vec::new();
@@ -1070,15 +1180,19 @@ fn commit(mut staged: Staged, safety: Option<Safety<'_>>) -> Result<Committed> {
     }
     // A file the game creates at a target that was absent in the scan is caught here, just before
     // the first move: once set aside it would pass unseen.
-    if safety.is_some() {
+    if guarded {
         if let Err(err) = check_still_absent(&absent) {
-            return Err(drop_copy(&copy, rollback(&[], &parts, &[], guard), err));
+            return Err(drop_copy(
+                &copy,
+                rollback(&[], &parts, &[], rollback_guard),
+                err,
+            ));
         }
     }
     guard_point("before_set_aside");
     let mut visited = std::collections::BTreeSet::new();
     for path in &to_move {
-        if safety.is_some() {
+        if guarded {
             // Only scanned old saves can be moved by a guarded pull. Never revisit a path
             // (including a case twin), or move a new file sitting at a part target.
             let key = if fold {
@@ -1097,18 +1211,28 @@ fn commit(mut staged: Staged, safety: Option<Safety<'_>>) -> Result<Committed> {
                 continue;
             };
             if let Err(err) = check_before_set_aside(&[(path.clone(), entry)], &removed) {
-                return Err(drop_copy(&copy, rollback(&[], &parts, &moved, guard), err));
+                return Err(drop_copy(
+                    &copy,
+                    rollback(&[], &parts, &moved, rollback_guard),
+                    err,
+                ));
             }
         }
         if let Err(err) = check_no_link(saves_dir, path) {
-            return Err(drop_copy(&copy, rollback(&[], &parts, &moved, guard), err));
+            return Err(drop_copy(
+                &copy,
+                rollback(&[], &parts, &moved, rollback_guard),
+                err,
+            ));
         }
         if let Err(err) = set_aside(path, &mut moved) {
-            return Err(drop_copy(&copy, rollback(&[], &parts, &moved, guard), err));
+            return Err(drop_copy(
+                &copy,
+                rollback(&[], &parts, &moved, rollback_guard),
+                err,
+            ));
         }
-        if safety.is_some()
-            && !removed.contains(path)
-            && !moved.iter().any(|(original, _)| original == path)
+        if guarded && !removed.contains(path) && !moved.iter().any(|(original, _)| original == path)
         {
             let relative = path
                 .strip_prefix(saves_dir)
@@ -1117,7 +1241,7 @@ fn commit(mut staged: Staged, safety: Option<Safety<'_>>) -> Result<Committed> {
                 .replace('\\', "/");
             return Err(drop_copy(
                 &copy,
-                rollback(&[], &parts, &moved, guard),
+                rollback(&[], &parts, &moved, rollback_guard),
                 changed_during_pull(&relative),
             ));
         }
@@ -1129,12 +1253,16 @@ fn commit(mut staged: Staged, safety: Option<Safety<'_>>) -> Result<Committed> {
     // this order is a requirement.
     for path in &to_move {
         if let Err(err) = check_no_link(saves_dir, path) {
-            return Err(drop_copy(&copy, rollback(&[], &parts, &moved, guard), err));
+            return Err(drop_copy(
+                &copy,
+                rollback(&[], &parts, &moved, rollback_guard),
+                err,
+            ));
         }
     }
     // A save written between the check above and its move aside is caught here, on the moved
     // file (a rename keeps the size and time), and the whole pull is rolled back.
-    if safety.is_some() {
+    if guarded {
         let originals: Vec<_> = moved
             .iter()
             .map(|(original, _)| {
@@ -1154,7 +1282,11 @@ fn commit(mut staged: Staged, safety: Option<Safety<'_>>) -> Result<Committed> {
             .and_then(|()| check_still_absent(&absent))
             .and_then(|()| check_still_absent(&originals))
         {
-            return Err(drop_copy(&copy, rollback(&[], &parts, &moved, guard), err));
+            return Err(drop_copy(
+                &copy,
+                rollback(&[], &parts, &moved, rollback_guard),
+                err,
+            ));
         }
     }
     // Guarded publication must fail if the game recreated even an originally present target.
@@ -1162,10 +1294,10 @@ fn commit(mut staged: Staged, safety: Option<Safety<'_>>) -> Result<Committed> {
     guard_point("before_place");
     for (part, target) in &parts {
         if let Err(err) = check_no_link(saves_dir, target) {
-            let whole = rollback(&placed, &parts, &moved, guard);
+            let whole = rollback(&placed, &parts, &moved, rollback_guard);
             return Err(drop_copy(&copy, whole, err));
         }
-        let publication = if safety.is_some() {
+        let publication = if guarded {
             if injected_failure() {
                 Err(std::io::Error::other("injected rename failure"))
             } else {
@@ -1175,7 +1307,7 @@ fn commit(mut staged: Staged, safety: Option<Safety<'_>>) -> Result<Committed> {
             rename(part, target)
         };
         if let Err(e) = publication {
-            let error = if safety.is_some()
+            let error = if guarded
                 && (e.kind() == std::io::ErrorKind::AlreadyExists
                     || target.symlink_metadata().is_ok())
             {
@@ -1189,11 +1321,11 @@ fn commit(mut staged: Staged, safety: Option<Safety<'_>>) -> Result<Committed> {
             } else {
                 io_err(target, e)
             };
-            let whole = rollback(&placed, &parts, &moved, guard);
+            let whole = rollback(&placed, &parts, &moved, rollback_guard);
             return Err(drop_copy(&copy, whole, error));
         }
         placed.push(target.clone());
-        if safety.is_some() {
+        if guarded {
             // A hard-link publication leaves the part name; a native move already removed it.
             let unlinked =
                 craft_atomic::retry_rename(craft_atomic::RenameRetry::platform(), || {
@@ -1205,14 +1337,14 @@ fn commit(mut staged: Staged, safety: Option<Safety<'_>>) -> Result<Committed> {
             if let Err(error) = unlinked {
                 return Err(drop_copy(
                     &copy,
-                    rollback(&placed, &parts, &moved, guard),
+                    rollback(&placed, &parts, &moved, rollback_guard),
                     io_err(part, error),
                 ));
             }
         }
         guard_point("placed");
     }
-    if safety.is_some() {
+    if guarded {
         // Check every download, whether its target existed in the scan or not, and every
         // deletion target's absence before discarding any old save.
         let checked = check_unwritten(&kept).and_then(|()| {
@@ -1243,7 +1375,7 @@ fn commit(mut staged: Staged, safety: Option<Safety<'_>>) -> Result<Committed> {
         if let Err(error) = checked {
             return Err(drop_copy(
                 &copy,
-                rollback(&placed, &parts, &moved, guard),
+                rollback(&placed, &parts, &moved, rollback_guard),
                 error,
             ));
         }
@@ -1583,6 +1715,140 @@ mod tests {
     fn game_writes(path: &Path) {
         let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
         std::io::Write::write_all(&mut file, b"+progress").unwrap();
+    }
+
+    /// Restore must run the full K6 preflight before doing any server work, including checks
+    /// for saves it keeps and download targets absent in the scan, on both sides of the copy.
+    #[test]
+    fn restore_preflight_checks_kept_saves_and_absent_targets() {
+        for when in ["before", "copied"] {
+            for changed in ["b.sav", "c.sav"] {
+                let tag = format!("restore-preflight-{when}-{changed}");
+                let remote = MemoryRemote::new();
+                let (entry, wanted) = publish(
+                    &remote,
+                    &tag,
+                    &[
+                        ("a.sav", b"new-a"),
+                        ("b.sav", b"same-b"),
+                        ("c.sav", b"new-c"),
+                    ],
+                );
+                let saves = folder(&format!("{tag}-saves"));
+                fs::write(saves.join("a.sav"), b"old-a").unwrap();
+                fs::write(saves.join("b.sav"), b"same-b").unwrap();
+                let local = scan(&saves, &["**".into()], &[]).unwrap();
+                let staged = stage_entry(
+                    &remote,
+                    &Layout::new("root").unwrap(),
+                    GAME,
+                    &entry,
+                    &wanted,
+                    &saves,
+                    &local,
+                )
+                .unwrap();
+                let root = folder(&format!("{tag}-safety"));
+                let path = saves.join(changed);
+                if when == "before" {
+                    fs::write(&path, b"game-progress").unwrap();
+                } else {
+                    GUARD_HOOK.with(|cell| {
+                        *cell.borrow_mut() = Some(Box::new(move |point| {
+                            if point == "copied" {
+                                fs::write(&path, b"game-progress").unwrap();
+                            }
+                        }));
+                    });
+                }
+                let result = preflight(
+                    &staged,
+                    Safety {
+                        root: &root,
+                        now: 1_793_476_260,
+                    },
+                );
+                GUARD_HOOK.with(|cell| *cell.borrow_mut() = None);
+                assert!(
+                    matches!(result, Err(Error::Io(ref message))
+                    if message.contains(&format!("{changed} changed during the pull"))),
+                    "{result:?}"
+                );
+                drop(staged);
+                assert_eq!(fs::read(saves.join("a.sav")).unwrap(), b"old-a");
+                assert_eq!(fs::read(saves.join(changed)).unwrap(), b"game-progress");
+                assert!(names(&root).is_empty());
+                assert!(names(&saves)
+                    .iter()
+                    .all(|name| !name.contains("save-relay")));
+            }
+        }
+    }
+
+    /// A restore's prepared copy is reused once, while its commit still has K6's publication
+    /// and rollback checks. A game save recreated just before publication must survive.
+    #[test]
+    fn prepared_restore_reuses_its_copy_and_preserves_late_game_writes() {
+        for collision in [false, true] {
+            let tag = format!("prepared-restore-{collision}");
+            let remote = MemoryRemote::new();
+            let (entry, wanted) =
+                publish(&remote, &tag, &[("a.sav", b"new-a"), ("b.sav", b"new-b")]);
+            let saves = folder(&format!("{tag}-saves"));
+            fs::write(saves.join("a.sav"), b"old-a").unwrap();
+            fs::write(saves.join("b.sav"), b"old-b").unwrap();
+            let local = scan(&saves, &["**".into()], &[]).unwrap();
+            let staged = stage_entry(
+                &remote,
+                &Layout::new("root").unwrap(),
+                GAME,
+                &entry,
+                &wanted,
+                &saves,
+                &local,
+            )
+            .unwrap();
+            let root = folder(&format!("{tag}-safety"));
+            let prepared = preflight(
+                &staged,
+                Safety {
+                    root: &root,
+                    now: 1_793_476_260,
+                },
+            )
+            .unwrap();
+            let copy = prepared.copy.clone().unwrap();
+            let dir = saves.clone();
+            GUARD_HOOK.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move |point| {
+                    assert_ne!(point, "copied", "a prepared restore must not copy twice");
+                    if collision && point == "before_place" {
+                        fs::write(dir.join("a.sav"), b"game-progress").unwrap();
+                    }
+                }));
+            });
+            let result = commit_staged_prepared(staged, prepared);
+            GUARD_HOOK.with(|cell| *cell.borrow_mut() = None);
+            assert_eq!(names(&root).len(), 1);
+            assert_eq!(fs::read(copy.join("a.sav")).unwrap(), b"old-a");
+            if collision {
+                let message = k6_message(result, "a.sav");
+                assert!(message.contains("NOT fully restored"), "{message}");
+                assert_eq!(fs::read(saves.join("a.sav")).unwrap(), b"game-progress");
+                assert_eq!(fs::read(saves.join("b.sav")).unwrap(), b"old-b");
+                assert_eq!(
+                    fs::read(aside_path(&saves.join("a.sav"))).unwrap(),
+                    b"old-a"
+                );
+            } else {
+                let (counts, kept_copy, _) = result.unwrap();
+                assert_eq!(kept_copy, Some(copy));
+                assert_eq!(counts.downloaded, 2);
+                assert_eq!(fs::read(saves.join("a.sav")).unwrap(), b"new-a");
+                assert_eq!(fs::read(saves.join("b.sav")).unwrap(), b"new-b");
+                assert_eq!(names(&saves), ["a.sav", "b.sav"]);
+            }
+        }
     }
 
     fn assert_changed_error(result: Result<Committed>) {

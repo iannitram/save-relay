@@ -13,6 +13,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use support_gamefiles::*;
 
 const APP: &str = "game-one";
@@ -1450,4 +1451,145 @@ fn empty_owned_old_folder_without_journal_is_removed_on_recovery() {
         fs::read(game.state.join("old/unexpected.txt")).unwrap(),
         b"keep"
     );
+}
+
+// ---------------------------------------------------------------------------------------
+// #487: the offline "installed?" check after recovering an interrupted update.
+// ---------------------------------------------------------------------------------------
+
+/// A kill at each update boundary, then `installed()` alone (no source, no provider) finishes or
+/// undoes the update and answers ready for the set `installed.json` names.
+#[test]
+fn installed_answers_ready_after_a_kill_at_every_update_boundary() {
+    let boundaries = [
+        Boundary::Staged,
+        Boundary::JournalWritten,
+        Boundary::MovedOut,
+        Boundary::MovedIn,
+        Boundary::Recorded,
+        Boundary::OldRemoved,
+    ];
+    let mut checked = 0;
+    for at in boundaries {
+        for n in 1.. {
+            let game = installed_v1(&format!("installed-kill-{at:?}-{n}"));
+            match game.run(&game.b.v2(), &crash_at(&game.options, at, n)) {
+                Err(Error::Io(message)) if message.contains("crash injected") => {}
+                Ok(_) => break,
+                Err(other) => panic!("{at:?} #{n}: {other:?}"),
+            }
+            checked += 1;
+            let answer = engine::installed(APP, &game.dest, &game.state).unwrap();
+            assert!(!answer.busy, "{at:?} #{n}");
+            assert!(answer.ready, "{at:?} #{n}: {answer:?}");
+            assert_eq!(answer.missing, None, "{at:?} #{n}");
+            assert!(
+                !game.state.join("update.json").exists(),
+                "{at:?} #{n}: recovery left the journal"
+            );
+            let record = fs::read_to_string(game.state.join("installed.json")).unwrap();
+            if record.contains("add/new.bin") {
+                game.assert_v2_and_clean();
+            } else {
+                game.assert_v1();
+            }
+            game.assert_player_untouched();
+        }
+    }
+    assert!(checked >= 6, "only {checked} kills were exercised");
+}
+
+#[test]
+fn installed_names_the_first_file_that_is_missing_or_the_wrong_size() {
+    // Truncated after install.
+    let game = installed_v1("installed-truncated");
+    let before = engine::installed(APP, &game.dest, &game.state).unwrap();
+    assert!(before.ready, "{before:?}");
+    fs::write(game.dest.join("change.bin"), &game.b.change1[..100]).unwrap();
+    let answer = engine::installed(APP, &game.dest, &game.state).unwrap();
+    assert!(!answer.ready);
+    assert_eq!(answer.missing.as_deref(), Some("change.bin"));
+
+    // Missing.
+    let game = installed_v1("installed-missing");
+    fs::remove_file(game.dest.join("drop.bin")).unwrap();
+    let answer = engine::installed(APP, &game.dest, &game.state).unwrap();
+    assert!(!answer.ready);
+    assert_eq!(answer.missing.as_deref(), Some("drop.bin"));
+
+    // A folder where a file belongs.
+    let game = installed_v1("installed-folder");
+    fs::remove_file(game.dest.join("dir/change2.bin")).unwrap();
+    fs::create_dir(game.dest.join("dir/change2.bin")).unwrap();
+    let answer = engine::installed(APP, &game.dest, &game.state).unwrap();
+    assert!(!answer.ready);
+    assert_eq!(answer.missing.as_deref(), Some("dir/change2.bin"));
+}
+
+#[cfg(unix)]
+#[test]
+fn installed_treats_a_link_in_place_of_a_file_as_not_ready_and_names_it() {
+    let game = installed_v1("installed-link");
+    let elsewhere = game.dest.join("elsewhere.bin");
+    fs::write(&elsewhere, &game.b.change1).unwrap();
+    fs::remove_file(game.dest.join("change.bin")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, game.dest.join("change.bin")).unwrap();
+    let answer = engine::installed(APP, &game.dest, &game.state).unwrap();
+    assert!(!answer.ready);
+    assert_eq!(answer.missing.as_deref(), Some("change.bin"));
+}
+
+/// With no `update.json`, `installed()` only stats the recorded files: bytes of the right length
+/// are still a whole install, so contents are never read.
+#[test]
+fn installed_reads_no_recorded_file_contents_when_there_is_no_update() {
+    let game = installed_v1("installed-no-read");
+    assert!(!game.state.join("update.json").exists());
+    let mut edited = game.b.change1.clone();
+    edited[0] ^= 0xff;
+    fs::write(game.dest.join("change.bin"), &edited).unwrap();
+    let answer = engine::installed(APP, &game.dest, &game.state).unwrap();
+    assert!(answer.ready, "{answer:?}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = game.dest.join("change.bin");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        let answer = engine::installed(APP, &game.dest, &game.state);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(answer.unwrap().ready);
+    }
+}
+
+#[test]
+fn installed_without_a_record_answers_not_ready_with_the_adopt_hint() {
+    let game = installed_v1("installed-no-record");
+    fs::remove_file(game.state.join("installed.json")).unwrap();
+    let answer = engine::installed(APP, &game.dest, &game.state).unwrap();
+    assert!(!answer.ready);
+    assert!(!answer.busy);
+    assert_eq!(answer.missing, None);
+    let hint = answer.hint.expect("an adopt hint");
+    assert!(hint.contains("adopt"), "{hint}");
+    assert!(hint.contains("complete"), "{hint}");
+}
+
+#[test]
+fn installed_answers_busy_without_waiting_while_a_download_holds_the_lock() {
+    let game = installed_v1("installed-busy");
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(game.state.join("lock"))
+        .unwrap();
+    held.try_lock().unwrap();
+    let started = Instant::now();
+    let answer = engine::installed(APP, &game.dest, &game.state).unwrap();
+    assert!(answer.busy, "{answer:?}");
+    assert!(!answer.ready);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the check waited on the lock"
+    );
+    drop(held);
 }
