@@ -36,7 +36,6 @@ Files the open PRs add or change. Each row moves into the tables above, in the s
 | PR (issue) | Adds or changes |
 |---|---|
 | #572 (#458) | `src/transfer.rs`: the K6 guard also catches a file the game creates or rewrites during a pull |
-| #455 (#439) | `src/webdav.rs` on quick-xml 0.42: the parser resolves `Event::GeneralRef` itself; drops the two quick-xml entries from `deny.toml` |
 | #423 (#393), #428 (#394) | `src/threeds/`, `docs/3ds-layouts.md`: one save-set contract for the console and the emulators; synthetic fixture generator and a no-game-data check |
 | #330 (#319) | `docs/3ds.md`: the bridge protocol specification (design only; the bridge is the fallback if the console's TLS test fails) |
 | #548-#564 | 17 Dependabot update PRs (cargo, `3ds/`, pnpm, actions); none reviewed or merged |
@@ -486,4 +485,4 @@ Fixtures: `tests/fixtures/` (`games/`, `saves/`, `sidecar/`, `steam/`, `steam-ga
 
 The release configuration (musl, `--release`, `panel-dist` on Linux, Windows and macOS, the Decky, panel and iOS zips, the Android `.aar`) is built on every pull request by `release.yml`'s dry run: jobs `prepare`, `gates`, `build` (3), `decky`, `ios`, `android`, `verify` (3), `publish`. `.github/dependabot.yml` opens weekly update pull requests for cargo (the crate and `3ds/`), the pnpm workspace and the actions.
 
-Gaps: protecting `main` (required checks, no direct or force pushes) is a repository setting only the owner can make; until it is set, a red or missing check does not stop a merge. `deny.toml` accepts two quick-xml 0.32 advisories (denial of service by a hostile WebDAV server on a bounded PROPFIND answer) until the WebDAV parser moves to a fixed quick-xml (#439, PR #455; the `3ds/` workspace has its own, #457). `3ds/` is not built, tested or audited by any job. The release dry run does not run on pushes to `main`. `KeyringStore` is never exercised. Artifact retention follows R42.
+Gaps: protecting `main` (required checks, no direct or force pushes) is a repository setting only the owner can make; until it is set, a red or missing check does not stop a merge. `3ds/` is not built, tested or audited by any job. The release dry run does not run on pushes to `main`. `KeyringStore` is never exercised. Artifact retention follows R42.

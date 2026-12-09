@@ -6,6 +6,7 @@
 
 use crate::error::{Error, Result};
 use crate::remote::RemoteEntry;
+use quick_xml::escape::resolve_predefined_entity;
 use quick_xml::events::Event;
 use quick_xml::name::ResolveResult;
 use quick_xml::reader::NsReader;
@@ -100,14 +101,14 @@ pub fn parse_propfind(xml: &str, dir_href: &str) -> Result<Vec<RemoteEntry>> {
                     continue;
                 }
                 match start.local_name().as_ref() {
-                    b"response" => {
+                    "response" => {
                         current = Some(Response::default());
                         field = None;
                     }
-                    b"href" => field = Some((Field::Href, String::new())),
-                    b"getcontentlength" => field = Some((Field::Length, String::new())),
-                    b"getetag" => field = Some((Field::Etag, String::new())),
-                    b"collection" => {
+                    "href" => field = Some((Field::Href, String::new())),
+                    "getcontentlength" => field = Some((Field::Length, String::new())),
+                    "getetag" => field = Some((Field::Etag, String::new())),
+                    "collection" => {
                         if let Some(response) = current.as_mut() {
                             response.is_dir = true;
                         }
@@ -120,12 +121,12 @@ pub fn parse_propfind(xml: &str, dir_href: &str) -> Result<Vec<RemoteEntry>> {
                     continue;
                 }
                 match start.local_name().as_ref() {
-                    b"href" => {
+                    "href" => {
                         if let Some(response) = current.as_mut() {
                             response.href = Some(String::new());
                         }
                     }
-                    b"collection" => {
+                    "collection" => {
                         if let Some(response) = current.as_mut() {
                             response.is_dir = true;
                         }
@@ -135,12 +136,28 @@ pub fn parse_propfind(xml: &str, dir_href: &str) -> Result<Vec<RemoteEntry>> {
             }
             Event::Text(text) => {
                 if let Some((_, buffer)) = field.as_mut() {
-                    buffer.push_str(&text.unescape().map_err(xml_error)?);
+                    buffer.push_str(&text.xml10_content());
+                }
+            }
+            // Since quick-xml 0.38 an entity or character reference in text is its own event.
+            Event::GeneralRef(reference) => {
+                if let Some((_, buffer)) = field.as_mut() {
+                    match reference.resolve_char_ref().map_err(xml_error)? {
+                        Some(ch) => buffer.push(ch),
+                        None => buffer.push_str(resolve_predefined_entity(&reference).ok_or_else(
+                            || {
+                                Error::Server(format!(
+                                    "the PROPFIND body has an unknown entity '&{};'",
+                                    &*reference
+                                ))
+                            },
+                        )?),
+                    }
                 }
             }
             Event::CData(text) => {
                 if let Some((_, buffer)) = field.as_mut() {
-                    buffer.push_str(&String::from_utf8_lossy(&text.into_inner()));
+                    buffer.push_str(&text.into_inner());
                 }
             }
             Event::End(end) => {
@@ -149,14 +166,14 @@ pub fn parse_propfind(xml: &str, dir_href: &str) -> Result<Vec<RemoteEntry>> {
                     continue;
                 }
                 match end.local_name().as_ref() {
-                    b"href" | b"getcontentlength" | b"getetag" => {
+                    "href" | "getcontentlength" | "getetag" => {
                         if let Some((kind, text)) = field.take() {
                             if let Some(response) = current.as_mut() {
                                 response.set(kind, &text)?;
                             }
                         }
                     }
-                    b"response" => {
+                    "response" => {
                         field = None;
                         if let Some(response) = current.take() {
                             if let Some(entry) = response.into_entry(own) {
@@ -239,7 +256,7 @@ enum Field {
 }
 
 fn is_dav(ns: &ResolveResult<'_>) -> bool {
-    matches!(ns, ResolveResult::Bound(namespace) if namespace.0 == b"DAV:")
+    matches!(ns, ResolveResult::Bound(namespace) if namespace.0 == "DAV:")
 }
 
 fn xml_error(error: impl std::fmt::Display) -> Error {
