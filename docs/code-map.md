@@ -136,7 +136,7 @@ Edges the picture leaves out for room: `sync` reads `steam` and `platform` for t
 
 `hub::pair` (#511) pairs a device with the hub by numeric comparison, in the source app's message order, version 2: the hub commits to its key, the two sides swap keys, both screens show six digits, the device sends its MAC'd Accept (or the all-zero refusal), and the hub answers with its own MAC'd Accept only after its owner's Accept, inside the two-minute wait. Each side records the other only after both Accepts. A successful exchange is 105 bytes from the device and 138 from the hub.
 
-Known limit, kept for 1.0: after the device's Accept neither side sends or reads anything until the hub's answer, so a stream that cannot time out never stalls. If the owner accepts on the hub and the device's Back comes after its Accept, the hub may record a device that did not record the hub. That is harmless: the device holds no key for the hub, so it cannot open a channel without pairing again, and the owner's `hub forget` (`remove_peer`) removes the stray record. Sending the device's Accept last would close this; that wire change is a later pairing version, after 1.0.
+Known limit, kept for 1.0: after the device's Accept neither side sends or reads anything until the hub's answer, so a stream that cannot time out does not stall there; the hub still blocks waiting for the device's Accept on a stream with no timeout. If the owner accepts on the hub and the device's Back or the device's own expiry comes after its Accept, the hub may record a device that did not record the hub. That is harmless: the device holds no key for the hub, so it cannot open a channel without pairing again, and `remove_peer` removes the stray record today; `hub forget` is planned in #516. Sending the device's Accept last would close this; that wire change is a later pairing version, after 1.0.
 
 ## Server layout
 
@@ -273,6 +273,7 @@ The JSON records `LocalStore` writes, and `steam/cloud.json` through the same wr
 | `save_relay_restore(manifest_json, saves_dir, entry)` | `restore` | same |
 | `save_relay_where_open()` | `where` | same (`where` is a Swift keyword, hence the name) |
 | `save_relay_sign_out()` | `sign-out` | same; credentials go through `cred_delete` |
+| `save_relay_sync_off()` | `sync-off` | same; keeps a game-files setup record and account, so game-file installs keep working through `cred_get`; saves and remembered games stay |
 | `save_relay_account_status()` | `status` | global `status` (no game); same |
 | `save_relay_sign_in_start(service, redirect_uri, device, root)` | `setup` | same; Android foreground retry (#306) not released |
 | `save_relay_sign_in_finish(redirect_url)` | `setup` | same |
@@ -431,7 +432,7 @@ A wrapped game has no launcher: at `conflict` or `held`, `wrap` writes a pending
 
 ## Tests and CI
 
-129 integration test files in `tests/`, plus inline test modules in `src/hub/channel.rs`, `src/hub/net.rs`, `src/hub/pair.rs`, `src/hub/peers.rs`, `src/hub/service.rs`, `src/hub/session.rs`, `src/hub/stream.rs`, `src/sync.rs`, `src/transfer.rs`, `src/cli/game_files.rs`, `src/gamefiles/engine.rs`, `src/gamefiles/fsx.rs`, `src/error.rs`, `src/ffi.rs`, `src/clients.rs`, `src/gdrive.rs`, `src/platform.rs`, `src/creds.rs` and `src/creds/wipe.rs` (the wipe tests always, the keyring tests only with feature `keyring`) and `src/wrap.rs` (only on Windows).
+130 integration test files in `tests/`, plus inline test modules in `src/hub/channel.rs`, `src/hub/net.rs`, `src/hub/pair.rs`, `src/hub/peers.rs`, `src/hub/service.rs`, `src/hub/session.rs`, `src/hub/stream.rs`, `src/sync.rs`, `src/transfer.rs`, `src/cli/game_files.rs`, `src/gamefiles/engine.rs`, `src/gamefiles/fsx.rs`, `src/error.rs`, `src/ffi.rs`, `src/clients.rs`, `src/gdrive.rs`, `src/platform.rs`, `src/creds.rs` and `src/creds/wipe.rs` (the wipe tests always, the keyring tests only with feature `keyring`) and `src/wrap.rs` (only on Windows).
 
 | Area | Test files |
 |---|---|
