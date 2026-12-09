@@ -230,11 +230,15 @@ jobs:
 
   threeds-host:
     # The 3DS platform layer (#341, #614), its own workspace, so no other job builds it. Host
-    # tests only: nothing here builds for the console. Linux only on purpose: the crate links
-    # libcurl through curl-sys, and the `http` tests need libcurl's development files (headers
-    # and library) that the Windows and macOS images do not ship; the tests themselves use only
-    # std networking, and `ctr_fs` is behind `target_os = "horizon"`.
-    runs-on: ubuntu-latest
+    # tests only: nothing here builds for the console. All three OSes: the tests use only std
+    # networking against 127.0.0.1, `ctr_fs` is behind `target_os = "horizon"`, and curl-sys
+    # (default features off) links the system libcurl on macOS and builds its bundled sources
+    # where there is none (Windows).
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os == 'macos-latest' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS"]') || matrix.os }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
