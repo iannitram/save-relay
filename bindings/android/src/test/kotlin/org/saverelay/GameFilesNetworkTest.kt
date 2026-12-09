@@ -93,6 +93,32 @@ private class RecordingSink : GameFilesProgressSink {
     }
 }
 
+/**
+ * Models the service's sink: it forwards to the host and ends the service on every finish. The
+ * metered cancel must never reach it, or the service would end before the relaunch.
+ */
+private class ServiceSink(private val host: GameFilesProgressSink) : GameFilesProgressSink {
+    val finishes = ArrayList<Pair<String?, Boolean>>()
+    val ended = CountDownLatch(1)
+
+    @Volatile
+    var endCount = 0
+        private set
+
+    override fun onProgress(done: Long, total: Long) {
+        host.onProgress(done, total)
+    }
+
+    override fun onFinish(fail: String?, interrupted: Boolean) {
+        host.onFinish(fail, interrupted)
+        synchronized(finishes) {
+            finishes.add(fail to interrupted)
+            endCount++
+        }
+        ended.countDown()
+    }
+}
+
 private class TestHost(private val sinkValue: RecordingSink) : GameFilesWorkerHost {
     override val notificationTitle = "title"
     override val notificationText = "text"
@@ -164,18 +190,19 @@ private fun testStartWaitsForUnmetered() {
     starting.join(WAIT_SECONDS * 1000)
 }
 
-private fun testMeteredCancelsAndRelaunchesAfterWait() {
+private fun testMeteredCancelKeepsServiceUntilRelaunchWithSameSink() {
     val state = FakeNetwork(snapshot(unmeteredWifi()))
     val wait = LatchWait()
     val network = GameFilesNetwork(state, wait)
     val engine = FakeEngine()
     val first = engine.add(GameFilesOutcome(true, "cancelled", null, null))
     val second = engine.add()
-    val sink = RecordingSink()
-    val worker = GameFilesWorker(engine, Clock { 0L }, TestHost(sink), pollMillis = 5L)
+    val hostSink = RecordingSink()
+    val serviceSink = ServiceSink(hostSink)
+    val worker = GameFilesWorker(engine, Clock { 0L }, TestHost(hostSink), pollMillis = 5L)
     val run = GameFilesNetworkRun(worker, network)
 
-    run.start()
+    run.start(serviceSink)
     started(first)
     check(worker.isRunning) { "an unmetered network starts the run" }
 
@@ -190,6 +217,11 @@ private fun testMeteredCancelsAndRelaunchesAfterWait() {
     first.letFinish()
     check(worker.awaitIdle(WAIT_SECONDS * 1000)) { "the cancelled run did not finish" }
     check(engine.calls == 1) { "a metered network relaunched: ${engine.calls} downloads" }
+    check(serviceSink.endCount == 0) { "the metered cancel ended the service, ${serviceSink.endCount} times" }
+    check(synchronized(serviceSink.finishes) { serviceSink.finishes.isEmpty() }) {
+        "the metered cancel reported a finish to the service sink: ${serviceSink.finishes}"
+    }
+    check(hostSink.finished.count == 1L) { "the metered cancel reached the host sink" }
 
     state.value = snapshot(unmeteredWifi())
     wait.release()
@@ -197,20 +229,62 @@ private fun testMeteredCancelsAndRelaunchesAfterWait() {
     check(engine.calls == 2) { "the unmetered wait relaunches, got ${engine.calls} downloads" }
 
     second.letFinish()
-    check(sink.finished.await(WAIT_SECONDS, TimeUnit.SECONDS)) { "the relaunched run did not finish" }
+    check(serviceSink.ended.await(WAIT_SECONDS, TimeUnit.SECONDS)) {
+        "the relaunch did not report to the service's own sink"
+    }
     check(worker.awaitIdle(WAIT_SECONDS * 1000)) { "the relaunched run did not become idle" }
     change.join(WAIT_SECONDS * 1000)
     check(!change.isAlive) { "the network change did not return after the wait" }
 
-    val last = synchronized(sink.finishes) { sink.finishes.lastOrNull() }
+    check(serviceSink.endCount == 1) { "the service ended ${serviceSink.endCount} times" }
+    val last = synchronized(serviceSink.finishes) { serviceSink.finishes.lastOrNull() }
     check(last != null && last.first == null && !last.second) {
-        "the relaunched run finished normally, got $last"
+        "the relaunched run finished normally at the service sink, got $last"
     }
+    val lastHost = synchronized(hostSink.finishes) { hostSink.finishes.lastOrNull() }
+    check(lastHost != null && lastHost.first == null && !lastHost.second) {
+        "the relaunched run finished normally at the host sink, got $lastHost"
+    }
+    check(synchronized(hostSink.finishes) { hostSink.finishes.size } == 1) {
+        "the host sink saw ${synchronized(hostSink.finishes) { hostSink.finishes.size }} finishes"
+    }
+}
+
+private fun testInterruptDuringUnmeteredWaitEndsQuietly() {
+    val state = FakeNetwork(snapshot(metered()))
+    val wait = LatchWait()
+    val network = GameFilesNetwork(state, wait)
+    val engine = FakeEngine()
+    engine.add()
+    val hostSink = RecordingSink()
+    val worker = GameFilesWorker(engine, Clock { 0L }, TestHost(hostSink), pollMillis = 5L)
+    val run = GameFilesNetworkRun(worker, network)
+
+    var threw = false
+    var flagRestored = false
+    val starting = Thread({
+        try {
+            run.start(hostSink)
+        } catch (t: Throwable) {
+            threw = true
+        }
+        flagRestored = Thread.currentThread().isInterrupted
+    }, "network-interrupt")
+    starting.start()
+    check(wait.entered.await(WAIT_SECONDS, TimeUnit.SECONDS)) { "the wait was not entered" }
+    starting.interrupt()
+    starting.join(WAIT_SECONDS * 1000)
+    check(!starting.isAlive) { "an interrupt during the wait did not end it" }
+    check(!threw) { "an interrupt during the wait escaped" }
+    check(flagRestored) { "the wait did not restore the interrupt flag" }
+    check(engine.calls == 0) { "an interrupted wait started a download" }
+    check(!worker.isRunning) { "an interrupted wait left a run behind" }
 }
 
 fun main() {
     testUnmeteredRule()
     testStartWaitsForUnmetered()
-    testMeteredCancelsAndRelaunchesAfterWait()
+    testMeteredCancelKeepsServiceUntilRelaunchWithSameSink()
+    testInterruptDuringUnmeteredWaitEndsQuietly()
     println("GameFilesNetworkTest: ok")
 }

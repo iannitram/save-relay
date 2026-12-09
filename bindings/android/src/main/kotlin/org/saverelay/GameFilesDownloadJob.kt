@@ -155,7 +155,7 @@ internal object GameFilesNotification {
     }
 
     /** Shows the host's pause message, as ACNH's service and job do when the system stops them. */
-    fun paused(context: Context, host: GameFilesWorkerHost) {
+    fun paused(context: Context, host: GameFilesWorkerHost, id: Int = GameFilesDownload.NOTIFICATION_ID) {
         ensureChannel(context, host)
         val builder = Notification.Builder(context, CHANNEL_ID)
             .setSmallIcon(icon(context, host.notificationIcon))
@@ -164,11 +164,11 @@ internal object GameFilesNotification {
             .setStyle(Notification.BigTextStyle().bigText(host.pauseMessage))
             .setAutoCancel(true)
         tap(context, host.tapScreen)?.let { builder.setContentIntent(it) }
-        manager(context).notify(GameFilesDownload.NOTIFICATION_ID, builder.build())
+        manager(context).notify(id, builder.build())
     }
 
-    fun cancel(context: Context) {
-        manager(context).cancel(GameFilesDownload.NOTIFICATION_ID)
+    fun cancel(context: Context, id: Int = GameFilesDownload.NOTIFICATION_ID) {
+        manager(context).cancel(id)
     }
 
     private fun ensureChannel(context: Context, host: GameFilesWorkerHost) {
@@ -223,29 +223,49 @@ class GameFilesDownloadJob : JobService() {
         finished.set(false)
         val host = GameFilesDownload.host()
         val worker = GameFilesDownload.worker()
-        GameFilesNotification.update(this, host, host.notificationText, 0L, 0L)
+        GameFilesNotification.cancel(this, PAUSED_NOTIFICATION_ID)
+        attach(params, host, host.notificationText, 0L, 0L)
         worker.start(object : GameFilesProgressSink {
             override fun onProgress(done: Long, total: Long) {
                 host.sink().onProgress(done, total)
                 if (!stopped) {
-                    GameFilesNotification.update(
-                        this@GameFilesDownloadJob,
-                        host,
-                        host.notificationText,
-                        done,
-                        total,
-                    )
+                    attach(params, host, host.notificationText, done, total)
                 }
             }
 
             override fun onFinish(fail: String?, interrupted: Boolean) {
                 host.sink().onFinish(fail, interrupted)
                 if (stopped) return
-                GameFilesNotification.cancel(this@GameFilesDownloadJob)
+                GameFilesNotification.cancel(this@GameFilesDownloadJob, PAUSED_NOTIFICATION_ID)
                 if (finished.compareAndSet(false, true)) jobFinished(params, interrupted)
             }
         })
         return true
+    }
+
+    /**
+     * Attaches the progress notification to the job, as Android 14+'s user-initiated jobs require;
+     * the policy removes it when the job ends.
+     */
+    private fun attach(
+        params: JobParameters,
+        host: GameFilesWorkerHost,
+        text: String,
+        done: Long,
+        total: Long,
+    ) {
+        setNotification(
+            params,
+            GameFilesDownload.NOTIFICATION_ID,
+            GameFilesNotification.build(this, host, text, done, total),
+            JOB_END_NOTIFICATION_POLICY_REMOVE,
+        )
+    }
+
+    override fun onNetworkChanged(params: JobParameters) {
+        // The job's network left its constraints: stop quietly and let JobScheduler reschedule it.
+        stopped = true
+        GameFilesDownload.worker().stop()
     }
 
     override fun onStopJob(params: JobParameters): Boolean {
@@ -254,7 +274,8 @@ class GameFilesDownloadJob : JobService() {
         val timedOut = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
             params.stopReason == JobParameters.STOP_REASON_TIMEOUT
         if (timedOut) {
-            GameFilesNotification.paused(this, GameFilesDownload.host())
+            // A separate id, or the job's own end policy would remove the pause message too.
+            GameFilesNotification.paused(this, GameFilesDownload.host(), PAUSED_NOTIFICATION_ID)
             // The host's pause message is on screen; only the user starts it again.
             return false
         }
@@ -263,6 +284,7 @@ class GameFilesDownloadJob : JobService() {
 
     companion object {
         private const val JOB_ID = 0x5A14
+        private const val PAUSED_NOTIFICATION_ID = GameFilesDownload.NOTIFICATION_ID + 1
 
         /** Schedules the persisted unmetered job; false on Android 13 or when the system refuses. */
         fun schedule(context: Context): Boolean {

@@ -56,14 +56,24 @@ class GameFilesNetwork(
     }
 
     /** Blocks until [isUnmetered] is true, asking [NetworkWait] after each false answer. */
-    fun awaitUnmetered() = awaitUnmetered { true }
+    fun awaitUnmetered(): Boolean = awaitUnmetered { true }
 
-    /** Like [awaitUnmetered], but stops looping once [canContinue] answers false. */
-    fun awaitUnmetered(canContinue: () -> Boolean) {
+    /**
+     * Like [awaitUnmetered], but stops looping once [canContinue] answers false. True when the
+     * network is unmetered; false when the caller says stop or the wait is interrupted (the
+     * interrupt flag is restored, so the caller can end quietly instead of crashing).
+     */
+    fun awaitUnmetered(canContinue: () -> Boolean): Boolean {
         while (!isUnmetered()) {
-            if (!canContinue()) return
-            waitForChange.awaitChange()
+            if (!canContinue()) return false
+            try {
+                waitForChange.awaitChange()
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return false
+            }
         }
+        return true
     }
 
     /** True when no validated Wi-Fi or Ethernet network is up, so the default could be mobile. */
@@ -78,8 +88,13 @@ class GameFilesNetwork(
 /**
  * Runs one [GameFilesWorker] against the unmetered rule. The pre-14 foreground service calls
  * [start] off the main thread and [onNetworkChanged] from its `NetworkCallback`: a metered
- * network cancels the run, and the same call relaunches it after [GameFilesNetwork.awaitUnmetered]
- * returns. On Android 14+ the job's `NETWORK_TYPE_UNMETERED` constraint does this instead.
+ * network cancels the run quietly (the service stays alive) and the same call relaunches it,
+ * for the same sink, after [GameFilesNetwork.awaitUnmetered] returns. On Android 14+ the job's
+ * `NETWORK_TYPE_UNMETERED` constraint does this instead.
+ *
+ * Lock order: [lock] may be held while calling into [GameFilesWorker] ([start], [stop],
+ * [isRunning]); the worker never calls a sink or back into this run while holding its own lock,
+ * so it never takes [lock] under the worker's lock. No sink is called while [lock] is held.
  */
 class GameFilesNetworkRun(
     private val worker: GameFilesWorker,
@@ -93,11 +108,18 @@ class GameFilesNetworkRun(
     /** Cleared by [shutdown] so a wait that outlives the service cannot start a run. */
     private var enabled = true
 
+    /** The service's sink; kept so a relaunch reports to the same one, never the host's default. */
+    private var sink: GameFilesProgressSink? = null
+
     /** Waits for an unmetered network, then starts (or joins) the run. */
     fun start(sink: GameFilesProgressSink? = null) {
-        awaitUnmetered()
-        synchronized(lock) { if (!enabled) return }
-        if (sink == null) worker.start() else worker.start(sink)
+        if (!awaitUnmetered()) return
+        synchronized(lock) {
+            if (!enabled) return
+            if (sink != null) this.sink = sink
+            val target = this.sink
+            if (target == null) worker.start() else worker.start(target)
+        }
     }
 
     /**
@@ -109,14 +131,20 @@ class GameFilesNetworkRun(
             if (!enabled || network.isUnmetered()) return
             if (relaunching || !worker.isRunning) return
             relaunching = true
-            worker.stop()
+            // Quiet: the cancelled run's interrupted finish must not end the service; this call
+            // relaunches it after the wait instead.
+            worker.stop(reportFinish = false)
         }
-        awaitUnmetered()
+        if (!awaitUnmetered()) {
+            synchronized(lock) { relaunching = false }
+            return
+        }
         synchronized(lock) {
             relaunching = false
             if (!enabled) return
+            val target = sink
+            if (target == null) worker.start() else worker.start(target)
         }
-        worker.start()
     }
 
     /** Ends this run's part in the network waits; a service calls it when it stops. */
@@ -124,9 +152,8 @@ class GameFilesNetworkRun(
         synchronized(lock) { enabled = false }
     }
 
-    private fun awaitUnmetered() {
+    private fun awaitUnmetered(): Boolean =
         network.awaitUnmetered { synchronized(lock) { enabled } }
-    }
 }
 
 /**
@@ -143,7 +170,9 @@ class GameFilesNetworkEngine(
 
     override fun download(): GameFilesOutcome {
         synchronized(this) { cancelled = false }
-        network.awaitUnmetered { !cancelled }
+        if (!network.awaitUnmetered { !cancelled }) {
+            return GameFilesOutcome(true, "cancelled", null, null)
+        }
         if (cancelled) return GameFilesOutcome(true, "cancelled", null, null)
         return engine.download()
     }
