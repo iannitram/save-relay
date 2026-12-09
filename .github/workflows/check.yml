@@ -20,6 +20,12 @@ permissions:
 # (the run id), so every `main` commit ends with a completed check (#376, K14). A shared group
 # without cancel-in-progress would not do: GitHub keeps one pending run per group and cancels
 # the older pending one.
+# MAC_RUNNER (owner ruling 2026-12-09): every macOS job runs on the self-hosted Mac mini runner
+# (labels self-hosted, macOS), not GitHub's hosted macOS, whose free tier runs five jobs at a time
+# across the account. The matrix value stays `macos-latest` so the job names, which `main`'s branch
+# protection requires, do not change. Outside contributors' runs wait for the owner's approval
+# (repository setting: approval for all external contributors), so a stranger's pull request never
+# runs on the Mac mini unreviewed.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -32,14 +38,14 @@ env:
 
 jobs:
   rust:
-    # A public repo: GitHub-hosted runners only. Linux, Windows and macOS are all 1.0 platforms
-    # (macOS is a Must, M17), so each one builds and runs the whole suite.
+    # Linux, Windows and macOS are all 1.0 platforms (macOS is a Must, M17), so each one builds
+    # and runs the whole suite. The macOS leg runs on the owner's Mac mini (see MAC_RUNNER below).
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os == 'macos-latest' && fromJSON('["self-hosted","macOS"]') || matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
@@ -109,7 +115,7 @@ jobs:
           - name: ios
             os: macos-latest
             target: aarch64-apple-ios
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os == 'macos-latest' && fromJSON('["self-hosted","macOS"]') || matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
@@ -285,7 +291,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os == 'macos-latest' && fromJSON('["self-hosted","macOS"]') || matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
