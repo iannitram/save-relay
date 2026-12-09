@@ -8,7 +8,7 @@ How every 3DS route is tested (#394): the console ↔ service app (#341), Azahar
 
 1. **The contract** (#393, `tests/threeds_layout.rs`): title and extdata ids, path mapping, refusals, the manifest, the engine's `check_set`. Host, synthetic strings.
 2. **The fixture generator and the host cases** (#394, this plan): whole synthetic trees in every layout, round trips, the pull rules, and trips through the engine. Host, in CI.
-3. **The no-game-data check** (#394): in CI on every pull request, before anything builds.
+3. **The no-game-data check** (#394): in CI on every pull request, as a job of its own that builds one file with rustc and answers in seconds; the other jobs do not wait for it.
 4. **Each client's own tests**, on the same shapes: the fork's unit tests for its save map and pull (Azahar-Universal #22, #23; its own synthetic fixtures, under its own no-game-data rule), and the console app's host tests (`cargo test --manifest-path 3ds/Cargo.toml`, #341, #405).
 5. **Owner, console only:** the TLS proof on the New 3DS XL (#341, Done when 1).
 6. **Owner, the device gate:** #399 here and Azahar-Universal #9: the New 3DS XL and Azahar on the Galaxy Tab S12+ round-trip one title through Dropbox, then the tablet through all three services, then two changed copies.
@@ -89,7 +89,7 @@ Record in `docs/device-gate.md` of the fork and on #399: app and fork versions, 
 
 ## The no-game-data check
 
-`scripts/no_game_data.rs`: one standalone file, standard library only. CI's `no-game-data` job builds it with `rustc` and runs it over the files git tracks, before any cargo build. `tests/no_game_data.rs` runs the same rules under `cargo test`, on the tree, on the generator's output and on planted files.
+`scripts/no_game_data.rs`: one standalone file, standard library only. CI's `no-game-data` job builds it with `rustc` and runs it over the files git tracks. It needs no cargo build, so it answers in seconds; the other jobs do not wait for it. `tests/no_game_data.rs` runs the same rules under `cargo test`, on the tree, on the generator's output and on planted files.
 
 ```sh
 rustc --edition 2021 -O scripts/no_game_data.rs -o no-game-data
