@@ -524,6 +524,13 @@ JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeSignOut(
   return (jlong)(intptr_t)save_relay_sign_out();
 }
 
+JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeSyncOff(
+    JNIEnv *env, jobject thiz) {
+  (void)env;
+  (void)thiz;
+  return (jlong)(intptr_t)save_relay_sync_off();
+}
+
 JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeAccountStatus(
     JNIEnv *env, jobject thiz) {
   (void)env;

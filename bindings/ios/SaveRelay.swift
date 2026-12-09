@@ -499,6 +499,12 @@ public final class SaveRelay {
         takeString(save_relay_sign_out())
     }
 
+    /// Turn save sync off (`sync-off`): the sync setup is forgotten, but a game-files setup
+    /// record keeps game-file installs working. Save-sync calls answer `not_set_up`.
+    public func syncOff() -> String {
+        takeString(save_relay_sync_off())
+    }
+
     /// Whether this device is set up, for which service and account (`status` with no game:
     /// `data.configured`, `data.service`, `data.account`). Reads no credential and no network.
     public func accountStatus() -> String {
