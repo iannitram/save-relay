@@ -1,2 +1,6 @@
 # The rc.2 server tree is locked byte for byte (tests/rc2_tree.rs): never normalize its line endings.
 tests/fixtures/rc2_tree/** -text
+
+# Every PR adds its own line at the top of CHANGELOG.md; keep both sides when two of them meet
+# instead of stopping the merge (PM 2026-12-08: parallel satellite PRs).
+CHANGELOG.md merge=union
