@@ -630,6 +630,7 @@ fn which_uses_the_players_own_manifest_before_the_data() {
 #[test]
 fn which_for_proton_game_explains_without_steam_compat_data_path_and_resolves_with_it() {
     let _env = steam_env();
+    let _steam = SteamCompat::clear();
     let root = scratch("which-proton");
     let vars = PathVars {
         home: root.join("home"),
@@ -664,8 +665,6 @@ Proton Quest:
     let mut stdin = std::io::empty();
     let fake = Fake::new(vec![body(yaml, "\"v1\"")]);
 
-    let previous = std::env::var_os("STEAM_COMPAT_DATA_PATH");
-    std::env::remove_var("STEAM_COMPAT_DATA_PATH");
     let mut out = Vec::new();
     let code = run_which(
         &args(&["which", "1000002"]),
@@ -699,10 +698,6 @@ Proton Quest:
         NOW + 60,
         Fake::new(Vec::new()),
     );
-    match previous {
-        Some(val) => std::env::set_var("STEAM_COMPAT_DATA_PATH", val),
-        None => std::env::remove_var("STEAM_COMPAT_DATA_PATH"),
-    }
     let text = String::from_utf8_lossy(&out);
     assert_eq!(code, 0, "{text}");
     let want = prefix.join("pfx/drive_c/users/steamuser/Documents/ProtonQuest");
