@@ -442,9 +442,15 @@ mod tests {
     use super::*;
     use crate::error::PairFailure;
     use crate::hub::host::RequestHook;
+    use crate::hub::pair::{pair_device_in, pair_hub_in, PairWire};
+    use crate::hub::peers::{add_peer, Peer};
+    use crate::hub::session::PairingSession;
     use crate::hub::stream::MemoryHubStream;
+    use std::fs;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
 
@@ -582,30 +588,62 @@ mod tests {
         assert_eq!(err.code(), "hub");
     }
 
+    static NEXT_TEST_DIR: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "save-relay-service-{label}-{}-{}",
+                std::process::id(),
+                NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     struct WritingHandler {
-        bytes: Vec<u8>,
+        chunks: Vec<Vec<u8>>,
     }
 
     impl RequestHandler for WritingHandler {
         fn pair(&mut self, stream: &mut dyn Stream, _device: &str, _target: HostOs) -> Result<()> {
-            stream.write_all(&self.bytes)?;
+            for chunk in &self.chunks {
+                stream.write_all(chunk)?;
+            }
             Ok(())
         }
 
         fn files(&mut self, stream: &mut dyn Stream, _device: &str, _target: HostOs) -> Result<()> {
-            stream.write_all(&self.bytes)?;
+            for chunk in &self.chunks {
+                stream.write_all(chunk)?;
+            }
             Ok(())
         }
     }
 
-    struct FailingPairHandler {
-        digits: String,
+    struct RealPairHandler {
+        wire: PairWire,
+        session: Arc<Mutex<PairingSession>>,
+        hub_dir: PathBuf,
     }
 
-    impl RequestHandler for FailingPairHandler {
-        fn pair(&mut self, stream: &mut dyn Stream, _device: &str, _target: HostOs) -> Result<()> {
-            stream.write_all(self.digits.as_bytes())?;
-            Err(Error::Hub("the codes did not match".into()))
+    impl RequestHandler for RealPairHandler {
+        fn pair(&mut self, stream: &mut dyn Stream, device: &str, _target: HostOs) -> Result<()> {
+            pair_hub_in(stream, &self.wire, &self.session, device, &self.hub_dir)?;
+            Ok(())
         }
 
         fn files(
@@ -627,50 +665,171 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let listener_addr = listener.local_addr().unwrap();
         let wire = RouteWire::for_app("example-game");
+        let hub_dir = TempDir::new("hook-loopback");
+        add_peer(hub_dir.path(), Peer::new("paired-deck", &[7u8; 32])).unwrap();
+
         let seen = Arc::new(Mutex::new(Vec::new()));
         let hook = record_hook(Arc::clone(&seen));
-        let hub_dir =
-            std::env::temp_dir().join(format!("save-relay-hook-test-{}", std::process::id()));
 
-        let server = thread::spawn(move || {
+        // 1. Pair (unpaired) over loopback: one write of 7 bytes.
+        let dir_1 = hub_dir.path().to_path_buf();
+        let hook_1 = Arc::clone(&hook);
+        let (peer_1, written_1) = thread::scope(|scope| {
+            let client = scope.spawn(move || {
+                let mut stream = connect(
+                    listener_addr,
+                    &wire,
+                    Operation::Pair,
+                    "handheld",
+                    HostOs::Android,
+                )
+                .unwrap();
+                let mut got = [0u8; 7];
+                stream.read_exact(&mut got).unwrap();
+                assert_eq!(&got, b"paired!");
+            });
+
             let (accepted, peer) = listener.accept().unwrap();
             let mut stream = TcpHubStream::from_stream(accepted).unwrap();
             let mut handler = WritingHandler {
-                bytes: b"paired!".to_vec(),
+                chunks: vec![b"paired!".to_vec()],
             };
             serve_request_hooked(
                 &mut stream,
                 &wire,
-                &hub_dir,
+                &dir_1,
                 REQUEST_TIMEOUT,
                 &mut handler,
                 Some(peer),
-                Some(&hook),
+                Some(&hook_1),
             )
+            .unwrap();
+            client.join().unwrap();
+            (peer, stream.bytes_written())
+        });
+        assert_eq!(written_1, 7);
+
+        // 2. Files (paired) over loopback: multiple writes totalling 13 bytes.
+        let dir_2 = hub_dir.path().to_path_buf();
+        let hook_2 = Arc::clone(&hook);
+        let (peer_2, written_2) = thread::scope(|scope| {
+            let client = scope.spawn(move || {
+                let mut stream = connect(
+                    listener_addr,
+                    &wire,
+                    Operation::Files,
+                    "paired-deck",
+                    HostOs::Linux,
+                )
+                .unwrap();
+                let mut got = [0u8; 13];
+                stream.read_exact(&mut got).unwrap();
+                assert_eq!(&got, b"chunk1chunk2!");
+            });
+
+            let (accepted, peer) = listener.accept().unwrap();
+            let mut stream = TcpHubStream::from_stream(accepted).unwrap();
+            let mut handler = WritingHandler {
+                chunks: vec![b"chunk1".to_vec(), b"chunk2!".to_vec()],
+            };
+            serve_request_hooked(
+                &mut stream,
+                &wire,
+                &dir_2,
+                REQUEST_TIMEOUT,
+                &mut handler,
+                Some(peer),
+                Some(&hook_2),
+            )
+            .unwrap();
+            client.join().unwrap();
+            (peer, stream.bytes_written())
+        });
+        assert_eq!(written_2, 13);
+
+        // 3. Files (unpaired) over loopback: refused with 0 bytes written, hook still fires once.
+        let dir_3 = hub_dir.path().to_path_buf();
+        let hook_3 = Arc::clone(&hook);
+        let peer_3 = thread::scope(|scope| {
+            let client = scope.spawn(move || {
+                let mut stream = connect(
+                    listener_addr,
+                    &wire,
+                    Operation::Files,
+                    "stranger",
+                    HostOs::Android,
+                )
+                .unwrap();
+                let mut got = Vec::new();
+                stream.read_to_end(&mut got).unwrap();
+                assert!(got.is_empty());
+            });
+
+            let (accepted, peer) = listener.accept().unwrap();
+            let mut stream = TcpHubStream::from_stream(accepted).unwrap();
+            let mut handler = WritingHandler {
+                chunks: vec![b"secret".to_vec()],
+            };
+            let err = serve_request_hooked(
+                &mut stream,
+                &wire,
+                &dir_3,
+                REQUEST_TIMEOUT,
+                &mut handler,
+                Some(peer),
+                Some(&hook_3),
+            )
+            .unwrap_err();
+            assert_eq!(err, Error::Hub("this device is not paired".into()));
+            drop(stream);
+            client.join().unwrap();
+            peer
         });
 
-        let mut client = connect(
-            listener_addr,
-            &wire,
-            Operation::Pair,
-            "handheld",
-            HostOs::Android,
-        )
-        .unwrap();
-        server.join().unwrap().unwrap();
-
         let records = seen.lock().unwrap();
-        assert_eq!(records.len(), 1);
-        let record = &records[0];
-        assert!(record.addr.unwrap().ip().is_loopback());
-        assert_eq!(record.device.as_deref(), Some(UNPAIRED_DEVICE));
-        assert_eq!(record.op, Some("pair"));
-        assert_eq!(record.bytes_sent, 7);
-        assert_eq!(record.result, Ok(()));
+        assert_eq!(records.len(), 3);
 
-        let mut got = [0u8; 7];
-        client.read_exact(&mut got).unwrap();
-        assert_eq!(&got, b"paired!");
+        assert_eq!(records[0].addr, Some(peer_1));
+        assert_eq!(records[0].device.as_deref(), Some(UNPAIRED_DEVICE));
+        assert_eq!(records[0].op, Some("pair"));
+        assert_eq!(records[0].bytes_sent, 7);
+        assert_eq!(records[0].result, Ok(()));
+        assert_eq!(
+            records[0].to_string(),
+            format!(
+                "hub: {peer_1} unpaired pair sent 7 bytes in {} s: ok",
+                records[0].elapsed.as_secs()
+            )
+        );
+
+        assert_eq!(records[1].addr, Some(peer_2));
+        assert_eq!(records[1].device.as_deref(), Some("paired-deck"));
+        assert_eq!(records[1].op, Some("files"));
+        assert_eq!(records[1].bytes_sent, 13);
+        assert_eq!(records[1].result, Ok(()));
+        assert_eq!(
+            records[1].to_string(),
+            format!(
+                "hub: {peer_2} paired-deck files sent 13 bytes in {} s: ok",
+                records[1].elapsed.as_secs()
+            )
+        );
+
+        assert_eq!(records[2].addr, Some(peer_3));
+        assert_eq!(records[2].device.as_deref(), Some(UNPAIRED_DEVICE));
+        assert_eq!(records[2].op, Some("files"));
+        assert_eq!(records[2].bytes_sent, 0);
+        assert_eq!(
+            records[2].result,
+            Err("hub: this device is not paired".to_string())
+        );
+        assert_eq!(
+            records[2].to_string(),
+            format!(
+                "hub: {peer_3} unpaired files sent 0 bytes in {} s: failed (hub: this device is not paired)",
+                records[2].elapsed.as_secs()
+            )
+        );
     }
 
     #[test]
@@ -680,13 +839,14 @@ mod tests {
         client.write_all(b"not a hub request").unwrap();
         client.flush().unwrap();
 
+        let hub_dir = TempDir::new("pre-header-fail");
         let seen = Arc::new(Mutex::new(Vec::new()));
         let hook = record_hook(Arc::clone(&seen));
-        let mut handler = WritingHandler { bytes: Vec::new() };
+        let mut handler = WritingHandler { chunks: Vec::new() };
         let result = serve_request_hooked(
             &mut server,
             &wire,
-            &std::env::temp_dir(),
+            hub_dir.path(),
             REQUEST_TIMEOUT,
             &mut handler,
             None,
@@ -705,47 +865,124 @@ mod tests {
             record.result,
             Err("hub: unsupported hub request".to_string())
         );
+        assert_eq!(
+            record.to_string(),
+            format!(
+                "hub: unknown unknown ? sent 0 bytes in {} s: failed (hub: unsupported hub request)",
+                record.elapsed.as_secs()
+            )
+        );
     }
 
     #[test]
-    fn a_failed_pair_record_never_carries_the_digits_the_handler_saw() {
-        let wire = RouteWire::for_app("example-game");
-        let (mut client, mut server) = MemoryHubStream::pair();
-        write_route(
-            &mut client,
-            &wire,
-            Operation::Pair,
-            "phone",
-            HostOs::Android,
-        )
-        .unwrap();
+    fn a_pairing_request_record_never_carries_the_pairing_digits() {
+        let route_wire = RouteWire::for_app("example-game");
+        let pair_wire = PairWire::for_app("example-game");
 
-        let digits = "483920";
-        let mut handler = FailingPairHandler {
-            digits: digits.to_owned(),
-        };
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let hook = record_hook(Arc::clone(&seen));
-        let result = serve_request_hooked(
-            &mut server,
-            &wire,
-            &std::env::temp_dir(),
-            REQUEST_TIMEOUT,
-            &mut handler,
-            None,
-            Some(&hook),
-        );
-        assert!(result.is_err());
+        for owner_accepts in [false, true] {
+            let hub_dir = TempDir::new("pair-digits-hub");
+            let device_dir = TempDir::new("pair-digits-device");
+            let session = Arc::new(Mutex::new(PairingSession::new()));
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let hook = record_hook(Arc::clone(&seen));
+            let (mut client, mut server) = MemoryHubStream::pair();
 
-        let records = seen.lock().unwrap();
-        assert_eq!(records.len(), 1);
-        let record = &records[0];
-        assert_eq!(record.bytes_sent, digits.len() as u64);
-        let text = record.to_string();
-        assert!(
-            text.contains("failed (hub: the codes did not match)"),
-            "{text}"
-        );
-        assert!(!text.contains(digits), "{text}");
+            let pair_wire_client = pair_wire.clone();
+            let session_client = Arc::clone(&session);
+            let device_path = device_dir.path().to_path_buf();
+            let observed_digits = Arc::new(Mutex::new(None::<String>));
+            let observed_digits_client = Arc::clone(&observed_digits);
+
+            let server_result = thread::scope(|scope| {
+                let device = scope.spawn(move || {
+                    write_route(
+                        &mut client,
+                        &route_wire,
+                        Operation::Pair,
+                        "phone",
+                        HostOs::Android,
+                    )
+                    .unwrap();
+                    pair_device_in(
+                        &mut client,
+                        &pair_wire_client,
+                        "home-hub",
+                        &device_path,
+                        &mut |digits| {
+                            assert_eq!(digits.len(), 6);
+                            *observed_digits_client.lock().unwrap() = Some(digits.to_owned());
+                            let waiting = loop {
+                                if let Some(waiting) = session_client.lock().unwrap().waiting() {
+                                    break waiting;
+                                }
+                                thread::sleep(Duration::from_millis(5));
+                            };
+                            assert_eq!(waiting.digits, digits);
+                            assert!(session_client
+                                .lock()
+                                .unwrap()
+                                .answer(waiting.id, owner_accepts));
+                            true
+                        },
+                    )
+                });
+
+                let mut handler = RealPairHandler {
+                    wire: pair_wire.clone(),
+                    session: Arc::clone(&session),
+                    hub_dir: hub_dir.path().to_path_buf(),
+                };
+                let res = serve_request_hooked(
+                    &mut server,
+                    &route_wire,
+                    hub_dir.path(),
+                    REQUEST_TIMEOUT,
+                    &mut handler,
+                    None,
+                    Some(&hook),
+                );
+                let device_res = device.join().unwrap();
+                if owner_accepts {
+                    device_res.unwrap();
+                } else {
+                    assert_eq!(
+                        device_res.unwrap_err(),
+                        Error::Pairing(PairFailure::Mismatch)
+                    );
+                }
+                res
+            });
+
+            let digits = observed_digits.lock().unwrap().clone().unwrap();
+            let records = seen.lock().unwrap();
+            assert_eq!(records.len(), 1);
+            let record = &records[0];
+            assert_eq!(record.op, Some("pair"));
+            assert!(record.bytes_sent > 0);
+            let text = record.to_string();
+            assert!(
+                !text.contains(&digits),
+                "request record must never carry pairing digits {digits}: {text}"
+            );
+
+            if owner_accepts {
+                server_result.unwrap();
+                assert_eq!(record.device.as_deref(), Some("phone"));
+                assert_eq!(record.result, Ok(()));
+                assert!(text.ends_with(": ok"), "{text}");
+            } else {
+                assert_eq!(
+                    server_result.unwrap_err(),
+                    Error::Pairing(PairFailure::Mismatch)
+                );
+                assert_eq!(record.device.as_deref(), Some(UNPAIRED_DEVICE));
+                assert!(
+                    text.contains(
+                        "failed (hub: the codes did not match, or pairing was turned down)"
+                    ),
+                    "{text}"
+                );
+            }
+        }
     }
 }
