@@ -187,10 +187,16 @@ jobs:
           echo "$KOTLIN_SHA256  $RUNNER_TEMP/kotlin.zip" | sha256sum -c -
           unzip -q "$RUNNER_TEMP/kotlin.zip" -d "$RUNNER_TEMP/kotlin"
           chmod +x "$RUNNER_TEMP/kotlin/kotlinc/bin/kotlinc"
+          # The download job and service use Android SDK classes, so the wrapper compiles against
+          # the same platform android.jar scripts/android-aar.sh uses (#513).
+          android_jar="$ANDROID_HOME/platforms/android-35/android.jar"
+          [ -f "$android_jar" ] || { yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-35" > /dev/null || true; }
+          [ -f "$android_jar" ] || { echo "::error::no android-35 android.jar"; exit 1; }
           # kotlinc 2.0.21 cannot parse the runner's default Java version; the image also ships JDK 17.
           export JAVA_HOME="$JAVA_HOME_17_X64"
           "$RUNNER_TEMP/kotlin/kotlinc/bin/kotlinc" \
             bindings/android/src/main/kotlin/org/saverelay/*.kt \
+            -classpath "$android_jar" \
             -d build/bindings/save-relay-android.jar
       - name: Run the Kotlin library-name test (JVM)
         if: matrix.name == 'android'
@@ -209,6 +215,23 @@ jobs:
           export JAVA_HOME="$JAVA_HOME_17_X64"
           "$RUNNER_TEMP/kotlin/kotlinc/bin/kotlinc"             bindings/android/src/main/kotlin/org/saverelay/SaveRelay.kt             bindings/android/src/main/kotlin/org/saverelay/SaveRelayHost.kt             bindings/android/src/main/kotlin/org/saverelay/SaveRelayLibrary.kt             bindings/android/src/main/kotlin/org/saverelay/GameFilesWorker.kt             bindings/android/src/test/kotlin/org/saverelay/GameFilesWorkerTest.kt             -include-runtime -d build/bindings/game-files-worker-test.jar
           "$JAVA_HOME_17_X64/bin/java" -cp build/bindings/game-files-worker-test.jar org.saverelay.GameFilesWorkerTestKt
+      - name: Run the Kotlin game-files network test (JVM)
+        # #513: GameFilesNetwork and its run are pure Kotlin, so a fake network state compiles and
+        # runs here without android.jar: a metered network cancels the run, and it relaunches
+        # after the unmetered wait (latches, no sleeps).
+        if: matrix.name == 'android'
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          "$RUNNER_TEMP/kotlin/kotlinc/bin/kotlinc" \
+            bindings/android/src/main/kotlin/org/saverelay/SaveRelay.kt \
+            bindings/android/src/main/kotlin/org/saverelay/SaveRelayHost.kt \
+            bindings/android/src/main/kotlin/org/saverelay/SaveRelayLibrary.kt \
+            bindings/android/src/main/kotlin/org/saverelay/GameFilesWorker.kt \
+            bindings/android/src/main/kotlin/org/saverelay/GameFilesNetwork.kt \
+            bindings/android/src/test/kotlin/org/saverelay/GameFilesNetworkTest.kt \
+            -include-runtime -d build/bindings/game-files-network-test.jar
+          "$JAVA_HOME_17_X64/bin/java" -cp build/bindings/game-files-network-test.jar org.saverelay.GameFilesNetworkTestKt
       - name: Run the CleartextTestHost test (JVM)
         # #594: CleartextTestHost imports no android.* class, so its loopback HTTP client is
         # tested here against a java.net.ServerSocket before the harness APK is built.
