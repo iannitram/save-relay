@@ -32,7 +32,6 @@ Files the open PRs add or change. Each row moves into the tables above, in the s
 
 | PR (issue) | Adds or changes |
 |---|---|
-| #455 (#439) | `src/webdav.rs` on quick-xml 0.42: the parser resolves `Event::GeneralRef` itself; drops the two quick-xml entries from `deny.toml` |
 | #447 (#440), #515 (#477) | `panel/`, `decky/`, `src/panel.rs`: sign-in finishes in the panel (code to stdin, never argv); a disabled button looks unavailable |
 | #423 (#393), #428 (#394) | `src/threeds/`, `docs/3ds-layouts.md`: one save-set contract for the console and the emulators; synthetic fixture generator and a no-game-data check |
 | #527 (#498) | `src/hub/discover.rs`: mDNS announce and discover under `_save-relay._tcp.local.`, app id in TXT (hub piece 2; needs a rebase onto main) |
@@ -477,4 +476,4 @@ Fixtures: `tests/fixtures/` (`games/`, `saves/`, `sidecar/`, `steam/`, `steam-ga
 
 The release configuration (musl, `--release`, `panel-dist` on Linux, Windows and macOS, the Decky, panel and iOS zips, the Android `.aar`) is built on every pull request by `release.yml`'s dry run: jobs `prepare`, `gates`, `build` (3), `decky`, `ios`, `android`, `verify` (3), `publish`. `.github/dependabot.yml` opens weekly update pull requests for cargo (the crate and `3ds/`), the pnpm workspace and the actions.
 
-Gaps: protecting `main` (required checks, no direct or force pushes) is a repository setting only the owner can make; until it is set, a red or missing check does not stop a merge. `deny.toml` accepts two quick-xml 0.32 advisories (denial of service by a hostile WebDAV server on a bounded PROPFIND answer) until the WebDAV parser moves to a fixed quick-xml. `3ds/` is not built, tested or audited by any job. The release dry run does not run on pushes to `main`. `KeyringStore` is never exercised. Artifact retention follows R42.
+Gaps: protecting `main` (required checks, no direct or force pushes) is a repository setting only the owner can make; until it is set, a red or missing check does not stop a merge. `3ds/` is not built, tested or audited by any job. The release dry run does not run on pushes to `main`. `KeyringStore` is never exercised. Artifact retention follows R42.
