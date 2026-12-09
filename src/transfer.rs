@@ -591,7 +591,7 @@ fn changed_during_pull(relative: &str) -> Error {
     ))
 }
 
-/// Whether each old save in `old` still has the size and modification time of `local`'s scan.
+/// Whether each old save still has the size, modification time and hash of `local`'s scan.
 /// A file that is gone is left to the commit (it has nothing to move).
 fn check_unwritten(old: &[(PathBuf, &FileEntry)]) -> Result<()> {
     for (path, entry) in old {
@@ -604,6 +604,15 @@ fn check_unwritten(old: &[(PathBuf, &FileEntry)]) -> Result<()> {
             .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|since| since.as_secs());
         if metadata.len() != entry.size || mtime != Some(entry.mtime) {
+            return Err(changed_during_pull(&entry.path));
+        }
+        if !metadata.is_file() {
+            return Err(changed_during_pull(&entry.path));
+        }
+        let file = fs::File::open(path).map_err(|e| io_err(path, e))?;
+        let mut reader = HashingReader::new(file);
+        std::io::copy(&mut reader, &mut std::io::sink()).map_err(|e| io_err(path, e))?;
+        if reader.finish(entry.size).as_deref() != Some(entry.sha256.as_str()) {
             return Err(changed_during_pull(&entry.path));
         }
     }
@@ -1239,6 +1248,20 @@ mod tests {
             ),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_rewrite_with_unchanged_size_and_mtime_is_detected() {
+        let saves = folder("same-size-rewrite");
+        let path = saves.join("a.sav");
+        fs::write(&path, b"old").unwrap();
+        let time = fs::metadata(&path).unwrap().modified().unwrap();
+        let local = scan(&saves, &["**".into()], &[]).unwrap();
+        let mut file = fs::File::create(&path).unwrap();
+        std::io::Write::write_all(&mut file, b"new").unwrap();
+        file.set_modified(time).unwrap();
+        assert!(matches!(check_unwritten(&[(path, &local.files[0])]),
+            Err(Error::Io(message)) if message.contains("a.sav changed during the pull")));
     }
 
     /// K6: a save written after the safety copy (the check after the copy) stops the pull; the
