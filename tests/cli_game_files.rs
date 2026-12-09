@@ -950,6 +950,8 @@ fn help_lists_the_game_files_commands() {
         "game-files plan",
         "game-files download",
         "game-files cleanup",
+        "game-files manifest",
+        "game-files publish",
     ] {
         assert!(text.contains(needle), "{needle}: {text}");
     }
@@ -1107,4 +1109,351 @@ fn a_download_the_drive_has_no_room_for_is_storage_full_exit_1() {
     assert!(!m.dir("game/small.bin").exists());
     let (code, text) = m.line(&m.with("download", ""));
     assert_eq!(code, 1, "{text}");
+}
+
+#[test]
+fn cli_download_and_cleanup_recover_an_interrupted_update_with_old_folder() {
+    use save_relay::gamefiles::engine::{self, Boundary, Options};
+    use std::sync::atomic::AtomicBool;
+
+    let _turn = serial();
+    let (a1, a2, dropped, added) = (body(61, 800), body(62, 1_100), body(63, 500), body(64, 700));
+    let setup_interrupted = || {
+        let m = Machine::signed_in(&[("a.bin", &a1), ("drop.bin", &dropped)]);
+        let (code, e) = m.json(&m.with("download", ""));
+        assert_eq!(code, 0, "{e}");
+        m.server
+            .put_game(APP, &[("a.bin", &a2), ("add.bin", &added)]);
+        // Interrupt the update after the first file moves out into `state/old/`.
+        let seen = Arc::new(AtomicUsize::new(0));
+        let options = Options {
+            chunk: 500,
+            sleep: Arc::new(|_| {}),
+            crash_at: Some(Arc::new(move |b| {
+                b == Boundary::MovedOut && seen.fetch_add(1, Ordering::SeqCst) == 0
+            })),
+            ..Options::default()
+        };
+        let v2_mem = MemorySource::new(APP, &[("a.bin", &a2), ("add.bin", &added)]);
+        assert!(engine::run(
+            &*v2_mem,
+            APP,
+            &m.dir("game"),
+            &m.dir("state"),
+            &options,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .is_err());
+        assert!(m.dir("state/old").is_dir(), "state/old/ exists mid-update");
+        assert!(m.dir("state/update.json").is_file());
+        m
+    };
+
+    // CLI `download` accepts `state/old/` and finishes recovery.
+    let m = setup_interrupted();
+    let (code, e) = m.json(&m.with("download", ""));
+    assert_eq!(code, 0, "{e}");
+    assert_eq!(e["data"]["state"], "complete", "{e}");
+    assert_eq!(fs::read(m.dir("game/a.bin")).unwrap(), a2);
+    assert_eq!(fs::read(m.dir("game/add.bin")).unwrap(), added);
+    assert!(!m.dir("game/drop.bin").exists());
+    assert!(!m.dir("state/old").exists());
+    assert!(!m.dir("state/update.json").exists());
+
+    // CLI `cleanup` accepts `state/old/`, finishes recovery, then cleans staging.
+    let m = setup_interrupted();
+    let (code, e) = m.json(&format!(
+        "game-files cleanup --state {}",
+        m.dir("state").display()
+    ));
+    assert_eq!(code, 0, "{e}");
+    assert_eq!(fs::read(m.dir("game/a.bin")).unwrap(), a2);
+    assert_eq!(fs::read(m.dir("game/add.bin")).unwrap(), added);
+    assert!(!m.dir("game/drop.bin").exists());
+    assert!(!m.dir("state/old").exists());
+    assert!(!m.dir("state/update.json").exists());
+    assert!(m.dir("state/installed.json").is_file());
+
+    // A foreign file inside `state/old/` (or `state/old` as a regular file) is refused.
+    let m = setup_interrupted();
+    fs::write(m.dir("state/old/notes.txt"), b"mine").unwrap();
+    for line in [
+        m.with("download", ""),
+        format!("game-files cleanup --state {}", m.dir("state").display()),
+    ] {
+        let (code, e) = m.json(&line);
+        assert_eq!(code, 1, "{line}: {e}");
+        assert_eq!(e["error"]["code"], "destination_conflict", "{line}: {e}");
+    }
+    assert_eq!(fs::read(m.dir("state/old/notes.txt")).unwrap(), b"mine");
+}
+
+// ---------------------------------------------------------------------------------------
+// #486: --expect-build-id (repeatable) and --expect-abi on plan and download, also with a
+// legacy root. Ported from ACNH-Universal (MIT), `crates/core/tests/appgame_download.rs`
+// (`download_refuses_mismatched_build_id_or_abi`), commit
+// d088071a0c69674ad3d38ca55c1cb2a9a44c6b2e.
+// ---------------------------------------------------------------------------------------
+
+fn labeled_manifest(
+    app: &str,
+    files: &[(&str, &[u8])],
+    build_id: Option<&str>,
+    abi: Option<&str>,
+) -> Vec<u8> {
+    let mut value: Value = serde_json::from_slice(&manifest(app, files)).unwrap();
+    if let Some(build_id) = build_id {
+        value["build_id"] = Value::String(build_id.into());
+    }
+    if let Some(abi) = abi {
+        value["nx_game_abi"] = Value::String(abi.into());
+    }
+    serde_json::to_vec(&value).unwrap()
+}
+
+#[test]
+fn the_command_line_checks_the_expected_build_and_abi_and_reports_the_labels() {
+    let _turn = serial();
+    let (big, small) = two_files();
+    let m = Machine::signed_in(&[("data/big.bin", &big), ("small.bin", &small)]);
+    m.server.put(
+        &format!("game-files/{APP}/{OS}/manifest.json"),
+        labeled_manifest(
+            APP,
+            &[("data/big.bin", &big), ("small.bin", &small)],
+            Some("Build-ABC"),
+            Some("abi-v1"),
+        ),
+    );
+    // Build ids compare without regard to case, and any one of several passes.
+    let expect = "--expect-build-id other --expect-build-id bUILD-abc --expect-abi abi-v1";
+    let (code, e) = m.json(&m.with("plan", expect));
+    assert_eq!(code, 0, "{e}");
+    assert_eq!(e["data"]["build_id"], "Build-ABC");
+    assert_eq!(e["data"]["nx_game_abi"], "abi-v1");
+    let (code, e) = m.json(&m.with("download", &format!("{expect} --chunk {CHUNK}")));
+    assert_eq!(code, 0, "{e}");
+    assert_eq!(e["data"]["state"], "complete");
+    assert_eq!(fs::read(m.dir("game/data/big.bin")).unwrap(), big);
+
+    // A wrong build id is refused before anything is created or fetched.
+    let m = Machine::signed_in(&[("a.bin", b"abc")]);
+    m.server.put(
+        &format!("game-files/{APP}/{OS}/manifest.json"),
+        labeled_manifest(
+            APP,
+            &[("a.bin", b"abc")],
+            Some("OTHER_BUILD"),
+            Some("abi-v1"),
+        ),
+    );
+    let (code, e) = m.json(&m.with(
+        "download",
+        "--expect-build-id THE_BUILD --expect-abi abi-v1",
+    ));
+    assert_eq!(code, 1, "{e}");
+    assert_eq!(e["error"]["code"], "incompatible_game_files");
+    assert_eq!(e["error"]["class"], "fatal");
+    assert!(!m.dir("game").exists());
+    assert!(!m.dir("state").exists());
+    assert!(m.server.log().iter().all(|(_, range)| range.is_none()));
+
+    // A wrong runtime ABI through plan, and a missing label the host requires.
+    let (code, e) = m.json(&m.with("plan", "--expect-abi abi-v2"));
+    assert_eq!(code, 1, "{e}");
+    assert_eq!(e["error"]["code"], "incompatible_game_files");
+    assert!(!m.dir("game").exists());
+    assert!(!m.dir("state").exists());
+    m.server.put(
+        &format!("game-files/{APP}/{OS}/manifest.json"),
+        labeled_manifest(APP, &[("a.bin", b"abc")], None, Some("abi-v1")),
+    );
+    let (code, e) = m.json(&m.with("plan", "--expect-build-id THE_BUILD"));
+    assert_eq!(code, 1, "{e}");
+    assert_eq!(e["error"]["code"], "incompatible_game_files");
+}
+
+#[test]
+fn the_expected_build_and_abi_are_checked_through_a_legacy_root_too() {
+    let _turn = serial();
+    let m = Machine::bare();
+    m.sign_in();
+    let data = body(7, 500);
+    let root = "acnh-universal-game/android";
+    m.server.put(
+        &format!("{root}/manifest.json"),
+        labeled_manifest_single(
+            root,
+            "lib/game.bin",
+            &data,
+            Some("OTHER_BUILD"),
+            Some("abi-v1"),
+        ),
+    );
+    m.server.put(&format!("{root}/lib/game.bin"), data.clone());
+    let legacy = format!("--legacy-root {root}");
+    let (code, e) = m.json(&m.with(
+        "download",
+        &format!("{legacy} --expect-build-id THE_BUILD --expect-abi abi-v1"),
+    ));
+    assert_eq!(code, 1, "{e}");
+    assert_eq!(e["error"]["code"], "incompatible_game_files");
+    assert!(!m.dir("game").exists());
+    assert!(!m.dir("state").exists());
+    assert!(m.server.log().iter().all(|(_, range)| range.is_none()));
+}
+
+fn labeled_manifest_single(
+    _app: &str,
+    path: &str,
+    bytes: &[u8],
+    build_id: Option<&str>,
+    abi: Option<&str>,
+) -> Vec<u8> {
+    let mut value = serde_json::json!({
+        "version": 1,
+        "files": [{"path": path, "size": bytes.len(), "sha256": sha(bytes)}],
+    });
+    if let Some(build_id) = build_id {
+        value["build_id"] = Value::String(build_id.into());
+    }
+    if let Some(abi) = abi {
+        value["nx_game_abi"] = Value::String(abi.into());
+    }
+    serde_json::to_vec(&value).unwrap()
+}
+
+// ---------------------------------------------------------------------------------------
+// #485: `save-relay game-files manifest`
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn manifest_command_writes_parseable_manifest_without_setup() {
+    let m = Machine::bare();
+    let folder = m.dir("prepared");
+    fs::create_dir_all(folder.join("bin")).unwrap();
+    fs::create_dir_all(folder.join("logs")).unwrap();
+    fs::write(folder.join("bin/game"), b"\x7fELF\x02\x01\x01\x00").unwrap();
+    fs::write(folder.join("data.bin"), b"payload").unwrap();
+    fs::write(folder.join(".DS_Store"), b"junk").unwrap();
+    fs::write(folder.join("desktop.ini"), b"junk").unwrap();
+    fs::write(folder.join("nx.log"), b"log").unwrap();
+    fs::write(folder.join("logs/x"), b"log").unwrap();
+    fs::write(folder.join("manifest.json"), b"old").unwrap();
+
+    let (code, e) = m.json(&format!(
+        "game-files manifest {APP} --folder {} --build-id b1 --abi nx-1",
+        folder.display()
+    ));
+    assert_eq!(code, 0, "{e}");
+    assert_eq!(e["ok"], true);
+    assert_eq!(e["command"], "game-files-manifest");
+    assert_eq!(e["data"]["app_id"], APP);
+    assert_eq!(e["data"]["files_total"], 2);
+    assert_eq!(e["data"]["bytes_total"], 15);
+    assert_eq!(e["data"]["build_id"], "b1");
+    assert_eq!(e["data"]["nx_game_abi"], "nx-1");
+    assert!(!folder.join("manifest.json.tmp").exists());
+
+    let written = fs::read(folder.join("manifest.json")).unwrap();
+    let parsed = save_relay::gamefiles::manifest::parse(&written, APP).unwrap();
+    assert_eq!(parsed.digest, e["data"]["digest"].as_str().unwrap());
+    assert_eq!(parsed.files[0].path, "bin/game");
+    assert!(parsed.files[0].exec);
+    assert_eq!(parsed.files[1].path, "data.bin");
+    assert!(!parsed.files[1].exec);
+
+    // Optional labels may be omitted, and text mode prints a summary line.
+    let (code, text) = m.line(&format!(
+        "game-files manifest {APP} --folder {}",
+        folder.display()
+    ));
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains(APP), "{text}");
+    assert!(text.contains("2 files"), "{text}");
+}
+
+#[test]
+fn manifest_command_legacy_root_refuses_logs_and_checks_usage() {
+    let m = Machine::bare();
+    let folder = m.dir("prepared");
+    fs::create_dir_all(folder.join("logs")).unwrap();
+    fs::write(folder.join("data.bin"), b"payload").unwrap();
+    fs::write(folder.join("logs/x"), b"log").unwrap();
+
+    let (code, e) = m.json(&format!(
+        "game-files manifest {APP} --folder {} --legacy-root acnh-universal-game/android",
+        folder.display()
+    ));
+    assert_eq!(code, 2, "{e}");
+    assert_eq!(e["command"], "game-files-manifest");
+    assert_eq!(e["error"]["code"], "manifest_invalid");
+    assert!(!folder.join("manifest.json").exists());
+    assert!(!folder.join("manifest.json.tmp").exists());
+
+    // Without logs/, legacy mode succeeds and writes app_id.
+    fs::remove_dir_all(folder.join("logs")).unwrap();
+    let (code, e) = m.json(&format!(
+        "game-files manifest {APP} --folder {} --legacy-root acnh-universal-game/android",
+        folder.display()
+    ));
+    assert_eq!(code, 0, "{e}");
+    let written = fs::read(folder.join("manifest.json")).unwrap();
+    assert_eq!(
+        save_relay::gamefiles::manifest::parse(&written, APP)
+            .unwrap()
+            .app_id,
+        APP
+    );
+
+    // Usage errors return exit 2 with command "game-files-manifest".
+    for line in [
+        "game-files manifest".to_string(),
+        format!("game-files manifest {APP}"),
+        format!("game-files manifest Bad_ID --folder {}", folder.display()),
+        format!(
+            "game-files manifest {APP} --folder {} --build-id",
+            folder.display()
+        ),
+        format!(
+            "game-files manifest {APP} --folder {} --abi a\nb",
+            folder.display()
+        ),
+        format!(
+            "game-files manifest {APP} --folder {} --legacy-root /abs",
+            folder.display()
+        ),
+        format!(
+            "game-files manifest {APP} --folder {} --bogus",
+            folder.display()
+        ),
+    ] {
+        let args: Vec<String> = line.split(' ').map(String::from).collect();
+        let (code, out) = m.args(&[args.as_slice(), &["--json".to_string()]].concat());
+        let e: Value = serde_json::from_str(out.trim_end()).unwrap();
+        assert_eq!(code, 2, "{line}: {e}");
+        assert_eq!(e["command"], "game-files-manifest", "{line}: {e}");
+        assert_eq!(e["error"]["code"], "usage", "{line}: {e}");
+    }
+}
+
+#[test]
+fn manifest_command_refuses_device_owned_and_install_metadata_before_writing() {
+    for rel in ["user/save.dat", "root/config.ini", ".save-relay-state"] {
+        let m = Machine::bare();
+        let folder = m.dir("prepared");
+        let target = folder.join(rel);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, b"x").unwrap();
+        fs::write(folder.join("data.bin"), b"ok").unwrap();
+        let (code, e) = m.json(&format!(
+            "game-files manifest {APP} --folder {}",
+            folder.display()
+        ));
+        assert_eq!(code, 2, "{rel}: {e}");
+        assert_eq!(e["error"]["code"], "manifest_invalid", "{rel}: {e}");
+        assert!(!folder.join("manifest.json").exists());
+        assert!(!folder.join("manifest.json.tmp").exists());
+    }
 }

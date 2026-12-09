@@ -4,6 +4,7 @@
 /// <reference types="vite/client" />
 import "./tokens.css";
 import "./app.css";
+import "./signin.css";
 import { createRoot } from "react-dom/client";
 import { App } from "./App.tsx";
 import { httpBridge } from "./bridge.ts";

@@ -8,6 +8,7 @@
 //! <data>/save-relay/session/<game>.json  Session: when this machine's last `pull` ran (M14 playtime)
 //! <data>/save-relay/pending/<game>.json  pending::PendingChoice: a choice `wrap` waits on (M12)
 //! <data>/save-relay/waiting/<game>       a live `wrap` wait, so a late answer can resolve itself
+//! <data>/save-relay/mark-waiting/<game>.json  MarkWaiting: a mark a checkpoint could not write back (#490)
 //! <data>/save-relay/ludusavi/            the ludusavi data cache (`ludusavi::Cache`, M13)
 //! <data>/save-relay/steam/cloud.json     Steam Cloud answers (`steam::cloud::Cache`, F73)
 //! ```
@@ -73,6 +74,17 @@ pub struct Session {
     pub started: u64,
 }
 
+/// `game-files.json`: the game-file sign-in kept when save sync is turned off ("Turn off save
+/// sync"), so prepared game files still install. Holds no password or token: the secret sits in
+/// the credential store under `service::game_files_account`. `client_kind` is `Some("device")`
+/// when a Google Drive sign-in used the device client, else `None`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GameFilesSetup {
+    pub server: String,
+    pub user: String,
+    pub client_kind: Option<String>,
+}
+
 /// `push-waiting/<game>.json` (#365): a push or checkpoint began and has not yet left the saves
 /// in step with the server. Written before the push sends a byte, removed by the next sync that
 /// leaves the saves in step, so a push cut short (the process ended, the network went, a
@@ -82,6 +94,17 @@ pub struct PushWaiting {
     pub format: u32,
     pub game: String,
     /// Seconds since the Unix epoch: when the push that is waiting began.
+    pub since: u64,
+}
+
+/// `mark-waiting/<game>.json` (#490): a checkpoint could not write this machine's
+/// open-elsewhere mark back (the write failed, or the server was unreachable), so a later
+/// `sync::remark` or checkpoint writes it. Its existence is the flag; `since` is for people.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkWaiting {
+    pub format: u32,
+    pub game: String,
+    /// Seconds since the Unix epoch: when the mark that is waiting was due.
     pub since: u64,
 }
 
@@ -143,6 +166,11 @@ impl LocalStore {
         LocalStore { dirs }
     }
 
+    /// The directories this machine store reads and writes under.
+    pub fn dirs(&self) -> &AppDirs {
+        &self.dirs
+    }
+
     /// `uninstall --forget`: remove this machine's state folders (`AppDirs::config` and
     /// `AppDirs::data`: the config, last-synced records, game records, pending choices, and the
     /// Steam and ludusavi caches) and return the paths that existed, each once. Nothing else is
@@ -191,6 +219,48 @@ impl LocalStore {
         }
     }
 
+    /// `None` when save sync was never turned off on this machine. A record that does not read
+    /// is `Error::StateInvalid`.
+    pub fn load_game_files_setup(&self) -> Result<Option<GameFilesSetup>> {
+        read_json(&self.dirs.data.join("game-files.json"))
+    }
+
+    /// Kept by "turn off save sync": the game-file sign-in that outlives the sync setup.
+    pub fn save_game_files_setup(&self, setup: &GameFilesSetup) -> Result<()> {
+        write_json(&self.dirs.data.join("game-files.json"), setup)
+    }
+
+    /// Remove the game-files record; none there is fine.
+    pub fn clear_game_files_setup(&self) -> Result<()> {
+        match fs::remove_file(self.dirs.data.join("game-files.json")) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Lower every push-waiting flag (`push-waiting/<game>.json`); none there is fine. Turning
+    /// sync off drops a push an older setup left waiting, so the next sign-in starts with a pull.
+    pub fn clear_all_push_waiting(&self) -> Result<()> {
+        clear_folder_files(&self.dirs.data.join("push-waiting"))
+    }
+
+    /// Lower every mark-waiting flag (`mark-waiting/<game>.json`); none there is fine. Signing out
+    /// or turning sync off drops a mark a checkpoint left waiting (#490).
+    pub fn clear_all_mark_waiting(&self) -> Result<()> {
+        clear_folder_files(&self.dirs.data.join("mark-waiting"))
+    }
+
+    /// Remove every `session/<game>.json`; none there is fine.
+    pub fn clear_all_sessions(&self) -> Result<()> {
+        clear_folder_files(&self.dirs.data.join("session"))
+    }
+
+    /// Remove every `pending/<game>.json`; none there is fine.
+    pub fn clear_all_pending(&self) -> Result<()> {
+        clear_folder_files(&self.dirs.data.join("pending"))
+    }
+
     /// `None` when this machine never synced `game`.
     pub fn load_last(&self, game: &str) -> Result<Option<LastSynced>> {
         read_json(&self.dirs.data.join("last").join(format!("{game}.json")))
@@ -223,6 +293,47 @@ impl LocalStore {
                 .join(format!("{}.json", record.manifest.id)),
             record,
         )
+    }
+
+    /// `<data>/save-relay/safety/<game>`: the safety copies a pull keeps of the files it
+    /// replaces (K6), one folder per pull, named by its UTC time (`transfer::Safety`).
+    pub fn safety_root(&self, game: &str) -> PathBuf {
+        self.dirs.data.join("safety").join(game)
+    }
+
+    /// This game's safety copies, newest first. None yet is an empty list.
+    pub fn safety_copies(&self, game: &str) -> Result<Vec<PathBuf>> {
+        let entries = match fs::read_dir(self.safety_root(game)) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut copies: Vec<(u64, u32, PathBuf)> = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let (stamp, n) = match name.split_once('-') {
+                Some((stamp, n)) => (stamp.to_string(), n.parse().unwrap_or(0)),
+                None => (name.clone(), 1),
+            };
+            if let Some(time) = crate::stamp::parse_entry_stamp(&stamp) {
+                copies.push((time, n, entry.path()));
+            }
+        }
+        copies.sort_by_key(|(time, n, _)| std::cmp::Reverse((*time, *n)));
+        Ok(copies.into_iter().map(|(_, _, path)| path).collect())
+    }
+
+    /// Remove all but the newest `keep` safety copies of `game`; best effort.
+    pub fn prune_safety(&self, game: &str, keep: usize) {
+        if let Ok(copies) = self.safety_copies(game) {
+            for old in copies.into_iter().skip(keep) {
+                let _ = fs::remove_dir_all(old);
+            }
+        }
     }
 
     /// Every game id with a `games/<game>.json`, sorted (`where`, the panel).
@@ -405,6 +516,43 @@ impl LocalStore {
         }
     }
 
+    fn mark_waiting_path(&self, game: &str) -> std::path::PathBuf {
+        self.dirs
+            .data
+            .join("mark-waiting")
+            .join(format!("{game}.json"))
+    }
+
+    /// Raises the mark-waiting flag of `game` (#490), keeping the `since` of one already raised.
+    pub fn mark_mark_waiting(&self, game: &str, now: u64) -> Result<()> {
+        let path = self.mark_waiting_path(game);
+        if path.exists() {
+            return Ok(());
+        }
+        write_json(
+            &path,
+            &MarkWaiting {
+                format: FORMAT,
+                game: game.to_string(),
+                since: now,
+            },
+        )
+    }
+
+    /// Whether the mark-waiting flag of `game` is up. A flag file that does not read still counts.
+    pub fn mark_waiting(&self, game: &str) -> bool {
+        self.mark_waiting_path(game).exists()
+    }
+
+    /// Lowers the mark-waiting flag of `game`; none there is fine.
+    pub fn clear_mark_waiting(&self, game: &str) -> Result<()> {
+        match fs::remove_file(self.mark_waiting_path(game)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Removes `session/<game>.json`; none there is fine.
     pub fn clear_session(&self, game: &str) -> Result<()> {
         match fs::remove_file(self.dirs.data.join("session").join(format!("{game}.json"))) {
@@ -424,6 +572,27 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &std::path::Path) -> Result<Opt
     serde_json::from_str(&text)
         .map(Some)
         .map_err(|error| Error::StateInvalid(error.to_string()))
+}
+
+/// Remove every file directly in `dir`; a missing folder is fine. Non-files are left alone.
+fn clear_folder_files(dir: &std::path::Path) -> Result<()> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        match fs::remove_file(entry.path()) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
 }
 
 // Atomic write: craft-atomic, https://github.com/iannitram/craft-libs at 72ae8f3640bc605f489a5eb46bcc0f4aa9dc649c

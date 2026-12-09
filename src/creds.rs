@@ -21,7 +21,9 @@ mod wipe;
 pub use file::{FileStore, MigratingStore};
 #[cfg(feature = "http")]
 pub(crate) use wipe::read_wiping;
-pub(crate) use wipe::{json_secret, json_str, line, lossy_text, secret_from_json_bytes, to_json};
+pub(crate) use wipe::{
+    json_secret, json_str, line, lossy_text, read_whole, secret_from_json_bytes, to_json,
+};
 
 /// The service name every stored password is filed under.
 pub const SERVICE: &str = "save-relay";
@@ -81,6 +83,23 @@ pub trait CredentialStore {
     fn set(&self, account: &str, secret: &Secret) -> Result<()>;
     /// Remove it; removing a missing one is `Ok`.
     fn delete(&self, account: &str) -> Result<()>;
+    /// Keep only `accounts`, for a store that keeps them in one file (`FileStore`). Used by
+    /// "turn off save sync" when a delete failed, so a healthy file keeps only the game-files
+    /// account. A store with no file cannot do it.
+    fn retain(&self, _accounts: &[&str]) -> Result<()> {
+        Err(Error::Credentials(format!(
+            "the {} credential store cannot keep a subset of accounts",
+            self.kind()
+        )))
+    }
+    /// Remove the store's whole login file (`FileStore`); a missing file is fine. Used by
+    /// "turn off save sync" when a credential file does not read.
+    fn remove_file(&self) -> Result<()> {
+        Err(Error::Credentials(format!(
+            "the {} credential store keeps no login file",
+            self.kind()
+        )))
+    }
     /// A short name for `setup`'s output: "memory", "secret-service", "windows-credential-manager",
     /// "macos-keychain".
     fn kind(&self) -> &'static str;

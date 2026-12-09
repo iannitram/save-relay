@@ -914,6 +914,20 @@ pub extern "C" fn save_relay_sign_out() -> *mut c_char {
     })
 }
 
+/// Turn save sync off: the `--json` envelope of `sync-off` (`sync-off`, empty `data`). The sync
+/// setup is forgotten, but a small game-files setup record and a game-files account keep the
+/// secret, so game-file installs keep working; saves and remembered games stay. A browser sign-in
+/// still waiting for `save_relay_sign_in_finish` is dropped first.
+#[no_mangle]
+pub extern "C" fn save_relay_sync_off() -> *mut c_char {
+    guard("sync-off", || {
+        *SIGN_IN
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        run_json("sync-off", vec!["sync-off".into(), "--json".into()], None)
+    })
+}
+
 /// Whether this device is set up, for which service and which account, read from the saved
 /// setup without touching a credential or the network: the `--json` envelope of `status` with no
 /// game (`status`; `data` is `configured`, `service`, `account`).
@@ -1160,7 +1174,42 @@ fn game_files_layout(legacy_root: Option<&str>) -> Result<gamefiles::Layout> {
     }
 }
 
-fn game_files_options(host: &Host, layout: gamefiles::Layout) -> Result<engine::Options> {
+/// Parse the `expect_build_ids` and `expect_abi` arguments of the `_expecting` functions:
+/// `expect_build_ids` is a JSON array of the build ids this host accepts (compared without
+/// regard to case; any one matching passes), or null for none; `expect_abi` is the runtime
+/// ABI this host accepts (compared exactly), or null for none. An invalid array, or an
+/// element that is not a string, is a usage error.
+fn parse_expectations(
+    expect_build_ids: Option<&str>,
+    expect_abi: Option<&str>,
+) -> Result<(Vec<String>, Option<String>)> {
+    let build_ids = match expect_build_ids {
+        None => Vec::new(),
+        Some(raw) => {
+            let parsed: Vec<String> = serde_json::from_str(raw).map_err(|_| {
+                Error::Usage(format!(
+                    "expect_build_ids is not a JSON array of strings: {raw}"
+                ))
+            })?;
+            if parsed.iter().any(|id| id.is_empty()) {
+                return Err(Error::Usage("expect_build_ids has an empty string".into()));
+            }
+            parsed
+        }
+    };
+    let abi = match expect_abi {
+        None | Some("") => None,
+        Some(value) => Some(value.to_string()),
+    };
+    Ok((build_ids, abi))
+}
+
+fn game_files_options(
+    host: &Host,
+    layout: gamefiles::Layout,
+    expect_build_ids: Vec<String>,
+    expect_abi: Option<String>,
+) -> Result<engine::Options> {
     let mut options = engine::Options {
         protected: protected_saves(host)?,
         layout,
@@ -1170,6 +1219,8 @@ fn game_files_options(host: &Host, layout: gamefiles::Layout) -> Result<engine::
     if chunk > 0 {
         options.chunk = chunk;
     }
+    options.expect_build_ids = expect_build_ids;
+    options.expect_abi = expect_abi;
     Ok(options)
 }
 
@@ -1255,17 +1306,14 @@ fn with_game_source<T>(
 ) -> Result<T> {
     let store = LocalStore::new(AppDirs::from_vars(&host.vars));
     let creds = HostCreds(host.clone());
-    let config = store.load_config()?.ok_or(Error::NotSetUp)?;
-    let opened = service::open_game_source(
-        &config,
+    let opened = service::open_game_files_source(
+        &store,
         &creds,
         transport_for(host),
         stamp::now,
         &host.clients,
     )?;
-    service::storing_rotation(opened.tokens.as_ref(), &config, &creds, || {
-        work(opened.source.as_ref())
-    })
+    service::storing_game_rotation(&opened, &creds, || work(opened.source.as_ref()))
 }
 
 /// What a game-file download would do: reads the app's manifest from the service and compares
@@ -1289,7 +1337,7 @@ pub unsafe extern "C" fn save_relay_game_files_plan(
             text(dest_dir, "dest_dir")?,
             text(state_dir, "state_dir")?,
         );
-        plan_game_files(app_id, dest, state, None)
+        plan_game_files(app_id, dest, state, None, Vec::new(), None)
     })
 }
 
@@ -1315,7 +1363,7 @@ pub unsafe extern "C" fn save_relay_game_files_plan_legacy(
             text(state_dir, "state_dir")?,
             text(legacy_root, "legacy_root")?,
         );
-        plan_game_files(app_id, dest, state, Some(root))
+        plan_game_files(app_id, dest, state, Some(root), Vec::new(), None)
     })
 }
 
@@ -1324,9 +1372,16 @@ fn plan_game_files(
     dest: &str,
     state: &str,
     legacy_root: Option<&str>,
+    expect_build_ids: Vec<String>,
+    expect_abi: Option<String>,
 ) -> Result<String> {
     let host = host()?;
-    let options = game_files_options(&host, game_files_layout(legacy_root)?)?;
+    let options = game_files_options(
+        &host,
+        game_files_layout(legacy_root)?,
+        expect_build_ids,
+        expect_abi,
+    )?;
     let plan = with_game_source(&host, |source| {
         engine::plan(
             source,
@@ -1362,7 +1417,7 @@ pub unsafe extern "C" fn save_relay_game_files_download(
             text(dest_dir, "dest_dir")?,
             text(state_dir, "state_dir")?,
         );
-        download_game_files(app_id, dest, state, None)
+        download_game_files(app_id, dest, state, None, Vec::new(), None)
     })
 }
 
@@ -1389,7 +1444,145 @@ pub unsafe extern "C" fn save_relay_game_files_download_legacy(
             text(state_dir, "state_dir")?,
             text(legacy_root, "legacy_root")?,
         );
-        download_game_files(app_id, dest, state, Some(root))
+        download_game_files(app_id, dest, state, Some(root), Vec::new(), None)
+    })
+}
+
+/// `save_relay_game_files_plan` with build id and ABI expectations: `expect_build_ids` is a
+/// JSON array of the build ids this host accepts (compared without regard to case; any one
+/// matching passes), or null for none; `expect_abi` is the runtime ABI this host accepts
+/// (compared exactly), or null for none. A manifest whose `build_id` or `nx_game_abi` is not
+/// one the host accepts is refused (`incompatible_game_files`, class `fatal`) before any
+/// range request.
+///
+/// # Safety
+/// Each pointer is null (refused) or a NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn save_relay_game_files_plan_expecting(
+    app_id: *const c_char,
+    dest_dir: *const c_char,
+    state_dir: *const c_char,
+    expect_build_ids: *const c_char,
+    expect_abi: *const c_char,
+) -> *mut c_char {
+    guard("game-files-plan", || {
+        let (app_id, dest, state) = (
+            text(app_id, "app_id")?,
+            text(dest_dir, "dest_dir")?,
+            text(state_dir, "state_dir")?,
+        );
+        let (expect_build_ids, expect_abi) = parse_expectations(
+            optional_text(expect_build_ids, "expect_build_ids")?,
+            optional_text(expect_abi, "expect_abi")?,
+        )?;
+        plan_game_files(app_id, dest, state, None, expect_build_ids, expect_abi)
+    })
+}
+
+/// `save_relay_game_files_plan_legacy` with build id and ABI expectations, for an app whose
+/// files sit in a legacy folder the host names (see `save_relay_game_files_plan_legacy`).
+/// Same rules as `save_relay_game_files_plan_expecting`.
+///
+/// # Safety
+/// Each pointer is null (refused) or a NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn save_relay_game_files_plan_legacy_expecting(
+    app_id: *const c_char,
+    dest_dir: *const c_char,
+    state_dir: *const c_char,
+    legacy_root: *const c_char,
+    expect_build_ids: *const c_char,
+    expect_abi: *const c_char,
+) -> *mut c_char {
+    guard("game-files-plan", || {
+        let (app_id, dest, state, root) = (
+            text(app_id, "app_id")?,
+            text(dest_dir, "dest_dir")?,
+            text(state_dir, "state_dir")?,
+            text(legacy_root, "legacy_root")?,
+        );
+        let (expect_build_ids, expect_abi) = parse_expectations(
+            optional_text(expect_build_ids, "expect_build_ids")?,
+            optional_text(expect_abi, "expect_abi")?,
+        )?;
+        plan_game_files(
+            app_id,
+            dest,
+            state,
+            Some(root),
+            expect_build_ids,
+            expect_abi,
+        )
+    })
+}
+
+/// `save_relay_game_files_download` with build id and ABI expectations: `expect_build_ids`
+/// is a JSON array of the build ids this host accepts (compared without regard to case; any
+/// one matching passes), or null for none; `expect_abi` is the runtime ABI this host accepts
+/// (compared exactly), or null for none. The arguments are parsed before the download claims
+/// its run slot, so a bad `expect_build_ids` answers "usage" without touching the progress.
+/// A manifest whose `build_id` or `nx_game_abi` is not one the host accepts is refused
+/// (`incompatible_game_files`, class `fatal`) before any range request.
+///
+/// # Safety
+/// As `save_relay_game_files_plan`.
+#[no_mangle]
+pub unsafe extern "C" fn save_relay_game_files_download_expecting(
+    app_id: *const c_char,
+    dest_dir: *const c_char,
+    state_dir: *const c_char,
+    expect_build_ids: *const c_char,
+    expect_abi: *const c_char,
+) -> *mut c_char {
+    guard("game-files-download", || {
+        let (app_id, dest, state) = (
+            text(app_id, "app_id")?,
+            text(dest_dir, "dest_dir")?,
+            text(state_dir, "state_dir")?,
+        );
+        let (expect_build_ids, expect_abi) = parse_expectations(
+            optional_text(expect_build_ids, "expect_build_ids")?,
+            optional_text(expect_abi, "expect_abi")?,
+        )?;
+        download_game_files(app_id, dest, state, None, expect_build_ids, expect_abi)
+    })
+}
+
+/// `save_relay_game_files_download_legacy` with build id and ABI expectations, for an app
+/// whose files sit in a legacy folder the host names (see
+/// `save_relay_game_files_download_legacy`). Same rules as
+/// `save_relay_game_files_download_expecting`.
+///
+/// # Safety
+/// As `save_relay_game_files_plan`.
+#[no_mangle]
+pub unsafe extern "C" fn save_relay_game_files_download_legacy_expecting(
+    app_id: *const c_char,
+    dest_dir: *const c_char,
+    state_dir: *const c_char,
+    legacy_root: *const c_char,
+    expect_build_ids: *const c_char,
+    expect_abi: *const c_char,
+) -> *mut c_char {
+    guard("game-files-download", || {
+        let (app_id, dest, state, root) = (
+            text(app_id, "app_id")?,
+            text(dest_dir, "dest_dir")?,
+            text(state_dir, "state_dir")?,
+            text(legacy_root, "legacy_root")?,
+        );
+        let (expect_build_ids, expect_abi) = parse_expectations(
+            optional_text(expect_build_ids, "expect_build_ids")?,
+            optional_text(expect_abi, "expect_abi")?,
+        )?;
+        download_game_files(
+            app_id,
+            dest,
+            state,
+            Some(root),
+            expect_build_ids,
+            expect_abi,
+        )
     })
 }
 
@@ -1398,12 +1591,19 @@ fn download_game_files(
     dest: &str,
     state: &str,
     legacy_root: Option<&str>,
+    expect_build_ids: Vec<String>,
+    expect_abi: Option<String>,
 ) -> Result<String> {
     let (host, _run, stop) = claim_download(Some(app_id))?;
     let mut observe = |progress: &Progress| {
         *lock(&GAME_FILES_PROGRESS) = Some(progress.clone());
     };
-    let options = game_files_options(&host, game_files_layout(legacy_root)?)?;
+    let options = game_files_options(
+        &host,
+        game_files_layout(legacy_root)?,
+        expect_build_ids,
+        expect_abi,
+    )?;
     let done = with_game_source(&host, |source| {
         engine::run(
             source,
