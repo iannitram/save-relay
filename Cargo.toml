@@ -88,8 +88,12 @@ poly1305 = { version = "0.9", optional = true, features = ["zeroize"] }
 sha2-hub = { package = "sha2", version = "0.11", optional = true, features = ["zeroize"] }
 
 # Handle-relative, no-follow file operations for the game-file engine (src/gamefiles/fsx.rs).
-[target.'cfg(unix)'.dependencies]
+[target.'cfg(all(unix, not(target_os = "horizon")))'.dependencies]
 rustix = { version = "1.1", features = ["fs"] }
+
+# `std` has no `AtomicU64` where the target has no 64-bit atomics (the 3DS): `src/lock.rs`.
+[target.'cfg(not(target_has_atomic = "64"))'.dependencies]
+portable-atomic = { version = "1.15", default-features = false, features = ["fallback"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_UI_Shell"] }
