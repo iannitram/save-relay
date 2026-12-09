@@ -27,6 +27,7 @@ permissions:
 # (repository setting: approval for all external contributors), so a stranger's pull request never
 # runs on the Mac mini unreviewed; and a pull request from a fork always uses hosted macos-latest,
 # so code from outside this repository never runs on the Mac mini even after approval.
+# Exception: the `keyring` job's macOS leg swaps the default keychain, so it stays on hosted macOS.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
