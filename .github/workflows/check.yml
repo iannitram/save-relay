@@ -401,6 +401,10 @@ jobs:
     container:
       image: devkitpro/devkitarm:20260610
     timeout-minutes: 45
+    # The container's default shell is sh, which has no `set -o pipefail`.
+    defaults:
+      run:
+        shell: bash
     env:
       NIGHTLY: nightly-2026-10-19
       CARGO_3DS_VERSION: 0.1.5
