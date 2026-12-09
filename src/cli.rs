@@ -1638,9 +1638,9 @@ fn panel_command(port: Option<u16>, open: bool, json: bool, stdout: &mut dyn Wri
         let mut sink = out.borrow_mut();
         let _ = writeln!(sink, "{line}");
     };
-    let run_line = |args: &[String]| -> (i32, Vec<u8>) {
+    let run_line = |args: &[String], mut stdin: &[u8]| -> (i32, Vec<u8>) {
         let mut captured = Vec::new();
-        let code = run(args, &mut std::io::empty(), &mut captured);
+        let code = run(args, &mut stdin, &mut captured);
         (code, captured)
     };
     match crate::panel::serve(port, open, &announce, &run_line) {
@@ -2519,7 +2519,7 @@ fn sign_in_client(
 fn sign_in_message(service: Service, pending: &Pending) -> String {
     match (service, &pending.user_code) {
         (Service::Gdrive, Some(code)) => format!(
-            "On a phone or computer, open {} and enter {code}. Then run setup --service gdrive --finish.",
+            "On a phone or computer, open {} and enter {code}. Then the panel finishes sign-in by itself; on the command line, run save-relay setup --service gdrive --finish.",
             pending.url
         ),
         _ => format!(

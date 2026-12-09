@@ -1,0 +1,31 @@
+/* The sign-in view's code field and Finish button, kept apart from app.css (pinned by
+   decky/src/qam-fit.test.tsx) and loaded after it by both shells. */
+.signin-finish {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  align-items: flex-end;
+  margin-top: 24px;
+}
+.signin-finish .qr-label {
+  flex-basis: 100%;
+}
+.field {
+  box-sizing: border-box;
+  font: inherit;
+  font-size: 22px;
+  line-height: 28px;
+  min-height: 64px;
+  min-width: 0;
+  flex: 1 1 240px;
+  padding: 0 16px;
+  color: var(--ink);
+  background: var(--surface-raised);
+  border: 2px solid var(--border);
+  border-radius: 14px;
+}
+.field:focus-visible,
+.field[data-focused] {
+  outline: 6px solid var(--focus);
+  outline-offset: 4px;
+}
