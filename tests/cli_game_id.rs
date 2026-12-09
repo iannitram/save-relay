@@ -3,7 +3,7 @@
 
 use save_relay::cli::run_with;
 use save_relay::creds::MemoryStore;
-use save_relay::local::LocalStore;
+use save_relay::local::{GameRecord, LocalStore};
 use save_relay::manifest::{check_id, Manifest};
 use save_relay::platform::{AppDirs, PathVars};
 use save_relay::remote::{MemoryRemote, Remote};
@@ -245,4 +245,71 @@ fn manifest_validate_messages_are_unchanged() {
         check_id("../../x"),
         Err(Error::ManifestInvalid(_))
     ));
+}
+
+#[test]
+fn a_3ds_game_has_no_slots() {
+    let remote = Arc::new(MemoryRemote::new());
+    let machine = Machine::new(&remote);
+    machine.setup("tablet");
+    let before = snapshot(&machine.root);
+    let server_before = remote.file_paths();
+
+    for line in [
+        "pull 3ds-00040000e00abc00 --slot 1",
+        "status 3ds-00040000e00abc00 --slot 10",
+        "pull 3ds-00040000e00abc00-slot-2",
+    ] {
+        let (code, envelope) = machine.json(line, T0 + 60);
+        assert_eq!(code, 2, "{line}: {envelope}");
+        assert_eq!(envelope["error"]["code"], "usage", "{line}: {envelope}");
+        assert!(
+            envelope["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("a 3DS game has no slots"),
+            "{line}: {envelope}"
+        );
+    }
+    assert_eq!(
+        snapshot(&machine.root),
+        before,
+        "no file was read or written"
+    );
+    assert_eq!(remote.file_paths(), server_before, "no server change");
+}
+
+#[test]
+fn a_remembered_3ds_manifest_is_checked_against_the_contract() {
+    let remote = Arc::new(MemoryRemote::new());
+    let machine = Machine::new(&remote);
+    machine.setup("tablet");
+    // Format 1 with no strict_scope is not the 3DS contract (format 2 with strict_scope).
+    let manifest: Manifest = serde_json::from_str(
+        r#"{"format":1,"id":"3ds-00040000e00abc00","name":"Bad",
+            "saves_from":"launcher","saves":{},"include":["**/*.sav"]}"#,
+    )
+    .unwrap();
+    machine
+        .store
+        .save_game(&GameRecord {
+            manifest,
+            saves_dir: None,
+        })
+        .unwrap();
+    let saves = machine.root.join("saves");
+    let line = format!(
+        "status 3ds-00040000e00abc00 --saves-dir {}",
+        saves.display()
+    );
+    let (code, envelope) = machine.json(&line, T0 + 60);
+    assert_eq!(code, 2, "{envelope}");
+    assert_eq!(envelope["error"]["code"], "manifest_invalid", "{envelope}");
+    assert!(
+        envelope["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("a 3DS game is format 2 with strict_scope"),
+        "{envelope}"
+    );
 }

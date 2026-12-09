@@ -772,6 +772,10 @@ mod free_space_tests {
     use super::*;
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "Miri has no statfs syscall, so free_bytes_near cannot ask the file system"
+    )]
     fn free_space_is_reported_for_a_folder_and_for_one_not_made_yet() {
         let here = std::env::temp_dir();
         let free = free_bytes_near(&here).expect("this system reports free space");

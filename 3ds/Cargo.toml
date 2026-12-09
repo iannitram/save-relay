@@ -24,11 +24,11 @@ save-relay = { path = "..", default-features = false }
 # libcurl with mbedTLS: on the console, devkitPro's 3ds-curl and 3ds-mbedtls portlibs.
 curl-sys = { version = "0.4", default-features = false }
 libc = "0.2"
+log = "0.4"
 
 [target.'cfg(target_os = "horizon")'.dependencies]
 # libctru bindings (rust3ds, Zlib). Pinned to the commit Cloudpoint builds against.
 ctru-sys = { git = "https://github.com/rust3ds/ctru-rs", rev = "618776d02995444b00b84a5518240f16ea9c2c5e" }
-log = "0.4"
 
 [package.metadata.cargo-3ds]
 romfs_dir = "romfs"

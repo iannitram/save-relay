@@ -329,15 +329,39 @@ mod tests {
     #[test]
     #[ignore]
     fn keyring_round_trip() {
+        /// Removes the account when dropped, so a failed assertion still cleans up. Deleting a
+        /// missing account is fine, so the successful path is guarded too.
+        struct Account<'a> {
+            store: &'a KeyringStore,
+            name: String,
+        }
+        impl Drop for Account<'_> {
+            fn drop(&mut self) {
+                let _ = self.store.delete(&self.name);
+            }
+        }
+
         let store = KeyringStore::new();
-        let account = format!("save-relay-test-{}@throwaway.invalid", std::process::id());
-        assert!(store.get(&account).unwrap().is_none());
-        store.set(&account, &Secret::new("first")).unwrap();
-        assert_eq!(store.get(&account).unwrap().unwrap().expose(), "first");
-        store.set(&account, &Secret::new("second")).unwrap();
-        assert_eq!(store.get(&account).unwrap().unwrap().expose(), "second");
-        store.delete(&account).unwrap();
-        assert!(store.get(&account).unwrap().is_none());
-        store.delete(&account).unwrap();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let unique = format!(
+            "save-relay-test-{}-{nanos}@throwaway.invalid",
+            std::process::id()
+        );
+        let account = Account {
+            store: &store,
+            name: unique,
+        };
+        let name = account.name.as_str();
+        assert!(store.get(name).unwrap().is_none());
+        store.set(name, &Secret::new("first")).unwrap();
+        assert_eq!(store.get(name).unwrap().unwrap().expose(), "first");
+        store.set(name, &Secret::new("second")).unwrap();
+        assert_eq!(store.get(name).unwrap().unwrap().expose(), "second");
+        store.delete(name).unwrap();
+        assert!(store.get(name).unwrap().is_none());
+        store.delete(name).unwrap();
     }
 }

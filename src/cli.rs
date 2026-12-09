@@ -107,6 +107,11 @@ impl GameArg {
             .filter(|(_, slot)| (1..=10).any(|n| *slot == n.to_string()))
             .map(|(base, _)| base)
             .unwrap_or(&self.id);
+        if base_id != self.id && crate::threeds::layout::is_title_game(base_id) {
+            return Err(Error::Usage(format!(
+                "a 3DS game has no slots: '{base_id}' is one title and one relay game"
+            )));
+        }
         let record = store.load_game(&self.id)?;
         let mut manifest = match &self.manifest {
             Some(path) => {
@@ -128,6 +133,12 @@ impl GameArg {
             },
         };
         manifest.id = self.id.clone();
+        // A remembered manifest is not validated when it is read back, so a 3DS game's is
+        // checked against the contract here (a `--manifest` one was checked by `from_json`).
+        if crate::threeds::layout::is_title_game(&manifest.id) {
+            crate::threeds::layout::check_manifest(&manifest)
+                .map_err(|refused| Error::ManifestInvalid(refused.0))?;
+        }
         let saves_dir = match &self.saves_dir {
             Some(folder) => folder.clone(),
             None if manifest.saves_from.is_some() => {

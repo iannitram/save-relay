@@ -98,6 +98,31 @@ fn files_of(published: &Published) -> Vec<String> {
         .collect()
 }
 
+/// Write a `published-at` into a build folder's `hub-build.json`, to rank it deterministically.
+fn set_published_at(dir: &Path, at: u64) {
+    fs::write(
+        dir.join("hub-build.json"),
+        format!("{{\"published-at\":{at}}}"),
+    )
+    .unwrap();
+}
+
+/// A build folder whose manifest does not parse: the hub must leave it alone.
+fn broken_build(hub: &Path, name: &str, at: u64) {
+    let dir = app_os(hub).join(name);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("manifest.json"), b"{not a manifest").unwrap();
+    set_published_at(&dir, at);
+}
+
+/// Publish a valid build, then date it, so a test can rank it against another.
+fn valid_build_at(hub: &Path, folders: &Folders, name: &str, marker: u8, at: u64) -> String {
+    let install = install_folder(folders, name, 10, marker);
+    let published = publish(hub, APP, OS, &install, None).unwrap();
+    set_published_at(&published.build_dir, at);
+    published.build_name
+}
+
 #[test]
 fn publishing_writes_the_manifest_last_and_copies_the_files() {
     let folders = Folders::new();
@@ -327,6 +352,104 @@ fn a_folder_supplied_manifest_listing_the_hubs_logs_is_refused() {
         let error = publish(&hub, APP, OS, &source, None).unwrap_err();
         assert!(dir_empty_or_absent(&app_os(&hub)), "{path}: {error}");
     }
+}
+
+#[test]
+fn prune_counts_only_valid_builds_and_leaves_a_broken_folder_alone() {
+    let folders = Folders::new();
+    let hub = folders.path("hub");
+    // A broken folder older than every valid build: it must not use up one of the two slots.
+    broken_build(&hub, "0000000000000000", 1);
+
+    let mut names = Vec::new();
+    for marker in 1..=3u8 {
+        let install = install_folder(&folders, &format!("install{marker}"), 10, marker);
+        let published = publish(&hub, APP, OS, &install, None).unwrap();
+        names.push(published.build_name.clone());
+        assert_eq!(published.pruned.len(), usize::from(marker == 3));
+        if marker == 3 {
+            assert_eq!(published.pruned, [names[0].clone()]);
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!app_os(&hub).join(&names[0]).exists());
+    assert!(app_os(&hub).join(&names[1]).exists());
+    assert!(app_os(&hub).join(&names[2]).exists());
+    assert!(
+        app_os(&hub)
+            .join("0000000000000000/manifest.json")
+            .is_file(),
+        "a broken build folder is left alone"
+    );
+}
+
+#[test]
+fn prune_never_deletes_the_build_it_just_published() {
+    let folders = Folders::new();
+    let hub = folders.path("hub");
+    // Date the two older builds after the new one, so the just-published build ranks oldest.
+    let future = u64::MAX / 2;
+    let older = valid_build_at(&hub, &folders, "older", 1, future);
+    let older_still = valid_build_at(&hub, &folders, "older-still", 2, future + 1);
+
+    let install = install_folder(&folders, "just", 10, 3);
+    let published = publish(&hub, APP, OS, &install, None).unwrap();
+
+    assert!(
+        app_os(&hub).join(&published.build_name).exists(),
+        "the build just published is never deleted"
+    );
+    assert_eq!(published.pruned, vec![older.clone()]);
+    assert!(app_os(&hub).join(&older_still).exists());
+}
+
+#[test]
+fn prune_keeps_both_valid_builds_when_a_broken_folder_ranks_between_them() {
+    let folders = Folders::new();
+    let hub = folders.path("hub");
+    let old = valid_build_at(&hub, &folders, "old", 1, 10);
+    // A broken folder newer than the old valid build: with two valid builds it must not cause a
+    // valid build to be deleted.
+    broken_build(&hub, "0000000000000000", 20);
+
+    let install = install_folder(&folders, "new", 10, 2);
+    let published = publish(&hub, APP, OS, &install, None).unwrap();
+
+    assert!(app_os(&hub).join(&old).exists(), "a valid build is kept");
+    assert!(app_os(&hub).join(&published.build_name).exists());
+    assert!(published.pruned.is_empty(), "{:?}", published.pruned);
+    assert!(app_os(&hub)
+        .join("0000000000000000/manifest.json")
+        .is_file());
+}
+
+#[test]
+fn prune_keeps_the_two_newest_valid_builds_past_a_newer_broken_folder() {
+    let folders = Folders::new();
+    let hub = folders.path("hub");
+    let oldest = valid_build_at(&hub, &folders, "oldest", 1, 10);
+    let previous = valid_build_at(&hub, &folders, "previous", 2, 20);
+    // A broken folder newer than both valid builds: if it were counted it would take one of the
+    // two kept slots and push out a valid build. It is left alone instead.
+    broken_build(&hub, "0000000000000000", 30);
+
+    let install = install_folder(&folders, "new", 10, 3);
+    let published = publish(&hub, APP, OS, &install, None).unwrap();
+    // Date the just-published build after the broken folder, so it is the newest valid build.
+    set_published_at(&published.build_dir, 40);
+
+    // The two newest valid builds stay: the one just published and the one before it.
+    assert!(app_os(&hub).join(&published.build_name).exists());
+    assert!(app_os(&hub).join(&previous).exists());
+    // The oldest valid build is the one deleted, and the only name in `pruned`.
+    assert_eq!(published.pruned, vec![oldest.clone()]);
+    assert!(!app_os(&hub).join(&oldest).exists());
+    // The broken folder still exists and is untouched.
+    assert!(app_os(&hub).join("0000000000000000").is_dir());
+    assert_eq!(
+        fs::read(app_os(&hub).join("0000000000000000/manifest.json")).unwrap(),
+        b"{not a manifest"
+    );
 }
 
 #[test]
