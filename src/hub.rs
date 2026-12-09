@@ -30,12 +30,15 @@
 //!   operation `Pair` or `Files`, the target `HostOs` and the device name; `REQUEST_TIMEOUT`
 //!   before the header, `IO_TIMEOUT` for `Files` transfers, paired-device enforcement, and a
 //!   `RequestHandler` trait for pluggable handlers).
+//! - `host`: what a running hub reports (`RequestRecord` and its one-line display, never the
+//!   pairing digits; `HostStatus`), and the `RequestHook` a routed request is reported to once.
 //!
 //! Failures are `Error::Hub`, or `Error::Pairing(PairFailure)` for a pairing that ended without
 //! a peer; both are code `hub`, and a message never carries a key or a file's bytes.
 
 pub mod channel;
 pub mod discover;
+pub mod host;
 pub mod net;
 pub mod pair;
 pub mod peers;
@@ -49,6 +52,7 @@ pub use channel::{
     ChannelWire, CHUNK_SIZE, SAVE_RELAY_CHANNEL_TAG,
 };
 pub use discover::{announce, discover, Announcement, Found, SERVICE};
+pub use host::{HostStatus, RequestHook, RequestRecord};
 pub use net::{is_home_network, local_home_address, local_tailnet_address, pick_listen_addresses};
 pub use pair::{
     pair_device_in, pair_failure, pair_hub_in, DeviceAttempt, PairWire, PAIR_VERSION,
@@ -56,9 +60,9 @@ pub use pair::{
 };
 pub use peers::{add_peer, find_peer, peers_path, read_peers, remove_peer, Peer, PEERS_FILE};
 pub use service::{
-    connect, name_ok, read_route, serve_request, serve_request_reported, write_route, Operation,
-    RequestHandler, RequestReport, RouteWire, MAX_DEVICE_NAME_LEN, REQUEST_TIMEOUT,
-    SAVE_RELAY_ROUTE_PREFIX, UNPAIRED_DEVICE,
+    connect, name_ok, read_route, serve_request, serve_request_hooked, serve_request_reported,
+    write_route, Operation, RequestHandler, RequestReport, RouteWire, MAX_DEVICE_NAME_LEN,
+    REQUEST_TIMEOUT, SAVE_RELAY_ROUTE_PREFIX, UNPAIRED_DEVICE,
 };
 pub use session::{
     Clock, PairingSession, Refused, SystemClock, WaitingDevice, CODE_LIFETIME, MAX_FAILED_ATTEMPTS,
