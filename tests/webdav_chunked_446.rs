@@ -10,7 +10,7 @@
 use save_relay::creds::Secret;
 use save_relay::http::{Request, Response, Transport};
 use save_relay::remote::Precondition;
-use save_relay::webdav::{MIN_CHUNK, WebDav};
+use save_relay::webdav::{WebDav, MIN_CHUNK};
 use save_relay::{Error, Result};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
