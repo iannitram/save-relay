@@ -112,6 +112,12 @@ class SaveRelay(
     fun signOut(): String = take(nativeSignOut())
 
     /**
+     * Turns save sync off (`sync-off`): the sync setup is forgotten, but a game-files setup
+     * record keeps game-file installs working. Save-sync calls answer `not_set_up`.
+     */
+    fun syncOff(): String = take(nativeSyncOff())
+
+    /**
      * Whether this device is set up, for which service and account (`status` with no game:
      * `data.configured`, `data.service`, `data.account`). Reads no credential and no network.
      */
@@ -389,6 +395,8 @@ class SaveRelay(
     private external fun nativeWhereOpen(): Long
 
     private external fun nativeSignOut(): Long
+
+    private external fun nativeSyncOff(): Long
 
     private external fun nativeAccountStatus(): Long
 

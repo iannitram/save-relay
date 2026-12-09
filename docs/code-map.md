@@ -273,6 +273,7 @@ The JSON records `LocalStore` writes, and `steam/cloud.json` through the same wr
 | `save_relay_restore(manifest_json, saves_dir, entry)` | `restore` | same |
 | `save_relay_where_open()` | `where` | same (`where` is a Swift keyword, hence the name) |
 | `save_relay_sign_out()` | `sign-out` | same; credentials go through `cred_delete` |
+| `save_relay_sync_off()` | `sync-off` | same; keeps a game-files setup record and account, so game-file installs keep working through `cred_get`; saves and remembered games stay |
 | `save_relay_account_status()` | `status` | global `status` (no game); same |
 | `save_relay_sign_in_start(service, redirect_uri, device, root)` | `setup` | same; Android foreground retry (#306) not released |
 | `save_relay_sign_in_finish(redirect_url)` | `setup` | same |
@@ -431,7 +432,7 @@ A wrapped game has no launcher: at `conflict` or `held`, `wrap` writes a pending
 
 ## Tests and CI
 
-129 integration test files in `tests/`, plus inline test modules in `src/hub/channel.rs`, `src/hub/net.rs`, `src/hub/pair.rs`, `src/hub/peers.rs`, `src/hub/service.rs`, `src/hub/session.rs`, `src/hub/stream.rs`, `src/sync.rs`, `src/transfer.rs`, `src/cli/game_files.rs`, `src/gamefiles/engine.rs`, `src/gamefiles/fsx.rs`, `src/error.rs`, `src/ffi.rs`, `src/clients.rs`, `src/gdrive.rs`, `src/platform.rs`, `src/creds.rs` and `src/creds/wipe.rs` (the wipe tests always, the keyring tests only with feature `keyring`) and `src/wrap.rs` (only on Windows).
+130 integration test files in `tests/`, plus inline test modules in `src/hub/channel.rs`, `src/hub/net.rs`, `src/hub/pair.rs`, `src/hub/peers.rs`, `src/hub/service.rs`, `src/hub/session.rs`, `src/hub/stream.rs`, `src/sync.rs`, `src/transfer.rs`, `src/cli/game_files.rs`, `src/gamefiles/engine.rs`, `src/gamefiles/fsx.rs`, `src/error.rs`, `src/ffi.rs`, `src/clients.rs`, `src/gdrive.rs`, `src/platform.rs`, `src/creds.rs` and `src/creds/wipe.rs` (the wipe tests always, the keyring tests only with feature `keyring`) and `src/wrap.rs` (only on Windows).
 
 | Area | Test files |
 |---|---|
