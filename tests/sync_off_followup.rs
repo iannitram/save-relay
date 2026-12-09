@@ -1,14 +1,18 @@
 //! Locked tests for issue #569:
 //! - `FileStore::retain` wipes removed entries (K8) and removes the file when empty.
 //! - `sign-out` reports failed deletes (including the game-files account from `clear_game_files_sign_in`)
-//!   after clearing config, game-files setup, and every deletable account.
+//!   after clearing the game-files setup and every deletable account; a failed delete keeps the config
+//!   so sign-out can be retried.
 
 use save_relay::creds::{CredentialStore, FileStore, Secret};
+#[cfg(feature = "http")]
 use save_relay::{Error, Result};
+#[cfg(feature = "http")]
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(feature = "http")]
 use std::sync::Mutex;
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
