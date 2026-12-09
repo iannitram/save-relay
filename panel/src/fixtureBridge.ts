@@ -68,6 +68,14 @@ function pick(command: ApiCommand, args: ApiArgs, added: Set<number>): unknown {
     case "answer":
       return answer;
     case "setup":
+      if (args.finish) {
+        const service = String(args.service);
+        return {
+          ok: true,
+          command,
+          data: { service, server: service, user: "player@example.com", device: "amd-handheld", root: "SaveRelay", credential_store: "secret-service" },
+        };
+      }
       return args.service === "dropbox" ? setupDropbox : setupGdrive;
     default:
       return {

@@ -44,7 +44,9 @@ async function press(button: number) {
 }
 
 it("loads the real panel through callable(run), navigates by controller, and reads pictures", async () => {
-  host.run.mockImplementation(async (command: string, args: { game?: string }) => {
+  host.run.mockImplementation(async (command: string, args: { game?: string; finish?: boolean }) => {
+    // `setup --finish` for Google waits until the code is entered on a phone: here, never.
+    if (command === "setup" && args.finish) return new Promise<string>(() => undefined);
     const fixture = command === "where" ? where : command === "history" ? history
       : command === "setup" ? setup : { ...status, data: { ...status.data, game: args.game } };
     return JSON.stringify(fixture);
@@ -79,6 +81,8 @@ it("loads the real panel through callable(run), navigates by controller, and rea
   await press(10); // Back -> Google Drive
   await press(1);
   expect(host.run).toHaveBeenCalledWith("setup", { service: "gdrive", "no-browser": true });
+  expect(host.run).toHaveBeenCalledWith("setup", { service: "gdrive", finish: true });
+  expect(container.textContent).toContain("Waiting for you to finish on your phone");
   expect(container.querySelector('svg[role="img"]')).not.toBeNull();
   expect(container.querySelector("style")?.textContent).not.toMatch(/(?:^|\})\s*(?:body|header|:root)\s*\{/);
   const scopedCss = container.querySelector("style")?.textContent ?? "";

@@ -73,8 +73,9 @@ fn both_wrappers_and_the_jni_shim_reach_the_call() {
         .nth(1)
         .expect("SaveRelay.kt lacks companion object");
     assert!(
-        companion
-            .contains("@JvmStatic\n        fun interfaceVersion(): Int = nativeInterfaceVersion()"),
+        companion.contains(
+            "@JvmStatic\n        fun interfaceVersion(): Int {\n            SaveRelayLibrary.ensureLoaded()\n            return nativeInterfaceVersion()\n        }"
+        ),
         "SaveRelay.interfaceVersion() must be callable before creating a SaveRelay"
     );
     assert!(

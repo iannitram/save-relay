@@ -28,6 +28,7 @@
 //! save-relay game-files download <app-id> --dest <dir> --state <dir> [--chunk <bytes>] [--retries <n>] [--legacy-root <root>] [--json]
 //! save-relay game-files cleanup  --state <dir> [--json]
 //! save-relay game-files manifest <app-id> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>] [--json]
+//! save-relay game-files publish  <app-id> <os> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>] [--json]
 //! save-relay help | --help | -h
 //! save-relay version | --version | -V
 //! ```
@@ -263,8 +264,8 @@ pub enum Command {
         port: Option<u16>,
         open: bool,
     },
-    /// #310, #485: `game-files plan|download|cleanup|manifest`, the installer engine from the
-    /// command line.
+    /// #310, #485, #328: `game-files plan|download|cleanup|manifest|publish`, the installer
+    /// engine from the command line.
     GameFiles(GameFilesCommand),
     Help,
     Version,
@@ -1074,6 +1075,7 @@ Commands:
   game-files download <app-id> --dest <dir> --state <dir> [--chunk <bytes>] [--retries <n>] [--legacy-root <root>]
   game-files cleanup  --state <dir>
   game-files manifest <app-id> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>]
+  game-files publish  <app-id> <os> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>]
   setup   [nextcloud] (--server|--url) <url> --user <name> [--password-stdin] [--device <name>] [--root <folder>]
           (reads the app password from the first line of standard input)
   setup   (gdrive|dropbox | --service gdrive|dropbox) [--no-browser | --finish] [--device <name>] [--root <folder>]
@@ -1636,9 +1638,9 @@ fn panel_command(port: Option<u16>, open: bool, json: bool, stdout: &mut dyn Wri
         let mut sink = out.borrow_mut();
         let _ = writeln!(sink, "{line}");
     };
-    let run_line = |args: &[String]| -> (i32, Vec<u8>) {
+    let run_line = |args: &[String], mut stdin: &[u8]| -> (i32, Vec<u8>) {
         let mut captured = Vec::new();
-        let code = run(args, &mut std::io::empty(), &mut captured);
+        let code = run(args, &mut stdin, &mut captured);
         (code, captured)
     };
     match crate::panel::serve(port, open, &announce, &run_line) {
@@ -2200,6 +2202,7 @@ fn sign_out(cx: &Context) -> Result<Outcome> {
     }
     clear_game_files_sign_in(cx.store, cx.creds)?;
     cx.store.clear_config()?;
+    cx.store.clear_all_mark_waiting()?;
     Ok(outcome(
         "sign-out",
         &serde_json::json!({}),
@@ -2271,6 +2274,7 @@ fn sync_off(cx: &Context) -> Result<Outcome> {
 
     cx.store.clear_config()?;
     cx.store.clear_all_push_waiting()?;
+    cx.store.clear_all_mark_waiting()?;
     cx.store.clear_all_sessions()?;
     cx.store.clear_all_pending()?;
 
@@ -2515,7 +2519,7 @@ fn sign_in_client(
 fn sign_in_message(service: Service, pending: &Pending) -> String {
     match (service, &pending.user_code) {
         (Service::Gdrive, Some(code)) => format!(
-            "On a phone or computer, open {} and enter {code}. Then run setup --service gdrive --finish.",
+            "On a phone or computer, open {} and enter {code}. Then the panel finishes sign-in by itself; on the command line, run save-relay setup --service gdrive --finish.",
             pending.url
         ),
         _ => format!(

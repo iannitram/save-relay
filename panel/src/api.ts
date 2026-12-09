@@ -89,6 +89,8 @@ export interface StatusData {
   pending: PendingChoice | null;
   /** A push on this machine has not yet left the saves in step (#365). */
   push_waiting?: boolean;
+  /** A checkpoint could not write this machine's open-elsewhere mark back (#490). */
+  mark_waiting?: boolean;
 }
 
 export interface HistoryEntry {
@@ -128,6 +130,17 @@ export interface RestoreData {
   /** The folder holding the local files this restore replaced, as they were (K6); null when
    * nothing was replaced. */
   safety_copy: string | null;
+}
+
+/** `data` of `setup` (src/api.rs `SetupData`): never the password or a token. */
+export interface SetupData {
+  service: string;
+  server: string;
+  /** For Google Drive and Dropbox, the account's e-mail address. */
+  user: string;
+  device: string;
+  root: string;
+  credential_store: string;
 }
 
 /** `data` of `setup --no-browser`: show `url` as a QR code and `code` as text. */
