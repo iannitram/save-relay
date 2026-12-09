@@ -35,10 +35,8 @@ Files the open PRs add or change. Each row moves into the tables above, in the s
 
 | PR (issue) | Adds or changes |
 |---|---|
-| #572 (#458) | `src/transfer.rs`: the K6 guard also catches a file the game creates or rewrites during a pull |
-| #423 (#393), #428 (#394) | `src/threeds/`, `docs/3ds-layouts.md`: one save-set contract for the console and the emulators; synthetic fixture generator and a no-game-data check |
 | #330 (#319) | `docs/3ds.md`: the bridge protocol specification (design only; the bridge is the fallback if the console's TLS test fails) |
-| #548-#564 | 17 Dependabot update PRs (cargo, `3ds/`, pnpm, actions); none reviewed or merged |
+| #552, #553 | 2 Dependabot minor-update PRs (cargo, pnpm); major updates are skipped until after 1.0 (#604) |
 
 ## Platforms (R04)
 
