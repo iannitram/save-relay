@@ -18,8 +18,9 @@ features:
 - publisher: Chunked resumable uploads of prepared game files, so Google Drive installs work with `drive.file` (#328, #349, #384, #385, #386) (release: 1.0)
 - threeds-bridge: 3DS saves between a New 3DS XL (Wi-Fi app, Dropbox) and Azahar on Android through the Azahar-Universal fork (#300, #341, #393, #394, #396, #399; bridge fallback #319; after 1.0: #395, #397, #398) (release: 1.0)
 - launcher-reuse: craft-launcher starts the Decky plugin from this repo's `decky/` (#292) (release: after-1.0)
+- cloud-mirror: Saves and prepared game files on two clouds, a private Dropbox folder and a private Google Drive folder: push to both, pull and install from either, reconcile, a status display, the one-time library copy; the 3DS console app installs games; the Android fork pulls games and saves from either (X1-X28, #709-#736) (release: 1.0)
 
-One line per feature, in the pipeline's block format: `- <id>: <title> (release: 1.0|after-1.0)`. `publisher` moved into 1.0 by the owner rulings of 2026-11-25; `threeds-bridge` moved into 1.0 by the owner ruling of 2026-12-05. Every feature id except `sync-engine` and `launcher-reuse` has a `feature:<id>` label since 2026-12-05 (H1).
+One line per feature, in the pipeline's block format: `- <id>: <title> (release: 1.0|after-1.0)`. `publisher` moved into 1.0 by the owner rulings of 2026-11-25; `threeds-bridge` moved into 1.0 by the owner ruling of 2026-12-05; `cloud-mirror` is in 1.0 by the owner rulings of 2026-12-09. Every feature id except `sync-engine` and `launcher-reuse` has a `feature:<id>` label since 2026-12-05 (H1); `feature:cloud-mirror` was created on 2026-12-09.
 
 ## Status terms
 
@@ -40,7 +41,10 @@ A green fake-backed test, a published archive, a source inspection or a sentence
 
 Owner rulings that shape this roadmap, newest first. The eleven rulings of 2026-11-25 answer the roadmap's former owner questions Q1-Q11 (#308); the Q number is kept so earlier references still resolve.
 
-- **Owner rulings 2026-12-07** (newest):
+- **Owner rulings 2026-12-09** (newest):
+  - **Builds and the 3DS library install as part of 1.0.** "I want builds of the craft apps + ACNH + my 3ds library (on android) installable as part of 1.0". The install frontend is Hangar's; this repo's part is the backend and the 3DS app's own installer (steps X13 to X16, X20 to X25).
+  - **Saves and installs on two clouds.** The 3DS games' source: "Private dropbox and private google drive folder. I want the save relay and install libraries mirrored across both with the app able to push and pull saves or install from either. ... Greenlight to copy folders around as necessary. But this also means the save relay on the 3ds should have the ability to install." This amends the one-service-per-machine rule of M6 and ADR 0002 for 1.0: a primary and a second cloud, push to both, pull and install from either (ADR 0012, step X1; the SPEC Must M22 awaits the owner's approval, X2). Copying the existing libraries into both folders is an agent step the owner greenlit (X18). The console app gains Google Drive (X19, which moves the Drive half of #398 into 1.0; Nextcloud on the console stays after 1.0) and the ability to install a game (X20 to X23).
+- **Owner rulings 2026-12-07:**
   - **The home-network hub is in 1.0.** Asked whether the hub (find the build computer, pair once, send the prepared game over the home network) should be part of save-relay's 1.0, the owner answered "Make it part of 1.0". It was After 1.0 earlier the same day. #433 moved to milestone 1.0 and became a parent; its children are run order N below.
   - **Who owns what:** "Save relay is the save sync and install backend. Hangar is the install frontend. Universal-libs is everything else." Install screens, launcher UI and app-store flows are Hangar's (craft-launcher); game-specific code never moves here.
   - **Port ACNH's working code:** "In general we want to pull as much working code for the bits that are relevant from ACNH into the save-relay hub, given ACNH is working." The ports filed that day are run order N below.
@@ -145,11 +149,20 @@ All have one review by the 2026-12-07 rules unless the row says otherwise.
 
 ## Owner questions
 
-None open. Q1-Q11 were ruled on 2026-11-25 and are written into Decisions above; the steps they governed are updated below.
+Six are open, all asked on #710 (X2) with a recommended answer each; nothing below waits on them except where a row says so. Q1-Q11 were ruled on 2026-11-25 and are written into Decisions above.
+
+| Q | Question | Recommended | Who it blocks |
+|---|---|---|---|
+| O1 | Approve SPEC M22 (saves and prepared game files on two clouds) | approve | the Must row; no code waits on it |
+| O2 | When the two clouds disagree: newest wins with the older kept in history on both, or ask each time | newest wins, older kept | X6 and X7 follow ADR 0012's draft until answered |
+| O3 | Which 3DS titles, and in what form for the console (CIAs built from the cartridge dumps, or titles installed another way); the console's card size. The dumps found on disk are four zipped `.3ds` cartridge images, one of exactly 4 GiB, which cannot sit on a FAT32 card as one file | CIAs, cut into pieces (X16) | X18's 3DS part, X25, X28 |
+| O4 | Which libraries to copy into both clouds (the Dropbox App folder's ACNH and Uncharted trees, the craft-app builds, the 3DS titles) and where the craft-app builds live | the list the owner gives | X18 |
+| O5 | "Private Google Drive folder" means the folder Save Relay creates in the owner's Drive (`drive.file`), not a hand-made folder; files already in the Drive stay out of the app's reach | confirm | X13, X18 |
+| O6 | Is the Google consent screen "In production"? In "Testing" every Drive sign-in ends after 7 days | In production | X17, X28 |
 
 ## Run order to 1.0
 
-Order: agent work (P, the 3DS steps T, and the hub and phone steps N) lands, then the gate release candidate (R1, #387; rc.3 was cut early, #338), then the owner gates G1-G7 and G10-G12 run against that tag, then the design pass (D), then the 1.0 acceptance (G8 and G9, which depend on D1) and the final tag. **rc.3 was not to be cut while the interim #324 downloader was exported as it was:** #331 (merged 2026-11-25) replaced its engine, and the two C functions remain only as deprecated compatibility wrappers on the new engine (Q7). P rows are independent unless a row says otherwise; an owner gate blocks only its dependents. A defect found at a gate gets its own issue, a fix and a new RC before the gate is repeated.
+Order: agent work (P, the 3DS steps T, the hub and phone steps N, and the two-cloud steps X) lands, then the gate release candidate (R1, #387; rc.3 was cut early, #338), then the owner gates G1-G7 and G10-G12 run against that tag, then the design pass (D), then the 1.0 acceptance (G8 and G9, which depend on D1) and the final tag. **rc.3 was not to be cut while the interim #324 downloader was exported as it was:** #331 (merged 2026-11-25) replaced its engine, and the two C functions remain only as deprecated compatibility wrappers on the new engine (Q7). P rows are independent unless a row says otherwise; an owner gate blocks only its dependents. A defect found at a gate gets its own issue, a fix and a new RC before the gate is repeated.
 
 "needs issue" marks a step with no issue yet, with the title to file.
 
@@ -179,6 +192,7 @@ Order: agent work (P, the 3DS steps T, and the hub and phone steps N) lands, the
 | D1 | an agent ran the Big Picture pass (#73): found #475 (fixed, #541), #476 and #478 (fixed, #492, #481), #477 (fixed, #515); #440, sign-in finished with a controller, fixed (#447); the Game Mode and on-screen keyboard checks are owner beta testing |
 | N1 | pieces 1 to 6 done (#472, #498 (as PR #527), #474, #537, #540, #543); #500 merged via the 2026-12-09 train; #509, #510, #516 and #520 open |
 | N2-N11 | N3's request record (#522) done; N6 done (#485, #483); N7 done (#486, #487, #501, #502); N8's #488 done; N9 done (#489); N10's #490 and #504 done; N11 done (#493, #506); the rest planned or open: N2 (#521, #523, #524, #525; #500 merged via the 2026-12-09 train, its follow-ups #600 and #601 open), N3 (#526, #528, #529), N4, N5, N8's #513 and #518 (#503 merged via the 2026-12-09 train), N10's #491, #505, #514, #519 |
+| X1-X28 | planned, filed 2026-12-09 (#709-#736); none started. Order: X1, X4, X11, X5, X6, X3, X7, X8, then X9, X10, X12, X13, X14; the console chain X15, X16, X19, X20, X21, X22, X23 runs beside it; the library copy X18 waits on the owner's sign-in X17; the fork steps X24 and X25 on X10, X13 and X14; the acceptance X26 to X28 last |
 
 ### P: agent work before rc.3
 
@@ -212,9 +226,10 @@ Owner direction 2026-12-05: 3DS saves to and from different emulators, starting 
 | T4 | #396 | Azahar on Android (Galaxy Tab S12+) through save-relay built into the Azahar-Universal fork, on any of the three services (ADR 0006) | agent and the fork; after T1, T2, #375 | synthetic round trips on fakes of all three services; the fork builds against the Android asset |
 | T5 | #397 | Azahar on the desktop: Windows, macOS, Linux and SteamOS (after 1.0) | after 1.0 | - |
 | T6 | #341 | the New 3DS XL's Wi-Fi homebrew app straight to Dropbox (ADR 0005, PR #369); TLS proof first; no SD-card route | agent, then owner TLS proof | one title round-trips 3DS → Dropbox → Azahar on Android and back |
-| T7 | #398 | the console app on Nextcloud and Google Drive (after 1.0; the console is Dropbox only in 1.0) | after 1.0 | - |
+| T7 | #398 | the console app on Nextcloud and Google Drive. The Google Drive half is in 1.0 since the owner ruling of 2026-12-09 (X19, #727); Nextcloud on the console stays after 1.0 | Drive: X19; Nextcloud: after 1.0 | - |
 | T8 | #319 | the paired bridge, only if the console TLS proof fails (design: `docs/3ds.md`, draft #330) | fallback | - |
 | T9 | #399 | owner gate G12 | owner device | see G12 |
+| T17 | X19-X23 (#727-#731) | the console app on both clouds and installing games: Google Drive sign-in (X19), the install core (X20), the install service target (X21), the sync core on two clouds (X22), the screens (X23); see section X | agent; X20 after X15; X22 after #671, #666; X23 after #624 | host tests pass; the owner's run is G13 (X28) |
 
 ### R: the release candidate
 
@@ -241,6 +256,7 @@ Each needs the owner's device, account or signing identity. An agent prepares; o
 | G10 | #389 | M20: an Android app linking the Android release asset pulls a save a PC pushed, and back, against Nextcloud, with matching hashes | P5 (#375), R1, #347 | output on #389 |
 | G11 | #390 | the Mac with Dropbox and Google Drive: sign-in in the browser, the token in the Keychain, a save round trip with the signed CLI | G1 | output on #390 |
 | G12 | #399 | 3DS (M21): a title's save made on the New 3DS XL (Wi-Fi app, Dropbox) loads in Azahar-Universal on the Galaxy Tab S12+, and back; Azahar on the tablet also round-trips on Google Drive and Nextcloud; a both-changed save keeps the older copy, restored once | T4, T6, R1 | output on #399; then #300 closes |
+| G13 | #736 (X28) | 3DS install and two clouds on the New 3DS XL: signs in to Dropbox and Google Drive, installs one game from each, resumes an interrupted install, pushes a save to both clouds, and a game too big for the card is refused before downloading | X21, X23, #623, #667, #399 | output on #736; M22 and M21 rows cite it |
 
 #### Service and platform coverage (owner direction 2026-12-05)
 
@@ -253,7 +269,7 @@ Which gate proves each service on each platform, for save sync and for the insta
 | macOS, Apple Silicon | #287 | #390 | #390 | #391 |
 | Android | #389 | #388 | #388 | #391 (reference consumer) |
 | iOS / iPadOS (after 1.0) | #289 | #401 | #401 | #402 (through #370) |
-| 3DS: Azahar-Universal on Android, and the New 3DS XL | #399 (Android) | #399 (both) | #399 (Android) | - (3DS saves only) |
+| 3DS: Azahar-Universal on Android, and the New 3DS XL | #399 (Android), #735 | #399 (both), #736 | #399 (Android), #736 (the console, from X19) | #735 (the fork installs, agent-run), #736 (the console installs) |
 
 Installing Save Relay itself and removing it on each desktop: #381 (README) and #383 (uninstall).
 
@@ -282,6 +298,7 @@ Installing Save Relay itself and removing it on each desktop: #381 (README) and 
 | M19 installer (ruling Q1; `SPEC.md` M19) | P1's and P13's tests | G6 |
 | Android (a Must, ruling Q2; `SPEC.md` M20) | CI `bindings`; the Android asset check (#375) | G4, G6, G10 |
 | M21 3DS (ruling 2026-12-05) | synthetic fixture tests (#394) | G12 |
+| M22 two clouds (ruling 2026-12-09; `SPEC.md` draft in X1, approval in X2) | `tests/mirror_acceptance.rs` (X26, #734) | X27 (#735, agent-run on the tablet), G13 (X28, #736) |
 
 ### N: ACNH ports and the home-network hub (in 1.0 since 2026-12-07)
 
@@ -302,6 +319,60 @@ Ported from ACNH-Universal at `d088071a` (MIT, like save-relay), adapted, backen
 | N11 | #493 done, #506 done | turn save sync off but keep the sign-in for game-file installs | - |
 | N12 | needs issue: "Hub tests in CI and the hub in release builds" | `check.yml` runs `cargo test --features hub --lib hub::` and five hub test files, so `tests/hub_publish.rs`, `tests/cli_hub.rs` and `tests/hub_pair_followups.rs` never run; `release.yml` builds the CLI with `--features panel-dist` and the `.aar` with `--features ffi`, so no asset carries the hub. Run every hub test file in CI, and turn `hub` on in the release builds the owner's apps use (the desktop CLI, the `.aar`) before rc.4 | N1 |
 | N13 | #601; needs owner approval line | `hub publish`'s prune must count only valid builds and never delete the last valid one (#601, 1.0); `SPEC.md` has no Must for the hub although the owner ruled it into 1.0 on 2026-12-07 (it names no hub at all): the PM drafts the Must and the owner approves it, as P12 did for M19 | N2 |
+
+### X: saves and installs on two clouds (feature cloud-mirror, in 1.0 since 2026-12-09)
+
+Owner rulings 2026-12-09 (Decisions above): the craft apps, ACNH and the 3DS library are installable as part of 1.0; saves and install libraries live in a private Dropbox folder and a private Google Drive folder, mirrored, with every app able to push and pull saves and to install from either; copying folders around is greenlit; the 3DS console app installs too. Hangar owns the install catalog and Hangar's own install from Dropbox or Google Drive; this repo owns the backend and the 3DS app. The design is ADR 0012 (X1). Every row uses synthetic data only: no game files, keys, seeds, saves from real games or tokens in this repo, a PR, CI, a release or an issue.
+
+What the code does today (checked 2026-12-09 against `b31389d`): a machine holds **one** service, chosen at setup (`config.json`'s `server`); the engine, the panel, the C interface and the installer open that one. Nothing holds two, mirrors, or reconciles. The console app (`3ds/`) has a Dropbox sign-in core (#619), a curl transport and save-archive access; it has no screens, no sync loop yet (#677, #671, #666, #624), no Google Drive, and no install: the installer (`src/gamefiles/`) needs Unix file calls the console lacks, and `HostOs::current()` has no value there. The Azahar-Universal fork syncs saves through the `.aar` on whichever single service is chosen, and gets its games by hand.
+
+Order and numbers: the table. Built on existing issues: the console's sync core (#620 and its slices #677, #671, #666), its screens (#624), its build (#622, held by #708), its TLS proof (#623), its release asset (#667), the fork's sign-in screens (#664, #670, #669) and the `.aar` link (#683). Not duplicated: #398 (Nextcloud and Drive on the console) keeps Nextcloud, after 1.0; its Drive half is X19.
+
+| Step | Issue | Kind | What | Blocked by | Platform | Size | Done when |
+|---|---|---|---|---|---|---|---|
+| X1 | #709 | docs | ADR 0012 and the SPEC M22 draft: how saves and prepared game files live on two clouds (primary and secondary, reconcile rules, marks, pending, install fallback, the private-folder meaning); services guide, glossary, privacy, security | none | any | Medium | ADR, SPEC draft (no approval line), docs tests pass |
+| X2 | #710 | owner | approve M22 and answer O1 to O6 (Owner questions above) | #709 | any | Easy | answers on the issue; an agent writes the approval line and the answers into this file and the ADR |
+| X3 | #711 | data-shape | the second cloud: `<config>/mirror.json`, `service::open_mirror`, `setup --mirror`, `sign-out --mirror`, `status` names it | #709 | any | Medium | `tests/mirror_config.rs`, `tests/cli_mirror_setup.rs` |
+| X4 | #712 | pure-fn | `mirror::compare`: what to do with one game's two clouds (empty, in sync, seed, fast-forward, diverged) | #709 | any | Easy | `tests/mirror_compare.rs` |
+| X11 | #713 | state | `mirror::tree`: `verify_tree` (byte for byte) and `copy_tree` (dry run, no deletes, never overwrites a different file, read-back verify) | #712 | any | Medium | `tests/mirror_tree.rs` |
+| X5 | #714 | state | `mirror::copy::copy_entry`: copy one whole history entry between clouds, all or nothing; adds the `Machine` test helper | #712, #713 | any | Medium | `tests/mirror_copy.rs` |
+| X6 | #715 | state | `mirror::reconcile::reconcile_game`: seed, fast-forward, or settle a divergence (newer wins, the other kept in history on both) | #714, #713 | any | Medium | `tests/mirror_reconcile.rs` |
+| X7 | #716 | state | `mirror::run`: push to both, pull from either, the open-elsewhere mark on both, a cloud that was down remembered and caught up | #711, #715 | any | Medium | `tests/mirror_run.rs` |
+| X8 | #717 | wiring | command line: `pull`, `push`, `checkpoint` use both clouds; `mirror status` and `mirror sync` (the status display) | #716 | any | Medium | `tests/cli_mirror_run.rs` |
+| X9 | #718 | ui | panel and Decky: a row "Dropbox and Google Drive are in sync" or "... is behind" with Sync now | #717 | any | Medium | `tests/panel_mirror.rs`, `panel/src/mirror-row.dom.test.tsx`, `decky/test_main.py` |
+| X10 | #719 | wiring | C interface and wrappers: `mirror_status`, `_sync`, `_off`, `_sign_in_start`, `_sign_in_finish` for phone apps | #717 | android | Medium | `tests/ffi_mirror.rs`, wrapper parity tests |
+| X12 | #720 | wiring | `save-relay mirror verify` and `mirror copy` (dry run, no deletes, verified) | #717, #713 | any | Medium | `tests/cli_mirror_tree.rs` |
+| X13 | #721 | wiring | `game-files publish --mirror`: a prepared game to both clouds, manifest last on each | #711, #713 | any | Medium | `tests/gamefiles_publish_mirrored.rs` |
+| X14 | #722 | state | install from either: `gamefiles::mirror::MirrorSource` (per-request fallback, identity `mirror:<total>`), used when a second cloud is set up | #711 | any | Medium | `tests/gamefiles_mirror_source.rs` |
+| X15 | #723 | data-shape | the `3ds` folder token (`HostOs::Threeds`) for `game-files/<app>/3ds/` | none | any | Easy | `tests/gamefiles_os_3ds.rs` |
+| X16 | #724 | data-shape | `save-relay 3ds pack`: cut a CIA into pieces under the FAT32 limit and write `install.json` | #723 | any | Medium | `tests/threeds_pack.rs` |
+| X17 | #725 | owner | sign in to Dropbox and Google Drive on the build desktop with a release build; name the folders to copy | #710, #711 | windows | Easy | `save-relay status` shows both |
+| X18 | #726 | agent | the one-time copy of the existing save and game libraries into both private folders: dry run, copy, `mirror verify` byte for byte, no deletes | #720, #721, #725 | windows | Medium | the run's comment: `mirror verify` exit 0 |
+| X19 | #727 | state | 3DS: Google Drive sign-in on the console (device code, `drive.file`, its own token file) | none | 3ds | Medium | `3ds/tests/drive_signin.rs` |
+| X20 | #728 | state | 3DS: the install core: plan, free-space check, resumable verified pieces, install through a trait | #723 | 3ds | Medium | `3ds/tests/install.rs` |
+| X21 | #729 | wiring | 3DS: the install target over the AM service and the SD free-space call (console only) | #728, #622, #708 | 3ds console | Medium | console CI build; owner's G13 |
+| X22 | #730 | state | 3DS: the console's save sync on both clouds (push to both, pull from either) | #716, #727, #671, #666 | 3ds | Medium | extended `3ds/tests/` cases (red-first once #671 lands) |
+| X23 | #731 | ui | 3DS: library list, source choice, install progress and resume, the second cloud in settings | #728, #730, #624 | 3ds | Medium | `3ds/tests/` app cases (red-first once #624 lands) |
+| X24 | #732 | fork | the Android fork: add the second cloud and show the mirror status on the Save sync screen | #719, #664, #670, #683 | android | Medium | the fork's CI; X27 |
+| X25 | #733 | fork | the Android fork: install the 3DS library from either cloud into its games folder | #719, #721, #722, #683 | android | Medium | the fork's CI; X27 |
+| X26 | #734 | wiring | acceptance tests A1 to A3 over two in-memory clouds | #716, #713, #721, #722, #723 | any | Medium | `tests/mirror_acceptance.rs` |
+| X27 | #735 | agent | agent-run device check on the Galaxy Tab S12+: saves and a game install from either cloud, one cloud blocked, resume, space, divergence | #732, #733, #734 | android | Medium | PASS or FAIL per check on the issue |
+| X28 | #736 | owner | G13: the New 3DS XL installs a game from each cloud, resumes, pushes a save to both | #729, #731, #623, #667, #399 | 3ds | Medium | output on the issue |
+
+**Cross-repo dependencies on Hangar** (Hangar installs from Dropbox or Google Drive on its own side, not built here): Hangar reads the same `game-files/<app-id>/<os>/manifest.json` layout this repo's installer reads, so a game published with X13 (`--mirror`) is installable by Hangar from either cloud; Hangar's catalog names the app ids and `<os>` folders (including `3ds` for the console and `android` for the fork) and must use the `3ds` token of X15; Hangar's two-cloud install should use `gamefiles::mirror::MirrorSource` (X14) through the C interface (X10) rather than its own fallback, so resume across clouds behaves the same everywhere. Nothing in this table edits Hangar.
+
+#### Mirror acceptance checks (X26 to X28)
+
+| Check | What must hold | Run by |
+|---|---|---|
+| A1 | saves survive either cloud going down and end byte for byte identical (`mirror verify`) | `tests/mirror_acceptance.rs` (X26) |
+| A2 | a library published to both installs from either alone, including a mid-download switch | `tests/mirror_acceptance.rs` (X26) |
+| A3 | the one-time copy is a dry run first, verified, and never deletes or overwrites | `tests/mirror_acceptance.rs` (X26) |
+| A4 | the real copy of the owner's libraries: `mirror verify` exit 0, a second copy copies nothing | agent, X18 |
+| A5 | the Android fork pushes, pulls and installs with one cloud blocked, and resumes on the other | agent-run on the Galaxy Tab S12+, X27 |
+| A6 | both clouds diverged while apart: the newer save wins, the older is in history on both and restorable | X7's test (host) and X27 (tablet) |
+| A7 | the console installs a game from Dropbox and from Google Drive, resumes an interrupted install, refuses a game that does not fit | owner, G13 (X28) |
+| A8 | a console save pushed to both clouds reaches Azahar on the tablet | owner, G12 and G13 |
 
 ### H: housekeeping for the Project Manager
 
@@ -397,7 +468,7 @@ Statements removed from the earlier roadmap because no evidence backs them: "Dro
 | A | Item | Issue |
 |---|---|---|
 | A1 | Remove the two deprecated #324 C functions kept as compatibility wrappers in 1.0 (Q7) | no issue yet |
-| A2 | 3DS after 1.0 (owner rulings 2026-12-05): desktop Azahar, other forks, Nextcloud and Drive on the console, an SD-card route if ever wanted, cartridge saves and the secure value, background sync on the console | #397, #395, #398 |
+| A2 | 3DS after 1.0 (owner rulings 2026-12-05): desktop Azahar, other forks, Nextcloud on the console (Drive on the console is in 1.0, X19), an SD-card route if ever wanted, cartridge saves and the secure value, background sync on the console | #397, #395, #398 |
 | A3 | craft-launcher reuses `decky/` | #292 |
 | A4 | Linux cloud-build hosting outside this repo | #325 part (c) |
 | A5 | iOS simulator slice and XCFramework; Intel Mac, Linux aarch64 and Windows arm64 binaries; a Mac library asset | no issue yet |
@@ -450,7 +521,7 @@ Closed and not pending: #240 (save slots, released in rc.1) and #295 (local writ
 5. The tool: CLI, integration tests on three OSes, release binaries, manifest guide (F22-F25). Done.
 6. The other two services (F27-F47). Done, except the live acceptance (G5).
 7. Mark, wrap, cards, panel, Add games, audit hardening, Mac and mobile builds (F48-F93). Done, except the owner gates G1-G8 and the design pass D1.
-8. The installer, the publisher, the steps P1-P13, the 1.0 3DS steps (T1, T2, T4, T6) and the hub and phone steps (N), then the gate release candidate (R1, #387; rc.3 was cut early by #338). In progress: P and T1, T2 are done, T4, T6 and N are not.
+8. The installer, the publisher, the steps P1-P13, the 1.0 3DS steps (T1, T2, T4, T6), the hub and phone steps (N) and the two-cloud steps (X), then the gate release candidate (R1, #387; rc.3 was cut early by #338). In progress: P and T1, T2 are done, T4, T6 and N are not.
 9. Owner gates G1-G7 and G10-G12 against the release candidate.
 10. **Design pass** (R04; D1, #73): the last stage before 1.0. Save Relay has a screen, the panel, in Game Mode and in the browser, so the pass is not skipped.
 11. 1.0 acceptance (G8, #72; G9, #26) and the `v1.0.0` tag (F1, F2).
