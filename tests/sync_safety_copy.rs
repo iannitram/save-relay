@@ -381,6 +381,103 @@ impl Remote for GameWrites<'_> {
     }
 }
 
+/// A remote that, on the first download of a save, creates `slot/b.sav` (a pull target the scan
+/// did not hold) as a running game creating a save would.
+struct GameCreatesAtTarget<'a> {
+    inner: &'a MemoryRemote,
+    saves: PathBuf,
+    done: AtomicBool,
+}
+
+impl GameCreatesAtTarget<'_> {
+    fn create_once(&self, path: &str) {
+        if path.contains("/history/") && !self.done.swap(true, Ordering::SeqCst) {
+            fs::create_dir_all(self.saves.join("slot")).unwrap();
+            fs::write(self.saves.join("slot").join("b.sav"), b"new from game").unwrap();
+        }
+    }
+}
+
+impl Remote for GameCreatesAtTarget<'_> {
+    fn list(&self, dir: &str) -> Result<Vec<RemoteEntry>> {
+        self.inner.list(dir)
+    }
+    fn get(&self, path: &str) -> Result<(Vec<u8>, String)> {
+        self.create_once(path);
+        self.inner.get(path)
+    }
+    fn get_to(&self, path: &str, out: &mut dyn Write, max: u64) -> Result<String> {
+        self.create_once(path);
+        self.inner.get_to(path, out, max)
+    }
+    fn put(&self, path: &str, bytes: &[u8], pre: &Precondition) -> Result<String> {
+        self.inner.put(path, bytes, pre)
+    }
+    fn mkcol(&self, dir: &str) -> Result<()> {
+        self.inner.mkcol(dir)
+    }
+    fn copy(&self, from: &str, to: &str) -> Result<()> {
+        self.inner.copy(from, to)
+    }
+    fn move_to(&self, from: &str, to: &str) -> Result<()> {
+        self.inner.move_to(from, to)
+    }
+    fn delete(&self, path: &str) -> Result<()> {
+        self.inner.delete(path)
+    }
+}
+
+/// K6: a file the game creates at a download target that was absent in the scan stops the pull;
+/// the new file stays with its bytes and nothing is replaced.
+#[test]
+fn a_file_the_game_creates_at_a_download_target_stops_the_pull() {
+    let fixture = Fixture::new();
+    fixture.ready(2, "old", "new");
+    // `slot/b.sav` is a target of this pull but the scan does not hold it.
+    fs::remove_file(fixture.game.saves_dir.join("slot/b.sav")).unwrap();
+    let local = scan_all(&fixture.game.saves_dir);
+    fixture
+        .store
+        .save_last(&LastSynced {
+            format: 1,
+            game: GAME.into(),
+            revision: 1,
+            time: stamp::rfc3339(NOW - 900),
+            saves_folder: None,
+            files: local.files,
+        })
+        .unwrap();
+    let remote = GameCreatesAtTarget {
+        inner: &fixture.remote,
+        saves: fixture.game.saves_dir.clone(),
+        done: AtomicBool::new(false),
+    };
+    let result = fixture.pull_with(&remote, NOW);
+    match result {
+        Err(Error::Io(message)) => assert!(
+            message.contains("slot/b.sav changed during the pull"),
+            "{message}"
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert!(
+        remote.done.load(Ordering::SeqCst),
+        "the game created a save"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.game.saves_dir.join("slot/b.sav")).unwrap(),
+        "new from game",
+        "the game's new file stays"
+    );
+    assert_eq!(fixture.read("a.sav"), "a.sav old", "nothing replaced");
+    assert_eq!(fixture.saves_folder_files(), ["a.sav", "slot/b.sav"]);
+    assert!(
+        fixture.store.safety_copies(GAME).unwrap().is_empty(),
+        "no copy is kept of a pull that did not happen"
+    );
+    assert_eq!(fixture.store.load_last(GAME).unwrap().unwrap().revision, 1);
+}
+
 #[test]
 fn a_save_written_during_the_pull_stops_it_with_nothing_replaced() {
     let fixture = Fixture::new();
