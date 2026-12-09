@@ -49,6 +49,10 @@ fn plan_expecting_safety_names_the_pointers_that_may_be_null() {
     assert!(safety.contains("expect_build_ids"), "{safety}");
     assert!(safety.contains("expect_abi"), "{safety}");
     assert!(safety.contains("may be null"), "{safety}");
+    assert!(
+        safety.contains("no expectation"),
+        "null must mean no expectation: {safety}"
+    );
 }
 
 #[test]
@@ -57,6 +61,11 @@ fn plan_expecting_safety_names_the_pointers_that_must_not_be_null() {
     for name in ["app_id", "dest_dir", "state_dir"] {
         assert!(safety.contains(name), "{name} missing: {safety}");
     }
+    assert!(safety.contains("NUL-terminated"), "{safety}");
+    assert!(
+        safety.contains("refused"),
+        "a null one must be refused: {safety}"
+    );
 }
 
 #[test]
@@ -71,6 +80,10 @@ fn plan_legacy_expecting_safety_names_the_pointers_that_may_be_null() {
     assert!(safety.contains("expect_build_ids"), "{safety}");
     assert!(safety.contains("expect_abi"), "{safety}");
     assert!(safety.contains("may be null"), "{safety}");
+    assert!(
+        safety.contains("no expectation"),
+        "null must mean no expectation: {safety}"
+    );
 }
 
 #[test]
@@ -79,6 +92,11 @@ fn plan_legacy_expecting_safety_names_the_pointers_that_must_not_be_null() {
     for name in ["app_id", "dest_dir", "state_dir", "legacy_root"] {
         assert!(safety.contains(name), "{name} missing: {safety}");
     }
+    assert!(safety.contains("NUL-terminated"), "{safety}");
+    assert!(
+        safety.contains("refused"),
+        "a null one must be refused: {safety}"
+    );
 }
 
 #[test]
