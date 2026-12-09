@@ -425,3 +425,86 @@ jobs:
           cargo test --locked --test cli_webdav -- --ignored --test-threads=1
           # The publisher's upload falls back to one PUT on rclone, which has no chunked upload (#385).
           cargo test --locked --test webdav_chunked_live -- --ignored --test-threads=1 --nocapture
+
+  keyring:
+    # Exercise `KeyringStore` against each OS's real credential store (#617): Windows Credential
+    # Manager, a throwaway keychain on macOS, and a temporary Secret Service session on Linux. No
+    # secret is read or written; everything lives in a temporary keychain or a dbus session.
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os == 'macos-latest' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS"]') || matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-bin: false
+      - name: Install a Secret Service (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y gnome-keyring dbus dbus-x11 libsecret-tools
+      - name: Run the keyring round trip (Linux, a temporary Secret Service)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          dbus-run-session -- bash -c '
+            set -euo pipefail
+            echo "" | gnome-keyring-daemon --unlock --components=secrets >/dev/null
+            cargo test --locked --features keyring --lib -- --ignored keyring_round_trip
+          '
+      - name: Run the keyring round trip (Windows, Credential Manager)
+        if: runner.os == 'Windows'
+        run: cargo test --locked --features keyring --lib -- --ignored keyring_round_trip
+      - name: Create a throwaway keychain (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          security default-keychain -d user \
+            | sed -e 's/^[[:space:]]*"//' -e 's/"$//' > "$RUNNER_TEMP/default-keychain.txt"
+          security list-keychains -d user \
+            | sed -e 's/^[[:space:]]*"//' -e 's/"$//' > "$RUNNER_TEMP/list-keychains.txt"
+          password="$(openssl rand -hex 32)"
+          echo "::add-mask::$password"
+          keychain="$RUNNER_TEMP/save-relay-keychain.keychain-db"
+          security create-keychain -p "$password" "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security set-keychain-settings "$keychain"
+          security list-keychains -d user -s "$keychain"
+          security default-keychain -d user -s "$keychain"
+          echo "$keychain" > "$RUNNER_TEMP/keychain-path.txt"
+      - name: Run the keyring round trip (macOS, the throwaway keychain)
+        if: runner.os == 'macOS'
+        run: cargo test --locked --features keyring --lib -- --ignored keyring_round_trip
+      - name: Restore the user keychain and delete the throwaway (macOS)
+        # The macOS leg may run on the owner's Mac mini, so its real keychain is put back even if a
+        # step above failed, and only then is the throwaway keychain deleted.
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          keychain="$RUNNER_TEMP/save-relay-keychain.keychain-db"
+          if [ -s "$RUNNER_TEMP/keychain-path.txt" ]; then
+            keychain="$(cat "$RUNNER_TEMP/keychain-path.txt")"
+          fi
+          if [ -s "$RUNNER_TEMP/default-keychain.txt" ]; then
+            security default-keychain -d user -s "$(cat "$RUNNER_TEMP/default-keychain.txt")"
+          fi
+          keys=()
+          while IFS= read -r line; do
+            if [ -n "$line" ]; then
+              keys+=("$line")
+            fi
+          done < "$RUNNER_TEMP/list-keychains.txt"
+          if [ "${#keys[@]}" -gt 0 ]; then
+            security list-keychains -d user -s "${keys[@]}"
+          fi
+          security delete-keychain "$keychain"
