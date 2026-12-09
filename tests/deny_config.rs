@@ -36,7 +36,10 @@ fn deny_toml_fails_on_yanked_crates() {
         let l = l.trim();
         !l.starts_with('#') && l.replace(' ', "") == "yanked=\"deny\""
     });
-    assert!(set, "deny.toml must have a non-comment line: yanked = \"deny\"");
+    assert!(
+        set,
+        "deny.toml must have a non-comment line: yanked = \"deny\""
+    );
 }
 
 #[test]
