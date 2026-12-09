@@ -172,6 +172,19 @@ jobs:
             bindings/android/src/test/kotlin/org/saverelay/SaveRelayLibraryTest.kt \
             -include-runtime -d build/bindings/library-test.jar
           "$JAVA_HOME_17_X64/bin/java" -cp build/bindings/library-test.jar org.saverelay.SaveRelayLibraryTestKt
+      - name: Run the Kotlin game-files worker test (JVM)
+        if: matrix.name == 'android'
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          "$RUNNER_TEMP/kotlin/kotlinc/bin/kotlinc" \
+            bindings/android/src/main/kotlin/org/saverelay/SaveRelay.kt \
+            bindings/android/src/main/kotlin/org/saverelay/SaveRelayHost.kt \
+            bindings/android/src/main/kotlin/org/saverelay/SaveRelayLibrary.kt \
+            bindings/android/src/main/kotlin/org/saverelay/GameFilesWorker.kt \
+            bindings/android/src/test/kotlin/org/saverelay/GameFilesWorkerTest.kt \
+            -include-runtime -d build/bindings/game-files-worker-test.jar
+          "$JAVA_HOME_17_X64/bin/java" -cp build/bindings/game-files-worker-test.jar org.saverelay.GameFilesWorkerTestKt
       - name: Build the debug harness APK (Android)
         # #484: the Gradle-free harness in bindings/android/example. It builds the release .aar
         # (the way release.yml's `android` job does) and then the APK with the same pinned kotlinc
