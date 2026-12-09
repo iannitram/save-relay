@@ -301,6 +301,10 @@ thread_local! {
     static RENAMES_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// Test hook: while set, every delete of a leftover is refused, as a held file is on Windows.
     static DELETES_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test hook: while set, the hard link and the native no-replace move both report the
+    /// volume cannot do them (an SD card, a FUSE mount), so `publish_no_replace` takes its
+    /// last step.
+    static NO_REPLACE_UNAVAILABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether the test hook makes this rename fail.
@@ -371,18 +375,49 @@ fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
 /// Publish without replacing a destination, using the same bounded Windows retry as renames.
 /// `gamefiles::fsx::Dir::publish` requires held directories and can fail syncing *after* a move;
 /// here the caller must know whether publication happened, and already has full paths.
+///
+/// Three steps, strongest first, and only the last one leaves a window:
+/// 1. a hard link, which the file system itself refuses when `to` exists;
+/// 2. the native no-replace move (`renameat2(RENAME_NOREPLACE)`, Windows `MoveFileExW` without
+///    `MOVEFILE_REPLACE_EXISTING`), which refuses the same way;
+/// 3. when the volume supports neither (exFAT/FAT32 SD cards, Android app storage and other
+///    FUSE mounts, some network shares: any error that is not "already exists"), check that
+///    `to` is absent and then rename. A file the game creates in the few instructions between
+///    that check and the rename is replaced; the check just before placement and the recheck after
+///    it still catch every other late write. A pull must keep working on such a volume, so this is
+///    a narrow, documented window and never a refusal.
 fn publish_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
-    craft_atomic::retry_rename(craft_atomic::RenameRetry::platform(), || {
-        match fs::hard_link(from, to) {
+    craft_atomic::retry_rename(
+        craft_atomic::RenameRetry::platform(),
+        || match native_no_replace(from, to) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(error),
-            // FAT/exFAT and some network file systems have no hard links. Use the native
-            // no-replace move used by fsx as the fallback, rather than a check + replacing
-            // rename (which would reopen the collision window). If neither is supported,
-            // fail safely, leaving the source and any unexpected destination untouched.
-            Err(_) => move_no_replace(from, to),
-        }
-    })
+            Err(_) => replace_if_absent(from, to),
+        },
+    )
+}
+
+/// Steps 1 and 2 of [`publish_no_replace`]: an error other than `AlreadyExists` means this
+/// volume or call does not support them.
+fn native_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if NO_REPLACE_UNAVAILABLE.with(std::cell::Cell::get) {
+        return Err(std::io::ErrorKind::Unsupported.into());
+    }
+    match fs::hard_link(from, to) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(error),
+        Err(_) => move_no_replace(from, to),
+    }
+}
+
+/// Step 3 of [`publish_no_replace`]: refuse when anything is at `to` now, else a replacing
+/// rename (nothing is there to replace unless the game wins the race described there).
+fn replace_if_absent(from: &Path, to: &Path) -> std::io::Result<()> {
+    if to.symlink_metadata().is_ok() {
+        return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
+    fs::rename(from, to)
 }
 
 #[cfg(unix)]
@@ -1870,6 +1905,83 @@ mod tests {
         }
         assert_eq!(names(&saves), ["a.sav", "b.sav"]);
         assert_eq!(names(&guarded), ["a.sav", "b.sav"]);
+    }
+
+    /// Runs `body` with the volume reporting neither a hard link nor a native no-replace move.
+    fn without_native_no_replace(body: impl FnOnce()) {
+        NO_REPLACE_UNAVAILABLE.with(|cell| cell.set(true));
+        body();
+        NO_REPLACE_UNAVAILABLE.with(|cell| cell.set(false));
+    }
+
+    /// An SD card (exFAT/FAT32) or FUSE storage has neither primitive: a guarded pull must still
+    /// replace the saves, keep its safety copy and clean up, not refuse.
+    #[test]
+    fn a_pull_still_works_on_a_volume_without_hard_links_or_no_replace_moves() {
+        without_native_no_replace(|| {
+            let (result, saves, root) = guarded_pull_from(
+                "no-native-no-replace",
+                &[("a.sav", b"new-a"), ("b.sav", b"new-b")],
+                &[("a.sav", b"old-a")],
+                |_, _| {},
+            );
+            let (counts, copy, leftovers) = result.unwrap();
+            assert_eq!(counts.downloaded, 2);
+            assert!(leftovers.is_empty(), "{leftovers:?}");
+            assert_eq!(fs::read(saves.join("a.sav")).unwrap(), b"new-a");
+            assert_eq!(fs::read(saves.join("b.sav")).unwrap(), b"new-b");
+            let copy = copy.expect("the safety copy is kept");
+            assert_eq!(fs::read(copy.join("a.sav")).unwrap(), b"old-a");
+            assert_eq!(
+                names(&saves),
+                ["a.sav", "b.sav"],
+                "no part or aside is left"
+            );
+            assert_eq!(names(&root).len(), 1);
+        });
+    }
+
+    /// Without the native primitives the last step still checks the destination: a file the
+    /// game created before placement is refused and left alone, as with a hard link.
+    #[test]
+    fn the_last_step_still_refuses_a_target_created_before_placement() {
+        without_native_no_replace(|| {
+            let (result, saves, root) = guarded_pull_from(
+                "no-native-late-absent",
+                &[("a.sav", b"new-a"), ("b.sav", b"new-b")],
+                &[("a.sav", b"old-a")],
+                |point, saves| {
+                    if point == "before_place" {
+                        fs::write(saves.join("b.sav"), b"late-b").unwrap();
+                    }
+                },
+            );
+            k6_message(result, "b.sav");
+            assert_eq!(fs::read(saves.join("a.sav")).unwrap(), b"old-a");
+            assert_eq!(fs::read(saves.join("b.sav")).unwrap(), b"late-b");
+            assert_eq!(names(&saves), ["a.sav", "b.sav"]);
+            assert!(names(&root).is_empty(), "every original was restored");
+        });
+    }
+
+    /// The same, for the rollback: a recreated original is never overwritten by the restore.
+    #[test]
+    fn the_last_step_keeps_a_recreated_original_during_rollback() {
+        without_native_no_replace(|| {
+            let (result, saves, _root) =
+                guarded_pull("no-native-recreated", None, |point, saves| {
+                    if point == "moved" {
+                        fs::write(saves.join("a.sav"), b"late-a").unwrap();
+                    }
+                });
+            let message = k6_message(result, "a.sav");
+            assert!(message.contains("NOT fully restored"), "{message}");
+            assert_eq!(fs::read(saves.join("a.sav")).unwrap(), b"late-a");
+            assert_eq!(
+                fs::read(aside_path(&saves.join("a.sav"))).unwrap(),
+                b"old-a"
+            );
+        });
     }
 
     #[test]
