@@ -36,6 +36,7 @@ pub mod remote;
 pub mod retention;
 pub mod scan;
 pub mod service;
+pub mod session;
 pub mod stamp;
 pub mod state;
 pub mod steam;
