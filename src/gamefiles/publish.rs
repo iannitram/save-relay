@@ -7,7 +7,7 @@
 use crate::error::{Error, Result};
 use crate::gamefiles::manifest::{self, Manifest, Mode};
 use crate::gamefiles::{HostOs, Layout, Place};
-use crate::remote::{Precondition, Remote, RemoteEntry, ensure_dir};
+use crate::remote::{ensure_dir, Precondition, Remote, RemoteEntry};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;

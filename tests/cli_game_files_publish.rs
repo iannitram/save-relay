@@ -6,19 +6,19 @@
 #![cfg(feature = "http")]
 #![allow(clippy::arc_with_non_send_sync)]
 
-use save_relay::cli::{Net, run_with_net};
+use save_relay::cli::{run_with_net, Net};
 use save_relay::clients::{Client, ClientSet};
 use save_relay::creds::{self, CredentialStore, MemoryStore, Secret};
 use save_relay::fake::{FakeDrive, FakeDropbox, REFRESH_TOKEN};
 use save_relay::gamefiles::manifest::Manifest;
 use save_relay::gamefiles::publish::publish;
-use save_relay::gamefiles::{GameSource, HostOs, Layout, RangeAnswer, State, engine};
+use save_relay::gamefiles::{engine, GameSource, HostOs, Layout, RangeAnswer, State};
 use save_relay::http::{Request, Response, Transport};
 use save_relay::local::{Config, LocalStore};
-use save_relay::oauth::{DROPBOX, GOOGLE, TokenSource};
+use save_relay::oauth::{TokenSource, DROPBOX, GOOGLE};
 use save_relay::platform::{AppDirs, PathVars};
 use save_relay::remote::{MemoryRemote, Precondition, ReadSeek, Remote, RemoteEntry};
-use save_relay::service::{Service, token_account};
+use save_relay::service::{token_account, Service};
 use save_relay::webdav::WebDav;
 use save_relay::{Error, Result};
 use serde_json::Value;
@@ -889,11 +889,9 @@ fn a_legacy_root_publishes_files_directly_under_it() {
         Some(data),
         "{e}"
     );
-    assert!(
-        backend
-            .remote_file(&format!("{root}/manifest.json"))
-            .is_some()
-    );
+    assert!(backend
+        .remote_file(&format!("{root}/manifest.json"))
+        .is_some());
 }
 
 // ---------------------------------------------------------------------------------------
