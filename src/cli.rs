@@ -2195,10 +2195,22 @@ fn sign_in_accounts(cx: &Context) -> Result<BTreeSet<String>> {
 }
 
 fn sign_out(cx: &Context) -> Result<Outcome> {
+    let mut leftover: Vec<String> = Vec::new();
     for account in sign_in_accounts(cx)? {
-        cx.creds.delete(&account)?;
+        if cx.creds.delete(&account).is_err() {
+            leftover.push(account);
+        }
     }
-    clear_game_files_sign_in(cx.store, cx.creds)?;
+    if let Some(account) = clear_game_files_sign_in(cx.store, cx.creds)? {
+        leftover.push(account);
+    }
+    if !leftover.is_empty() {
+        return Err(Error::Credentials(format!(
+            "signed out, but the {} credential store still holds: {}",
+            cx.creds.kind(),
+            leftover.join(", ")
+        )));
+    }
     cx.store.clear_config()?;
     Ok(outcome(
         "sign-out",
@@ -2294,16 +2306,25 @@ fn sync_off_outcome() -> Outcome {
 }
 
 /// A new sign-in, or a sign-out, replaces what "turn off save sync" kept for game installs: the
-/// record's game-files account and the record. The delete is best effort, like ACNH's `signedIn`.
-fn clear_game_files_sign_in(store: &LocalStore, creds: &dyn CredentialStore) -> Result<()> {
+/// record's game-files account and the record. The delete is best effort, like ACNH's
+/// `signedIn`; the record is cleared regardless, and the account whose delete failed is
+/// returned, if any.
+fn clear_game_files_sign_in(
+    store: &LocalStore,
+    creds: &dyn CredentialStore,
+) -> Result<Option<String>> {
+    let mut leftover = None;
     if let Some(setup) = store.load_game_files_setup()? {
         if let Ok(service) = Service::from_server(&setup.server) {
             if let Ok(account) = service::game_files_account(service, &setup.user) {
-                let _ = creds.delete(&account);
+                if creds.delete(&account).is_err() {
+                    leftover = Some(account);
+                }
             }
         }
     }
-    store.clear_game_files_setup()
+    store.clear_game_files_setup()?;
+    Ok(leftover)
 }
 
 /// Switching service or account starts fresh (docs/adr/0002-storage-backends.md): the credentials
