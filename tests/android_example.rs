@@ -1,0 +1,138 @@
+//! The debug Android harness (#484): the manifest, the activity's checks and the build script's
+//! inputs stay what `docs/android.md` says. Text only; no Android tool runs here.
+
+fn read(path: &str) -> String {
+    std::fs::read_to_string(path).unwrap_or_else(|error| panic!("{path}: {error}"))
+}
+
+const MANIFEST: &str = "bindings/android/example/AndroidManifest.xml";
+const ACTIVITY: &str = "bindings/android/example/src/org/saverelay/example/CheckActivity.kt";
+const BUILD: &str = "bindings/android/example/build.sh";
+const DOC: &str = "docs/android.md";
+
+#[test]
+fn the_manifest_can_reach_the_network_and_is_started_by_adb() {
+    let manifest = read(MANIFEST);
+    assert!(
+        manifest.contains(r#"android:name="android.permission.INTERNET""#),
+        "the manifest must declare the INTERNET permission"
+    );
+    assert!(
+        manifest.contains(r#"android:minSdkVersion="29""#),
+        "the manifest's minSdkVersion must be 29"
+    );
+    assert!(
+        manifest.contains(r#"android:targetSdkVersion="35""#),
+        "the manifest's targetSdkVersion must be 35"
+    );
+    assert!(
+        manifest.contains(r#"android:debuggable="true""#),
+        "the harness is a debug app"
+    );
+    assert!(
+        manifest.contains(r#"android:extractNativeLibs="true""#),
+        "the harness extracts the native library"
+    );
+    assert!(
+        !manifest.contains("android.intent.category.LAUNCHER"),
+        "the activity has no launcher category: adb starts it by component"
+    );
+
+    let activity = manifest
+        .split("<activity")
+        .nth(1)
+        .expect("the manifest declares an activity");
+    let activity = &activity[..activity.find('>').expect("the activity tag ends")];
+    assert!(
+        activity.contains(r#"android:name=".CheckActivity""#),
+        "the manifest must declare .CheckActivity"
+    );
+    assert!(
+        activity.contains(r#"android:exported="true""#),
+        ".CheckActivity must be exported so `am start` from adb can reach it"
+    );
+}
+
+/// The check names on the docs' `Checks:` line, each in backticks.
+fn documented_checks(docs: &str) -> Vec<String> {
+    let line = docs
+        .lines()
+        .find(|line| line.trim_start().starts_with("Checks:"))
+        .expect("docs/android.md has a line that starts with `Checks:`");
+    let mut names = Vec::new();
+    let mut rest = line;
+    while let Some(start) = rest.find('`') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('`') else { break };
+        names.push(after[..end].to_string());
+        rest = &after[end + 1..];
+    }
+    names
+}
+
+#[test]
+fn the_activity_handles_every_check_the_docs_name() {
+    let docs = read(DOC);
+    assert!(
+        docs.contains("## The debug harness (device checks over adb)"),
+        "docs/android.md must have the debug harness section"
+    );
+    let checks = documented_checks(&docs);
+    assert!(!checks.is_empty(), "docs/android.md names no checks");
+    let activity = read(ACTIVITY);
+    for check in &checks {
+        assert!(
+            activity.contains(check.as_str()),
+            "CheckActivity.kt does not handle the documented check {check}"
+        );
+    }
+}
+
+/// The input names a script's header lists, one per line as `#   NAME  description`.
+fn header_inputs(script: &str) -> Vec<String> {
+    let body_at = script
+        .find("set -euo pipefail")
+        .expect("build.sh starts with set -euo pipefail");
+    let mut names = Vec::new();
+    for line in script[..body_at].lines() {
+        let Some(rest) = line.strip_prefix("#   ") else {
+            continue;
+        };
+        let Some(first) = rest.split_whitespace().next() else {
+            continue;
+        };
+        if first.len() > 1 && first.chars().all(|c| c.is_ascii_uppercase() || c == '_') {
+            names.push(first.to_string());
+        }
+    }
+    names
+}
+
+#[test]
+fn the_build_script_uses_every_input_its_header_names() {
+    let script = read(BUILD);
+    let body_at = script
+        .find("set -euo pipefail")
+        .expect("build.sh starts with set -euo pipefail");
+    let body = &script[body_at..];
+    let inputs = header_inputs(&script);
+    for name in [
+        "AAR",
+        "ANDROID_JAR",
+        "BUILD_TOOLS",
+        "KOTLINC",
+        "OUT_DIR",
+        "JAVA_HOME",
+    ] {
+        assert!(
+            inputs.iter().any(|input| input == name),
+            "build.sh's header does not name the input {name}"
+        );
+    }
+    for name in &inputs {
+        assert!(
+            body.contains(name.as_str()),
+            "build.sh names the input {name} but does not use it"
+        );
+    }
+}
