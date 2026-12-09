@@ -559,11 +559,12 @@ jobs:
       - name: Integration tests (macOS, rclone)
         if: runner.os == 'macOS'
         env:
-          SR_WEBDAV_SERVER: http://127.0.0.1:8080
           SR_WEBDAV_USER: admin
           SR_WEBDAV_PASSWORD: ci-rclone-password
         run: |
           set -euo pipefail
+          port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
+          export SR_WEBDAV_SERVER="http://127.0.0.1:$port"
           version=v1.73.5
           case "$(uname -m)" in
             arm64) arch=arm64; sha256=b9e265eb7a098743d0726c05c73fe207d355950fb8481e0b226c0c00173da1e8 ;;
@@ -578,13 +579,18 @@ jobs:
           chmod +x "$rclone_bin"
           root="$dir/dav-root"
           mkdir -p "$root"
-          "$rclone_bin" serve webdav "$root" --addr 127.0.0.1:8080 --baseurl /remote.php/dav/files/admin --user admin --pass "$SR_WEBDAV_PASSWORD" > "$dir/rclone.log" 2>&1 &
+          "$rclone_bin" serve webdav "$root" --addr "127.0.0.1:$port" --baseurl /remote.php/dav/files/admin --user admin --pass "$SR_WEBDAV_PASSWORD" > "$dir/rclone.log" 2>&1 &
           server=$!
           trap 'kill "$server" 2>/dev/null || true' EXIT
+          ready=
           for _ in $(seq 1 30); do
-            if curl -s -o /dev/null http://127.0.0.1:8080/remote.php/dav/files/admin/; then break; fi
+            if curl -s -o /dev/null "$SR_WEBDAV_SERVER/remote.php/dav/files/admin/"; then ready=yes; break; fi
             sleep 1
           done
+          if [ -z "$ready" ]; then
+            cat "$dir/rclone.log"
+            exit 1
+          fi
           cargo test --locked --test cli_webdav -- --ignored --test-threads=1
           # The publisher's upload falls back to one PUT on rclone, which has no chunked upload (#385).
           cargo test --locked --test webdav_chunked_live -- --ignored --test-threads=1 --nocapture
@@ -597,7 +603,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # The macOS leg runs on push, workflow_dispatch and schedule only; it swaps the default keychain.
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","windows-latest","macos-latest"]') }}
     # Plain `matrix.os`, NOT the self-hosted expression the other jobs use: this job swaps the
     # default keychain on macOS, and the Mac mini runners belong to the owner's own account, so the
     # macOS leg stays on GitHub's hosted, disposable runner (owner's machine, PM ruling 2026-12-09).
