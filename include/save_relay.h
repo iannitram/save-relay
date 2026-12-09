@@ -100,7 +100,7 @@ char *save_relay_init(const SaveRelayHost *host);
  * lpt0-9). There is no separate slot argument in this interface: for a game with save slots,
  * put "<game id>-slot-<n>" (n from 1 to 10; the desktop CLI's `--slot <n>` makes the same
  * form) directly in `manifest_json`'s `id`, pass that slot's folder as `saves_dir`, and pass
- * the same "<game id>-slot-<n>" to save_relay_history. The full suffixed id must still fit the
+ * the same "<game id>-slot-<n>" to save_relay_history and save_relay_remark. The full suffixed id must still fit the
  * 64-character limit (so a base id used with slots 1-10 is at most 56 characters, or 57 for
  * 1-9). Each slot then has its own server folder, revision, history, open-elsewhere mark and
  * local record. Check that `data.game` in sync/history reports (including conflict and held)
@@ -280,7 +280,7 @@ char *save_relay_sign_in_finish(const char *redirect_url);
  * on a game lock); call them from a worker thread (a foreground service on Android, a background
  * queue or task on iOS), never from the UI thread.
  * Save sync (save_relay_pull, save_relay_pull_anyway, save_relay_push, save_relay_push_bounded,
- * save_relay_checkpoint, save_relay_restore): two calls for one game serialize through the
+ * save_relay_checkpoint, save_relay_remark, save_relay_restore): two calls for one game serialize through the
  * per-game OS file lock (<data>/locks/<game>.lock); a second call waits up to 10 seconds and
  * then answers error code "busy" (class "retryable"; CLI exit code 1). Calls for different
  * games do not wait on each other and may run at once. Aside from save_relay_push_bounded

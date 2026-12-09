@@ -995,6 +995,22 @@ fn a_checkpoint_that_cannot_write_the_mark_is_remarked_and_cleared() {
     });
     assert_eq!(status["data"]["mark_waiting"], true, "{status}");
 
+    // A remark while writes still fail reports the failure and keeps mark_waiting set.
+    let failed = envelope(unsafe { save_relay_remark(c("ffi-game").as_ptr()) });
+    assert_eq!(failed["ok"], false, "{failed}");
+    assert_eq!(failed["command"], "remark", "{failed}");
+    assert_eq!(failed["error"]["code"], "server_unreachable", "{failed}");
+    let still_waiting = envelope(unsafe {
+        save_relay_status(
+            c(MANIFEST).as_ptr(),
+            c(phone.saves().to_str().unwrap()).as_ptr(),
+        )
+    });
+    assert_eq!(
+        still_waiting["data"]["mark_waiting"], true,
+        "{still_waiting}"
+    );
+
     // On resume, remark writes the mark and clears the flag.
     server.set_failing(false);
     let remarked = envelope(unsafe { save_relay_remark(c("ffi-game").as_ptr()) });
@@ -1749,6 +1765,7 @@ fn the_new_calls_refuse_null_arguments_with_their_own_command() {
             "pull",
         ),
         (envelope(unsafe { save_relay_history(null) }), "history"),
+        (envelope(unsafe { save_relay_remark(null) }), "remark"),
         (
             envelope(unsafe { save_relay_restore(c(MANIFEST).as_ptr(), dir.as_ptr(), null) }),
             "restore",
@@ -1817,6 +1834,13 @@ fn the_new_calls_refuse_flag_shaped_arguments_as_usage() {
         let result = envelope(unsafe { save_relay_history(c(game).as_ptr()) });
         assert_eq!(result["ok"], false, "{game}: {result}");
         assert_eq!(result["command"], "history", "{game}: {result}");
+        assert_eq!(result["error"]["code"], "usage", "{game}: {result}");
+    }
+
+    for game in ["--json", "--slot", "-h", "Not A Game"] {
+        let result = envelope(unsafe { save_relay_remark(c(game).as_ptr()) });
+        assert_eq!(result["ok"], false, "{game}: {result}");
+        assert_eq!(result["command"], "remark", "{game}: {result}");
         assert_eq!(result["error"]["code"], "usage", "{game}: {result}");
     }
 }
