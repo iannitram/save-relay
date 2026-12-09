@@ -181,7 +181,7 @@ jobs:
             target: aarch64-apple-darwin
             ext: ""
     timeout-minutes: 45
-    runs-on: ${{ matrix.os == 'macos-latest' && github.event_name != 'push' && fromJSON('["self-hosted","macOS"]') || matrix.os }}
+    runs-on: ${{ matrix.os == 'macos-latest' && github.event_name != 'push' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS"]') || matrix.os }}
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       TARGET: ${{ matrix.target }}
@@ -406,7 +406,7 @@ jobs:
     needs: [prepare, gates]
     environment: ${{ github.event_name == 'push' && 'release' || '' }}
     timeout-minutes: 30
-    runs-on: ${{ github.event_name != 'push' && fromJSON('["self-hosted","macOS"]') || 'macos-latest' }}
+    runs-on: ${{ github.event_name != 'push' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS"]') || 'macos-latest' }}
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       # The oldest iOS the library supports; the Swift checks below compile for the same.
@@ -512,7 +512,7 @@ jobs:
             target: aarch64-apple-darwin
             suffix: ".zip"
     timeout-minutes: 10
-    runs-on: ${{ matrix.os == 'macos-latest' && github.event_name != 'push' && fromJSON('["self-hosted","macOS"]') || matrix.os }}
+    runs-on: ${{ matrix.os == 'macos-latest' && github.event_name != 'push' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS"]') || matrix.os }}
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       CARGO_VERSION: ${{ needs.prepare.outputs.cargo_version }}
