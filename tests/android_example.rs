@@ -136,3 +136,30 @@ fn the_build_script_uses_every_input_its_header_names() {
         );
     }
 }
+
+/// CI's first real build of the APK failed because a comment in the manifest held `--es`: XML
+/// forbids `--` inside a comment, and aapt2 answers "not well-formed". Check every comment.
+#[test]
+fn no_xml_comment_in_the_manifest_holds_a_double_dash() {
+    let manifest = read(MANIFEST);
+    let mut rest = manifest.as_str();
+    let mut comments = 0;
+    while let Some(start) = rest.find("<!--") {
+        let after = &rest[start + 4..];
+        let end = after
+            .find("-->")
+            .expect("an XML comment in the manifest is never closed");
+        let body = &after[..end];
+        assert!(
+            !body.contains("--"),
+            "an XML comment may not contain `--` (aapt2: not well-formed): {body}"
+        );
+        assert!(
+            !body.ends_with('-'),
+            "an XML comment may not end with `-`: {body}"
+        );
+        comments += 1;
+        rest = &after[end + 3..];
+    }
+    assert!(comments > 0, "the manifest has its header comment");
+}

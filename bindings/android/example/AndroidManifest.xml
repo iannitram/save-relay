@@ -3,7 +3,8 @@
   The debug harness app (#484). Test-only: it is never shipped in a release. It has no launcher
   icon; an agent starts it by component, after installing the APK over adb:
 
-    adb shell am start -n org.saverelay.example/.CheckActivity --es check interfaceVersion
+    adb shell am start -n org.saverelay.example/.CheckActivity, with a string extra named check
+    (the checks and their names are in docs/android.md).
 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="org.saverelay.example">
