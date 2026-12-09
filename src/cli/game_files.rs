@@ -14,10 +14,10 @@
 //! program's own config and data folders, or the other. A remote manifest never chooses a root:
 //! `--legacy-root` is an explicit, relative, validated operator argument.
 
-use super::{Command, Context, Outcome, outcome};
+use super::{outcome, Command, Context, Outcome};
 use crate::error::{Error, Result};
 use crate::gamefiles::engine::{self, Options};
-use crate::gamefiles::{self, DEFAULT_CHUNK, HostOs, Layout, MAX_CHUNK, Progress, State, manifest};
+use crate::gamefiles::{self, manifest, HostOs, Layout, Progress, State, DEFAULT_CHUNK, MAX_CHUNK};
 use crate::local::LocalStore;
 use crate::platform::AppDirs;
 use crate::remote::Remote;

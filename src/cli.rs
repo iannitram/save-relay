@@ -65,7 +65,7 @@ use std::sync::Arc;
 
 mod game_files;
 
-pub use game_files::{EXIT_CANCELLED, GameFilesCommand, install_interrupt, request_interrupt};
+pub use game_files::{install_interrupt, request_interrupt, GameFilesCommand, EXIT_CANCELLED};
 
 /// The default server folder that holds every game.
 pub const DEFAULT_ROOT: &str = "save-relay";

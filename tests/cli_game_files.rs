@@ -7,7 +7,7 @@
 
 mod support_gamefiles;
 
-use save_relay::cli::{EXIT_CANCELLED, Net, request_interrupt, run_with_net};
+use save_relay::cli::{request_interrupt, run_with_net, Net, EXIT_CANCELLED};
 use save_relay::clients::{Client, ClientSet};
 use save_relay::creds::{CredentialStore, MemoryStore, Secret};
 use save_relay::fake::REFRESH_TOKEN;
@@ -16,7 +16,7 @@ use save_relay::local::{Config, GameRecord, LocalStore};
 use save_relay::manifest::Manifest;
 use save_relay::platform::{AppDirs, PathVars};
 use save_relay::remote::MemoryRemote;
-use save_relay::service::{Service, token_account};
+use save_relay::service::{token_account, Service};
 use save_relay::{Error, Result};
 use serde_json::Value;
 use std::fs;
@@ -1135,18 +1135,16 @@ fn cli_download_and_cleanup_recover_an_interrupted_update_with_old_folder() {
             ..Options::default()
         };
         let v2_mem = MemorySource::new(APP, &[("a.bin", &a2), ("add.bin", &added)]);
-        assert!(
-            engine::run(
-                &*v2_mem,
-                APP,
-                &m.dir("game"),
-                &m.dir("state"),
-                &options,
-                &AtomicBool::new(false),
-                &mut |_| {},
-            )
-            .is_err()
-        );
+        assert!(engine::run(
+            &*v2_mem,
+            APP,
+            &m.dir("game"),
+            &m.dir("state"),
+            &options,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .is_err());
         assert!(m.dir("state/old").is_dir(), "state/old/ exists mid-update");
         assert!(m.dir("state/update.json").is_file());
         m
