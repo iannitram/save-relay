@@ -447,7 +447,8 @@ jobs:
   integration:
     # The built CLI against a real WebDAV server (tests/cli_webdav.rs, ignored by `cargo test`).
     # Linux runs Nextcloud in a container; Windows and macOS run rclone's WebDAV server, pinned.
-    # Every server answers at http://127.0.0.1:8080/remote.php/dav/files/admin/. Each rclone zip is
+    # Every server answers at http://127.0.0.1:<port>/remote.php/dav/files/admin/ (8080 on Linux and
+    # Windows; the macOS job picks a free port, since two jobs can share one host). Each rclone zip is
     # checked against its SHA-256 from https://downloads.rclone.org/<version>/SHA256SUMS before it
     # is unpacked.
     timeout-minutes: 30
