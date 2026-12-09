@@ -31,6 +31,7 @@
 //! save-relay game-files cleanup  --state <dir> [--json]
 //! save-relay game-files manifest <app-id> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>] [--json]
 //! save-relay game-files publish  <app-id> <os> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>] [--json]
+//! save-relay hub publish --app <id> --os <os> --from <dir> [--build-id <id>] [--json]
 //! save-relay help | --help | -h
 //! save-relay version | --version | -V
 //! ```
@@ -66,8 +67,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 mod game_files;
+#[cfg(feature = "hub")]
+mod hub;
 
 pub use game_files::{install_interrupt, request_interrupt, GameFilesCommand, EXIT_CANCELLED};
+#[cfg(feature = "hub")]
+pub use hub::HubCommand;
 
 /// The default server folder that holds every game.
 pub const DEFAULT_ROOT: &str = "save-relay";
@@ -274,6 +279,9 @@ pub enum Command {
     /// #310, #485, #328: `game-files plan|download|cleanup|manifest|publish`, the installer
     /// engine from the command line.
     GameFiles(GameFilesCommand),
+    /// #500: `hub publish`, offer a prepared folder on this build computer's home-network hub.
+    #[cfg(feature = "hub")]
+    Hub(HubCommand),
     Help,
     Version,
 }
@@ -757,6 +765,8 @@ pub fn parse(args: &[String]) -> Result<Args> {
             }
         }
         "game-files" => Command::GameFiles(game_files::parse(&args[1..])?),
+        #[cfg(feature = "hub")]
+        "hub" => Command::Hub(hub::parse(&args[1..])?),
         "panel" => {
             let flags = split(&args[1..], &["--port"], &["--no-open"])?;
             require(&flags.positionals, 0, &[])?;
@@ -1060,6 +1070,8 @@ pub fn command_name(command: &Command) -> &'static str {
         Command::Picture { .. } => "picture",
         Command::Panel { .. } => "panel",
         Command::GameFiles(command) => command.name(),
+        #[cfg(feature = "hub")]
+        Command::Hub(command) => command.name(),
         Command::Help => "help",
         Command::Version => "version",
     }
@@ -1067,7 +1079,14 @@ pub fn command_name(command: &Command) -> &'static str {
 
 /// The help text printed by `help`.
 pub fn usage() -> &'static str {
-    "save-relay <command> [--json]
+    #[cfg(feature = "hub")]
+    const HUB: &str = "  hub publish --app <id> --os <os> --from <dir> [--build-id <id>]\n";
+    #[cfg(not(feature = "hub"))]
+    const HUB: &str = "";
+    static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TEXT.get_or_init(|| {
+        format!(
+            "save-relay <command> [--json]
 
 Commands:
   pull    <game> [--manifest <file>] [--saves-dir <dir>] [--slot <n>] [--resolve keep-server|keep-local]
@@ -1097,7 +1116,7 @@ Commands:
   game-files cleanup  --state <dir>
   game-files manifest <app-id> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>]
   game-files publish  <app-id> <os> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>]
-  setup   [nextcloud] (--server|--url) <url> --user <name> [--password-stdin] [--device <name>] [--root <folder>]
+{HUB}  setup   [nextcloud] (--server|--url) <url> --user <name> [--password-stdin] [--device <name>] [--root <folder>]
           (reads the app password from the first line of standard input)
   setup   (gdrive|dropbox | --service gdrive|dropbox) [--no-browser | --finish] [--device <name>] [--root <folder>]
           (positional service with --json returns a challenge; --finish reads Dropbox's code from standard input)
@@ -1106,6 +1125,8 @@ Commands:
 
 --json prints exactly one envelope line for launchers.
 "
+        )
+    })
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1422,6 +1443,17 @@ pub fn run_with_net(
             Err(error) => print_failure(stdout, json, name, &error),
         };
     }
+    #[cfg(feature = "hub")]
+    if let Command::Hub(hub_command) = &command {
+        return match hub::execute(hub_command, json, stdout, &context) {
+            Ok(done) => {
+                let shown = if json { &done.json } else { &done.text };
+                let _ = writeln!(stdout, "{}", shown.trim_end());
+                done.code
+            }
+            Err(error) => print_failure(stdout, json, name, &error),
+        };
+    }
     match execute(command, stdin, &context) {
         Ok(mut done) => {
             // The positional launcher form adds aliases without changing the existing panel contract.
@@ -1534,6 +1566,14 @@ fn guess_command(args: &[String]) -> String {
     {
         return game_files::guess_name(args);
     }
+    #[cfg(feature = "hub")]
+    if args
+        .iter()
+        .find(|arg| arg.as_str() != "--json")
+        .is_some_and(|arg| arg == "hub")
+    {
+        return hub::guess_name(args);
+    }
     const NAMES: [&str; 22] = [
         "pull",
         "push",
@@ -1639,6 +1679,8 @@ fn execute(command: Command, stdin: &mut dyn Read, cx: &Context) -> Result<Outco
         Command::Where => where_command(cx),
         Command::Picture { game, entry, out } => picture_command(&game, &entry, &out, cx),
         Command::GameFiles(_) => unreachable!("run_with_net runs game-files itself"),
+        #[cfg(feature = "hub")]
+        Command::Hub(_) => unreachable!("run_with_net runs hub itself"),
         // `run_with_net` serves the panel before it gets here.
         Command::Panel { .. } => Err(Error::Usage("panel runs as `save-relay panel`".into())),
     }
