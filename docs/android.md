@@ -231,7 +231,7 @@ Before `pushBounded` spawns its worker (and before `push` or `checkpoint` sends 
 
 `bindings/android/example/` is a test-only app for running save-relay calls on a real phone or tablet from adb, without a game app. Its first users are the hub's device check (#536) and the download job's (#518). CI's `bindings` job builds it in its "Build the debug harness APK (Android)" step, from the Kotlin binding and the `.aar`, with `bindings/android/example/build.sh` (kotlinc, `d8`, `aapt2`, `zipalign`, `apksigner`; no Gradle); the APK lands at `build/example/save-relay-check.apk` (download the job's artifact if the workflow uploads one, or run the script from a checkout).
 
-Never shipped in a release; debug key; no recorded device run yet.
+Never shipped in a release; debug key; the first device run is recorded on #484.
 
 ```sh
 # Install it over an arm64 device, then run one check; the activity finishes by itself.
@@ -243,7 +243,9 @@ adb logcat -d -s SaveRelayCheck
 adb shell run-as org.saverelay.example cat files/results/interfaceVersion.json
 ```
 
-Checks: `interfaceVersion`, `status`, `where`, `syncOff`, `list`.
+Checks: `interfaceVersion`, `status`, `where`, `syncOff`, `setup`, `pull`, `push`, `list`.
+
+The harness builds `CleartextTestHost`, so an `http://` URL goes out over a plain socket with any method (WebDAV's PROPFIND, MKCOL, MOVE and COPY included); every other URL still goes through `HttpUrlConnectionHost`. It is for a local test container only.
 
 Each check returns the library's own JSON envelope and writes it to `<filesDir>/results/<check>.json` and one logcat line `RESULT <check> <json>`:
 
@@ -251,6 +253,11 @@ Each check returns the library's own JSON envelope and writes it to `<filesDir>/
 - `status`: `SaveRelay.accountStatus()` (whether this device is set up, and for which service and account).
 - `where`: `SaveRelay.whereOpen()` (every game this device remembers and who has it open).
 - `syncOff`: `SaveRelay.syncOff()` (turns save sync off but keeps a game-files setup).
+- `setup`: `SaveRelay.setup(server, user, password, device, root)` from `--es server`, `--es user` and `--es password` (all required) and optional `--es device` and `--es root`. A missing extra answers `usage` naming it. The password is read from the extra, passed to `setup`, and never logged or written to a result file or an envelope. `adb shell am start -n org.saverelay.example/.CheckActivity --es check setup --es server https://HOST --es user USER --es password PASS`
+
+  `adb` itself records the whole `am start ... --es password ...` command line in the device's log (`adbd` in logcat), so use a throwaway account and a throwaway app password only.
+- `pull`: `SaveRelay.pull(manifestJson, savesDir, resolve)` for the `--es game` id and optional `--es resolve` (`keep-server` or `keep-local`). The harness builds the manifest and uses `<filesDir>/saves/<game>` (created if missing). The id is 1 to 64 characters of `a-z`, `0-9` and `-`, starting with a letter or digit; anything else answers `usage` without calling the library. `adb shell am start -n org.saverelay.example/.CheckActivity --es check pull --es game demo --es resolve keep-server`
+- `push`: `SaveRelay.push(manifestJson, savesDir, resolve)` with the same `--es game` and `--es resolve` and the same manifest and saves folder as `pull`. `adb shell am start -n org.saverelay.example/.CheckActivity --es check push --es game demo`
 - `list`: names the checks, as `{"ok":true,"command":"list","data":{"checks":[...]}}`.
 
-An unknown check answers `{"ok":false,"error":{"code":"usage",...}}`. The extra `arg` is reserved for checks that take one; none do yet, so it is accepted and ignored. No secret is written to a result or a log line.
+An unknown check answers `{"ok":false,"error":{"code":"usage",...}}`. A missing required extra answers `usage` naming the extra, never its value. The extra `arg` is reserved and ignored. No secret is written to a result or a log line.
