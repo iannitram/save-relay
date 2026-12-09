@@ -223,7 +223,7 @@ char *save_relay_sign_in_finish(const char *redirect_url);
  * Game files (docs/assets.md, #305, #309, #310): resumable download of an app's files.
  *
  * VERSION. save_relay_game_files_version() returns the version of this part of the interface
- * (2). Within one version no signature, envelope command or error code listed here changes; a
+ * (3). Within one version no signature, envelope command or error code listed here changes; a
  * host built against this header may compare the number at start-up and refuse a library that
  * answers something else. Version 1 (1.0.0-rc.3) had the first seven functions below, read only
  * `game-files/<app_id>/`, and had no "storage_full". Version 2 adds, and changes no signature:
@@ -237,7 +237,10 @@ char *save_relay_sign_in_finish(const char *redirect_url);
  * null for none) and `expect_abi` (the runtime ABI this host accepts, compared exactly;
  * null for none) after the arguments of the function they extend, and a manifest whose
  * `build_id` or `nx_game_abi` is not one the caller expects is refused (error code
- * "incompatible_game_files", class "fatal") before any range request.
+ * "incompatible_game_files", class "fatal") before any range request. Version 3 adds, and
+ * changes no signature: save_relay_game_files_installed, an offline check of whether a game is
+ * installed (the same data as `save-relay game-files installed`); it may block while it finishes
+ * an interrupted update, but without one it reads only file sizes.
  *
  * SERVICE. The files come from whichever service this device is signed in to or set up for, in
  * its folder: Dropbox's App folder, the Nextcloud account's WebDAV files root, or My Drive under
@@ -384,7 +387,7 @@ char *save_relay_sign_in_finish(const char *redirect_url);
  * one chunk in memory (4 MiB by default), never a file.
  * ------------------------------------------------------------------------------------------- */
 
-/* The version of the game-files interface above: 2. Not an envelope; no allocation. */
+/* The version of the game-files interface above: 3. Not an envelope; no allocation. */
 int save_relay_game_files_version(void);
 
 /* What a download would do, from file sizes only; changes nothing. data: remote_root (the
@@ -398,6 +401,18 @@ char *save_relay_game_files_plan(const char *app_id, const char *dest_dir, const
  * One download runs at a time per process (error code "busy"). */
 char *save_relay_game_files_download(const char *app_id, const char *dest_dir,
                                      const char *state_dir);
+
+/* Whether `app_id` is installed in `dest_dir` with its state in `state_dir`. Offline: it reads
+ * those two folders only and makes no network request. data: app_id, ready, busy, missing (the
+ * first recorded file missing or the wrong size, when one is) and hint (when there is one; a
+ * missing record points at one complete run to adopt the files). It takes the state lock, so it
+ * may block while it finishes an interrupted update, and a download in this process holding the
+ * lock answers busy without waiting. Without an interrupted update it checks file sizes only
+ * (never a file's contents), so it is safe on a UI thread. This differs from the compatibility
+ * call save_relay_game_files_status below, which hashes every file against an inline manifest.
+ * Since version 3 (#502). */
+char *save_relay_game_files_installed(const char *app_id, const char *dest_dir,
+                                      const char *state_dir);
 
 /* data: the latest progress of the running or last download (state, app_id, files_done,
  * files_total, bytes_done, bytes_total, current), or null before any. Cheap; poll it twice a

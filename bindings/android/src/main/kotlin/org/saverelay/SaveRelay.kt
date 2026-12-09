@@ -227,6 +227,18 @@ class SaveRelay(
         }
 
     /**
+     * Whether [appId] is installed in [destDir] with its state in [stateDir]. Offline: reads
+     * those two folders only and makes no network request. It takes the state lock, so it may
+     * block while it finishes an interrupted update; a download holding the lock answers `busy`.
+     * Without an interrupted update it checks file sizes only (never contents), so it is safe on
+     * the UI thread. `data` is `app_id`, `ready`, `busy`, `missing` (the first missing or
+     * wrong-size file, when one is) and `hint` (a missing record points at one complete run to
+     * adopt the files).
+     */
+    fun gameFilesInstalled(appId: String?, destDir: String?, stateDir: String?): String =
+        take(nativeGameFilesInstalled(appId, destDir, stateDir))
+
+    /**
      * [gameFilesPlan] for an app whose files sit in a legacy folder (`legacyRoot`, for ACNH
      * `acnh-universal-game/android`): the manifest is `<legacyRoot>/manifest.json` and the
      * payload sits beside it. Read in place; nothing on the service is moved. `legacyRoot` is a
@@ -520,6 +532,12 @@ class SaveRelay(
         stateDir: String?,
     ): Long
 
+    private external fun nativeGameFilesInstalled(
+        appId: String?,
+        destDir: String?,
+        stateDir: String?,
+    ): Long
+
     private external fun nativeGameFilesPlanLegacy(
         appId: String?,
         destDir: String?,
@@ -585,7 +603,7 @@ class SaveRelay(
         const val INTERFACE_VERSION = 1
 
         /** The game-file interface version this wrapper was written against (`save_relay_game_files_version`). */
-        const val GAME_FILES_VERSION = 2
+        const val GAME_FILES_VERSION = 3
 
         /** The wait [pushBounded] uses by default: what a destroyed activity can spare. */
         const val FINAL_PUSH_TIMEOUT_MS = 3000

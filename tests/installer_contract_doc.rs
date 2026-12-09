@@ -73,7 +73,7 @@ fn the_header_documents_each_item_of_the_installer_contract() {
         "storage_full (class fatal",
         "account_full",
         // The version that carries them.
-        "The version of the game-files interface above: 2.",
+        "The version of the game-files interface above: 3.",
     ] {
         assert!(header.contains(needle), "the header lacks: {needle}");
     }
@@ -93,7 +93,7 @@ fn the_spec_and_the_design_name_the_same_layout_codes_and_calls() {
         "gameFilesPlanLegacy",
         "storage_full",
         "account_full",
-        "game-files interface version 2",
+        "game-files interface version 3",
     ] {
         assert!(design.contains(needle), "docs/assets.md lacks: {needle}");
     }
