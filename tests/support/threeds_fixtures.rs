@@ -403,7 +403,7 @@ pub fn synthetic_format_info(files: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
 /// `00000001.metadata` ("start the game once"), an extdata folder without its `metadata`.
 /// Then `data/00000001/` and each present extdata folder's `user/` are replaced whole, the
 /// metadata is kept, and extdata with no folder waits in [`PENDING_EXTDATA`]. Returns the ids
-/// left waiting.
+/// left waiting. A waiting copy for an id whose folder now exists is deleted, not kept.
 pub fn azahar_pull(
     staging: &Path,
     user: &Path,
@@ -447,11 +447,15 @@ pub fn azahar_pull(
         let folder = extdata_dir(user, id);
         if folder.exists() {
             replace_dir(&folder.join(EXTDATA_USER), &files);
+            // The folder is there now: an older waiting copy is stale and must not land later.
+            let _ = fs::remove_dir_all(data.join(PENDING_EXTDATA).join(id.to_string()));
         } else {
             replace_dir(&data.join(PENDING_EXTDATA).join(id.to_string()), &files);
             pending.push(id);
         }
     }
+    // Nothing waits any more: drop the empty folder (fails harmlessly when something still does).
+    let _ = fs::remove_dir(data.join(PENDING_EXTDATA));
     Ok(pending)
 }
 
