@@ -455,9 +455,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # One session bus, one keyring daemon that creates and unlocks the login keyring (the
+          # Secret Service "default" collection) with a throwaway password, then the test, all in the
+          # same session. The probe fails early, with a clear message, if no usable store came up.
+          # shellcheck disable=SC2016
           dbus-run-session -- bash -c '
             set -euo pipefail
-            echo "" | gnome-keyring-daemon --unlock --components=secrets >/dev/null
+            eval "$(printf "%s" "ci-throwaway" | gnome-keyring-daemon --daemonize --login --components=secrets)"
+            export GNOME_KEYRING_CONTROL SSH_AUTH_SOCK
+            printf "%s" probe | secret-tool store --label "save-relay ci probe" ci probe \
+              || { echo "::error::no usable Secret Service default collection on this runner"; exit 1; }
+            secret-tool clear ci probe
             cargo test --locked --features keyring --lib -- --ignored keyring_round_trip
           '
       - name: Run the keyring round trip (Windows, Credential Manager)
@@ -468,43 +476,51 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # This leg may run on a self-hosted Mac whose user keychain is the owner's real one: record
+          # the default keychain and the search list first, so the last step can put both back.
           security default-keychain -d user \
-            | sed -e 's/^[[:space:]]*"//' -e 's/"$//' > "$RUNNER_TEMP/default-keychain.txt"
+            | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//' > "$RUNNER_TEMP/default-keychain.txt"
           security list-keychains -d user \
-            | sed -e 's/^[[:space:]]*"//' -e 's/"$//' > "$RUNNER_TEMP/list-keychains.txt"
+            | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//' > "$RUNNER_TEMP/list-keychains.txt"
           password="$(openssl rand -hex 32)"
           echo "::add-mask::$password"
           keychain="$RUNNER_TEMP/save-relay-keychain.keychain-db"
+          echo "$keychain" > "$RUNNER_TEMP/keychain-path.txt"
           security create-keychain -p "$password" "$keychain"
           security unlock-keychain -p "$password" "$keychain"
           security set-keychain-settings "$keychain"
           security list-keychains -d user -s "$keychain"
           security default-keychain -d user -s "$keychain"
-          echo "$keychain" > "$RUNNER_TEMP/keychain-path.txt"
       - name: Run the keyring round trip (macOS, the throwaway keychain)
         if: runner.os == 'macOS'
         run: cargo test --locked --features keyring --lib -- --ignored keyring_round_trip
       - name: Restore the user keychain and delete the throwaway (macOS)
-        # The macOS leg may run on the owner's Mac mini, so its real keychain is put back even if a
-        # step above failed, and only then is the throwaway keychain deleted.
+        # Runs even when an earlier step failed or was cancelled. Nothing here may stop the rest:
+        # the search list goes back first (the default must be in it), then the default, and the
+        # throwaway is deleted only if it exists.
         if: always() && runner.os == 'macOS'
         shell: bash
         run: |
-          set -euo pipefail
+          status=0
           keychain="$RUNNER_TEMP/save-relay-keychain.keychain-db"
           if [ -s "$RUNNER_TEMP/keychain-path.txt" ]; then
             keychain="$(cat "$RUNNER_TEMP/keychain-path.txt")"
           fi
-          if [ -s "$RUNNER_TEMP/default-keychain.txt" ]; then
-            security default-keychain -d user -s "$(cat "$RUNNER_TEMP/default-keychain.txt")"
-          fi
           keys=()
-          while IFS= read -r line; do
-            if [ -n "$line" ]; then
-              keys+=("$line")
-            fi
-          done < "$RUNNER_TEMP/list-keychains.txt"
-          if [ "${#keys[@]}" -gt 0 ]; then
-            security list-keychains -d user -s "${keys[@]}"
+          if [ -f "$RUNNER_TEMP/list-keychains.txt" ]; then
+            while IFS= read -r line; do
+              if [ -n "$line" ]; then
+                keys+=("$line")
+              fi
+            done < "$RUNNER_TEMP/list-keychains.txt"
           fi
-          security delete-keychain "$keychain"
+          if [ "${#keys[@]}" -gt 0 ]; then
+            security list-keychains -d user -s "${keys[@]}" || status=1
+          fi
+          if [ -s "$RUNNER_TEMP/default-keychain.txt" ]; then
+            security default-keychain -d user -s "$(cat "$RUNNER_TEMP/default-keychain.txt")" || status=1
+          fi
+          if [ -e "$keychain" ]; then
+            security delete-keychain "$keychain" || status=1
+          fi
+          exit "$status"
