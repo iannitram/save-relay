@@ -47,6 +47,14 @@ class GameFilesDownloadService : Service() {
         val worker = GameFilesDownload.worker()
         val network = GameFilesDownload.network()
 
+        // startForegroundService obliges us to call startForeground before anything that can throw
+        // or end the service, or Android raises ForegroundServiceDidNotStartInTimeException.
+        startForeground(
+            GameFilesDownload.NOTIFICATION_ID,
+            GameFilesNotification.build(this, host, host.notificationText, 0L, 0L),
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+        )
+
         val startGeneration: Int
         val current: GameFilesNetworkRun
         synchronized(lock) {
@@ -74,12 +82,6 @@ class GameFilesDownloadService : Service() {
                 current = created
             }
         }
-
-        startForeground(
-            GameFilesDownload.NOTIFICATION_ID,
-            GameFilesNotification.build(this, host, host.notificationText, 0L, 0L),
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
-        )
 
         val sink = object : GameFilesProgressSink {
             override fun onProgress(done: Long, total: Long) {

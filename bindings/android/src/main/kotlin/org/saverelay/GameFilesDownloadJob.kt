@@ -263,9 +263,11 @@ class GameFilesDownloadJob : JobService() {
     }
 
     override fun onNetworkChanged(params: JobParameters) {
-        // The job's network left its constraints: stop quietly and let JobScheduler reschedule it.
-        stopped = true
-        GameFilesDownload.worker().stop()
+        // JobScheduler calls this while the active network still meets the job's constraints (a
+        // Wi-Fi to Wi-Fi move, an Ethernet switch, a VPN change), so stopping the worker here
+        // would kill a download for nothing and leave the job stuck. The unmetered constraint
+        // stops the job through onStopJob when the network really leaves it, as ACNH's
+        // GameDownloadJob leaves this empty.
     }
 
     override fun onStopJob(params: JobParameters): Boolean {
