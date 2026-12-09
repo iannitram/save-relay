@@ -40,7 +40,7 @@ fn a_panicking_command_is_a_500_and_the_next_request_is_served() {
         let announce = |data: &PanelData| {
             let _ = sender.send(data.clone());
         };
-        let run = |args: &[String]| -> (i32, Vec<u8>) {
+        let run = |args: &[String], _stdin: &[u8]| -> (i32, Vec<u8>) {
             if args[0] == "status" {
                 panic!("boom");
             }

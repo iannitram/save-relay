@@ -11,7 +11,7 @@ Each release tag carries `save-relay-<version>-aarch64-linux-android.aar` (#375)
 | Entry | What |
 |---|---|
 | `AndroidManifest.xml` | package `org.saverelay`, `minSdkVersion` 29, the `INTERNET` permission |
-| `classes.jar` | the Kotlin wrapper: `SaveRelay`, `SaveRelayHost`, `HttpUrlConnectionHost`, `FileCredentialStore`, `LoopbackSignIn` |
+| `classes.jar` | the Kotlin wrapper: `SaveRelay`, `SaveRelayLibrary`, `SaveRelayHost`, `HttpUrlConnectionHost`, `FileCredentialStore`, `LoopbackSignIn` |
 | `jni/arm64-v8a/libsave_relay.so` | the JNI file and the C interface in one library, the name `System.loadLibrary("save_relay")` loads; 16 KB page aligned; only `JNI_OnLoad` and the `Java_org_saverelay_SaveRelay_*` entries are exported |
 | `R.txt` | empty: no resources |
 | `LICENSE`, `NOTICE` | save-relay's licence and the projects it uses |
@@ -30,6 +30,36 @@ Restrict the app's ABIs to `arm64-v8a` (`ndk { abiFilters += "arm64-v8a" }`), or
 
 This note records host-integration guidance for Android 15 (API 35), including lessons from the linked ACNH-Universal work. There is no recorded Android device run in this repo; builds and automated tests do not establish device verification.
 
+## Embed in your own `.so`
+
+A native game port that links save-relay's C interface into its own shared library (for example `lib<yourlib>.so`) can still use the Kotlin wrapper (`classes.jar` or `sources/kotlin/org/saverelay/*.kt`) by compiling `save_relay_jni.c` directly into that library and telling `SaveRelay` which library to load.
+
+1. **Build the Rust static library** with no default features and the `ffi` feature:
+
+   ```sh
+   cargo build --release --target aarch64-linux-android --no-default-features --features ffi
+   ```
+
+2. **Compile `save_relay_jni.c` into your `.so` and link `libsave_relay.a`** (take `sources/cpp/save_relay_jni.c` and `sources/include/` from the `.aar`, or from `bindings/android/src/main/cpp/` and `include/` in this repo):
+
+   ```cmake
+   add_library(${YOUR_LIB} SHARED
+       # ... your game/runtime sources ...
+       path/to/save_relay_jni.c)
+   target_include_directories(${YOUR_LIB} PRIVATE
+       # ... your include dirs ...
+       path/to/save-relay/include)
+   target_link_libraries(${YOUR_LIB} PRIVATE /path/to/libsave_relay.a android log)
+   ```
+
+3. **Select your library before first use** in Kotlin/Java, before creating a `SaveRelay` or calling `SaveRelay.interfaceVersion()`:
+
+   ```kotlin
+   SaveRelay.useLibrary("<yourlib>")
+   ```
+
+**Never ship `libsave_relay.so` alongside your own `.so` that embeds save-relay:** two copies of the native library hold two separate hosts (credentials, locks, and download state).
+
 ## When a phone app pulls and pushes
 
 These are the moments an Android app calls save-relay, as ACNH-Universal's Android app ships them (links below), under the owner's rule for phones (Q11 as changed by owner ruling 2026-12-05, "Keep the lock until quit": the open-elsewhere mark is written at launch and stays until the game quits; the background push is a checkpoint that keeps it; a failed push leaves it up as a warning). Nothing here is device-verified in this repo.
@@ -40,6 +70,7 @@ These are the moments an Android app calls save-relay, as ACNH-Universal's Andro
 | App goes to the background (`onPause` / `APP_CMD_PAUSE`) | `checkpoint` on a worker thread; return at once | The saves go up, but this device keeps its mark and its play session: another device still sees the game as open here (#364). The process may be frozen or killed right after, so never block the main thread on it. |
 | Game quits, or the activity is destroyed | `pushBounded`, default wait 3000 ms | The real quit: a successful push clears the mark. The library raises `push_waiting` before starting its worker; if the wait runs out, the worker continues while the process lives. See the bounded final push section below. |
 | Next start | `status`, then `pull` | If `data.push_waiting` is true, `pull` uploads the local saves first. The library's durable flag records an unfinished push. |
+| The app is back in front (resume), before a pull | `remark(game)` on a worker thread | If a checkpoint could not write this device's open-elsewhere mark back, `data.mark_waiting` in `status` is true; `remark` retries the write and clears it (`data.outcome` is `kept`, `elsewhere`, `moved_on` or `nothing_to_do`, #504). When the flag is not set it does nothing and touches no server. |
 | A restart or "back to the start screen" inside the app | the bounded push above, after saying "Saving..." on screen | Draw the notice before the push starts: a blank pause of seconds reads as a crash. |
 
 - **One sync at a time.** Run the pull, the background push and the final push through one lock in the app, and let only the first caller run the final push (the others return at once).
@@ -175,3 +206,31 @@ Inner push failures within `timeoutMs` and invalid arguments (such as `timeoutMs
 ### `push_waiting` flag
 
 Before `pushBounded` spawns its worker (and before `push` or `checkpoint` sends any request), the library writes a durable `push-waiting/<game>.json` marker in the app's data folder; it clears the marker once a sync leaves the saves in step with the server. `status` reports it as `data.push_waiting`. If the OS kills the process after `late` or mid-push, the next launch sees `push_waiting: true` in `status` and its `pull` uploads the local saves first. Keep the application-level `SaveRelay` singleton alive across shutdown rather than calling `close()` while a `late` push may still be running.
+
+## The debug harness (device checks over adb)
+
+`bindings/android/example/` is a test-only app for running save-relay calls on a real phone or tablet from adb, without a game app. Its first users are the hub's device check (#536) and the download job's (#518). CI's `bindings` job builds it in its "Build the debug harness APK (Android)" step, from the Kotlin binding and the `.aar`, with `bindings/android/example/build.sh` (kotlinc, `d8`, `aapt2`, `zipalign`, `apksigner`; no Gradle); the APK lands at `build/example/save-relay-check.apk` (download the job's artifact if the workflow uploads one, or run the script from a checkout).
+
+Never shipped in a release; debug key; no recorded device run yet.
+
+```sh
+# Install it over an arm64 device, then run one check; the activity finishes by itself.
+adb install -r save-relay-check.apk
+adb shell am start -n org.saverelay.example/.CheckActivity --es check interfaceVersion
+
+# Read the answer: one logcat line, or the file in the app's private folder.
+adb logcat -d -s SaveRelayCheck
+adb shell run-as org.saverelay.example cat files/results/interfaceVersion.json
+```
+
+Checks: `interfaceVersion`, `status`, `where`, `syncOff`, `list`.
+
+Each check returns the library's own JSON envelope and writes it to `<filesDir>/results/<check>.json` and one logcat line `RESULT <check> <json>`:
+
+- `interfaceVersion`: `{"ok":true,"command":"interface-version","data":{"version":N}}` from `SaveRelay.interfaceVersion()`.
+- `status`: `SaveRelay.accountStatus()` (whether this device is set up, and for which service and account).
+- `where`: `SaveRelay.whereOpen()` (every game this device remembers and who has it open).
+- `syncOff`: `SaveRelay.syncOff()` (turns save sync off but keeps a game-files setup).
+- `list`: names the checks, as `{"ok":true,"command":"list","data":{"checks":[...]}}`.
+
+An unknown check answers `{"ok":false,"error":{"code":"usage",...}}`. The extra `arg` is reserved for checks that take one; none do yet, so it is accepted and ignored. No secret is written to a result or a log line.

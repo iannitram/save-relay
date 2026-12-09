@@ -951,6 +951,7 @@ fn help_lists_the_game_files_commands() {
         "game-files download",
         "game-files cleanup",
         "game-files manifest",
+        "game-files publish",
     ] {
         assert!(text.contains(needle), "{needle}: {text}");
     }
@@ -1108,6 +1109,84 @@ fn a_download_the_drive_has_no_room_for_is_storage_full_exit_1() {
     assert!(!m.dir("game/small.bin").exists());
     let (code, text) = m.line(&m.with("download", ""));
     assert_eq!(code, 1, "{text}");
+}
+
+#[test]
+fn cli_download_and_cleanup_recover_an_interrupted_update_with_old_folder() {
+    use save_relay::gamefiles::engine::{self, Boundary, Options};
+    use std::sync::atomic::AtomicBool;
+
+    let _turn = serial();
+    let (a1, a2, dropped, added) = (body(61, 800), body(62, 1_100), body(63, 500), body(64, 700));
+    let setup_interrupted = || {
+        let m = Machine::signed_in(&[("a.bin", &a1), ("drop.bin", &dropped)]);
+        let (code, e) = m.json(&m.with("download", ""));
+        assert_eq!(code, 0, "{e}");
+        m.server
+            .put_game(APP, &[("a.bin", &a2), ("add.bin", &added)]);
+        // Interrupt the update after the first file moves out into `state/old/`.
+        let seen = Arc::new(AtomicUsize::new(0));
+        let options = Options {
+            chunk: 500,
+            sleep: Arc::new(|_| {}),
+            crash_at: Some(Arc::new(move |b| {
+                b == Boundary::MovedOut && seen.fetch_add(1, Ordering::SeqCst) == 0
+            })),
+            ..Options::default()
+        };
+        let v2_mem = MemorySource::new(APP, &[("a.bin", &a2), ("add.bin", &added)]);
+        assert!(engine::run(
+            &*v2_mem,
+            APP,
+            &m.dir("game"),
+            &m.dir("state"),
+            &options,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .is_err());
+        assert!(m.dir("state/old").is_dir(), "state/old/ exists mid-update");
+        assert!(m.dir("state/update.json").is_file());
+        m
+    };
+
+    // CLI `download` accepts `state/old/` and finishes recovery.
+    let m = setup_interrupted();
+    let (code, e) = m.json(&m.with("download", ""));
+    assert_eq!(code, 0, "{e}");
+    assert_eq!(e["data"]["state"], "complete", "{e}");
+    assert_eq!(fs::read(m.dir("game/a.bin")).unwrap(), a2);
+    assert_eq!(fs::read(m.dir("game/add.bin")).unwrap(), added);
+    assert!(!m.dir("game/drop.bin").exists());
+    assert!(!m.dir("state/old").exists());
+    assert!(!m.dir("state/update.json").exists());
+
+    // CLI `cleanup` accepts `state/old/`, finishes recovery, then cleans staging.
+    let m = setup_interrupted();
+    let (code, e) = m.json(&format!(
+        "game-files cleanup --state {}",
+        m.dir("state").display()
+    ));
+    assert_eq!(code, 0, "{e}");
+    assert_eq!(fs::read(m.dir("game/a.bin")).unwrap(), a2);
+    assert_eq!(fs::read(m.dir("game/add.bin")).unwrap(), added);
+    assert!(!m.dir("game/drop.bin").exists());
+    assert!(!m.dir("state/old").exists());
+    assert!(!m.dir("state/update.json").exists());
+    assert!(m.dir("state/installed.json").is_file());
+
+    // A foreign file inside `state/old/` (or `state/old` as a regular file) is refused.
+    let m = setup_interrupted();
+    fs::write(m.dir("state/old/notes.txt"), b"mine").unwrap();
+    for line in [
+        m.with("download", ""),
+        format!("game-files cleanup --state {}", m.dir("state").display()),
+    ] {
+        let (code, e) = m.json(&line);
+        assert_eq!(code, 1, "{line}: {e}");
+        assert_eq!(e["error"]["code"], "destination_conflict", "{line}: {e}");
+    }
+    assert_eq!(fs::read(m.dir("state/old/notes.txt")).unwrap(), b"mine");
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1377,4 +1456,79 @@ fn manifest_command_refuses_device_owned_and_install_metadata_before_writing() {
         assert!(!folder.join("manifest.json").exists());
         assert!(!folder.join("manifest.json.tmp").exists());
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// #487: the offline "installed?" check.
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn installed_is_ready_after_a_download_and_names_a_changed_file() {
+    let _turn = serial();
+    let (big, small) = two_files();
+    let m = Machine::signed_in(&[("data/big.bin", &big), ("small.bin", &small)]);
+    let (code, text) = m.line(&m.with("download", &format!("--chunk {CHUNK}")));
+    assert_eq!(code, 0, "{text}");
+
+    let line = m.with("installed", "");
+    let (code, e) = m.json(&line);
+    assert_eq!(code, 0, "{e}");
+    assert_eq!(e["command"], "game-files-installed");
+    assert_eq!(e["data"]["app_id"], APP);
+    assert_eq!(e["data"]["ready"], true);
+    assert_eq!(e["data"]["busy"], false);
+    assert!(e["data"].get("missing").is_none(), "{e}");
+    let (code, text) = m.line(&line);
+    assert_eq!(code, 0);
+    assert!(text.contains("ready"), "{text}");
+
+    fs::write(m.dir("game/small.bin"), &small[..10]).unwrap();
+    let (code, e) = m.json(&line);
+    assert_eq!(code, 0, "{e}");
+    assert_eq!(e["data"]["ready"], false);
+    assert_eq!(e["data"]["missing"], "small.bin");
+    let (code, text) = m.line(&line);
+    assert_eq!(code, 0);
+    assert!(text.contains("small.bin"), "{text}");
+}
+
+#[test]
+fn installed_without_a_record_points_at_one_complete_run() {
+    let _turn = serial();
+    let m = Machine::signed_in(&[("a.bin", b"abc")]);
+    let (code, text) = m.line(&m.with("download", ""));
+    assert_eq!(code, 0, "{text}");
+    fs::remove_file(m.dir("state/installed.json")).unwrap();
+
+    let line = m.with("installed", "");
+    let (code, e) = m.json(&line);
+    assert_eq!(code, 0, "{e}");
+    assert_eq!(e["data"]["ready"], false);
+    let hint = e["data"]["hint"].as_str().unwrap();
+    assert!(hint.contains("adopt"), "{e}");
+    let (code, text) = m.line(&line);
+    assert_eq!(code, 0);
+    assert!(text.contains("not ready"), "{text}");
+}
+
+#[test]
+fn installed_is_offline_and_answers_busy_with_exit_0_while_locked() {
+    let m = Machine::bare();
+    fs::create_dir_all(m.dir("state")).unwrap();
+    let held = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(m.dir("state/lock"))
+        .unwrap();
+    held.try_lock().unwrap();
+    let line = m.with("installed", "");
+    let (code, e) = m.json(&line);
+    assert_eq!(code, 0, "{e}");
+    assert_eq!(e["data"]["ready"], false);
+    assert_eq!(e["data"]["busy"], true);
+    let (code, text) = m.line(&line);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("busy"), "{text}");
+    drop(held);
 }

@@ -131,7 +131,7 @@ fn assets_example_and_chunk_limits_match_the_engine() {
         "state_dir/lock",
         "no account identifier or tokens",
         "without first hashing the prefix",
-        "game-files interface version 2",
+        "game-files interface version 3",
     ] {
         assert!(doc.contains(fact), "assets guide lacks {fact}");
     }

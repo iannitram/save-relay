@@ -62,7 +62,7 @@ jobs:
       # The home-network hub (#433): its own feature, so its lint and tests run here too.
       - run: cargo clippy --all-targets --features hub -- -D warnings
       - run: 'cargo test --features hub --lib hub::'
-      - run: cargo test --features hub --test hub_home_network --test hub_pair --test hub_channel --test hub_service
+      - run: cargo test --features hub --test hub_home_network --test hub_discover --test hub_pair --test hub_channel --test hub_service
 
   msrv:
     # `rust-version` in Cargo.toml is the oldest toolchain the crate builds with. This job reads
@@ -162,6 +162,44 @@ jobs:
           "$RUNNER_TEMP/kotlin/kotlinc/bin/kotlinc" \
             bindings/android/src/main/kotlin/org/saverelay/*.kt \
             -d build/bindings/save-relay-android.jar
+      - name: Run the Kotlin library-name test (JVM)
+        if: matrix.name == 'android'
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          "$RUNNER_TEMP/kotlin/kotlinc/bin/kotlinc" \
+            bindings/android/src/main/kotlin/org/saverelay/SaveRelayLibrary.kt \
+            bindings/android/src/test/kotlin/org/saverelay/SaveRelayLibraryTest.kt \
+            -include-runtime -d build/bindings/library-test.jar
+          "$JAVA_HOME_17_X64/bin/java" -cp build/bindings/library-test.jar org.saverelay.SaveRelayLibraryTestKt
+      - name: Build the debug harness APK (Android)
+        # #484: the Gradle-free harness in bindings/android/example. It builds the release .aar
+        # (the way release.yml's `android` job does) and then the APK with the same pinned kotlinc
+        # this leg downloaded for the wrapper. Nothing is uploaded as a release.
+        if: matrix.name == 'android'
+        run: |
+          set -euo pipefail
+          # kotlinc 2.0.21 cannot parse the runner's default Java version (as above).
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          ndk="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_ROOT:?no Android NDK on this runner}}"
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          android_jar="$ANDROID_HOME/platforms/android-35/android.jar"
+          [ -f "$android_jar" ] || { yes | "$sdkmanager" --install "platforms;android-35" > /dev/null || true; }
+          [ -f "$android_jar" ] || { echo "::error::no android-35 android.jar"; exit 1; }
+          build_tools="$(ls -d "$ANDROID_HOME"/build-tools/* 2>/dev/null | sort -V | tail -n 1 || true)"
+          [ -d "$build_tools" ] || { echo "::error::no build-tools under $ANDROID_HOME"; exit 1; }
+          kotlinc="$RUNNER_TEMP/kotlin/kotlinc/bin/kotlinc"
+          [ -x "$kotlinc" ] || { echo "::error::no kotlinc at $kotlinc"; exit 1; }
+          echo "NDK: $ndk"
+          echo "android.jar: $android_jar"
+          echo "build-tools: $build_tools"
+          VERSION=0.0.0-ci OUT_DIR=build/aar \
+            ANDROID_NDK_HOME="$ndk" ANDROID_JAR="$android_jar" KOTLINC="$kotlinc" \
+            bash scripts/android-aar.sh build
+          AAR="build/aar/save-relay-0.0.0-ci-aarch64-linux-android.aar" \
+            ANDROID_JAR="$android_jar" BUILD_TOOLS="$build_tools" KOTLINC="$kotlinc" \
+            OUT_DIR="build/example" \
+            bash bindings/android/example/build.sh
       - name: Build the Rust library (iOS)
         if: matrix.name == 'ios'
         run: cargo build --locked --lib --target aarch64-apple-ios --no-default-features --features ffi

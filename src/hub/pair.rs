@@ -31,10 +31,11 @@
 //! would wait for a byte a successful exchange never sends, and on a stream that cannot time
 //! out (`Stream::set_read_timeout` left as its default) it would never return.
 //!
-//! So this order has one limit: if the owner accepts on the hub and the device's Back comes
-//! after its Accept, the hub may record a device that did not record the hub. That record is
-//! harmless: the device holds no key for the hub, so it cannot open a channel without pairing
-//! again, and the owner's `hub forget` (`remove_peer`) removes it. Sending the device's Accept
+//! So this order has one limit: if the owner accepts on the hub and the
+//! device's Back or the device's own expiry comes after its Accept, the hub may record a
+//! device that did not record the hub. That record is harmless: the device holds no key
+//! for the hub, so it cannot open a channel without pairing again, and `remove_peer`
+//! removes it today; `hub forget` is planned in #516. Sending the device's Accept
 //! last would close this, at the cost of a wire change; it is not this version.
 //!
 //! The hub commits to its key before it sees the device's, so a man in the middle cannot try

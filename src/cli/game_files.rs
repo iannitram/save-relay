@@ -17,9 +17,10 @@
 use super::{outcome, Command, Context, Outcome};
 use crate::error::{Error, Result};
 use crate::gamefiles::engine::{self, Options};
-use crate::gamefiles::{self, manifest, Layout, Progress, State, DEFAULT_CHUNK, MAX_CHUNK};
+use crate::gamefiles::{self, manifest, HostOs, Layout, Progress, State, DEFAULT_CHUNK, MAX_CHUNK};
 use crate::local::LocalStore;
 use crate::platform::AppDirs;
+use crate::remote::Remote;
 use crate::service;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -57,12 +58,28 @@ pub enum GameFilesCommand {
         expect_build_ids: Vec<String>,
         expect_abi: Option<String>,
     },
+    /// `game-files installed <app-id> --dest <dir> --state <dir>`
+    Installed {
+        app_id: String,
+        dest: PathBuf,
+        state: PathBuf,
+    },
     /// `game-files cleanup --state <dir>`
     Cleanup { state: PathBuf },
     /// `game-files manifest <app-id> --folder <dir> [--build-id <label>] [--abi <label>]
     /// [--legacy-root <root>]`
     Manifest {
         app_id: String,
+        folder: PathBuf,
+        build_id: Option<String>,
+        abi: Option<String>,
+        legacy_root: Option<String>,
+    },
+    /// `game-files publish <app-id> <os> --folder <dir> [--build-id <label>] [--abi <label>]
+    /// [--legacy-root <root>]`
+    Publish {
+        app_id: String,
+        os: HostOs,
         folder: PathBuf,
         build_id: Option<String>,
         abi: Option<String>,
@@ -76,8 +93,10 @@ impl GameFilesCommand {
         match self {
             GameFilesCommand::Plan { .. } => "game-files-plan",
             GameFilesCommand::Download { .. } => "game-files-download",
+            GameFilesCommand::Installed { .. } => "game-files-installed",
             GameFilesCommand::Cleanup { .. } => "game-files-cleanup",
             GameFilesCommand::Manifest { .. } => "game-files-manifest",
+            GameFilesCommand::Publish { .. } => "game-files-publish",
         }
     }
 }
@@ -88,7 +107,9 @@ pub(super) fn guess_name(args: &[String]) -> String {
     let mut words = args.iter().filter(|a| a.as_str() != "--json");
     words.next();
     match words.next().map(String::as_str) {
-        Some(sub @ ("plan" | "download" | "cleanup" | "manifest")) => format!("game-files-{sub}"),
+        Some(sub @ ("plan" | "download" | "installed" | "cleanup" | "manifest" | "publish")) => {
+            format!("game-files-{sub}")
+        }
         _ => "game-files".to_string(),
     }
 }
@@ -97,7 +118,7 @@ pub(super) fn guess_name(args: &[String]) -> String {
 pub(super) fn parse(args: &[&str]) -> Result<GameFilesCommand> {
     let Some((sub, rest)) = args.split_first() else {
         return Err(Error::Usage(
-            "game-files needs plan, download, cleanup or manifest".into(),
+            "game-files needs plan, download, installed, cleanup, manifest or publish".into(),
         ));
     };
     match *sub {
@@ -173,6 +194,15 @@ pub(super) fn parse(args: &[&str]) -> Result<GameFilesCommand> {
                 expect_abi: expect_abi(&flags)?,
             })
         }
+        "installed" => {
+            let flags = super::split(rest, &["--dest", "--state"], &[])?;
+            super::require(&flags.positionals, 1, &["<app-id>"])?;
+            Ok(GameFilesCommand::Installed {
+                app_id: app_id(flags.positionals[0])?,
+                dest: folder(&flags, "--dest")?,
+                state: folder(&flags, "--state")?,
+            })
+        }
         "cleanup" => {
             let flags = super::split(rest, &["--state"], &[])?;
             super::require(&flags.positionals, 0, &[])?;
@@ -198,10 +228,38 @@ pub(super) fn parse(args: &[&str]) -> Result<GameFilesCommand> {
                 legacy_root: legacy_root(&flags)?,
             })
         }
+        // The `publish` subcommand is adapted from iannitram/ACNH-Universal (MIT)
+        // `crates/core/src/cloud_stream.rs` (156-247, 369-451), commit
+        // d088071a0c69674ad3d38ca55c1cb2a9a44c6b2e: the skip/sha256 loop, over `Remote`.
+        "publish" => {
+            let flags = super::split(
+                rest,
+                &["--folder", "--build-id", "--abi", "--legacy-root"],
+                &[],
+            )?;
+            super::require(&flags.positionals, 2, &["<app-id>", "<os>"])?;
+            Ok(GameFilesCommand::Publish {
+                app_id: app_id(flags.positionals[0])?,
+                os: host_os(flags.positionals[1])?,
+                folder: folder(&flags, "--folder")?,
+                build_id: optional_label(&flags, "--build-id")?,
+                abi: optional_label(&flags, "--abi")?,
+                legacy_root: legacy_root(&flags)?,
+            })
+        }
         other => Err(Error::Usage(format!(
-            "unknown game-files command '{other}': use plan, download, cleanup or manifest"
+            "unknown game-files command '{other}': use plan, download, installed, cleanup, manifest or publish"
         ))),
     }
+}
+
+/// The `<os>` folder token of `publish`: exactly one of `HostOs::from_token`.
+fn host_os(text: &str) -> Result<HostOs> {
+    HostOs::from_token(text).ok_or_else(|| {
+        Error::Usage(format!(
+            "<os> must be android, ios, linux, macos or windows (got '{text}')"
+        ))
+    })
 }
 
 fn optional_label(flags: &super::Flags<'_>, name: &str) -> Result<Option<String>> {
@@ -448,12 +506,13 @@ fn same_volume(a: &Path, b: &Path) -> bool {
 
 /// A state folder holds only what the engine writes there. Refuse to run or clean in a folder
 /// with anything else (the game folder, a home folder), so nothing foreign is ever swept or
-/// deleted. The names are the engine's own (`engine::is_state_name`, `engine::is_part_name`:
-/// the ownership marker, `lock`, `session.json`, `parts/<32 hex>.part` and `.json`, and an
-/// interrupted atomic write's `.tmp`), so this early refusal never contradicts the engine's
-/// ownership rules; it is stricter only in kind: `parts` must be a real folder (not a link or
-/// junction) and every other name a plain file. The engine judges ownership again (marker or
-/// adoption) with the same `destination_conflict` code. A missing folder is fine.
+/// deleted. The names are the engine's own (`engine::is_state_name`, `engine::is_part_name`,
+/// `engine::is_old_name`: the ownership marker, `lock`, `session.json`, `installed.json`,
+/// `update.json`, `parts/<32 hex>.part` and `.json`, `old/<32 hex>`, and an interrupted atomic
+/// write's `.tmp`), so this early refusal never contradicts the engine's ownership rules; it is
+/// stricter only in kind: `parts` and `old` must be real folders (not links or junctions) and
+/// every other name a plain file. The engine judges ownership again (marker or adoption) with the
+/// same `destination_conflict` code. A missing folder is fine.
 fn refuse_foreign_state(state: &Path) -> Result<()> {
     let entries = match std::fs::read_dir(state) {
         Ok(entries) => entries,
@@ -471,6 +530,11 @@ fn refuse_foreign_state(state: &Path) -> Result<()> {
                 return Err(foreign_state());
             }
             refuse_foreign_parts(&entry.path())?;
+        } else if name == "old" {
+            if !kind.is_dir() || is_link(&kind) {
+                return Err(foreign_state());
+            }
+            refuse_foreign_old(&entry.path())?;
         } else if !engine::is_state_name(name) || !kind.is_file() || is_link(&kind) {
             return Err(foreign_state());
         }
@@ -495,6 +559,22 @@ fn refuse_foreign_parts(parts: &Path) -> Result<()> {
         let kind = std::fs::symlink_metadata(entry.path())
             .map_err(|e| Error::Io(format!("cannot read --state: {e}")))?;
         if !engine::is_part_name(name) || !kind.is_file() || is_link(&kind) {
+            return Err(foreign_state());
+        }
+    }
+    Ok(())
+}
+
+fn refuse_foreign_old(old: &Path) -> Result<()> {
+    let entries =
+        std::fs::read_dir(old).map_err(|e| Error::Io(format!("cannot read --state: {e}")))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| Error::Io(format!("cannot read --state: {e}")))?;
+        let name = entry.file_name();
+        let name = name.to_str().ok_or_else(foreign_state)?;
+        let kind = std::fs::symlink_metadata(entry.path())
+            .map_err(|e| Error::Io(format!("cannot read --state: {e}")))?;
+        if !engine::is_old_name(name) || !kind.is_file() || is_link(&kind) {
             return Err(foreign_state());
         }
     }
@@ -626,6 +706,19 @@ struct ManifestData {
     nx_game_abi: Option<String>,
 }
 
+#[derive(Serialize)]
+struct PublishData {
+    app_id: String,
+    os: String,
+    remote_root: String,
+    files_total: u64,
+    files_uploaded: u64,
+    files_skipped: u64,
+    bytes_total: u64,
+    bytes_uploaded: u64,
+    manifest_path: String,
+}
+
 fn options(
     chunk: Option<u64>,
     retries: Option<u32>,
@@ -650,22 +743,71 @@ fn options(
 }
 
 /// Run `work` with the game source of the configured service; a rotated refresh token is stored
-/// the moment it is issued (`service::storing_rotation`).
+/// the moment it is issued (`service::storing_game_rotation`). After "turn off save sync" this
+/// falls back to the game-files record and its own account, so installs keep working.
 fn with_source<T>(
     cx: &Context,
     work: impl FnOnce(&dyn crate::gamefiles::GameSource) -> Result<T>,
 ) -> Result<T> {
-    let config = super::load_config(cx)?;
-    let opened = service::open_game_source(
-        &config,
+    let opened = service::open_game_files_source(
+        cx.store,
         cx.creds,
         cx.net.transport.clone(),
         cx.net.clock,
         &cx.net.clients,
     )?;
-    service::storing_rotation(opened.tokens.as_ref(), &config, cx.creds, || {
-        work(opened.source.as_ref())
-    })
+    service::storing_game_rotation(&opened, cx.creds, || work(opened.source.as_ref()))
+}
+
+/// Run `work` with a `Remote` for the configured service: an upload goes through the same
+/// `put_file` a save sync does. A set-up machine opens its service from the config (a rotated
+/// refresh token is stored the moment it is issued); after "turn off save sync" the game-files
+/// record and its own account are used, as the game-file downloads do.
+fn with_publish_remote<T>(cx: &Context, work: impl FnOnce(&dyn Remote) -> Result<T>) -> Result<T> {
+    if let Some(config) = cx.store.load_config()? {
+        let opened = service::open_with(
+            &config,
+            cx.creds,
+            cx.net.transport.clone(),
+            cx.net.clock,
+            &cx.net.clients,
+        )?;
+        return service::storing_rotation(opened.tokens.as_ref(), &config, cx.creds, || {
+            work(&*opened.remote)
+        });
+    }
+    let setup = cx.store.load_game_files_setup()?.ok_or(Error::NotSetUp)?;
+    let service = service::Service::from_server(&setup.server)?;
+    let account = service::game_files_account(service, &setup.user)?;
+    let secret = cx.creds.get(&account)?.ok_or(Error::NotSetUp)?;
+    let transport = cx.net.transport.clone();
+    if !service.uses_oauth() {
+        let url = crate::webdav::files_url(&setup.server, &setup.user)?;
+        let remote = crate::webdav::WebDav::new(&url, &setup.user, secret, transport);
+        return work(&remote);
+    }
+    let client = service::client_for(service, &cx.net.clients, setup.client_kind.as_deref())?;
+    let provider =
+        crate::oauth::provider(service).ok_or_else(|| Error::Usage("no OAuth provider".into()))?;
+    let tokens =
+        crate::oauth::TokenSource::new(provider, client, secret, transport.clone(), cx.net.clock);
+    let handle = tokens.clone();
+    let remote: Box<dyn Remote> = match service {
+        service::Service::Gdrive => {
+            Box::new(crate::gdrive::Drive::new(tokens, transport, cx.net.clock))
+        }
+        _ => Box::new(crate::dropbox::Dropbox::new(tokens, transport)),
+    };
+    let result = handle.storing_rotation_in(cx.creds, &account, || work(&*remote));
+    if let Some(rotated) = handle.rotated() {
+        cx.creds
+            .set(&account, &rotated)
+            .map_err(|error| match error {
+                Error::Credentials(why) => Error::TokenNotStored(why),
+                other => Error::TokenNotStored(other.code().to_string()),
+            })?;
+    }
+    result
 }
 
 /// Run one `game-files` command. Text mode prints progress lines to `stdout` while a download
@@ -685,7 +827,6 @@ pub(super) fn execute(
             expect_build_ids,
             expect_abi,
         } => {
-            super::load_config(cx)?;
             let protected = refuse_overlaps(Some(dest), state, cx.store, cx)?;
             let plan = with_source(cx, |source| {
                 engine::plan(
@@ -737,7 +878,6 @@ pub(super) fn execute(
             expect_build_ids,
             expect_abi,
         } => {
-            super::load_config(cx)?;
             let protected = refuse_overlaps(Some(dest), state, cx.store, cx)?;
             refuse_foreign_state(state)?;
             // The real binary cleared it before installing its handler (`install_interrupt`);
@@ -798,6 +938,33 @@ pub(super) fn execute(
             };
             Ok(outcome("game-files-download", &data, text, code))
         }
+        GameFilesCommand::Installed {
+            app_id,
+            dest,
+            state,
+        } => {
+            // An offline answer: the engine reads the state folder and the game folder only.
+            refuse_overlaps(Some(dest), state, cx.store, cx)?;
+            let installed = engine::installed(app_id, dest, state)?;
+            let text = if installed.busy {
+                format!(
+                    "{}: busy: another download is using this state folder; ask again when it finishes.",
+                    installed.app_id
+                )
+            } else if installed.ready {
+                format!("{}: ready.", installed.app_id)
+            } else if let Some(path) = installed.missing.as_deref() {
+                format!(
+                    "{}: not ready: {path} is missing or the wrong size.",
+                    installed.app_id
+                )
+            } else if let Some(hint) = installed.hint.as_deref() {
+                format!("{}: not ready: {hint}.", installed.app_id)
+            } else {
+                format!("{}: not ready.", installed.app_id)
+            };
+            Ok(outcome("game-files-installed", &installed, text, 0))
+        }
         GameFilesCommand::Cleanup { state } => {
             refuse_overlaps(None, state, cx.store, cx)?;
             refuse_foreign_state(state)?;
@@ -847,6 +1014,64 @@ pub(super) fn execute(
                 bytes(data.bytes_total),
             );
             Ok(outcome("game-files-manifest", &data, text, 0))
+        }
+        GameFilesCommand::Publish {
+            app_id,
+            os,
+            folder,
+            build_id,
+            abi,
+            legacy_root,
+        } => {
+            let mode = match legacy_root.as_deref() {
+                Some(root) => manifest::Mode::Legacy { root },
+                None => manifest::Mode::Standard,
+            };
+            // Scan (and validate) the folder first, so a refused path fails before any upload,
+            // and rebuild its own `manifest.json` the `manifest` command would write.
+            let manifest = manifest::Manifest::scan_with(
+                folder,
+                app_id,
+                build_id.as_deref(),
+                abi.as_deref(),
+                mode,
+                &HashMap::new(),
+            )?;
+            manifest.write_to_with(folder, mode)?;
+            let layout = match legacy_root.as_deref() {
+                Some(root) => Layout::Legacy {
+                    root: root.to_string(),
+                },
+                None => Layout::Standard,
+            };
+            let published = with_publish_remote(cx, |remote| {
+                gamefiles::publish::publish(remote, folder, &manifest, &layout, *os, &mut |line| {
+                    if !json {
+                        let _ = writeln!(stdout, "{line}");
+                    }
+                })
+            })?;
+            let data = PublishData {
+                app_id: manifest.app_id.clone(),
+                os: os.token().to_string(),
+                remote_root: published.remote_root,
+                files_total: published.files_total,
+                files_uploaded: published.files_uploaded,
+                files_skipped: published.files_skipped,
+                bytes_total: published.bytes_total,
+                bytes_uploaded: published.bytes_uploaded,
+                manifest_path: published.manifest_path,
+            };
+            let text = format!(
+                "{}: published {} files ({}) to {} ({} uploaded, {} unchanged).",
+                data.app_id,
+                data.files_total,
+                bytes(data.bytes_total),
+                data.remote_root,
+                data.files_uploaded,
+                data.files_skipped,
+            );
+            Ok(outcome("game-files-publish", &data, text, 0))
         }
     }
 }
@@ -945,6 +1170,11 @@ mod tests {
             "lock",
             "session.json",
             "session.json.tmp",
+            "installed.json",
+            "installed.json.tmp",
+            "update.json",
+            "update.json.tmp",
+            "old",
         ] {
             assert!(engine::is_state_name(name), "{name}");
         }
@@ -958,6 +1188,10 @@ mod tests {
         ));
         assert!(!engine::is_part_name("notes"));
         assert!(!engine::is_part_name(&format!(".{id}.json.12-3.craft_tmp")));
+        assert!(engine::is_old_name(id));
+        assert!(!engine::is_old_name("0123456789ABCDEF0123456789abcdef"));
+        assert!(!engine::is_old_name("notes.txt"));
+        assert!(!engine::is_old_name(&format!("{id}.part")));
     }
 
     #[cfg(windows)]

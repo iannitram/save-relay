@@ -582,7 +582,131 @@ pub struct Safety<'a> {
 /// removed). Returns the counts, the copy's folder (`None` when nothing was replaced) and the
 /// leftover notes.
 pub fn commit_staged_guarded(staged: Staged, safety: Safety<'_>) -> Result<Committed> {
-    commit(staged, Some(safety))
+    commit(staged, Some(Guard::Make(safety)))
+}
+
+/// The guard work of a guarded commit: a pull makes it as part of the commit; a restore makes it
+/// first with `preflight`, so a refusal leaves the server untouched.
+#[derive(Debug)]
+pub(crate) enum Guard<'a> {
+    /// Make the safety copy and run the game-write checks as the commit begins (a pull).
+    Make(Safety<'a>),
+    /// The safety copy was already made and checked (a restore's `preflight`).
+    Done(Guarded),
+}
+
+/// A guarded commit's safety copy, made by `preflight` before the commit runs. Dropped without a
+/// commit, it removes the copy: a copy is kept only when the files were replaced (or a rollback
+/// could not put them back).
+#[derive(Debug)]
+pub(crate) struct Guarded {
+    copy: Option<PathBuf>,
+}
+
+impl Guarded {
+    /// Take the copy out, so dropping what is left removes nothing.
+    fn into_copy(mut self) -> Option<PathBuf> {
+        self.copy.take()
+    }
+}
+
+impl Drop for Guarded {
+    fn drop(&mut self) {
+        if let Some(dir) = &self.copy {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// The old files a commit moves aside and the ones it deletes.
+fn move_targets(
+    local: &SaveSet,
+    wanted: &SaveSet,
+    parts: &[(PathBuf, PathBuf)],
+    saves_dir: &Path,
+    fold: bool,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let same_name = |a: &str, b: &str| {
+        if fold {
+            a.to_lowercase() == b.to_lowercase()
+        } else {
+            a == b
+        }
+    };
+    let mut removed = Vec::new();
+    let mut to_move = Vec::new();
+    for old in &local.files {
+        let kept = wanted
+            .files
+            .iter()
+            .any(|w| w.path == old.path && w.sha256 == old.sha256);
+        if kept {
+            continue;
+        }
+        let path = local_path(saves_dir, &old.path);
+        if !wanted.files.iter().any(|w| same_name(&w.path, &old.path)) {
+            removed.push(path.clone());
+        }
+        to_move.push(path);
+    }
+    to_move.extend(parts.iter().map(|(_, target)| target.clone()));
+    (to_move, removed)
+}
+
+/// The check-and-copy half of a guarded commit: refuse when a save it would move is not the size
+/// and modification time the scan saw, and copy the files it would replace into a new folder
+/// under `safety.root`. Same checks and error text as the commit makes for a pull.
+fn preflight_inner(
+    saves_dir: &Path,
+    local: &SaveSet,
+    wanted: &SaveSet,
+    parts: &[(PathBuf, PathBuf)],
+    fold: bool,
+    safety: Safety<'_>,
+) -> Result<Guarded> {
+    let (to_move, _) = move_targets(local, wanted, parts, saves_dir, fold);
+    // K4: a symlink below the saves folder is refused before it can be followed for the copy.
+    for path in &to_move {
+        check_no_link(saves_dir, path)?;
+    }
+    let old: Vec<(PathBuf, &FileEntry)> = local
+        .files
+        .iter()
+        .map(|entry| (local_path(saves_dir, &entry.path), entry))
+        .filter(|(path, _)| to_move.contains(path))
+        .collect();
+    let copy = check_unwritten(&old)
+        .and_then(|()| safety_copy(safety, saves_dir, &to_move))
+        .and_then(|dir| match check_unwritten(&old) {
+            Ok(()) => Ok(dir),
+            Err(error) => {
+                if let Some(dir) = dir {
+                    let _ = fs::remove_dir_all(dir);
+                }
+                Err(error)
+            }
+        })?;
+    Ok(Guarded { copy })
+}
+
+/// Do a guarded commit's check-and-copy without replacing anything. A restore runs this before
+/// it touches the server, so a game write or a failed copy refuses with the server unchanged;
+/// `commit_staged_prepared` then replaces the files. The `Guarded` keeps the copy until then, and
+/// removes it if it is dropped instead.
+pub(crate) fn preflight(staged: &Staged, safety: Safety<'_>) -> Result<Guarded> {
+    preflight_inner(
+        &staged.saves_dir,
+        &staged.local,
+        &staged.wanted,
+        &staged.parts,
+        staged.fold,
+        safety,
+    )
+}
+
+/// `commit_staged` for a restore (K6): `preflight` has already made and checked the copy.
+pub(crate) fn commit_staged_prepared(staged: Staged, prepared: Guarded) -> Result<Committed> {
+    commit(staged, Some(Guard::Done(prepared)))
 }
 
 /// Whether each old save in `old` still has the size and modification time of `local`'s scan.
@@ -681,37 +805,14 @@ fn drop_copy(copy: &Option<PathBuf>, whole: bool, error: Error) -> Error {
 /// could not be removed (a leftover does not fail a commit that replaced the save).
 type Committed = (Counts, Option<PathBuf>, Vec<String>);
 
-fn commit(mut staged: Staged, safety: Option<Safety<'_>>) -> Result<Committed> {
+fn commit(mut staged: Staged, guard: Option<Guard<'_>>) -> Result<Committed> {
     let parts = std::mem::take(&mut staged.parts);
     let (local, wanted) = (&staged.local, &staged.wanted);
     let saves_dir: &Path = &staged.saves_dir;
     let fold = staged.fold;
-    let same_name = |a: &str, b: &str| {
-        if fold {
-            a.to_lowercase() == b.to_lowercase()
-        } else {
-            a == b
-        }
-    };
     // Set aside: each old file not kept as it is, then whatever sits on a download's target.
     let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let mut removed: Vec<PathBuf> = Vec::new();
-    let mut to_move: Vec<PathBuf> = Vec::new();
-    for old in &local.files {
-        let kept = wanted
-            .files
-            .iter()
-            .any(|w| w.path == old.path && w.sha256 == old.sha256);
-        if kept {
-            continue;
-        }
-        let path = local_path(saves_dir, &old.path);
-        if !wanted.files.iter().any(|w| same_name(&w.path, &old.path)) {
-            removed.push(path.clone());
-        }
-        to_move.push(path);
-    }
-    to_move.extend(parts.iter().map(|(_, target)| target.clone()));
+    let (to_move, removed) = move_targets(local, wanted, &parts, saves_dir, fold);
     // K4: refuse any symlink below `saves_dir` before copying or touching anything on disk.
     for path in &to_move {
         if let Err(err) = check_no_link(saves_dir, path) {
@@ -721,30 +822,22 @@ fn commit(mut staged: Staged, safety: Option<Safety<'_>>) -> Result<Committed> {
     }
     // K6: keep what is about to be replaced, and refuse when the game wrote since the scan.
     let mut copy = None;
-    if let Some(safety) = safety {
-        let old: Vec<(PathBuf, &FileEntry)> = local
-            .files
-            .iter()
-            .map(|entry| (local_path(saves_dir, &entry.path), entry))
-            .filter(|(path, _)| to_move.contains(path))
-            .collect();
-        let guarded = check_unwritten(&old)
-            .and_then(|()| safety_copy(safety, saves_dir, &to_move))
-            .and_then(|dir| match check_unwritten(&old) {
-                Ok(()) => Ok(dir),
+    let mut guarded = false;
+    match guard {
+        None => {}
+        Some(Guard::Make(safety)) => {
+            guarded = true;
+            match preflight_inner(saves_dir, local, wanted, &parts, fold, safety) {
+                Ok(prepared) => copy = prepared.into_copy(),
                 Err(error) => {
-                    if let Some(dir) = dir {
-                        let _ = fs::remove_dir_all(dir);
-                    }
-                    Err(error)
+                    rollback(&[], &parts, &[]);
+                    return Err(error);
                 }
-            });
-        match guarded {
-            Ok(dir) => copy = dir,
-            Err(error) => {
-                rollback(&[], &parts, &[]);
-                return Err(error);
             }
+        }
+        Some(Guard::Done(prepared)) => {
+            guarded = true;
+            copy = prepared.into_copy();
         }
     }
     // Leftovers of earlier runs go first, in every folder this commit touches (nothing is set aside
@@ -774,7 +867,7 @@ fn commit(mut staged: Staged, safety: Option<Safety<'_>>) -> Result<Committed> {
     guard_point("moved");
     // A save written between the check above and its move aside is caught here, on the moved
     // file (a rename keeps the size and time), and the whole pull is rolled back.
-    if safety.is_some() {
+    if guarded {
         let aside: Vec<(PathBuf, &FileEntry)> = local
             .files
             .iter()

@@ -72,8 +72,9 @@ pub mod assets {
 pub const TOKEN_HEADER: &str = "X-Save-Relay-Token";
 
 /// The commands `POST /api/<command>` may run. `setup` only starts Google Drive or Dropbox
-/// sign-in with `no-browser`; never `wrap`,
-/// `panel` or a Nextcloud setup (its password stays on standard input). Steam game commands are
+/// sign-in with `no-browser` and completes it with `finish` (Dropbox's typed `code` goes to
+/// standard input); never `wrap`, `panel` or a Nextcloud setup (its password stays on standard
+/// input). Steam game commands are
 /// available to the M16 panel, which delegates launch-option writes to Steam's own client.
 pub const API_COMMANDS: [&str; 10] = [
     "status",
@@ -95,7 +96,9 @@ const MAX_BODY: usize = 1024 * 1024;
 /// A connection that sends nothing for this long is dropped.
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// The flags of `api_args` that are switches (`true` adds the flag, `false` leaves it out).
-const SWITCHES: [&str; 4] = ["anyway", "no-browser", "refresh", "remove"];
+const SWITCHES: [&str; 5] = ["anyway", "finish", "no-browser", "refresh", "remove"];
+/// The longest Dropbox sign-in code the panel passes on (Dropbox's are about 43 characters).
+const MAX_CODE: usize = 512;
 const TEXT: &str = "text/plain; charset=utf-8";
 const JSON: &str = "application/json; charset=utf-8";
 
@@ -295,16 +298,35 @@ pub fn served_page(token: &str, html: &[u8]) -> Vec<u8> {
     page.into_bytes()
 }
 
+/// One API call as the command line runs it: its arguments and what goes to its standard input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiCall {
+    pub argv: Vec<String>,
+    /// Empty, or a Dropbox sign-in code and a newline (`setup --finish`); wiped when dropped.
+    pub stdin: zeroize::Zeroizing<Vec<u8>>,
+}
+
 /// The command-line arguments for an API call: `<command>` with its fields as flags
 /// (`{"game":"g","entry":"e"}` for `restore` -> `["restore","g","e","--json"]`), always ending
 /// in `--json`. An empty body is `{}`. A field the command does not take, or a missing one, is
-/// `Error::Usage`; so is a Nextcloud setup, a setup without `no-browser`,
-/// and any command not in `API_COMMANDS`.
+/// `Error::Usage`; so is a Nextcloud setup, a setup with neither or both of `no-browser` and
+/// `finish`, and any command not in `API_COMMANDS`. `api_call` also gives the standard input.
 pub fn api_args(command: &str, body: &[u8]) -> Result<Vec<String>> {
+    api_call(command, body).map(|call| call.argv)
+}
+
+/// `api_args` with the standard input: a Dropbox `setup` with `finish` takes the typed `code`
+/// field, which goes to standard input (first line), never into the arguments.
+pub fn api_call(command: &str, body: &[u8]) -> Result<ApiCall> {
     if !API_COMMANDS.contains(&command) {
         return Err(usage_error(format!("'{command}' is not a panel command")));
     }
-    let fields = body_fields(body)?;
+    let mut fields = body_fields(body)?;
+    let code = if command == "setup" {
+        fields.remove("code")
+    } else {
+        None
+    };
     let (positionals, flags) = fields_of(command);
     if let Some(key) = fields
         .keys()
@@ -312,9 +334,11 @@ pub fn api_args(command: &str, body: &[u8]) -> Result<Vec<String>> {
     {
         return Err(usage_error(format!("{command} does not take '{key}'")));
     }
-    if command == "setup" {
-        check_setup(&fields)?;
-    }
+    let stdin = if command == "setup" {
+        check_setup(&fields, code.as_ref())?
+    } else {
+        Vec::new()
+    };
     let mut argv = vec![command.to_string()];
     for name in positionals {
         if *name == "app-ids" {
@@ -376,7 +400,10 @@ pub fn api_args(command: &str, body: &[u8]) -> Result<Vec<String>> {
         }
     }
     argv.push("--json".to_string());
-    Ok(argv)
+    Ok(ApiCall {
+        argv,
+        stdin: zeroize::Zeroizing::new(stdin),
+    })
 }
 
 /// One HTTP/1.1 answer: status line, `Content-Type`, `Content-Length`,
@@ -402,8 +429,8 @@ pub fn response(status: u16, content_type: &str, body: &[u8]) -> Vec<u8> {
 }
 
 /// Runs one command line (the arguments after the program name) and returns its exit code and
-/// stdout; `cli::run` behind a closure.
-pub type RunCommand = dyn Fn(&[String]) -> (i32, Vec<u8>) + Sync;
+/// stdout, given what goes to its standard input; `cli::run` behind a closure.
+pub type RunCommand = dyn Fn(&[String], &[u8]) -> (i32, Vec<u8>) + Sync;
 
 /// Listen on `127.0.0.1:<port>` (any free port when `None`), announce the URL without a token
 /// (`api::PanelData`: printed as the `--json` envelope or as text by the caller) through
@@ -505,11 +532,11 @@ fn answer(request: &Request, token: &str, run: &RunCommand) -> Answer {
 }
 
 fn api_answer(command: &str, body: &[u8], run: &RunCommand) -> Answer {
-    let argv = match api_args(command, body) {
-        Ok(argv) => argv,
+    let call = match api_call(command, body) {
+        Ok(call) => call,
         Err(error) => return (400, JSON, api::failure(command, &error).into_bytes()),
     };
-    let (_, stdout) = run(&argv);
+    let (_, stdout) = run(&call.argv, &call.stdin);
     if serde_json::from_slice::<Value>(&stdout).is_ok() {
         (200, JSON, stdout)
     } else {
@@ -542,7 +569,7 @@ fn picture_bytes(
         out.to_string_lossy().into_owned(),
         "--json".to_string(),
     ];
-    let (code, _) = run(&argv);
+    let (code, _) = run(&argv, &[]);
     let bytes = if code == 0 { fs::read(&out).ok() } else { None };
     let _ = fs::remove_dir_all(&folder);
     let bytes = bytes?;
@@ -688,14 +715,15 @@ fn fields_of(command: &str) -> (&'static [&'static str], &'static [&'static str]
         "steam-games" => (&[], &["refresh"]),
         "install-wrap" => (&["app-ids"], &["remove"]),
         "launch-option" => (&["appid"], &["remove", "current"]),
-        "setup" => (&[], &["service", "no-browser"]),
+        "setup" => (&[], &["service", "no-browser", "finish"]),
         _ => (&[], &[]),
     }
 }
 
-/// A panel setup starts Google Drive or Dropbox sign-in with `no-browser`. Finishing
-/// sign-in and supplying a Nextcloud password require the terminal.
-fn check_setup(fields: &serde_json::Map<String, Value>) -> Result<()> {
+/// A panel setup starts Google Drive or Dropbox sign-in with `no-browser`, or completes it with
+/// `finish`; a Dropbox finish needs the `code` Dropbox showed, returned as the standard input.
+/// Supplying a Nextcloud password requires the terminal.
+fn check_setup(fields: &serde_json::Map<String, Value>, code: Option<&Value>) -> Result<Vec<u8>> {
     match fields.get("service").and_then(Value::as_str) {
         Some("gdrive" | "dropbox") => {}
         Some("nextcloud") => {
@@ -705,12 +733,32 @@ fn check_setup(fields: &serde_json::Map<String, Value>) -> Result<()> {
         }
         _ => return Err(usage_error("setup needs service gdrive or dropbox")),
     }
-    if fields.get("no-browser") != Some(&Value::Bool(true)) {
+    let start = fields.get("no-browser") == Some(&Value::Bool(true));
+    let finish = fields.get("finish") == Some(&Value::Bool(true));
+    if start == finish {
         return Err(usage_error(
-            "setup from the panel needs no-browser: it never opens a browser itself",
+            "setup from the panel needs no-browser (it never opens a browser itself) or finish, not both",
         ));
     }
-    Ok(())
+    let dropbox_finish = finish && fields.get("service") == Some(&Value::from("dropbox"));
+    match (dropbox_finish, code) {
+        (false, None) => Ok(Vec::new()),
+        (false, Some(_)) => Err(usage_error(
+            "'code' is only for finishing a Dropbox sign-in",
+        )),
+        (true, Some(Value::String(text))) => {
+            let text = text.trim();
+            if text.is_empty() || text.len() > MAX_CODE || text.contains(['\n', '\r', '\0']) {
+                return Err(usage_error(
+                    "'code' must be the one-line code Dropbox shows",
+                ));
+            }
+            Ok(format!("{text}\n").into_bytes())
+        }
+        (true, _) => Err(usage_error(
+            "finishing a Dropbox sign-in needs the code Dropbox shows",
+        )),
+    }
 }
 
 fn check_value(name: &str, text: &str) -> Result<()> {

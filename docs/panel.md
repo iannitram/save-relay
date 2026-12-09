@@ -41,7 +41,9 @@ In Game Mode, the Decky bridge reads the current Launch Options through Steam's 
 
 Pick Google Drive or Dropbox in the panel. It shows a QR code and the sign-in address. Open the address on a phone or computer and sign in; for Google Drive, type the code the panel shows.
 
-The panel cannot finish the sign-in. Finish it in a terminal on this machine with the `--finish` flag for your service. For Dropbox, type the code Dropbox showed you when the command asks.
+The panel finishes the sign-in itself, so a controller is enough. For Google Drive it waits while you enter the code on your phone, then says it is signed in; if that fails, press Check again. For Dropbox, allow Save Relay on the page, then type the code Dropbox shows into the panel's code field (in Game Mode, Steam's on-screen keyboard) and press Finish. The code goes to setup with `--finish` on standard input, never on the command line.
+
+A sign-in started in a terminal can still be finished there:
 
 ```text
 save-relay setup --service gdrive --finish

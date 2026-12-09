@@ -8,6 +8,8 @@ mod support_gamefiles;
 use save_relay::clients::ClientSet;
 use save_relay::fake::SIGN_IN_CODE;
 use save_relay::ffi::*;
+use save_relay::gamefiles::engine::{self, Boundary, Options};
+use save_relay::Error;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
@@ -691,7 +693,7 @@ fn progress_belongs_to_the_run_and_ends_terminal_after_an_early_failure() {
     assert_eq!(failed["data"]["state"], "error", "{failed}");
 
     // The version of the game-files interface is exported.
-    assert_eq!(save_relay_game_files_version(), 2);
+    assert_eq!(save_relay_game_files_version(), 3);
 }
 
 #[test]
@@ -1169,4 +1171,182 @@ fn a_blocked_content_host_is_download_host_blocked_in_the_envelope() {
     rig.gate.block_content.store(false, SeqCst);
     let done = rig.download("ios-two");
     assert_eq!(done["data"]["state"], "complete", "{done}");
+}
+
+// ---------------------------------------------------------------------------------------
+// #502: the offline installed check behind the C interface.
+// ---------------------------------------------------------------------------------------
+
+fn installed_envelope(app: &CString, dest: &CString, state: &CString) -> Value {
+    envelope(unsafe {
+        save_relay_game_files_installed(app.as_ptr(), dest.as_ptr(), state.as_ptr())
+    })
+}
+
+#[test]
+fn ffi_installed_refuses_null_non_utf8_and_invalid_app_ids() {
+    let rig = rig("ffi-installed-arguments");
+    let (dest, state) = rig.folders("ios-two");
+    let app = c("ios-two");
+    let valid = [app.as_ptr(), dest.as_ptr(), state.as_ptr()];
+    let non_utf8 = CString::new(vec![0xff]).unwrap();
+    for (index, name) in ["app_id", "dest_dir", "state_dir"].into_iter().enumerate() {
+        for (bad, problem) in [
+            (std::ptr::null(), "is null"),
+            (non_utf8.as_ptr(), "is not valid UTF-8"),
+        ] {
+            let mut args = valid;
+            args[index] = bad;
+            let answer =
+                envelope(unsafe { save_relay_game_files_installed(args[0], args[1], args[2]) });
+            assert_eq!(answer["ok"], false, "{answer}");
+            assert_eq!(answer["command"], "game-files-installed", "{answer}");
+            assert_eq!(answer["error"]["code"], "usage", "{answer}");
+            assert_eq!(answer["error"]["class"], "fatal", "{answer}");
+            assert_eq!(answer["error"]["message"], format!("{name} {problem}"));
+        }
+    }
+    for bad_id in ["", "Bad/Id", "../escape", &"a".repeat(129)] {
+        let answer = installed_envelope(&c(bad_id), &dest, &state);
+        assert_eq!(answer["ok"], false, "{answer}");
+        assert_eq!(answer["error"]["code"], "usage", "{answer}");
+        assert_eq!(answer["error"]["class"], "fatal", "{answer}");
+    }
+    assert!(!rig.root.join("game").exists());
+    assert!(!rig.root.join("state").exists());
+}
+
+#[test]
+fn ffi_installed_matches_the_engine_for_ready_truncated_and_busy() {
+    let rig = rig("ffi-installed");
+    let (dest_c, state_c) = rig.folders("ios-two");
+    // A complete download writes the ownership record the check reads.
+    let done = rig.download("ios-two");
+    assert_eq!(done["data"]["state"], "complete", "{done}");
+    let dest = rig.root.join("game");
+    let state = rig.root.join("state");
+    let app = c("ios-two");
+
+    // Ready: the record names every file at its recorded size.
+    let answer = installed_envelope(&app, &dest_c, &state_c);
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(answer["command"], "game-files-installed", "{answer}");
+    let engine_answer = engine::installed("ios-two", &dest, &state).unwrap();
+    assert_eq!(
+        answer["data"],
+        serde_json::to_value(&engine_answer).unwrap(),
+        "{answer}"
+    );
+    assert_eq!(answer["data"]["ready"], true, "{answer}");
+    assert_eq!(answer["data"]["busy"], false, "{answer}");
+
+    // A truncated recorded file is named, and the engine agrees on which one.
+    std::fs::write(dest.join("sub/small.bin"), &rig.small[..10]).unwrap();
+    let answer = installed_envelope(&app, &dest_c, &state_c);
+    let engine_answer = engine::installed("ios-two", &dest, &state).unwrap();
+    assert_eq!(
+        answer["data"],
+        serde_json::to_value(&engine_answer).unwrap(),
+        "{answer}"
+    );
+    assert_eq!(answer["data"]["ready"], false, "{answer}");
+    assert_eq!(answer["data"]["missing"], "sub/small.bin", "{answer}");
+
+    // A download holding the state lock answers busy, without waiting.
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(state.join("lock"))
+        .unwrap();
+    held.try_lock().unwrap();
+    let answer = installed_envelope(&app, &dest_c, &state_c);
+    let engine_answer = engine::installed("ios-two", &dest, &state).unwrap();
+    assert_eq!(
+        answer["data"],
+        serde_json::to_value(&engine_answer).unwrap(),
+        "{answer}"
+    );
+    assert_eq!(answer["data"]["busy"], true, "{answer}");
+    assert_eq!(answer["data"]["ready"], false, "{answer}");
+    drop(held);
+}
+
+#[test]
+fn ffi_installed_recovers_an_interrupted_update_like_the_engine() {
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let root = folder("ffi-installed-interrupted");
+    let (home, data, config) = (root.join("h"), root.join("d"), root.join("c"));
+    for dir in [&home, &data, &config] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let paths = [&home, &data, &config].map(|p| c(p.to_str().unwrap()));
+    let host = SaveRelayHost {
+        home: paths[0].as_ptr(),
+        data: paths[1].as_ptr(),
+        config: paths[2].as_ptr(),
+        ..native_host(&paths[0])
+    };
+    let init: Value =
+        serde_json::from_str(&unsafe { init_with_net(&host, None, None, ClientSet::shipped()) })
+            .unwrap();
+    assert_eq!(init["ok"], true, "{init}");
+
+    let app = "ios-two";
+    let dest = root.join("game");
+    let state = root.join("state");
+    let keep = body(1, 900);
+    let change_v1 = body(2, 700);
+    let change_v2 = body(3, 700);
+    let options = Options {
+        chunk: 200,
+        sleep: Arc::new(|_| {}),
+        ..Options::default()
+    };
+    let v1 = MemorySource::new(app, &[("keep.bin", &keep), ("change.bin", &change_v1)]);
+    engine::run(
+        v1.as_ref(),
+        app,
+        &dest,
+        &state,
+        &options,
+        &std::sync::atomic::AtomicBool::new(false),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert!(state.join("installed.json").is_file());
+
+    // Leave an update interrupted at the journal, as a killed process would.
+    let v2 = MemorySource::new(app, &[("keep.bin", &keep), ("change.bin", &change_v2)]);
+    let crash = Options {
+        crash_at: Some(Arc::new(|b| b == Boundary::JournalWritten)),
+        ..options.clone()
+    };
+    let crashed = engine::run(
+        v2.as_ref(),
+        app,
+        &dest,
+        &state,
+        &crash,
+        &std::sync::atomic::AtomicBool::new(false),
+        &mut |_| {},
+    );
+    assert!(
+        matches!(&crashed, Err(Error::Io(message)) if message.contains("crash injected")),
+        "{crashed:?}"
+    );
+    assert!(state.join("update.json").is_file());
+
+    // The C call alone finishes (or undoes) the update and answers ready; the engine then
+    // agrees, and the journal is gone.
+    let (dest_c, state_c) = (c(dest.to_str().unwrap()), c(state.to_str().unwrap()));
+    let answer = installed_envelope(&c(app), &dest_c, &state_c);
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(answer["data"]["ready"], true, "{answer}");
+    assert!(!state.join("update.json").exists(), "{answer}");
+    let engine_answer = engine::installed(app, &dest, &state).unwrap();
+    assert_eq!(
+        answer["data"],
+        serde_json::to_value(&engine_answer).unwrap(),
+        "{answer}"
+    );
 }

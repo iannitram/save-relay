@@ -109,6 +109,48 @@ impl FileStore {
             .map_err(|_| store_error("cannot be written"))?;
         make_private(&self.path)
     }
+
+    /// Keep only `accounts`, for "turn off save sync" over a file whose delete left something:
+    /// the game-files account stays. A removed secret is wiped (K8) before it drops, and a file
+    /// left empty is removed, as `delete` does. A file that does not read is an error here,
+    /// for the caller to remove (`FileStore::remove`).
+    pub fn retain(&self, accounts: &[&str]) -> Result<()> {
+        let _one = lock();
+        let mut all = self.load()?;
+        let before = all.0.len();
+        all.0.retain(|account, secret| {
+            if accounts.contains(&account.as_str()) {
+                true
+            } else {
+                secret.zeroize();
+                false
+            }
+        });
+        if all.0.len() == before {
+            return Ok(());
+        }
+        if all.0.is_empty() {
+            match std::fs::remove_file(&self.path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(_) => Err(store_error("cannot be removed")),
+            }
+        } else {
+            self.save(&all)
+        }
+    }
+
+    /// Remove the whole file (every secret in it); a missing file is fine. "Turn off save sync"
+    /// uses this when the file does not read, because a damaged file serves neither save sync
+    /// nor the game installs.
+    pub fn remove(&self) -> Result<()> {
+        let _one = lock();
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(store_error("cannot be removed")),
+        }
+    }
 }
 
 /// Strip group, other, execute, and special bits on an existing file before `craft_atomic`
@@ -213,6 +255,14 @@ impl CredentialStore for FileStore {
     fn kind(&self) -> &'static str {
         "file"
     }
+
+    fn retain(&self, accounts: &[&str]) -> Result<()> {
+        FileStore::retain(self, accounts)
+    }
+
+    fn remove_file(&self) -> Result<()> {
+        FileStore::remove(self)
+    }
 }
 
 /// A `FileStore` over an older store (usually `KeyringStore`). A read looks in the file first; a
@@ -261,6 +311,14 @@ impl<K: CredentialStore> CredentialStore for MigratingStore<K> {
         self.file.delete(account)?;
         let _ = self.older.delete(account);
         Ok(())
+    }
+
+    fn retain(&self, accounts: &[&str]) -> Result<()> {
+        self.file.retain(accounts)
+    }
+
+    fn remove_file(&self) -> Result<()> {
+        self.file.remove_file()
     }
 
     fn kind(&self) -> &'static str {
