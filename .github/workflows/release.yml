@@ -57,6 +57,9 @@ on:
 permissions:
   contents: read
 
+# macOS jobs (owner ruling 2026-12-09): a pull request or manual dry run uses the self-hosted Mac
+# mini runner, as check.yml does; a `v*` tag push, the only run that reads a secret or signs,
+# stays on GitHub's hosted macos-latest so no signing key ever touches the Mac mini.
 # A newer push to a pull request cancels that pull request's running dry run. A tag push and a
 # manual run are never cancelled and never wait for another run: each has a group of its own.
 concurrency:
@@ -178,7 +181,7 @@ jobs:
             target: aarch64-apple-darwin
             ext: ""
     timeout-minutes: 45
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os == 'macos-latest' && github.event_name != 'push' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS"]') || matrix.os }}
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       TARGET: ${{ matrix.target }}
@@ -403,7 +406,7 @@ jobs:
     needs: [prepare, gates]
     environment: ${{ github.event_name == 'push' && 'release' || '' }}
     timeout-minutes: 30
-    runs-on: macos-latest
+    runs-on: ${{ github.event_name != 'push' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS"]') || 'macos-latest' }}
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       # The oldest iOS the library supports; the Swift checks below compile for the same.
@@ -509,7 +512,7 @@ jobs:
             target: aarch64-apple-darwin
             suffix: ".zip"
     timeout-minutes: 10
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os == 'macos-latest' && github.event_name != 'push' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS"]') || matrix.os }}
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       CARGO_VERSION: ${{ needs.prepare.outputs.cargo_version }}
