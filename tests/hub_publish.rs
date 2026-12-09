@@ -424,6 +424,35 @@ fn prune_keeps_both_valid_builds_when_a_broken_folder_ranks_between_them() {
 }
 
 #[test]
+fn prune_keeps_the_two_newest_valid_builds_past_a_newer_broken_folder() {
+    let folders = Folders::new();
+    let hub = folders.path("hub");
+    let oldest = valid_build_at(&hub, &folders, "oldest", 1, 10);
+    let previous = valid_build_at(&hub, &folders, "previous", 2, 20);
+    // A broken folder newer than both valid builds: if it were counted it would take one of the
+    // two kept slots and push out a valid build. It is left alone instead.
+    broken_build(&hub, "0000000000000000", 30);
+
+    let install = install_folder(&folders, "new", 10, 3);
+    let published = publish(&hub, APP, OS, &install, None).unwrap();
+    // Date the just-published build after the broken folder, so it is the newest valid build.
+    set_published_at(&published.build_dir, 40);
+
+    // The two newest valid builds stay: the one just published and the one before it.
+    assert!(app_os(&hub).join(&published.build_name).exists());
+    assert!(app_os(&hub).join(&previous).exists());
+    // The oldest valid build is the one deleted, and the only name in `pruned`.
+    assert_eq!(published.pruned, vec![oldest.clone()]);
+    assert!(!app_os(&hub).join(&oldest).exists());
+    // The broken folder still exists and is untouched.
+    assert!(app_os(&hub).join("0000000000000000").is_dir());
+    assert_eq!(
+        fs::read(app_os(&hub).join("0000000000000000/manifest.json")).unwrap(),
+        b"{not a manifest"
+    );
+}
+
+#[test]
 fn is_build_name_is_sixteen_lowercase_hex_only() {
     assert!(is_build_name("0123456789abcdef"));
     assert!(!is_build_name("0123456789ABCDEF"));
