@@ -23,7 +23,10 @@ fn access(fake: &FakeDropbox) -> String {
             .body(format!("grant_type=refresh_token&refresh_token={REFRESH_TOKEN}").into_bytes()),
     );
     let body: Value = serde_json::from_slice(&response.body).expect("a JSON answer");
-    body["access_token"].as_str().expect("an access token").to_string()
+    body["access_token"]
+        .as_str()
+        .expect("an access token")
+        .to_string()
 }
 
 fn upload_add(fake: &FakeDropbox, token: &str, path: &str, bytes: &[u8]) -> Response {
@@ -60,7 +63,8 @@ fn a_path_is_found_whatever_its_case() {
     assert_eq!(first.status, 200, "{}", first.text());
     let read = download(&fake, &token, "/saves/game/SAVE.SAV");
     assert_eq!(
-        read.status, 200,
+        read.status,
+        200,
         "Dropbox finds a file by its path in any case; the fake answered {}",
         read.text()
     );
@@ -71,7 +75,10 @@ fn a_path_is_found_whatever_its_case() {
 fn a_second_file_whose_name_differs_only_in_case_is_a_path_conflict() {
     let fake = FakeDropbox::new();
     let token = access(&fake);
-    assert_eq!(upload_add(&fake, &token, "/Saves/Game/Save.sav", b"one").status, 200);
+    assert_eq!(
+        upload_add(&fake, &token, "/Saves/Game/Save.sav", b"one").status,
+        200
+    );
     let second = upload_add(&fake, &token, "/Saves/Game/save.sav", b"two");
     assert_eq!(
         second.status, 409,
@@ -79,5 +86,8 @@ fn a_second_file_whose_name_differs_only_in_case_is_a_path_conflict() {
         second.status
     );
     // The first file is untouched.
-    assert_eq!(download(&fake, &token, "/Saves/Game/Save.sav").body, b"one".to_vec());
+    assert_eq!(
+        download(&fake, &token, "/Saves/Game/Save.sav").body,
+        b"one".to_vec()
+    );
 }
