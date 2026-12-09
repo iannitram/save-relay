@@ -102,6 +102,17 @@ pub fn token_account(service: Service, user: &str) -> Result<String> {
     Ok(format!("{}:{user}", service.key()))
 }
 
+/// The credential-store account the game-file sign-in is kept under when save sync is turned off:
+/// `"game-files:<key>:<user>"`, e.g. `game_files_account(Service::Dropbox, "me")` ->
+/// `"game-files:dropbox:me"`. Unlike `token_account` it serves Nextcloud too (an app password).
+/// An empty `user` is `Error::Usage`.
+pub fn game_files_account(service: Service, user: &str) -> Result<String> {
+    if user.is_empty() {
+        return Err(crate::Error::Usage("user must not be empty".into()));
+    }
+    Ok(format!("game-files:{}:{user}", service.key()))
+}
+
 /// A backend opened for a command, and the token source behind it (Google Drive and Dropbox
 /// only). Run the command inside `storing_rotation`, so a rotated refresh token is stored the
 /// moment the service issues it.
@@ -227,6 +238,10 @@ pub fn open_with(
 pub struct OpenedGameSource {
     pub source: Box<dyn GameSource>,
     pub tokens: Option<TokenSource>,
+    /// The credential account a rotated refresh token is written under: the sync token account
+    /// while save sync is set up, or the game-files account after "turn off save sync". `None`
+    /// for Nextcloud (an app password does not rotate).
+    pub account: Option<String>,
 }
 
 /// The game-file source (`gamefiles::GameSource`) of the service this machine is set up for:
@@ -249,6 +264,7 @@ pub fn open_game_source(
         return Ok(OpenedGameSource {
             source: Box::new(WebDav::new(&url, &config.user, password, transport)),
             tokens: None,
+            account: None,
         });
     }
     let refresh = store
@@ -270,7 +286,85 @@ pub fn open_game_source(
     Ok(OpenedGameSource {
         source,
         tokens: Some(handle),
+        account: Some(token_account(service, &config.user)?),
     })
+}
+
+/// The game-file source for a machine after "turn off save sync": the game-files setup record
+/// and the game-files account (`game_files_account`), with the Google client kind the record
+/// kept. `Error::NotSetUp` when there is neither. This is the fallback for game-file work only;
+/// the save-sync commands still require the config.
+pub fn open_game_source_from_setup(
+    setup: &crate::local::GameFilesSetup,
+    store: &dyn CredentialStore,
+    transport: Arc<dyn Transport>,
+    clock: Clock,
+    clients: &ClientSet,
+) -> Result<OpenedGameSource> {
+    let service = Service::from_server(&setup.server)?;
+    let account = game_files_account(service, &setup.user)?;
+    let secret = store.get(&account)?.ok_or(Error::NotSetUp)?;
+    if !service.uses_oauth() {
+        let url = webdav::files_url(&setup.server, &setup.user)?;
+        return Ok(OpenedGameSource {
+            source: Box::new(WebDav::new(&url, &setup.user, secret, transport)),
+            tokens: None,
+            account: None,
+        });
+    }
+    let client = client_for(service, clients, setup.client_kind.as_deref())?;
+    let provider =
+        oauth::provider(service).ok_or_else(|| Error::Usage("no OAuth provider".into()))?;
+    let tokens = TokenSource::new(provider, client, secret, transport.clone(), clock);
+    let handle = tokens.clone();
+    let source: Box<dyn GameSource> = match service {
+        Service::Gdrive => Box::new(Drive::new(tokens, transport, clock)),
+        _ => Box::new(Dropbox::new(tokens, transport)),
+    };
+    Ok(OpenedGameSource {
+        source,
+        tokens: Some(handle),
+        account: Some(account),
+    })
+}
+
+/// `open_game_source` for game-file work: the save-sync config's service when it is set up,
+/// else the record "turn off save sync" kept. `Error::NotSetUp` when neither exists.
+pub fn open_game_files_source(
+    store: &crate::local::LocalStore,
+    creds: &dyn CredentialStore,
+    transport: Arc<dyn Transport>,
+    clock: Clock,
+    clients: &ClientSet,
+) -> Result<OpenedGameSource> {
+    if let Some(config) = store.load_config()? {
+        return open_game_source(&config, creds, transport, clock, clients);
+    }
+    let setup = store.load_game_files_setup()?.ok_or(Error::NotSetUp)?;
+    open_game_source_from_setup(&setup, creds, transport, clock, clients)
+}
+
+/// Like `storing_rotation`, for a game-file source: a rotated refresh token goes to the account
+/// `opened` was opened with (the sync token account, or the game-files account after sync-off).
+pub fn storing_game_rotation<T>(
+    opened: &OpenedGameSource,
+    store: &dyn CredentialStore,
+    work: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let (Some(tokens), Some(account)) = (opened.tokens.as_ref(), opened.account.as_deref()) else {
+        return work();
+    };
+    let result = tokens.storing_rotation_in(store, account, work);
+    let stored = match tokens.rotated() {
+        Some(rotated) => store.set(account, &rotated).map_err(|error| match error {
+            Error::Credentials(why) => Error::TokenNotStored(why),
+            other => Error::TokenNotStored(other.code().to_string()),
+        }),
+        None => Ok(()),
+    };
+    let value = result?;
+    stored?;
+    Ok(value)
 }
 
 /// The `Remote` of an OAuth service over `tokens`.

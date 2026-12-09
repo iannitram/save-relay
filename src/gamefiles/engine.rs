@@ -55,6 +55,8 @@ use std::time::Duration;
 mod update;
 use update::{Action, Look, Record, Sig, Step};
 
+pub mod external;
+
 /// A point in a run where a crash is simulated by a test (`Options::crash_at`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Boundary {

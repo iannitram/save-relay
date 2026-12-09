@@ -181,7 +181,9 @@ impl WebDav {
     /// the size, after the listing and after each chunk.
     ///
     /// `pre` guards the destination: `Absent` sends `Overwrite: F` on the final `MOVE` (a file
-    /// there is `Error::Changed`); `Match(etag)` checks the destination's etag in a listing
+    /// there is `Error::Changed`), unless the destination already holds the exact bytes, which
+    /// is done without uploading any chunk (a retry after a completed `MOVE`); `Match(etag)`
+    /// checks the destination's etag in a listing
     /// just before the `MOVE` (a `MOVE` takes no `If-Match` for its destination), so a write
     /// between that check and the `MOVE` is not caught; `Any` overwrites. A full account is
     /// `Error::AccountFull`. The upload folder is removed after success (Nextcloud removes it
@@ -209,6 +211,28 @@ impl WebDav {
             return Err(Error::TooLarge(format!(
                 "{path} is {size} bytes, more than {MAX_CHUNKS} chunks of {MAX_CHUNK} bytes"
             )));
+        }
+        if matches!(pre, Precondition::Absent) {
+            // With `Absent`, a destination that already holds the exact bytes (a retry after
+            // a completed `MOVE`) is done: no chunk is sent.
+            if let Some(entry) = self.entry(path)? {
+                if entry.size != size {
+                    return Err(Error::Changed);
+                }
+                let mut hasher = HashWriter::default();
+                let etag = Remote::get_to(self, path, &mut hasher, size)?;
+                if hasher.finish() != sha256 {
+                    return Err(Error::Changed);
+                }
+                progress(size, size);
+                return Ok(Uploaded {
+                    etag: entry.etag.unwrap_or(etag),
+                    size,
+                    sha256,
+                    chunked: self.uploads_url().is_some() && size > 0,
+                    chunks_sent: 0,
+                });
+            }
         }
         let uploaded = match self.uploads_url() {
             Some(uploads) if size > 0 => {
@@ -254,7 +278,7 @@ impl WebDav {
             ("Destination", destination.clone()),
             ("OC-Total-Length", total.clone()),
         ];
-        let have = match self.make_upload_folder(folder, &destination)? {
+        let have = match self.make_upload_folder(folder, &common)? {
             Folder::Unsupported => return Ok(None),
             Folder::New => Vec::new(),
             Folder::Existing => self.chunks_present(folder)?,
@@ -319,13 +343,8 @@ impl WebDav {
         Ok(Some(sent))
     }
 
-    fn make_upload_folder(&self, folder: &str, destination: &str) -> Result<Folder> {
-        let response = self.send_raw(
-            "MKCOL",
-            folder,
-            &[("Destination", destination.to_string())],
-            "the upload folder",
-        )?;
+    fn make_upload_folder(&self, folder: &str, headers: &[(&str, String)]) -> Result<Folder> {
+        let response = self.send_raw("MKCOL", folder, headers, "the upload folder")?;
         Ok(match response.status {
             201 => Folder::New,
             405 => Folder::Existing,
