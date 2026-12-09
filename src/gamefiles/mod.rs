@@ -21,6 +21,7 @@ pub(crate) mod fsx;
 pub mod manifest;
 pub mod publish;
 pub mod readonly;
+pub mod swap;
 
 use crate::error::{Error, Result};
 use serde::Serialize;
