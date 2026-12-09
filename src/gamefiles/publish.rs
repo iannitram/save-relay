@@ -8,6 +8,7 @@ use crate::error::{Error, Result};
 use crate::gamefiles::manifest::{self, Manifest, Mode};
 use crate::gamefiles::{HostOs, Layout, Place};
 use crate::remote::{ensure_dir, Precondition, Remote, RemoteEntry};
+use crate::scan::HashingReader;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -50,10 +51,12 @@ pub struct Published {
 
 /// Publish the files under `folder` that `manifest` lists, in path order, then `manifest.json`
 /// last. `layout` is the host's choice: [`Layout::Standard`] for `game-files/<app-id>/<os>/`, or
-/// the allowlisted [`Layout::Legacy`] root. The paths were already validated by the scanner (so
-/// a refused `user/`, `root/user/` or `root/config.ini` path never reaches here). An empty file
-/// is uploaded as an empty file. A file whose size and SHA-256 are already recorded, or listed
-/// by a published manifest of this exact digest, is skipped.
+/// the allowlisted [`Layout::Legacy`] root. The layout is validated first, and the paths were
+/// already validated by the scanner (so a refused `user/`, `root/user/` or `root/config.ini`
+/// path never reaches here). An empty file is uploaded as an empty file. A file whose size and
+/// SHA-256 are already recorded, or listed by a published manifest of this exact digest, is
+/// skipped; each uploaded file is hashed as the upload reads it, so a file that changed in
+/// place (same size) fails the publish before the manifest is written.
 pub fn publish(
     remote: &dyn Remote,
     folder: &Path,
@@ -62,6 +65,8 @@ pub fn publish(
     os: HostOs,
     progress: &mut dyn FnMut(&str),
 ) -> Result<Published> {
+    // A Rust caller may pass an unvalidated `Layout`; validate it before any remote call.
+    layout.validate()?;
     let place = match layout {
         Layout::Standard => Place::Os(os),
         Layout::Legacy { root } => Place::Legacy(root.clone()),
@@ -158,7 +163,7 @@ pub fn publish(
             }
         }
         let local = folder.join(&entry.path);
-        let mut file = File::open(&local).map_err(|e| Error::Io(format!("{}: {e}", entry.path)))?;
+        let file = File::open(&local).map_err(|e| Error::Io(format!("{}: {e}", entry.path)))?;
         let size = file.metadata()?.len();
         if size != entry.size {
             return Err(Error::Io(format!(
@@ -171,7 +176,16 @@ pub fn publish(
             entry.path,
             entry.size as f64 / 1_000_000.0
         ));
-        remote.put_file(&remote_path, &mut file, entry.size, &Precondition::Any)?;
+        // Hash the bytes as the upload reads them: a file may have changed in place
+        // after the scan (same size).
+        let mut reader = HashingReader::new(file);
+        remote.put_file(&remote_path, &mut reader, entry.size, &Precondition::Any)?;
+        if reader.finish(entry.size).as_deref() != Some(entry.sha256.as_str()) {
+            return Err(Error::Io(format!(
+                "{} changed during publish (sha256 mismatch)",
+                entry.path
+            )));
+        }
         record.files.push(RecordFile {
             path: entry.path.clone(),
             size: entry.size,
