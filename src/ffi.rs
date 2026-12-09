@@ -1518,7 +1518,11 @@ pub unsafe extern "C" fn save_relay_game_files_download_legacy(
 /// range request.
 ///
 /// # Safety
-/// Each pointer is null (refused) or a NUL-terminated string.
+/// `app_id`, `dest_dir` and `state_dir` must each be a NUL-terminated string; a null one is
+/// refused with a `usage` envelope.
+///
+/// `expect_build_ids` and `expect_abi` may be null, meaning no expectation; otherwise each
+/// must be a NUL-terminated string.
 #[no_mangle]
 pub unsafe extern "C" fn save_relay_game_files_plan_expecting(
     app_id: *const c_char,
@@ -1546,7 +1550,11 @@ pub unsafe extern "C" fn save_relay_game_files_plan_expecting(
 /// Same rules as `save_relay_game_files_plan_expecting`.
 ///
 /// # Safety
-/// Each pointer is null (refused) or a NUL-terminated string.
+/// `app_id`, `dest_dir`, `state_dir` and `legacy_root` must each be a NUL-terminated string;
+/// a null one is refused with a `usage` envelope.
+///
+/// `expect_build_ids` and `expect_abi` may be null, meaning no expectation; otherwise each
+/// must be a NUL-terminated string.
 #[no_mangle]
 pub unsafe extern "C" fn save_relay_game_files_plan_legacy_expecting(
     app_id: *const c_char,
