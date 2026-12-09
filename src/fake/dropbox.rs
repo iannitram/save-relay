@@ -860,10 +860,30 @@ impl Inner {
         )
     }
 
+    fn revoke_token(&mut self, request: &Request) -> Response {
+        let token = request
+            .header_value("Authorization")
+            .and_then(|value| value.strip_prefix("Bearer "));
+        match token {
+            Some(REFRESH_TOKEN) => {
+                self.revoked = true;
+                Response::new(200, "{}")
+            }
+            Some(token) if self.tokens.contains_key(token) => {
+                self.revoked = true;
+                Response::new(200, "{}")
+            }
+            _ => invalid_access_token(),
+        }
+    }
+
     fn handle(&mut self, request: &Request) -> Response {
         let route = url_path(&request.url);
         if route == "/oauth2/token" {
             return self.handle_token(request);
+        }
+        if route == "/2/auth/token/revoke" {
+            return self.revoke_token(request);
         }
         if let Some(response) = self.auth_error(request) {
             return response;
