@@ -18,7 +18,7 @@
 #
 # The .aar holds one shared library, jni/arm64-v8a/libsave_relay.so: the JNI file
 # (bindings/android/src/main/cpp/save_relay_jni.c) linked with the static C interface
-# (`--no-default-features --features ffi`), named for SaveRelay.kt's System.loadLibrary("save_relay").
+# (`--no-default-features --features ffi`), named for SaveRelayLibrary.kt's default library name ("save_relay").
 # The Kotlin standard library is not inside: the app depends on it, as every Kotlin app does.
 set -euo pipefail
 
