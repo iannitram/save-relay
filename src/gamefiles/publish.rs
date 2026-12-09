@@ -7,7 +7,7 @@
 use crate::error::{Error, Result};
 use crate::gamefiles::manifest::{self, Manifest, Mode};
 use crate::gamefiles::{HostOs, Layout, Place};
-use crate::remote::{ensure_dir, Precondition, Remote};
+use crate::remote::{Precondition, Remote, RemoteEntry, ensure_dir};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -120,14 +120,26 @@ pub fn publish(
         bytes_uploaded: 0,
     };
 
-    // The folders that hold payload files, made once each.
+    // The folders that hold payload files, made once each, and the folders already listed to
+    // confirm a skipped file is still there (one `list` per folder).
     let mut made: HashSet<String> = HashSet::new();
+    let mut listings: HashMap<String, Vec<RemoteEntry>> = HashMap::new();
     for entry in &manifest.files {
         let remote_path = place.file_path(&manifest.app_id, &entry.path);
-        let already = known
+        let (parent, name) = match remote_path.rsplit_once('/') {
+            Some((parent, name)) => (parent, name),
+            None => ("", remote_path.as_str()),
+        };
+        let known_match = known
             .get(&entry.path)
             .is_some_and(|(size, sha256)| *size == entry.size && *sha256 == entry.sha256);
-        if already {
+        // A recorded match only counts if the file is still on the service at the same size; a
+        // file deleted or truncated there since the record was written is uploaded again.
+        let still_there = known_match
+            && listing(remote, &mut listings, parent)?
+                .iter()
+                .any(|child| !child.is_dir && child.name == name && child.size == entry.size);
+        if still_there {
             record.files.push(RecordFile {
                 path: entry.path.clone(),
                 size: entry.size,
@@ -190,4 +202,26 @@ fn write_record(remote: &dyn Remote, path: &str, record: &Record) -> Result<()> 
 
 fn parent_of(path: &str) -> Option<&str> {
     path.rsplit_once('/').map(|(parent, _)| parent)
+}
+
+/// The direct children of `dir`, listed once per folder and cached. A folder that does not
+/// exist (`Error::NotFound`) is empty; any other listing error propagates.
+fn listing<'a>(
+    remote: &dyn Remote,
+    cache: &'a mut HashMap<String, Vec<RemoteEntry>>,
+    dir: &str,
+) -> Result<&'a [RemoteEntry]> {
+    use std::collections::hash_map::Entry;
+    let entries = match cache.entry(dir.to_string()) {
+        Entry::Occupied(occupied) => occupied.into_mut(),
+        Entry::Vacant(vacant) => {
+            let listed = match remote.list(dir) {
+                Ok(entries) => entries,
+                Err(Error::NotFound(_)) => Vec::new(),
+                Err(error) => return Err(error),
+            };
+            vacant.insert(listed)
+        }
+    };
+    Ok(entries.as_slice())
 }

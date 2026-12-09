@@ -6,19 +6,19 @@
 #![cfg(feature = "http")]
 #![allow(clippy::arc_with_non_send_sync)]
 
-use save_relay::cli::{run_with_net, Net};
+use save_relay::cli::{Net, run_with_net};
 use save_relay::clients::{Client, ClientSet};
 use save_relay::creds::{self, CredentialStore, MemoryStore, Secret};
 use save_relay::fake::{FakeDrive, FakeDropbox, REFRESH_TOKEN};
 use save_relay::gamefiles::manifest::Manifest;
 use save_relay::gamefiles::publish::publish;
-use save_relay::gamefiles::{engine, GameSource, HostOs, Layout, RangeAnswer, State};
+use save_relay::gamefiles::{GameSource, HostOs, Layout, RangeAnswer, State, engine};
 use save_relay::http::{Request, Response, Transport};
 use save_relay::local::{Config, LocalStore};
-use save_relay::oauth::{TokenSource, DROPBOX, GOOGLE};
+use save_relay::oauth::{DROPBOX, GOOGLE, TokenSource};
 use save_relay::platform::{AppDirs, PathVars};
 use save_relay::remote::{MemoryRemote, Precondition, ReadSeek, Remote, RemoteEntry};
-use save_relay::service::{token_account, Service};
+use save_relay::service::{Service, token_account};
 use save_relay::webdav::WebDav;
 use save_relay::{Error, Result};
 use serde_json::Value;
@@ -65,8 +65,8 @@ fn clients() -> ClientSet {
 }
 
 // ---------------------------------------------------------------------------------------
-// A local WebDAV fake for Nextcloud: PROPFIND is not needed (every PUT carries its ETag),
-// PUT stores a file, GET answers a Range with a 206, DELETE removes it.
+// A local WebDAV fake for Nextcloud: PROPFIND lists a folder's files, PUT stores a file,
+// GET answers a Range with a 206, DELETE removes it.
 // ---------------------------------------------------------------------------------------
 
 #[derive(Default)]
@@ -100,6 +100,48 @@ impl FakeDav {
         let path = path.split('/').map(decode).collect::<Vec<_>>().join("/");
         match request.method.as_str() {
             "MKCOL" => Ok(Response::new(201, "")),
+            "PROPFIND" => {
+                let dir = path.as_str();
+                let prefix = if dir.is_empty() {
+                    String::new()
+                } else {
+                    format!("{dir}/")
+                };
+                let exists =
+                    dir.is_empty() || state.files.keys().any(|key| key.starts_with(&prefix));
+                if !exists {
+                    return Ok(Response::new(404, ""));
+                }
+                let base = request
+                    .url
+                    .find("/remote.php/dav/files/")
+                    .map(|pos| &request.url[pos..])
+                    .unwrap_or(request.url.as_str());
+                let base = base.trim_end_matches('/');
+                let mut xml =
+                    String::from("<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\">");
+                xml.push_str(&format!(
+                    "<d:response><d:href>{base}/</d:href><d:propstat><d:prop>\
+                     <d:resourcetype><d:collection/></d:resourcetype>\
+                     </d:prop></d:propstat></d:response>"
+                ));
+                for (key, (bytes, etag)) in state.files.iter() {
+                    let Some(name) = key.strip_prefix(&prefix) else {
+                        continue;
+                    };
+                    if name.is_empty() || name.contains('/') {
+                        continue;
+                    }
+                    xml.push_str(&format!(
+                        "<d:response><d:href>{base}/{name}</d:href><d:propstat><d:prop>\
+                         <d:resourcetype/><d:getcontentlength>{}</d:getcontentlength>\
+                         <d:getetag>{etag}</d:getetag></d:prop></d:propstat></d:response>",
+                        bytes.len()
+                    ));
+                }
+                xml.push_str("</d:multistatus>");
+                Ok(Response::new(207, xml).header("Content-Type", "application/xml"))
+            }
             "PUT" => {
                 state.next_etag += 1;
                 let etag = format!("\"e{}\"", state.next_etag);
@@ -847,7 +889,127 @@ fn a_legacy_root_publishes_files_directly_under_it() {
         Some(data),
         "{e}"
     );
-    assert!(backend
-        .remote_file(&format!("{root}/manifest.json"))
-        .is_some());
+    assert!(
+        backend
+            .remote_file(&format!("{root}/manifest.json"))
+            .is_some()
+    );
+}
+
+// ---------------------------------------------------------------------------------------
+// A republish re-uploads a recorded file that was deleted from the service
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn a_republish_reuploads_a_recorded_file_that_is_gone_from_the_service() {
+    for backend in backends() {
+        let label = backend.label();
+        let env = Env::new();
+        backend.configure(&env);
+        let prepared = env.dir("prepared");
+        let (big, extra, small) = (body(9, 20_000), body(10, 2_000), body(11, 500));
+        write_prepared(
+            &prepared,
+            &[
+                ("data/big.bin", &big),
+                ("data/extra.bin", &extra),
+                ("small.bin", &small),
+            ],
+        );
+        let manifest = Manifest::scan(&prepared, APP, None, None).unwrap();
+        let remote = backend.remote();
+        let first = publish(
+            &*remote,
+            &prepared,
+            &manifest,
+            &Layout::Standard,
+            os(),
+            &mut |_| {},
+        )
+        .unwrap_or_else(|error| panic!("{label}: {error}"));
+        assert_eq!(first.files_uploaded, 3, "{label}");
+
+        // Delete one payload file from the service; its folder keeps another file, so it is
+        // still there to list.
+        let gone = format!("{}/files/data/big.bin", root(APP));
+        remote
+            .delete(&gone)
+            .unwrap_or_else(|error| panic!("{label}: {error}"));
+        assert!(
+            !backend.file_paths().contains(&gone),
+            "{label}: the file is gone from the service"
+        );
+
+        let second = publish(
+            &*remote,
+            &prepared,
+            &manifest,
+            &Layout::Standard,
+            os(),
+            &mut |_| {},
+        )
+        .unwrap_or_else(|error| panic!("{label}: {error}"));
+        assert_eq!(
+            second.files_uploaded, 1,
+            "{label}: the gone file is uploaded again"
+        );
+        assert_eq!(
+            second.files_skipped, 2,
+            "{label}: the files still on the service are skipped"
+        );
+        assert_eq!(
+            backend.remote_file(&gone),
+            Some(big.clone()),
+            "{label}: the file is back with its bytes"
+        );
+
+        // The installer plan and download of the manifest then succeed.
+        let dest = env.dir("game");
+        let state = env.dir("state");
+        match &backend {
+            Backend::Nextcloud(_) => {
+                let (code, e) = env.json(
+                    backend.transport(),
+                    &format!(
+                        "game-files plan {APP} --dest {} --state {}",
+                        dest.display(),
+                        state.display()
+                    ),
+                );
+                assert_eq!(code, 0, "{label}: {e}");
+                let (code, e) = env.json(
+                    backend.transport(),
+                    &format!(
+                        "game-files download {APP} --dest {} --state {}",
+                        dest.display(),
+                        state.display()
+                    ),
+                );
+                assert_eq!(code, 0, "{label}: {e}");
+                assert_eq!(e["data"]["state"], "complete", "{label}");
+            }
+            Backend::Dropbox(_) | Backend::Drive(_) => {
+                let source = PublishedSource { remote };
+                let options = engine::Options {
+                    sleep: Arc::new(|_| {}),
+                    ..engine::Options::default()
+                };
+                let plan = engine::plan(&source, APP, &dest, &state, &options)
+                    .unwrap_or_else(|error| panic!("{label}: {error}"));
+                assert_eq!(plan.files_total, 3, "{label}");
+                let stop = AtomicBool::new(false);
+                let progress =
+                    engine::run(&source, APP, &dest, &state, &options, &stop, &mut |_| {})
+                        .unwrap_or_else(|error| panic!("{label}: {error}"));
+                assert_eq!(progress.state, State::Complete, "{label}");
+            }
+        }
+        assert_eq!(fs::read(dest.join("data/big.bin")).unwrap(), big, "{label}");
+        assert_eq!(
+            fs::read(dest.join("data/extra.bin")).unwrap(),
+            extra,
+            "{label}"
+        );
+        assert_eq!(fs::read(dest.join("small.bin")).unwrap(), small, "{label}");
+    }
 }
