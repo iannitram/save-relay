@@ -26,6 +26,67 @@ Used in src/dropbox/upload.rs: the Dropbox upload session and content hash,
 ported from crates/core/src/relay/cloud_stream.rs at commit
 398266b50832eeed077a14756e1aa2743080a176.
 
+Used in src/hub.rs, src/hub/net.rs and src/hub/stream.rs (the home-network hub, #433):
+the home-network check, this device's home and tailnet addresses, the listen
+addresses, and the hub's byte streams (renamed from `Transport` to `Stream`), ported
+from crates/core/src/hub.rs and crates/core/src/hub/host.rs at commit
+5d403cb8482ff1f558d18790abf856a815b4292d;
+tests/hub_home_network.rs from crates/core/tests/hub_home_network.rs.
+
+Used in src/hub/discover.rs (the hub's mDNS announce and discover, #433 piece 2):
+`announce`, `discover`, `Announcement` and the daemon guard, ported from
+crates/core/src/hub.rs and crates/core/src/hub/tests.rs at commit
+d088071a0c69674ad3d38ca55c1cb2a9a44c6b2e, with one service for every app and the
+app id, hub name and HostOs targets in TXT; tests/hub_discover.rs from
+crates/core/tests/hub_discover.rs.
+Used in src/hub/peers.rs (the paired-devices file, from crates/core/src/hub.rs) and
+src/hub/session.rs (the hub's pairing window, from crates/core/src/hub/pair.rs, ACNH
+#822), at the same commit. Used in src/hub/pair.rs: the pairing exchange by numeric
+comparison, from crates/core/src/hub/pair.rs (ACNH #822, its own code); and in
+tests/hub_pair.rs, from crates/core/tests/hub_pair.rs (its peers-file cases adapted
+there from totk-universal). Used in src/hub/channel.rs: the sealed transfer channel
+(HMAC-SHA256 handshake and ChaCha20-Poly1305 frames), from crates/core/src/hub.rs
+lines 461-640 at commit 5d403cb8 (identical to d088071a in the hub); and in
+tests/hub_channel.rs, adapted from crates/core/tests/hub_transfer.rs.
+Used in src/hub/service.rs: TCP hub request routing (the routing header, Pair and
+Files dispatch, request and transfer timeouts, and connect), from
+crates/core/src/hub/service.rs lines 1-87 and 196-287 at commit
+d088071a0c69674ad3d38ca55c1cb2a9a44c6b2e, and the per-request hook (the
+reporting half of serve_request_reported there, lines 212-282); and
+tests/hub_service.rs. Used in src/hub/host.rs: the request records and host
+status, from crates/core/src/hub/host.rs lines 27-75 at the same commit.
+Parts of that hub code were adapted there from totk-universal (below).
+
+totk-universal (https://github.com/iannitram/totk-universal), MIT licence
+Copyright (c) 2026 iannitram
+The home-network hub's discovery and transport, src/hub/peers.rs's
+peers-file handling, src/hub/channel.rs's sealed transfer channel, and
+src/hub/service.rs's request routing, adapted
+through ACNH-Universal's port of crates/core/src/hub.rs (lines 27-285 and
+546-1136 there) at commit 80148e16e60b5ca5d34ca87d3ef3360567490352. Its licence:
+
+MIT License
+
+Copyright (c) 2026 iannitram
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
 Cloudpoint (https://github.com/dwalker109/cloudpoint), MIT licence
 Copyright (c) 2026 dwalker109
 Used in 3ds/ (the 3DS console app's platform layer, #405), adapted from commit

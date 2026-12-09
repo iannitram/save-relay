@@ -5,8 +5,10 @@ package org.saverelay
  * singleton): the native library holds one host (credentials and network) at a time, and the
  * newest successfully initialised instance owns it.
  *
- * Threading: every method may block on the network or the disk, so call all of them off the main
- * thread. The game-file methods are meant to be used from several threads at once: run
+ * Threading: every method may block on the network, disk, or a game lock, so call all of them
+ * off the main thread. Save-sync calls for one game serialize through a per-game lock (a second
+ * call waits up to 10 seconds, then answers [ERROR_BUSY]); calls for different games may run at
+ * once. The game-file methods are meant to be used from several threads at once: run
  * [gameFilesDownload] on one background thread (a foreground service for gigabytes) and call
  * [gameFilesProgress] and [gameFilesCancel] from others; they return at once. One download runs
  * at a time per process. See `include/save_relay.h` for the full contract (version 1).
@@ -18,6 +20,10 @@ class SaveRelay(
     documents: String? = null,
     host: SaveRelayHost,
 ) : AutoCloseable {
+    init {
+        SaveRelayLibrary.ensureLoaded()
+    }
+
     /**
      * The answer of the native init. The library and this wrapper's own bookkeeping change the
      * current host under one lock, so several instances created at once agree with the library
@@ -60,6 +66,15 @@ class SaveRelay(
         take(nativeCheckpoint(manifestJson, savesDir, resolve))
 
     /**
+     * Retries this device's open-elsewhere mark when a checkpoint could not write it back
+     * (#504). Call it on resume (the app is back in front), before [pull], with the game id. When
+     * [status]'s `data.mark_waiting` is false it does nothing and touches no server. The `remark`
+     * envelope's `data.outcome` is `nothing_to_do`, `kept`, `elsewhere` or `moved_on`; a failed
+     * write or an unreachable server keeps the flag for the next try.
+     */
+    fun remark(game: String?): String = take(nativeRemark(game))
+
+    /**
      * The final push of an activity that is being destroyed: [push] on a worker, waited for at
      * most [timeoutMs] (more than 0; defaults to [FINAL_PUSH_TIMEOUT_MS], 3000 ms), so the caller
      * never hangs. Returns a `push` envelope (`ok: true`) with `data.state`:
@@ -81,6 +96,45 @@ class SaveRelay(
 
     fun status(manifestJson: String?, savesDir: String?): String =
         take(nativeStatus(manifestJson, savesDir))
+
+    /**
+     * Play anyway: `pull --anyway`, after [pull] answered `held` (another device has the game
+     * open; `data.held` names it). The saves come down past that device's open-elsewhere mark
+     * and this device writes its own. The envelope is [pull]'s.
+     */
+    fun pullAnyway(manifestJson: String?, savesDir: String?, resolve: String? = null): String =
+        take(nativePullAnyway(manifestJson, savesDir, resolve))
+
+    /** The server's history of [game] (a manifest id), newest first: the `history` envelope. */
+    fun history(game: String?): String = take(nativeHistory(game))
+
+    /**
+     * Brings back the history entry [entry] into [savesDir] as the newest revision: the `restore`
+     * envelope. Unsynced local changes are kept first as an entry (`data.backup`).
+     */
+    fun restore(manifestJson: String?, savesDir: String?, entry: String?): String =
+        take(nativeRestore(manifestJson, savesDir, entry))
+
+    /** Every game this device remembers, who has it open and the server's side: `where`. */
+    fun whereOpen(): String = take(nativeWhereOpen())
+
+    /**
+     * Signs this device out (`sign-out`): every credential of the setup goes through
+     * [SaveRelayHost.credentialDelete], then the setup is forgotten. Saves stay.
+     */
+    fun signOut(): String = take(nativeSignOut())
+
+    /**
+     * Turns save sync off (`sync-off`): the sync setup is forgotten, but a game-files setup
+     * record keeps game-file installs working. Save-sync calls answer `not_set_up`.
+     */
+    fun syncOff(): String = take(nativeSyncOff())
+
+    /**
+     * Whether this device is set up, for which service and account (`status` with no game:
+     * `data.configured`, `data.service`, `data.account`). Reads no credential and no network.
+     */
+    fun accountStatus(): String = take(nativeAccountStatus())
 
     fun setup(
         server: String?,
@@ -119,6 +173,22 @@ class SaveRelay(
     // carries `error.class`
     // ("retryable", "not_yet_uploaded", "reauth_needed" or "fatal"). Contract version
     // [GAME_FILES_VERSION]; the header `include/save_relay.h` is the reference.
+    //
+    // Layout: `game-files/<appId>/android/manifest.json` with the payload under
+    // `game-files/<appId>/android/files/`; the `android` part is the library's own, never a
+    // manifest's. Without that manifest the flat folder of 1.0.0-rc.3 (`game-files/<appId>/`) is
+    // read in place. An app whose files sit in a legacy folder of its own uses
+    // [gameFilesPlanLegacy] and [gameFilesDownloadLegacy].
+    //
+    // Pause is cancel: there is no separate pause call and no "paused" state. A cancel stops
+    // the download after the chunk in flight is durable and keeps the checkpoint, and the next
+    // download call continues from it; only cleanup discards the checkpoint. One download runs at
+    // a time per process; a second answers "busy".
+    //
+    // Free space: a download that needs more bytes than the device has free answers error code
+    // `storage_full` (class `fatal` until space is freed) before the file is fetched; what was
+    // fetched is kept. The plan's `data.bytes_free` and `data.bytes_to_fetch` let the app ask
+    // the player first.
 
     /** The version of the game-file interface the loaded native library speaks (see [GAME_FILES_VERSION]). */
     fun gameFilesVersion(): Int = nativeGameFilesVersion()
@@ -154,6 +224,114 @@ class SaveRelay(
     fun gameFilesDownload(appId: String?, destDir: String?, stateDir: String?): String =
         trackedDownload("game-files-download") {
             take(nativeGameFilesDownload(appId, destDir, stateDir))
+        }
+
+    /**
+     * Whether [appId] is installed in [destDir] with its state in [stateDir]. Offline: reads
+     * those two folders only and makes no network request. It takes the state lock, so it may
+     * block while it finishes an interrupted update; a download holding the lock answers `busy`.
+     * Without an interrupted update it checks file sizes only (never contents), so it is safe on
+     * the UI thread. `data` is `app_id`, `ready`, `busy`, `missing` (the first missing or
+     * wrong-size file, when one is) and `hint` (a missing record points at one complete run to
+     * adopt the files).
+     */
+    fun gameFilesInstalled(appId: String?, destDir: String?, stateDir: String?): String =
+        take(nativeGameFilesInstalled(appId, destDir, stateDir))
+
+    /**
+     * [gameFilesPlan] for an app whose files sit in a legacy folder (`legacyRoot`, for ACNH
+     * `acnh-universal-game/android`): the manifest is `<legacyRoot>/manifest.json` and the
+     * payload sits beside it. Read in place; nothing on the service is moved. `legacyRoot` is a
+     * plain relative path from the app's own code, never from a manifest.
+     */
+    fun gameFilesPlanLegacy(
+        appId: String?,
+        destDir: String?,
+        stateDir: String?,
+        legacyRoot: String?,
+    ): String = take(nativeGameFilesPlanLegacy(appId, destDir, stateDir, legacyRoot))
+
+    /**
+     * [gameFilesDownload] for an app whose files sit in a legacy folder (see
+     * [gameFilesPlanLegacy]), with the same rules: it blocks, one download runs at a time, a
+     * cancel keeps the checkpoint. A partial legacy folder installs the files that are there
+     * and ends in `not_yet_uploaded`; a later call continues.
+     */
+    fun gameFilesDownloadLegacy(
+        appId: String?,
+        destDir: String?,
+        stateDir: String?,
+        legacyRoot: String?,
+    ): String =
+        trackedDownload("game-files-download") {
+            take(nativeGameFilesDownloadLegacy(appId, destDir, stateDir, legacyRoot))
+        }
+
+    /**
+     * [gameFilesPlan] with build id and ABI expectations: `expectBuildIds` is the list of
+     * build ids this host accepts (compared without regard to case; any one matching
+     * passes), or null for none; `expectAbi` is the runtime ABI this host accepts
+     * (compared exactly), or null for none.
+     */
+    fun gameFilesPlanExpecting(
+        appId: String?,
+        destDir: String?,
+        stateDir: String?,
+        expectBuildIds: List<String>? = null,
+        expectAbi: String? = null,
+    ): String =
+        take(nativeGameFilesPlanExpecting(appId, destDir, stateDir, jsonStringArray(expectBuildIds), expectAbi))
+
+    /**
+     * [gameFilesDownload] with build id and ABI expectations: `expectBuildIds` is the
+     * list of build ids this host accepts (compared without regard to case; any one
+     * matching passes), or null for none; `expectAbi` is the runtime ABI this host
+     * accepts (compared exactly), or null for none.
+     */
+    fun gameFilesDownloadExpecting(
+        appId: String?,
+        destDir: String?,
+        stateDir: String?,
+        expectBuildIds: List<String>? = null,
+        expectAbi: String? = null,
+    ): String =
+        trackedDownload("game-files-download") {
+            take(nativeGameFilesDownloadExpecting(appId, destDir, stateDir, jsonStringArray(expectBuildIds), expectAbi))
+        }
+
+    /**
+     * [gameFilesPlanLegacy] with build id and ABI expectations: `legacyRoot` names the
+     * legacy folder, `expectBuildIds` is the list of build ids this host accepts (compared
+     * without regard to case; any one matching passes), or null for none; `expectAbi`
+     * is the runtime ABI this host accepts (compared exactly), or null for none.
+     */
+    fun gameFilesPlanLegacyExpecting(
+        appId: String?,
+        destDir: String?,
+        stateDir: String?,
+        legacyRoot: String?,
+        expectBuildIds: List<String>? = null,
+        expectAbi: String? = null,
+    ): String =
+        take(nativeGameFilesPlanLegacyExpecting(appId, destDir, stateDir, legacyRoot, jsonStringArray(expectBuildIds), expectAbi))
+
+    /**
+     * [gameFilesDownloadLegacy] with build id and ABI expectations: `legacyRoot` names
+     * the legacy folder, `expectBuildIds` is the list of build ids this host accepts
+     * (compared without regard to case; any one matching passes), or null for none;
+     * `expectAbi` is the runtime ABI this host accepts (compared exactly), or null for
+     * none.
+     */
+    fun gameFilesDownloadLegacyExpecting(
+        appId: String?,
+        destDir: String?,
+        stateDir: String?,
+        legacyRoot: String?,
+        expectBuildIds: List<String>? = null,
+        expectAbi: String? = null,
+    ): String =
+        trackedDownload("game-files-download") {
+            take(nativeGameFilesDownloadLegacyExpecting(appId, destDir, stateDir, legacyRoot, jsonStringArray(expectBuildIds), expectAbi))
         }
 
     /**
@@ -212,6 +390,15 @@ class SaveRelay(
             }
         }
         releaseHost()
+    }
+
+    /** The `expect_build_ids` argument of the `_expecting` externals: a JSON array of the
+     * build ids, or null when there are none. */
+    private fun jsonStringArray(items: List<String>?): String? {
+        if (items == null || items.isEmpty()) return null
+        return "[" + items.joinToString(",") { item ->
+            "\"" + item.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+        } + "]"
     }
 
     /** Runs a download call, counting it so [close] cannot release the host under it. */
@@ -283,6 +470,8 @@ class SaveRelay(
         resolve: String?,
     ): Long
 
+    private external fun nativeRemark(game: String?): Long
+
     private external fun nativePushBounded(
         manifestJson: String?,
         savesDir: String?,
@@ -291,6 +480,28 @@ class SaveRelay(
     ): Long
 
     private external fun nativeStatus(manifestJson: String?, savesDir: String?): Long
+
+    private external fun nativePullAnyway(
+        manifestJson: String?,
+        savesDir: String?,
+        resolve: String?,
+    ): Long
+
+    private external fun nativeHistory(game: String?): Long
+
+    private external fun nativeRestore(
+        manifestJson: String?,
+        savesDir: String?,
+        entry: String?,
+    ): Long
+
+    private external fun nativeWhereOpen(): Long
+
+    private external fun nativeSignOut(): Long
+
+    private external fun nativeSyncOff(): Long
+
+    private external fun nativeAccountStatus(): Long
 
     private external fun nativeSetup(
         server: String?,
@@ -321,6 +532,60 @@ class SaveRelay(
         stateDir: String?,
     ): Long
 
+    private external fun nativeGameFilesInstalled(
+        appId: String?,
+        destDir: String?,
+        stateDir: String?,
+    ): Long
+
+    private external fun nativeGameFilesPlanLegacy(
+        appId: String?,
+        destDir: String?,
+        stateDir: String?,
+        legacyRoot: String?,
+    ): Long
+
+    private external fun nativeGameFilesDownloadLegacy(
+        appId: String?,
+        destDir: String?,
+        stateDir: String?,
+        legacyRoot: String?,
+    ): Long
+
+    private external fun nativeGameFilesPlanExpecting(
+        appId: String?,
+        destDir: String?,
+        stateDir: String?,
+        expectBuildIds: String?,
+        expectAbi: String?,
+    ): Long
+
+    private external fun nativeGameFilesDownloadExpecting(
+        appId: String?,
+        destDir: String?,
+        stateDir: String?,
+        expectBuildIds: String?,
+        expectAbi: String?,
+    ): Long
+
+    private external fun nativeGameFilesPlanLegacyExpecting(
+        appId: String?,
+        destDir: String?,
+        stateDir: String?,
+        legacyRoot: String?,
+        expectBuildIds: String?,
+        expectAbi: String?,
+    ): Long
+
+    private external fun nativeGameFilesDownloadLegacyExpecting(
+        appId: String?,
+        destDir: String?,
+        stateDir: String?,
+        legacyRoot: String?,
+        expectBuildIds: String?,
+        expectAbi: String?,
+    ): Long
+
     private external fun nativeGameFilesProgress(): Long
 
     private external fun nativeGameFilesCancel(): Long
@@ -338,10 +603,20 @@ class SaveRelay(
         const val INTERFACE_VERSION = 1
 
         /** The game-file interface version this wrapper was written against (`save_relay_game_files_version`). */
-        const val GAME_FILES_VERSION = 1
+        const val GAME_FILES_VERSION = 3
 
         /** The wait [pushBounded] uses by default: what a destroyed activity can spare. */
         const val FINAL_PUSH_TIMEOUT_MS = 3000
+
+        /**
+         * Selects the native library name loaded on first use (by default
+         * [SaveRelayLibrary.DEFAULT_NAME], `"save_relay"`). Call before the first [SaveRelay] is
+         * created or [interfaceVersion] is called; for a game that links save-relay's JNI glue
+         * into its own native library (never also ship `libsave_relay.so`: two copies hold two
+         * hosts).
+         */
+        @JvmStatic
+        fun useLibrary(name: String) = SaveRelayLibrary.useLibrary(name)
 
         /**
          * The version of the whole C interface (save sync and game files) the loaded native library
@@ -349,7 +624,10 @@ class SaveRelay(
          * and refuse a library that answers something else.
          */
         @JvmStatic
-        fun interfaceVersion(): Int = nativeInterfaceVersion()
+        fun interfaceVersion(): Int {
+            SaveRelayLibrary.ensureLoaded()
+            return nativeInterfaceVersion()
+        }
 
         @JvmStatic
         private external fun nativeInterfaceVersion(): Int
@@ -361,14 +639,22 @@ class SaveRelay(
          */
         const val ERROR_DOWNLOAD_HOST_BLOCKED = "download_host_blocked"
 
+        /**
+         * The `error.code` when another sync holds this game's lock past the 10-second wait, or
+         * another game-file download runs (`class` is `retryable`; retry after a short wait).
+         */
+        const val ERROR_BUSY = "busy"
+
+        /**
+         * The `error.code` of a game-files answer when the manifest's `build_id` or
+         * `nx_game_abi` is not one the caller expects (class "fatal").
+         */
+        const val ERROR_INCOMPATIBLE_GAME_FILES = "incompatible_game_files"
+
         /** How often [close] repeats its cancel while it waits for a download to return. */
         private const val CANCEL_REPEAT_MS = 200L
 
         private val registry = Any()
         private var current: SaveRelay? = null
-
-        init {
-            System.loadLibrary("save_relay")
-        }
     }
 }

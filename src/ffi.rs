@@ -35,6 +35,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use zeroize::Zeroizing;
 
 /// The largest secret `cred_get` may hand back (a refresh token is a few hundred bytes).
 const MAX_SECRET: usize = 16 * 1024;
@@ -162,7 +163,8 @@ struct HostCreds(Arc<Host>);
 impl CredentialStore for HostCreds {
     fn get(&self, account: &str) -> Result<Option<Secret>> {
         let account = c_string(account, "account")?;
-        let mut buffer = vec![0u8; MAX_SECRET];
+        // The app's secret lands here: wiped when this returns (K8).
+        let mut buffer = Zeroizing::new(vec![0u8; MAX_SECRET]);
         let mut length = 0usize;
         // SAFETY: the app's callback gets a buffer of the capacity it is told.
         let status = unsafe {
@@ -174,33 +176,45 @@ impl CredentialStore for HostCreds {
                 &mut length,
             )
         };
-        let result = match status {
-            0 if length <= buffer.len() => String::from_utf8(buffer[..length].to_vec())
-                .map(|value| Some(Secret::new(value)))
-                .map_err(|_| Error::Credentials("the credential store gave non-UTF-8".into())),
+        match status {
+            0 if length <= buffer.len() => match std::str::from_utf8(&buffer[..length]) {
+                Ok(value) => Ok(Some(Secret::new(value))),
+                Err(_) => Err(Error::Credentials(
+                    "the credential store gave non-UTF-8".into(),
+                )),
+            },
             0 => Err(Error::Credentials("the stored secret is too large".into())),
             1 => Ok(None),
             _ => Err(Error::Credentials("the credential store failed".into())),
-        };
-        buffer.fill(0);
-        result
+        }
     }
 
     fn set(&self, account: &str, secret: &Secret) -> Result<()> {
         let account = c_string(account, "account")?;
-        let value = c_string(secret.expose(), "secret")?;
+        let raw = secret.expose();
+        if raw.contains('\0') {
+            return Err(Error::Usage("secret contains a NUL byte".into()));
+        }
+        // The NUL-terminated copy the app reads: pre-sized so it never reallocates, and wiped as
+        // soon as the callback returns or on unwind (K8).
+        let mut value = Zeroizing::new(String::with_capacity(raw.len() + 1));
+        value.push_str(raw);
+        value.push('\0');
         // SAFETY: both pointers are NUL-terminated and live through the call.
         let status = unsafe {
             (self.0.cred_set)(
                 self.0.user_data as *mut c_void,
                 account.as_ptr(),
-                value.as_ptr(),
+                value.as_ptr().cast::<c_char>(),
             )
         };
+        drop(value);
         if status == 0 {
             Ok(())
         } else {
-            Err(Error::Credentials("the credential store failed".into()))
+            Err(Error::Credentials(
+                "the app's cred_set callback failed".into(),
+            ))
         }
     }
 
@@ -228,23 +242,46 @@ fn too_large() -> Error {
     Error::Unreachable("the answer is larger than allowed".into())
 }
 
+/// Join `headers` as `Name: value\n` lines with a trailing NUL for `SaveRelayHttpRequest`.
+/// Pre-sized to the exact byte length so pushing never reallocates an unwiped copy of an
+/// `Authorization` header, and wrapped in `Zeroizing` so it is wiped on drop (K8).
+fn format_header_lines(headers: &[(String, String)]) -> Zeroizing<String> {
+    let total: usize = headers
+        .iter()
+        .map(|(name, value)| name.len() + value.len() + 3)
+        .sum::<usize>()
+        + 1;
+    let mut lines = Zeroizing::new(String::with_capacity(total));
+    for (name, value) in headers {
+        lines.push_str(name);
+        lines.push_str(": ");
+        lines.push_str(value);
+        lines.push('\n');
+    }
+    lines.push('\0');
+    debug_assert_eq!(lines.len(), total);
+    lines
+}
+
 impl Transport for HostTransport {
     fn send(&self, request: &Request) -> Result<Response> {
         let bad = |what: &str| Error::Unreachable(format!("request {what} is not sendable"));
         let method = c_string(&request.method, "method").map_err(|_| bad("method"))?;
         let url = c_string(&request.url, "url").map_err(|_| bad("url"))?;
-        let mut lines = String::new();
-        for (name, value) in &request.headers {
-            lines.push_str(name);
-            lines.push_str(": ");
-            lines.push_str(value);
-            lines.push('\n');
+        if request
+            .headers
+            .iter()
+            .any(|(name, value)| name.contains('\0') || value.contains('\0'))
+        {
+            return Err(bad("headers"));
         }
-        let headers = c_string(&lines, "headers").map_err(|_| bad("headers"))?;
+        // Headers may carry Authorization: pre-sized so pushing never reallocates an unwiped
+        // prefix, NUL-terminated in place, and wiped once the callback returns (K8).
+        let lines = format_header_lines(&request.headers);
         let native = SaveRelayHttpRequest {
             method: method.as_ptr(),
             url: url.as_ptr(),
-            headers: headers.as_ptr(),
+            headers: lines.as_ptr().cast::<c_char>(),
             body: request.body.as_ptr(),
             body_len: request.body.len(),
             max_response_bytes: request.max_response_bytes.unwrap_or(0),
@@ -256,6 +293,7 @@ impl Transport for HostTransport {
         };
         // SAFETY: every pointer in `native` lives through the call.
         let status = unsafe { (self.0.http)(self.0.user_data as *mut c_void, &native, &mut sink) };
+        drop(lines);
         // An answer past the bound is the same error the Rust transport gives, whatever the
         // callback returned: game files read it as `range_unsupported` (a whole file for a
         // range) or `manifest_invalid`, never as a dropped connection to retry.
@@ -317,7 +355,10 @@ pub unsafe extern "C" fn save_relay_http_respond(
                 }
             }
         }
-        sink.response = Some(response);
+        // An app that answers twice: the first answer may carry tokens, so it is wiped (K8).
+        if let Some(mut earlier) = sink.response.replace(response) {
+            zeroize::Zeroize::zeroize(&mut earlier.body);
+        }
         0
     }))
     .unwrap_or(1)
@@ -441,6 +482,8 @@ pub unsafe fn init_with_net(
 /// Run `cli::run_with_net` with `--json` and return its envelope line. `password` is setup's,
 /// given on the standard input the CLI reads it from, and goes nowhere else.
 fn run_json(command: &str, args: Vec<String>, password: Option<String>) -> Result<String> {
+    // Every copy of the password is wiped when this returns, the `host()` failure included (K8).
+    let password = password.map(Zeroizing::new);
     run_json_with_host(command, host()?, args, password)
 }
 
@@ -448,7 +491,7 @@ fn run_json_with_host(
     command: &str,
     host: Arc<Host>,
     args: Vec<String>,
-    password: Option<String>,
+    password: Option<Zeroizing<String>>,
 ) -> Result<String> {
     let store = LocalStore::new(AppDirs::from_vars(&host.vars));
     let creds = HostCreds(host.clone());
@@ -468,7 +511,12 @@ fn run_json_with_host(
                 ..
             }),
         ) => {
-            let secret = Secret::new(password.clone().unwrap_or_default());
+            let secret = Secret::new(
+                password
+                    .as_ref()
+                    .map(|p| p.as_str().to_owned())
+                    .unwrap_or_default(),
+            );
             owned = connect(server, user, secret)?;
             &*owned
         }
@@ -493,7 +541,13 @@ fn run_json_with_host(
         game_mode: false,
         clock: crate::stamp::now,
     };
-    let mut stdin = std::io::Cursor::new(password.map(|p| format!("{p}\n")).unwrap_or_default());
+    // One exact allocation: `format!` would grow it and free smaller copies unwiped (K8).
+    let mut stdin = std::io::Cursor::new(
+        password
+            .as_ref()
+            .map(|p| crate::creds::line(p))
+            .unwrap_or_default(),
+    );
     let mut out = Vec::new();
     cli::run_with_net(
         &args,
@@ -552,6 +606,11 @@ fn game_args(
         saves_dir.to_string(),
     ];
     if let Some(resolve) = resolve.filter(|_| with_resolve) {
+        if !matches!(resolve, "keep-server" | "keep-local") {
+            return Err(Error::Usage(format!(
+                "unknown --resolve '{resolve}': use keep-server or keep-local"
+            )));
+        }
         args.push("--resolve".into());
         args.push(resolve.to_string());
     }
@@ -611,6 +670,29 @@ pub unsafe extern "C" fn save_relay_checkpoint(
         // Before the trailing `--json`.
         args.insert(args.len() - 1, "--checkpoint".into());
         run_json("push", args, None)
+    })
+}
+
+/// Retry the open-elsewhere mark a checkpoint could not write back (#504). Call it on resume (the
+/// app is back in front), before `save_relay_pull`, with the game id. When `save_relay_status`'s
+/// `data.mark_waiting` is false it does nothing and touches no server. Returns the `--json`
+/// envelope (`remark`); `data.outcome` is `nothing_to_do`, `kept`, `elsewhere` or `moved_on`.
+///
+/// # Safety
+/// `game` is null (refused) or a NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn save_relay_remark(game: *const c_char) -> *mut c_char {
+    guard("remark", || {
+        let game = text(game, "game")?;
+        // The CLI's own check and words, before the id can be read as a flag.
+        if crate::manifest::check_id(game).is_err() {
+            return Err(Error::Usage("invalid <game> id".into()));
+        }
+        run_json(
+            "remark",
+            vec!["remark".into(), game.into(), "--json".into()],
+            None,
+        )
     })
 }
 
@@ -760,6 +842,124 @@ pub unsafe extern "C" fn save_relay_status(
     guard("status", || {
         let args = game_args("status", manifest_json, saves_dir, std::ptr::null(), false)?;
         run_json("status", args, None)
+    })
+}
+
+/// Play anyway (M11): `pull --anyway`, for a game another device has open (`pull` answered
+/// `held`). The saves come down as `save_relay_pull` brings them, past the other device's
+/// open-elsewhere mark, and this device writes its own. Arguments and result as
+/// `save_relay_pull` (the envelope's command is `pull`).
+///
+/// # Safety
+/// As `save_relay_pull`.
+#[no_mangle]
+pub unsafe extern "C" fn save_relay_pull_anyway(
+    manifest_json: *const c_char,
+    saves_dir: *const c_char,
+    resolve: *const c_char,
+) -> *mut c_char {
+    guard("pull", || {
+        let mut args = game_args("pull", manifest_json, saves_dir, resolve, true)?;
+        // Before the trailing `--json`.
+        args.insert(args.len() - 1, "--anyway".into());
+        run_json("pull", args, None)
+    })
+}
+
+/// The server's history of `game` (a manifest id, `<id>-slot-<n>` for a slot), newest first:
+/// the `--json` envelope of `history <game>` (`history`, `HistoryData`). An entry name is what
+/// `save_relay_restore` takes.
+///
+/// # Safety
+/// `game` is null (refused) or a NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn save_relay_history(game: *const c_char) -> *mut c_char {
+    guard("history", || {
+        let game = text(game, "game")?;
+        // The CLI's own check and words, before the id can be read as a flag.
+        if crate::manifest::check_id(game).is_err() {
+            return Err(Error::Usage("invalid <game> id".into()));
+        }
+        run_json(
+            "history",
+            vec!["history".into(), game.into(), "--json".into()],
+            None,
+        )
+    })
+}
+
+/// Restore `manifest_json`'s game from the history entry `entry` into `saves_dir`: the `--json`
+/// envelope of `restore` (`restore`, `RestoreData`). Unsynced local changes are kept first as a
+/// history entry (`data.backup`); a safety copy of the local files it replaces is named in
+/// `data.safety_copy`, and a save the game wrote since the scan answers `io` with nothing
+/// replaced and the server unchanged (K6).
+///
+/// # Safety
+/// Each pointer is null (refused) or a NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn save_relay_restore(
+    manifest_json: *const c_char,
+    saves_dir: *const c_char,
+    entry: *const c_char,
+) -> *mut c_char {
+    guard("restore", || {
+        let entry = text(entry, "entry")?;
+        // A history entry never starts with '-'; reject flag-shaped values before `cli::parse`
+        // can read them as flags (such as `--manifest`, `--slot`, `--json` or `--password`).
+        if entry.starts_with('-') {
+            return Err(Error::Usage("invalid <entry>".into()));
+        }
+        let mut args = game_args("restore", manifest_json, saves_dir, std::ptr::null(), false)?;
+        // `restore <game> <entry> ...`.
+        args.insert(2, entry.to_string());
+        run_json("restore", args, None)
+    })
+}
+
+/// Every game this device remembers, with who has it open and the server's current side: the
+/// `--json` envelope of `where` (`where`, `WhereData`).
+#[no_mangle]
+pub extern "C" fn save_relay_where_open() -> *mut c_char {
+    guard("where", || {
+        run_json("where", vec!["where".into(), "--json".into()], None)
+    })
+}
+
+/// Sign this device out: the `--json` envelope of `sign-out` (`sign-out`, empty `data`). Every
+/// credential the setup used goes through the app's `cred_delete`, then the setup is forgotten;
+/// a browser sign-in still waiting for `save_relay_sign_in_finish` is dropped first. The saves and
+/// the games this device remembers stay.
+#[no_mangle]
+pub extern "C" fn save_relay_sign_out() -> *mut c_char {
+    guard("sign-out", || {
+        *SIGN_IN
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        run_json("sign-out", vec!["sign-out".into(), "--json".into()], None)
+    })
+}
+
+/// Turn save sync off: the `--json` envelope of `sync-off` (`sync-off`, empty `data`). The sync
+/// setup is forgotten, but a small game-files setup record and a game-files account keep the
+/// secret, so game-file installs keep working; saves and remembered games stay. A browser sign-in
+/// still waiting for `save_relay_sign_in_finish` is dropped first.
+#[no_mangle]
+pub extern "C" fn save_relay_sync_off() -> *mut c_char {
+    guard("sync-off", || {
+        *SIGN_IN
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        run_json("sync-off", vec!["sync-off".into(), "--json".into()], None)
+    })
+}
+
+/// Whether this device is set up, for which service and which account, read from the saved
+/// setup without touching a credential or the network: the `--json` envelope of `status` with no
+/// game (`status`; `data` is `configured`, `service`, `account`).
+#[no_mangle]
+pub extern "C" fn save_relay_account_status() -> *mut c_char {
+    guard("status", || {
+        run_json("status", vec!["status".into(), "--json".into()], None)
     })
 }
 
@@ -967,7 +1167,12 @@ pub const INTERFACE_VERSION: c_int = 1;
 
 /// The version of the game-files part of the C interface (`save_relay_game_files_version`).
 /// Raised only for a change a host must notice; existing signatures never change within one.
-pub const GAME_FILES_ABI_VERSION: c_int = 1;
+/// 1 shipped in 1.0.0-rc.3. 2 (#371): the standard layout is `game-files/<app_id>/<os>/` (the
+/// flat folder of version 1 is still read in place), the two `_legacy` calls exist, plan data
+/// carries `remote_root` and `bytes_free`, and the error code `storage_full` exists. 3 (#502)
+/// adds `save_relay_game_files_installed`, the offline installed check behind the engine's
+/// `installed`, which may finish an interrupted update but otherwise reads only file sizes.
+pub const GAME_FILES_ABI_VERSION: c_int = 3;
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
@@ -982,15 +1187,67 @@ pub fn set_game_files_chunk_for_tests(bytes: u64) {
     GAME_FILES_CHUNK.store(bytes, Ordering::SeqCst);
 }
 
-fn game_files_options(host: &Host) -> Result<engine::Options> {
+/// The layout a C call reads: the standard one, or the legacy root the host's own code names
+/// (`legacy_root`, validated as a plain relative folder; never read from a manifest).
+fn game_files_layout(legacy_root: Option<&str>) -> Result<gamefiles::Layout> {
+    match legacy_root {
+        None => Ok(gamefiles::Layout::Standard),
+        Some(root) => {
+            gamefiles::manifest::check_remote_root(root)?;
+            Ok(gamefiles::Layout::Legacy {
+                root: root.to_string(),
+            })
+        }
+    }
+}
+
+/// Parse the `expect_build_ids` and `expect_abi` arguments of the `_expecting` functions:
+/// `expect_build_ids` is a JSON array of the build ids this host accepts (compared without
+/// regard to case; any one matching passes), or null for none; `expect_abi` is the runtime
+/// ABI this host accepts (compared exactly), or null for none. An invalid array, or an
+/// element that is not a string, is a usage error.
+fn parse_expectations(
+    expect_build_ids: Option<&str>,
+    expect_abi: Option<&str>,
+) -> Result<(Vec<String>, Option<String>)> {
+    let build_ids = match expect_build_ids {
+        None => Vec::new(),
+        Some(raw) => {
+            let parsed: Vec<String> = serde_json::from_str(raw).map_err(|_| {
+                Error::Usage(format!(
+                    "expect_build_ids is not a JSON array of strings: {raw}"
+                ))
+            })?;
+            if parsed.iter().any(|id| id.is_empty()) {
+                return Err(Error::Usage("expect_build_ids has an empty string".into()));
+            }
+            parsed
+        }
+    };
+    let abi = match expect_abi {
+        None | Some("") => None,
+        Some(value) => Some(value.to_string()),
+    };
+    Ok((build_ids, abi))
+}
+
+fn game_files_options(
+    host: &Host,
+    layout: gamefiles::Layout,
+    expect_build_ids: Vec<String>,
+    expect_abi: Option<String>,
+) -> Result<engine::Options> {
     let mut options = engine::Options {
         protected: protected_saves(host)?,
+        layout,
         ..engine::Options::default()
     };
     let chunk = GAME_FILES_CHUNK.load(Ordering::SeqCst);
     if chunk > 0 {
         options.chunk = chunk;
     }
+    options.expect_build_ids = expect_build_ids;
+    options.expect_abi = expect_abi;
     Ok(options)
 }
 
@@ -1066,31 +1323,24 @@ fn claim_download(app_id: Option<&str>) -> Result<(Arc<Host>, RunGuard, Arc<Atom
     ))
 }
 
-/// Run `work` with the game-file source of the configured service, then keep a rotated
-/// refresh token. Every service has a source (`service::open_game_source`).
+/// Run `work` with the game-file source of the configured service. A refresh token the service
+/// rotates goes to the app's `cred_set` the moment it is issued (`service::storing_rotation`);
+/// a `cred_set` that fails ends the call with `token_not_stored`. Every service has a source
+/// (`service::open_game_source`).
 fn with_game_source<T>(
     host: &Arc<Host>,
     work: impl FnOnce(&dyn GameSource) -> Result<T>,
 ) -> Result<T> {
     let store = LocalStore::new(AppDirs::from_vars(&host.vars));
     let creds = HostCreds(host.clone());
-    let config = store.load_config()?.ok_or(Error::NotSetUp)?;
-    let opened = service::open_game_source(
-        &config,
+    let opened = service::open_game_files_source(
+        &store,
         &creds,
         transport_for(host),
         stamp::now,
         &host.clients,
     )?;
-    let result = work(opened.source.as_ref());
-    if let Some(new_refresh) = opened.tokens.as_ref().and_then(|tokens| tokens.rotated()) {
-        let service = Service::from_server(&config.server)?;
-        let _ = creds.set(
-            &crate::service::token_account(service, &config.user)?,
-            &new_refresh,
-        );
-    }
-    result
+    service::storing_game_rotation(&opened, &creds, || work(opened.source.as_ref()))
 }
 
 /// What a game-file download would do: reads the app's manifest from the service and compares
@@ -1109,24 +1359,66 @@ pub unsafe extern "C" fn save_relay_game_files_plan(
     state_dir: *const c_char,
 ) -> *mut c_char {
     guard("game-files-plan", || {
-        let host = host()?;
         let (app_id, dest, state) = (
             text(app_id, "app_id")?,
             text(dest_dir, "dest_dir")?,
             text(state_dir, "state_dir")?,
         );
-        let options = game_files_options(&host)?;
-        let plan = with_game_source(&host, |source| {
-            engine::plan(
-                source,
-                app_id,
-                std::path::Path::new(dest),
-                std::path::Path::new(state),
-                &options,
-            )
-        })?;
-        Ok(api::success("game-files-plan", &plan))
+        plan_game_files(app_id, dest, state, None, Vec::new(), None)
     })
+}
+
+/// `save_relay_game_files_plan` for an app whose files sit in a legacy folder the host names
+/// (`legacy_root`, ACNH's `acnh-universal-game/android`): the manifest is
+/// `<legacy_root>/manifest.json` (it may omit `app_id`) and the payload sits directly beside
+/// it. The folder is read in place; nothing on the service is moved or rewritten. The root
+/// comes from the host's own code, never from a manifest. Same envelope, `game-files-plan`.
+///
+/// # Safety
+/// Each pointer is null (refused) or a NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn save_relay_game_files_plan_legacy(
+    app_id: *const c_char,
+    dest_dir: *const c_char,
+    state_dir: *const c_char,
+    legacy_root: *const c_char,
+) -> *mut c_char {
+    guard("game-files-plan", || {
+        let (app_id, dest, state, root) = (
+            text(app_id, "app_id")?,
+            text(dest_dir, "dest_dir")?,
+            text(state_dir, "state_dir")?,
+            text(legacy_root, "legacy_root")?,
+        );
+        plan_game_files(app_id, dest, state, Some(root), Vec::new(), None)
+    })
+}
+
+fn plan_game_files(
+    app_id: &str,
+    dest: &str,
+    state: &str,
+    legacy_root: Option<&str>,
+    expect_build_ids: Vec<String>,
+    expect_abi: Option<String>,
+) -> Result<String> {
+    let host = host()?;
+    let options = game_files_options(
+        &host,
+        game_files_layout(legacy_root)?,
+        expect_build_ids,
+        expect_abi,
+    )?;
+    let plan = with_game_source(&host, |source| {
+        engine::plan(
+            source,
+            app_id,
+            std::path::Path::new(dest),
+            std::path::Path::new(state),
+            &options,
+        )
+    })?;
+    Ok(api::success("game-files-plan", &plan))
 }
 
 /// Download (or resume) every file of `app_id` that `dest_dir` does not have yet. Blocks until
@@ -1152,24 +1444,240 @@ pub unsafe extern "C" fn save_relay_game_files_download(
             text(dest_dir, "dest_dir")?,
             text(state_dir, "state_dir")?,
         );
-        let (host, _run, stop) = claim_download(Some(app_id))?;
-        let mut observe = |progress: &Progress| {
-            *lock(&GAME_FILES_PROGRESS) = Some(progress.clone());
-        };
-        let options = game_files_options(&host)?;
-        let done = with_game_source(&host, |source| {
-            engine::run(
-                source,
-                app_id,
-                std::path::Path::new(dest),
-                std::path::Path::new(state),
-                &options,
-                &stop,
-                &mut observe,
-            )
-        })?;
-        Ok(api::success("game-files-download", &done))
+        download_game_files(app_id, dest, state, None, Vec::new(), None)
     })
+}
+
+/// Whether `app_id` is installed in `dest_dir` with its state in `state_dir`: the envelope
+/// `game-files-installed` whose `data` is the engine's `Installed` (`app_id`, `ready`, `busy`,
+/// the first missing or wrong-size file as `missing`, and the adopt `hint`). Offline: it reads
+/// the state and game folders only and makes no network request. It takes the state lock, so it
+/// may block while it finishes an interrupted update; a download in this process holding the
+/// lock answers `busy` without waiting. Without an interrupted update it checks sizes only and
+/// never a file's contents, so it is safe on a UI thread. This differs from the compatibility
+/// call `save_relay_game_files_status`, which hashes every file and takes an inline manifest.
+///
+/// # Safety
+/// Each pointer is null (refused) or a NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn save_relay_game_files_installed(
+    app_id: *const c_char,
+    dest_dir: *const c_char,
+    state_dir: *const c_char,
+) -> *mut c_char {
+    guard("game-files-installed", || {
+        let (app_id, dest, state) = (
+            text(app_id, "app_id")?,
+            text(dest_dir, "dest_dir")?,
+            text(state_dir, "state_dir")?,
+        );
+        // The host must be initialised like every other game-files call, but its folders and
+        // network are not used: the engine reads the two given folders only.
+        let _host = host()?;
+        let installed = engine::installed(
+            app_id,
+            std::path::Path::new(dest),
+            std::path::Path::new(state),
+        )?;
+        Ok(api::success("game-files-installed", &installed))
+    })
+}
+
+/// `save_relay_game_files_download` for an app whose files sit in a legacy folder the host
+/// names (see `save_relay_game_files_plan_legacy`). The same rules: it blocks, one download
+/// runs at a time per process, a cancel keeps the checkpoint and a later call continues. A
+/// partial legacy folder (the manifest is up, some files are not yet) installs what is there
+/// and ends in `not_yet_uploaded`; the next call continues. Same envelope,
+/// `game-files-download`.
+///
+/// # Safety
+/// As `save_relay_game_files_plan_legacy`.
+#[no_mangle]
+pub unsafe extern "C" fn save_relay_game_files_download_legacy(
+    app_id: *const c_char,
+    dest_dir: *const c_char,
+    state_dir: *const c_char,
+    legacy_root: *const c_char,
+) -> *mut c_char {
+    guard("game-files-download", || {
+        let (app_id, dest, state, root) = (
+            text(app_id, "app_id")?,
+            text(dest_dir, "dest_dir")?,
+            text(state_dir, "state_dir")?,
+            text(legacy_root, "legacy_root")?,
+        );
+        download_game_files(app_id, dest, state, Some(root), Vec::new(), None)
+    })
+}
+
+/// `save_relay_game_files_plan` with build id and ABI expectations: `expect_build_ids` is a
+/// JSON array of the build ids this host accepts (compared without regard to case; any one
+/// matching passes), or null for none; `expect_abi` is the runtime ABI this host accepts
+/// (compared exactly), or null for none. A manifest whose `build_id` or `nx_game_abi` is not
+/// one the host accepts is refused (`incompatible_game_files`, class `fatal`) before any
+/// range request.
+///
+/// # Safety
+/// Each pointer is null (refused) or a NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn save_relay_game_files_plan_expecting(
+    app_id: *const c_char,
+    dest_dir: *const c_char,
+    state_dir: *const c_char,
+    expect_build_ids: *const c_char,
+    expect_abi: *const c_char,
+) -> *mut c_char {
+    guard("game-files-plan", || {
+        let (app_id, dest, state) = (
+            text(app_id, "app_id")?,
+            text(dest_dir, "dest_dir")?,
+            text(state_dir, "state_dir")?,
+        );
+        let (expect_build_ids, expect_abi) = parse_expectations(
+            optional_text(expect_build_ids, "expect_build_ids")?,
+            optional_text(expect_abi, "expect_abi")?,
+        )?;
+        plan_game_files(app_id, dest, state, None, expect_build_ids, expect_abi)
+    })
+}
+
+/// `save_relay_game_files_plan_legacy` with build id and ABI expectations, for an app whose
+/// files sit in a legacy folder the host names (see `save_relay_game_files_plan_legacy`).
+/// Same rules as `save_relay_game_files_plan_expecting`.
+///
+/// # Safety
+/// Each pointer is null (refused) or a NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn save_relay_game_files_plan_legacy_expecting(
+    app_id: *const c_char,
+    dest_dir: *const c_char,
+    state_dir: *const c_char,
+    legacy_root: *const c_char,
+    expect_build_ids: *const c_char,
+    expect_abi: *const c_char,
+) -> *mut c_char {
+    guard("game-files-plan", || {
+        let (app_id, dest, state, root) = (
+            text(app_id, "app_id")?,
+            text(dest_dir, "dest_dir")?,
+            text(state_dir, "state_dir")?,
+            text(legacy_root, "legacy_root")?,
+        );
+        let (expect_build_ids, expect_abi) = parse_expectations(
+            optional_text(expect_build_ids, "expect_build_ids")?,
+            optional_text(expect_abi, "expect_abi")?,
+        )?;
+        plan_game_files(
+            app_id,
+            dest,
+            state,
+            Some(root),
+            expect_build_ids,
+            expect_abi,
+        )
+    })
+}
+
+/// `save_relay_game_files_download` with build id and ABI expectations: `expect_build_ids`
+/// is a JSON array of the build ids this host accepts (compared without regard to case; any
+/// one matching passes), or null for none; `expect_abi` is the runtime ABI this host accepts
+/// (compared exactly), or null for none. The arguments are parsed before the download claims
+/// its run slot, so a bad `expect_build_ids` answers "usage" without touching the progress.
+/// A manifest whose `build_id` or `nx_game_abi` is not one the host accepts is refused
+/// (`incompatible_game_files`, class `fatal`) before any range request.
+///
+/// # Safety
+/// As `save_relay_game_files_plan`.
+#[no_mangle]
+pub unsafe extern "C" fn save_relay_game_files_download_expecting(
+    app_id: *const c_char,
+    dest_dir: *const c_char,
+    state_dir: *const c_char,
+    expect_build_ids: *const c_char,
+    expect_abi: *const c_char,
+) -> *mut c_char {
+    guard("game-files-download", || {
+        let (app_id, dest, state) = (
+            text(app_id, "app_id")?,
+            text(dest_dir, "dest_dir")?,
+            text(state_dir, "state_dir")?,
+        );
+        let (expect_build_ids, expect_abi) = parse_expectations(
+            optional_text(expect_build_ids, "expect_build_ids")?,
+            optional_text(expect_abi, "expect_abi")?,
+        )?;
+        download_game_files(app_id, dest, state, None, expect_build_ids, expect_abi)
+    })
+}
+
+/// `save_relay_game_files_download_legacy` with build id and ABI expectations, for an app
+/// whose files sit in a legacy folder the host names (see
+/// `save_relay_game_files_download_legacy`). Same rules as
+/// `save_relay_game_files_download_expecting`.
+///
+/// # Safety
+/// As `save_relay_game_files_plan`.
+#[no_mangle]
+pub unsafe extern "C" fn save_relay_game_files_download_legacy_expecting(
+    app_id: *const c_char,
+    dest_dir: *const c_char,
+    state_dir: *const c_char,
+    legacy_root: *const c_char,
+    expect_build_ids: *const c_char,
+    expect_abi: *const c_char,
+) -> *mut c_char {
+    guard("game-files-download", || {
+        let (app_id, dest, state, root) = (
+            text(app_id, "app_id")?,
+            text(dest_dir, "dest_dir")?,
+            text(state_dir, "state_dir")?,
+            text(legacy_root, "legacy_root")?,
+        );
+        let (expect_build_ids, expect_abi) = parse_expectations(
+            optional_text(expect_build_ids, "expect_build_ids")?,
+            optional_text(expect_abi, "expect_abi")?,
+        )?;
+        download_game_files(
+            app_id,
+            dest,
+            state,
+            Some(root),
+            expect_build_ids,
+            expect_abi,
+        )
+    })
+}
+
+fn download_game_files(
+    app_id: &str,
+    dest: &str,
+    state: &str,
+    legacy_root: Option<&str>,
+    expect_build_ids: Vec<String>,
+    expect_abi: Option<String>,
+) -> Result<String> {
+    let (host, _run, stop) = claim_download(Some(app_id))?;
+    let mut observe = |progress: &Progress| {
+        *lock(&GAME_FILES_PROGRESS) = Some(progress.clone());
+    };
+    let options = game_files_options(
+        &host,
+        game_files_layout(legacy_root)?,
+        expect_build_ids,
+        expect_abi,
+    )?;
+    let done = with_game_source(&host, |source| {
+        engine::run(
+            source,
+            app_id,
+            std::path::Path::new(dest),
+            std::path::Path::new(state),
+            &options,
+            &stop,
+            &mut observe,
+        )
+    })?;
+    Ok(api::success("game-files-download", &done))
 }
 
 /// The latest progress of the running or last game-file download: the envelope
@@ -1215,7 +1723,7 @@ pub extern "C" fn save_relay_interface_version() -> c_int {
     INTERFACE_VERSION
 }
 
-/// The version of the game-files functions (`GAME_FILES_ABI_VERSION`, 1 today): a host built
+/// The version of the game-files functions (`GAME_FILES_ABI_VERSION`, 3 today): a host built
 /// against one header can check at start-up that the library it loaded speaks the same one.
 #[no_mangle]
 pub extern "C" fn save_relay_game_files_version() -> c_int {
@@ -1432,5 +1940,28 @@ mod range_sink_tests {
                 .unwrap_err();
             assert_eq!(error.code(), "manifest_invalid", "{returns}: {error:?}");
         }
+    }
+
+    #[test]
+    fn host_transport_header_lines_are_pre_sized_and_nul_terminated() {
+        let empty = format_header_lines(&[]);
+        assert_eq!(empty.as_str(), "\0");
+        assert_eq!(empty.capacity(), empty.len());
+
+        let token = format!("Bearer {}", "a".repeat(200));
+        let headers = vec![
+            ("Authorization".to_string(), token.clone()),
+            ("Content-Type".to_string(), "application/json".to_string()),
+        ];
+        let lines = format_header_lines(&headers);
+        assert_eq!(
+            lines.capacity(),
+            lines.len(),
+            "header lines buffer must be pre-sized without reallocation"
+        );
+        assert_eq!(
+            lines.as_str(),
+            format!("Authorization: {token}\nContent-Type: application/json\n\0")
+        );
     }
 }

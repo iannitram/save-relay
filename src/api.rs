@@ -93,6 +93,10 @@ pub struct SyncReport {
     /// `null` when there are no local saves.
     #[serde(default)]
     pub local_card: Option<Card>,
+    /// The folder holding the local files this pull replaced, as they were (K6:
+    /// `<data>/save-relay/safety/<game>/<UTC stamp>/`); `null` when nothing was replaced.
+    #[serde(default)]
+    pub safety_copy: Option<String>,
 }
 
 /// `data` of `status`.
@@ -123,6 +127,30 @@ pub struct StatusData {
     /// sends them first, or asks (#365).
     #[serde(default)]
     pub push_waiting: bool,
+    /// A checkpoint could not write this machine's open-elsewhere mark back (the write failed,
+    /// or the server was unreachable), so a later `remark` or checkpoint writes it (#490).
+    #[serde(default)]
+    pub mark_waiting: bool,
+}
+
+/// What `remark` did with this machine's open-elsewhere mark (#504).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemarkOutcome {
+    /// The mark-waiting flag was not set: nothing to do, and no server was touched.
+    NothingToDo,
+    /// This machine's mark is on the server.
+    Kept,
+    /// Another machine's mark is there; it was left alone.
+    Elsewhere,
+    /// Another machine pushed a newer revision; nothing was written.
+    MovedOn,
+}
+
+/// `data` of `remark`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemarkData {
+    pub outcome: RemarkOutcome,
 }
 
 /// One row of `history`.
@@ -188,6 +216,10 @@ pub struct RestoreData {
     pub backup: Option<String>,
     pub counts: Counts,
     pub message: String,
+    /// The folder holding the local files this restore replaced, as they were (K6:
+    /// `<data>/save-relay/safety/<game>/<UTC stamp>/`); `null` when nothing was replaced.
+    #[serde(default)]
+    pub safety_copy: Option<String>,
 }
 
 /// `data` of `setup`. Never the password or a token.
@@ -229,6 +261,9 @@ pub struct WhereGame {
     pub held: Option<Held>,
     /// The server's current saves; `null` when nothing was pushed yet.
     pub server: Option<Side>,
+    /// This machine's safety copies of the files pulls and restores replaced (K6), newest first.
+    #[serde(default)]
+    pub safety_copies: Vec<String>,
 }
 
 /// `data` of `where`: every game this machine remembers, by id. Unreachable is an error (exit 5).
@@ -479,10 +514,13 @@ pub fn exit_code_for(action: Action) -> i32 {
 /// The exit code of a failed command:
 /// 2 `usage`, `manifest_invalid`, `game_unknown`, `no_such_entry`, `save_location_unclear`,
 /// `steam_not_found`, `steam_running`, `no_pending_choice`;
-/// 4 `not_set_up`, `auth_failed`, `credentials`, `reauth_needed`, `sign_in_failed`;
+/// 4 `not_set_up`, `auth_failed`, `credentials`, `reauth_needed`, `sign_in_failed`,
+/// `token_not_stored`;
 /// 5 `server_unreachable`, `server_error`, `state_invalid`, `changed_on_server`, `not_found`,
-/// `range_unsupported`, `remote_changed`, `not_yet_uploaded`, `download_host_blocked`;
-/// 1 anything else (`io`, `integrity_failed`, `destination_conflict`, `busy`).
+/// `range_unsupported`, `remote_changed`, `not_yet_uploaded`, `download_host_blocked`,
+/// `account_full`;
+/// 1 anything else (`io`, `integrity_failed`, `destination_conflict`, `storage_full`, `busy`,
+/// `incompatible_game_files`, `hub`).
 pub fn exit_code(error: &Error) -> i32 {
     match error {
         Error::Usage(_)
@@ -497,7 +535,8 @@ pub fn exit_code(error: &Error) -> i32 {
         | Error::AuthFailed
         | Error::Credentials(_)
         | Error::ReauthNeeded(_)
-        | Error::SignInFailed(_) => 4,
+        | Error::SignInFailed(_)
+        | Error::TokenNotStored(_) => 4,
         Error::Unreachable(_)
         | Error::Server(_)
         | Error::TooLarge(_)
@@ -511,10 +550,15 @@ pub fn exit_code(error: &Error) -> i32 {
         | Error::Changed
         | Error::ChangedRepair(_)
         | Error::MissingDriveClaim { .. }
+        | Error::AccountFull(_)
         | Error::NotFound(_) => 5,
         Error::Io(_)
+        | Error::StorageFull(_)
         | Error::IntegrityFailed(_)
         | Error::DestinationConflict(_)
-        | Error::Busy(_) => 1,
+        | Error::IncompatibleGameFiles(_)
+        | Error::Busy(_)
+        | Error::Hub(_)
+        | Error::Pairing(_) => 1,
     }
 }

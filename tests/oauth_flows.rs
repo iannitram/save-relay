@@ -1,4 +1,4 @@
-use save_relay::clients::{Client, DROPBOX_REDIRECT};
+use save_relay::clients::{Client, DROPBOX_BACKUP_REDIRECT, DROPBOX_REDIRECT};
 use save_relay::creds::Secret;
 use save_relay::http::{Request, Response, Transport};
 use save_relay::oauth::{
@@ -141,7 +141,9 @@ fn sign_in_browser_success_and_redirect_page() {
                 .and_then(|s| s.strip_suffix('/'))
                 .unwrap();
             let mut stream = TcpStream::connect(addr).expect("connect to redirect URI");
-            let req = format!("GET /?code=mock-auth-code&state={state} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+            let req = format!(
+                "GET /?code=mock-auth-code&state={state} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+            );
             stream.write_all(req.as_bytes()).unwrap();
 
             let mut resp = String::new();
@@ -227,7 +229,9 @@ fn sign_in_browser_ignores_stray_requests() {
 
             // Then the real redirect still completes.
             let mut code_stream = TcpStream::connect(addr).expect("connect for code");
-            let req = format!("GET /?code=valid-code&state={state} HTTP/1.1\r\nHost: loopback\r\nConnection: close\r\n\r\n");
+            let req = format!(
+                "GET /?code=valid-code&state={state} HTTP/1.1\r\nHost: loopback\r\nConnection: close\r\n\r\n"
+            );
             code_stream.write_all(req.as_bytes()).unwrap();
             let mut code_resp = String::new();
             code_stream.read_to_string(&mut code_resp).unwrap();
@@ -325,23 +329,115 @@ fn assert_failed_page(resp: &str) {
 #[test]
 fn sign_in_browser_dropbox_port_in_use() {
     let _port = lock_port();
+
+    // Hold 53710 ourselves; when another program already has it, skip rather than fail.
+    let Some(_held) = TcpListener::bind("127.0.0.1:53710").ok() else {
+        return;
+    };
+    // The backup port must be free: it is the one this test observes.
+    if TcpListener::bind("127.0.0.1:28710").is_err() {
+        return;
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let transport = MockTransport::new(|req: &Request| {
+        if req.url == DROPBOX.token_url && req.method == "POST" {
+            let body = String::from_utf8_lossy(&req.body);
+            let fields = parse_query(&body);
+            assert_eq!(
+                fields.get("redirect_uri").map(String::as_str),
+                Some(DROPBOX_BACKUP_REDIRECT)
+            );
+            return Ok(Response::new(
+                200,
+                json!({
+                    "access_token": "dbx-backup-access",
+                    "expires_in": 14400,
+                    "refresh_token": "dbx-backup-refresh",
+                    "token_type": "bearer"
+                })
+                .to_string(),
+            ));
+        }
+        panic!("unexpected request: {:?}", req);
+    });
+
+    let open = move |url: &str| {
+        let params = parse_query(url);
+        assert_eq!(
+            params.get("redirect_uri").map(String::as_str),
+            Some(DROPBOX_BACKUP_REDIRECT)
+        );
+        let state = params.get("state").expect("state in auth URL").clone();
+        let tx = tx.clone();
+
+        std::thread::spawn(move || {
+            let addr = DROPBOX_BACKUP_REDIRECT
+                .strip_prefix("http://")
+                .and_then(|s| s.strip_suffix('/'))
+                .unwrap();
+            let mut stream = TcpStream::connect(addr).expect("connect to the Dropbox redirect");
+            let req = format!(
+                "GET /?code=dbx-backup-code&state={state} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            let _ = stream.read_to_string(&mut resp);
+            let _ = tx.send(resp);
+        });
+        Ok(())
+    };
+
+    // The probe above found 28710 free, so a failure here (including "ports ... are in use")
+    // means the fallback did not bind it: that must fail, not skip.
+    let tokens = sign_in_browser(&DROPBOX, DROPBOX_CLIENT, &transport, &open, || 1000)
+        .expect("with 53710 held, the sign-in binds the backup port 28710");
+    assert_eq!(tokens.access.expose(), "dbx-backup-access");
+    assert_eq!(tokens.refresh.unwrap().expose(), "dbx-backup-refresh");
+
+    let resp = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("browser got a response");
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+}
+
+#[test]
+fn sign_in_browser_dropbox_both_ports_in_use() {
+    let _port = lock_port();
+
+    // Skip when something on this machine already has one of them.
+    let (Some(_first), Some(_backup)) = (
+        TcpListener::bind("127.0.0.1:53710").ok(),
+        TcpListener::bind("127.0.0.1:28710").ok(),
+    ) else {
+        return;
+    };
+
     let transport = MockTransport::new(|_| panic!("transport should not be called"));
     let open = |_url: &str| Ok(());
-
-    // Hold the port ourselves when it is free. If something else already holds it, the
-    // sign-in must refuse with the same error.
-    let _held = TcpListener::bind("127.0.0.1:53710").ok();
     let err = sign_in_browser(&DROPBOX, DROPBOX_CLIENT, &transport, &open, || 1000)
-        .expect_err("must fail if port 53710 is in use");
+        .expect_err("both ports are held");
     assert_eq!(
         err,
-        Error::SignInFailed("port 53710 is in use: use --no-browser".into())
+        Error::SignInFailed(
+            "ports 53710 and 28710 are in use: close what holds them or use --no-browser".into()
+        )
+    );
+    let text = err.to_string();
+    assert!(
+        text.contains("53710") && text.contains("28710") && text.contains("--no-browser"),
+        "{text}"
     );
 }
 
 #[test]
 fn sign_in_browser_dropbox_success() {
     let _port = lock_port();
+    // Skip when something on this machine already holds 53710: the sign-in would fall back to
+    // the backup port and this test's expected redirect is the primary one.
+    if TcpListener::bind("127.0.0.1:53710").is_err() {
+        return;
+    }
     let (tx, rx) = std::sync::mpsc::channel::<String>();
     let expected_challenge = Arc::new(Mutex::new(String::new()));
     let expected_challenge_open = expected_challenge.clone();
@@ -415,7 +511,9 @@ fn sign_in_browser_dropbox_success() {
                 .and_then(|s| s.strip_suffix('/'))
                 .unwrap();
             let mut stream = TcpStream::connect(addr).expect("connect to the Dropbox redirect");
-            let req = format!("GET /?code=dbx-browser-code&state={state} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+            let req = format!(
+                "GET /?code=dbx-browser-code&state={state} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+            );
             stream.write_all(req.as_bytes()).unwrap();
             let mut resp = String::new();
             let _ = stream.read_to_string(&mut resp);
@@ -778,6 +876,32 @@ fn pending_round_trips_through_secret() {
     let bad_secret = Secret::new("{not json");
     let err = Pending::from_secret(&bad_secret).expect_err("invalid json returns error");
     assert!(matches!(err, Error::Credentials(_)));
+}
+
+#[test]
+fn pending_with_escaped_parts_round_trips_and_errors_quote_nothing() {
+    // K8: written into one exact buffer and read back without serde_json's scratch buffer.
+    let pending = Pending {
+        service: Service::Gdrive,
+        url: "https://www.google.com/device?x=\"y\"".into(),
+        user_code: Some("AB\\CD".into()),
+        expires_at: u64::MAX,
+        interval: 7,
+        secret: Secret::new("dev\"ice\\code/é\u{1}"),
+    };
+    let stored = pending.to_secret();
+    assert_eq!(Pending::from_secret(&stored).unwrap(), pending);
+
+    // A record whose secret is not a string, or whose other fields hold the wrong type, is
+    // refused without repeating any value.
+    for bad in [
+        r#"{"service":"gdrive","url":"u","user_code":null,"expires_at":1,"interval":1,"secret":7}"#,
+        r#"{"service":"gdrive","url":"u","user_code":null,"expires_at":"leaked-9f3a","interval":1,"secret":"s"}"#,
+    ] {
+        let err = Pending::from_secret(&Secret::new(bad)).unwrap_err();
+        assert!(matches!(err, Error::Credentials(_)));
+        assert!(!err.to_string().contains("leaked-9f3a"), "{err}");
+    }
 }
 
 #[test]

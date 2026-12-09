@@ -49,6 +49,13 @@ pub(crate) struct Meta {
     pub nlink: u64,
 }
 
+/// Platform file identity of a plain directory entry (device/volume + inode/file index).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct FileId {
+    volume: u64,
+    index: u64,
+}
+
 pub(crate) fn not_plain(what: &str) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
@@ -223,6 +230,24 @@ mod imp {
             }
         }
 
+        /// Device + inode of a plain file or folder without following links (`None` when missing
+        /// or a link/special file).
+        #[allow(clippy::unnecessary_cast)]
+        pub(crate) fn file_id(&self, name: &str) -> io::Result<Option<FileId>> {
+            check_name(name)?;
+            match fs::statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(st) => match FileType::from_raw_mode(st.st_mode as _) {
+                    FileType::RegularFile | FileType::Directory => Ok(Some(FileId {
+                        volume: st.st_dev as u64,
+                        index: st.st_ino as u64,
+                    })),
+                    _ => Ok(None),
+                },
+                Err(e) if e == Errno::NOENT => Ok(None),
+                Err(e) => Err(io_err(e)),
+            }
+        }
+
         fn open_with(&self, name: &str, flags: OFlags) -> io::Result<File> {
             check_name(name)?;
             let fd =
@@ -306,7 +331,7 @@ mod imp {
             match fs::renameat_with(&self.fd, from, &to_dir.fd, to, RenameFlags::NOREPLACE) {
                 Ok(()) => {}
                 Err(e) if e == Errno::EXIST => {
-                    return Err(io::Error::from(io::ErrorKind::AlreadyExists))
+                    return Err(io::Error::from(io::ErrorKind::AlreadyExists));
                 }
                 // The file system or the kernel has no no-replace rename: a hard link fails if
                 // the name exists, then the part's own name goes. Never a replacing rename.
@@ -321,7 +346,7 @@ mod imp {
                             let _ = fs::unlinkat(&self.fd, from, AtFlags::empty());
                         }
                         Err(l) if l == Errno::EXIST => {
-                            return Err(io::Error::from(io::ErrorKind::AlreadyExists))
+                            return Err(io::Error::from(io::ErrorKind::AlreadyExists));
                         }
                         Err(l) => {
                             return Err(io::Error::new(
@@ -329,7 +354,7 @@ mod imp {
                                 format!(
                                     "this file system can neither rename without replacing ({e}) nor hard-link ({l})"
                                 ),
-                            ))
+                            ));
                         }
                     }
                 }
@@ -343,6 +368,12 @@ mod imp {
     /// Hard link count of an open file.
     pub(crate) fn nlink(file: &File) -> io::Result<u64> {
         Ok(file.metadata()?.nlink())
+    }
+
+    /// Bytes an unprivileged process may still write on the volume that holds `path`.
+    pub(crate) fn free_bytes(path: &Path) -> io::Result<u64> {
+        let stat = fs::statvfs(path).map_err(io_err)?;
+        Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
     }
 
     pub(crate) fn sync_folder(path: &Path) {
@@ -360,9 +391,10 @@ mod imp {
     use std::sync::Arc;
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, MoveFileExW, BY_HANDLE_FILE_INFORMATION,
+        GetDiskFreeSpaceExW, GetFileInformationByHandle, MoveFileExW, BY_HANDLE_FILE_INFORMATION,
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, MOVEFILE_WRITE_THROUGH,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        MOVEFILE_WRITE_THROUGH,
     };
 
     fn is_reparse(attributes: u32) -> bool {
@@ -469,6 +501,30 @@ mod imp {
             }
         }
 
+        /// Volume serial + file index of a plain file or folder without following reparse points
+        /// (`None` when missing or a reparse point).
+        pub(crate) fn file_id(&self, name: &str) -> io::Result<Option<FileId>> {
+            check_name(name)?;
+            let file = match std::fs::OpenOptions::new()
+                .access_mode(FILE_READ_ATTRIBUTES)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(self.path.join(name))
+            {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            let info = info(&file)?;
+            if is_reparse(info.dwFileAttributes) {
+                return Ok(None);
+            }
+            Ok(Some(FileId {
+                volume: u64::from(info.dwVolumeSerialNumber),
+                index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+            }))
+        }
+
         fn open_with(&self, name: &str, options: &mut std::fs::OpenOptions) -> io::Result<File> {
             check_name(name)?;
             let file = options
@@ -565,10 +621,57 @@ mod imp {
         Ok(u64::from(info(file)?.nNumberOfLinks))
     }
 
+    /// Bytes this user may still write on the volume that holds the folder `path` (quotas
+    /// included: the figure is the caller's, not the volume's).
+    pub(crate) fn free_bytes(path: &Path) -> io::Result<u64> {
+        use std::os::windows::ffi::OsStrExt;
+        // A trailing separator, so a volume root or share is read as a folder.
+        let wide: Vec<u16> = path
+            .join("")
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        let mut free = 0u64;
+        // SAFETY: a NUL-terminated wide string and one out-value that live through the call;
+        // the two totals are not asked for.
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(free)
+    }
+
     pub(crate) fn sync_folder(_path: &Path) {}
 }
 
 pub(crate) use imp::{nlink, sync_folder, Dir};
+
+/// Free bytes on the volume of `path`, asked of the nearest folder that exists (a plan runs
+/// before the folders are made). `None` when the system does not say: the caller then checks
+/// nothing, and a full disk still surfaces as the write error it is.
+pub(crate) fn free_bytes_near(path: &Path) -> Option<u64> {
+    let absolute = std::path::absolute(path).ok()?;
+    absolute
+        .ancestors()
+        .find(|folder| folder.is_dir())
+        .and_then(|folder| imp::free_bytes(folder).ok())
+}
+
+/// A write that failed because the volume (or the user's quota on it) is full.
+pub(crate) fn is_full(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+    )
+}
 
 /// Largest small state file read (`session.json`, a checkpoint).
 pub(crate) const SMALL_MAX: usize = 64 * 1024;
@@ -662,4 +765,32 @@ pub(crate) fn create_dir_all_synced(path: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod free_space_tests {
+    use super::*;
+
+    #[test]
+    fn free_space_is_reported_for_a_folder_and_for_one_not_made_yet() {
+        let here = std::env::temp_dir();
+        let free = free_bytes_near(&here).expect("this system reports free space");
+        assert!(free > 0);
+        // A plan asks before the folders exist: the nearest existing folder answers.
+        let later = here
+            .join(format!("sr-free-{}", std::process::id()))
+            .join("not/made/yet");
+        assert!(!later.exists());
+        assert!(free_bytes_near(&later).is_some());
+    }
+
+    #[test]
+    fn a_full_volume_is_told_apart_from_other_write_errors() {
+        // ERROR_DISK_FULL on Windows, ENOSPC elsewhere: what a write to a full volume returns.
+        let full = io::Error::from_raw_os_error(if cfg!(windows) { 112 } else { 28 });
+        assert!(is_full(&full), "{full:?}");
+        assert!(is_full(&io::Error::from(io::ErrorKind::QuotaExceeded)));
+        assert!(!is_full(&io::Error::from(io::ErrorKind::PermissionDenied)));
+        assert!(!is_full(&not_plain("a file")));
+    }
 }

@@ -26,7 +26,7 @@ use save_relay::Error;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
-use support_gamefiles::{body, folder, manifest};
+use support_gamefiles::{body, folder, host_os, manifest, OS};
 
 const CHUNK: u64 = 64 * 1024;
 
@@ -93,20 +93,25 @@ fn nextcloud_serves_game_files_in_bounded_ranges_with_if_match() {
     dav.mkcol("game-files").unwrap();
     for dir in [
         app_dir.clone(),
-        format!("{app_dir}/files"),
-        format!("{app_dir}/files/data"),
+        format!("{app_dir}/{OS}"),
+        format!("{app_dir}/{OS}/files"),
+        format!("{app_dir}/{OS}/files/data"),
     ] {
         dav.mkcol(&dir).unwrap();
     }
     dav.put(
-        &remote_manifest_path(&app),
+        &remote_manifest_path(&app, host_os()),
         &manifest(&app, &files),
         &Precondition::Any,
     )
     .unwrap();
     for (rel, bytes) in files {
-        dav.put(&remote_file_path(&app, rel), bytes, &Precondition::Any)
-            .unwrap();
+        dav.put(
+            &remote_file_path(&app, host_os(), rel),
+            bytes,
+            &Precondition::Any,
+        )
+        .unwrap();
     }
 
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -136,7 +141,7 @@ fn nextcloud_serves_game_files_in_bounded_ranges_with_if_match() {
         println!("{} ranged GETs, all 206", ranged.len());
 
         // The strong ETag is the identity, and another one is refused by the server.
-        let path = remote_file_path(&app, "data/big.bin");
+        let path = remote_file_path(&app, host_os(), "data/big.bin");
         let answer = dav.fetch(&path, 0, 10).unwrap();
         let etag = answer
             .identity

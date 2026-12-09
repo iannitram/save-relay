@@ -152,6 +152,7 @@ pub enum Outcome {
 /// | 409 | `to/conflict` | Copy, Move | Err(Server("exists: <summary>")) |
 /// | 409 | `path/not_found`, `path_lookup/not_found`, `from_lookup/not_found` | any | Err(NotFound(path)) |
 /// | 409 | `path/not_file`, `path/not_folder` | Get, List | Err(NotFound(path)) |
+/// | 409 | any tag is `insufficient_space` | Put, Mkcol, Copy, Move | Err(AccountFull("Dropbox")) |
 /// | other | | any | Err(Server("dropbox <status>: <summary or body>")) |
 ///
 /// Rows are checked top to bottom; the first that fits wins. A body that is not JSON counts
@@ -197,6 +198,13 @@ pub fn classify(op: Op, status: u16, body: &str, path: &str) -> Outcome {
             && (summary.starts_with("path/not_file") || summary.starts_with("path/not_folder"))
         {
             return Outcome::Err(Error::NotFound(path.into()));
+        }
+        // The account is full (`path/insufficient_space/..`, `to/insufficient_space/..`): say
+        // so, instead of a bare status nobody can act on.
+        if matches!(op, Op::Put | Op::Mkcol | Op::Copy | Op::Move)
+            && summary.split('/').any(|tag| tag == "insufficient_space")
+        {
+            return Outcome::Err(Error::AccountFull("Dropbox".into()));
         }
     }
     let what = if summary.is_empty() { body } else { &summary };
@@ -359,13 +367,14 @@ impl Dropbox {
         let mut retries = 0;
         loop {
             let token = self.tokens.bearer()?;
-            let outgoing = request
-                .clone()
-                .header("Authorization", &format!("Bearer {}", token.expose()));
+            // `bearer` pre-sizes the header and the `Request` wipes it when dropped (K8).
+            let outgoing = request.clone().bearer(token.expose());
+            drop(token);
             let sent = match sink.as_mut() {
                 Some((out, max)) => self.transport.send_to(&outgoing, &mut **out, *max),
                 None => self.transport.send(&outgoing),
             };
+            drop(outgoing);
             let response = sent.map_err(|error| {
                 let limit = sink.as_ref().map_or(limit, |(_, max)| *max);
                 crate::http::too_large(error, &format!("the dropbox answer for {path}"), limit)

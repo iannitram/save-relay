@@ -8,7 +8,7 @@ There is one manifest per game, because each game has its own revision, history 
 | Field | Description |
 |-------|-------------|
 | `format` | 1 normally; 2 with `strict_scope: true` |
-| `id` | The game id: 1-64 characters of `a-z`, `0-9`, `-`, starting with a letter or digit. It names the game's folder on the server |
+| `id` | The game id: 1-64 characters of `a-z`, `0-9`, `-`, starting with a letter or digit, and not a Windows device name (`con`, `prn`, `aux`, `nul`, `com0`-`com9`, `lpt0`-`lpt9`). It names the game's folder on the server |
 | `name` | A display name, not empty |
 | `saves` | The saves folder template per platform; at least one, unless `saves_from` is set |
 | `saves_from` | The only value is `"launcher"`: the launcher always passes `--saves-dir`, so `saves` may be `{}` |
@@ -27,9 +27,7 @@ Glob patterns use these rules:
 
 ## Machines with different patterns (S12)
 
-The patterns are per machine: each machine reads its own manifest, and the server keeps only the
-file list of the current revision. When two machines' `include` or `exclude` differ, a file one
-machine does not scan can still be in the revision another machine pushed:
+The patterns are per machine: each machine reads its own manifest, and the server keeps only the file list of the current revision. When two machines' `include` or `exclude` differ, a file one machine does not scan can still be in the revision another machine pushed:
 
 - A pull writes every file of the current revision to the saves folder, whatever this machine's
   patterns say, so the file is on disk here.
@@ -39,8 +37,14 @@ machine does not scan can still be in the revision another machine pushed:
   does not go ahead: it fails with a message naming the files, and the server is left alone. Pull
   again, or make the two manifests agree.
 
-Keep the `include` and `exclude` lists the same on every machine that shares a game, so no file
-is ever left out of a push.
+Keep the `include` and `exclude` lists the same on every machine that shares a game, so no file is ever left out of a push.
+
+Symbolic links in the saves folder are never followed or uploaded; `push` and `status` name each one
+skipped in `message` (`Symbolic links skipped: profile-link.`). The saves folder may itself be a link,
+but a pull refuses (`io`, naming the path) if anything below it is one. Before a pull or restore replaces
+or deletes saves it copies them, paths kept, into `<data>/save-relay/safety/<game>/<UTC stamp>/` (in an
+app, the host's data folder): `safety_copy` in the report names it, `save-relay where` lists the newest
+three kept (K6). A failed copy, or a save the game wrote since the scan, stops it with nothing replaced.
 
 ## Placeholders
 
@@ -71,17 +75,20 @@ Any other `{...}` placeholder is an error.
 
 ## --saves-dir Override
 
-A launcher that lets the player move the saves folder passes `--saves-dir <folder>`.
-It wins over the template.
-A `saves_from` game requires it.
+A launcher that lets the player move the saves folder passes `--saves-dir <folder>`. It wins over the template. A `saves_from` game requires it.
 
 ### Ports with save slots
 
-Pass the selected slot's folder as `--saves-dir <slot-folder>` and pass `--slot <n>` (1 through 10)
-on every save-relay command for that game. Each slot then has an independent server id such as
-`<game>-slot-3`, with its own current save and history. The slot folder is also recorded with the
-local last-sync state; if the launcher changes folders under one id, save-relay treats the old
-record as absent and uses the first-sync rules rather than comparing saves across folders.
+Pass the selected slot's folder as `--saves-dir <slot-folder>` and pass `--slot <n>` (`n` from 1
+to 10) on every save-relay command for that game (`pull`, `push`, `status`, `history`, `repair`,
+`restore`, `answer`, `picture`, and `wrap` with `--game`). Each slot gets the server and local id
+`<game id>-slot-<n>` (for example `demo-game-slot-3`), with its own revision, history, mark and
+last-sync record. The full `<game id>-slot-<n>` must still fit the 64-character id rule (so a base
+id used with slots 1-10 is at most 56 characters, or 57 for 1-9). On the CLI, `--manifest` may
+carry either `<game id>` or `<game id>-slot-<n>`. On the C interface (no `--slot` flag), put
+`<game id>-slot-<n>` in the manifest's `id` and pass the same id to `save_relay_history`. If the
+folder changes under one id, save-relay treats the old last-sync record as absent and uses
+first-sync rules rather than comparing saves across folders.
 
 For launchers adopting `v1.0.0-rc.2`, use the [versioned argv contract](../examples/slot-contract-v1.0.0-rc.2.json)
 as an integration fixture. Substitute each placeholder in its own argument, and validate that
@@ -90,12 +97,10 @@ slot and folder when retrying a conflict. For `history`, pass the slot even thou
 needed. Test two distinct populated slots and an empty third, including history and conflict
 resolution, before migrating an existing launcher; see [issue #301](https://github.com/iannitram/save-relay/issues/301).
 
-The suffixed response identity provides an explicit check for a launcher that knows it selected a
-slot. The helper cannot tell whether an omitted `--slot` was accidental: ordinary unslotted games
-may legitimately move their saves folder. Do not infer slot identity from directory names. A future
-opt-in declaration could require slot identity, but would need explicit version negotiation so an
-older helper cannot silently ignore it. Until then, launchers must supply `--slot` and reject an
-unexpected response identity themselves.
+The helper cannot tell whether an omitted `--slot` was accidental, because unslotted games may
+move their saves folder. Do not infer slot identity from directory names; supply `--slot` (or a
+slot-suffixed manifest id on the C interface) and check `data.game` on successful sync/history
+reports, including conflict and held reports. Error envelopes have no `data.game`.
 
 ### Several games in one saves folder
 
@@ -122,6 +127,7 @@ scanned set. With `strict_scope`, sync and restore refuse a current revision or 
 entry containing any path outside the patterns before transferring or publishing changes. They do
 not silently discard those paths. Inspect and migrate any existing broad or shared history first.
 Use the same patterns on every machine and keep the game ids and slot ids distinct.
+Each game id (`<id>` or `<id>-slot-<n>`) holds one OS file lock (`<data>/locks/<game>.lock`) across `pull`, `push`, `checkpoint` and `restore`: different games (and different slots) never wait on each other, while a second sync of the same game waits up to 10 seconds and then fails with `busy` (exit code `1`, class `retryable`).
 
 **Version requirement:** format 2 requires a build containing this feature on every client.
 Version `v1.0.0-rc.2` and earlier reject format 2 in manifest files. Remembered format 2 records

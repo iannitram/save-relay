@@ -14,17 +14,44 @@ use crate::error::{Error, Result};
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Mutex;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 mod file;
+mod wipe;
 pub use file::{FileStore, MigratingStore};
+#[cfg(feature = "http")]
+pub(crate) use wipe::read_wiping;
+pub(crate) use wipe::{
+    json_secret, json_str, line, lossy_text, read_whole, secret_from_json_bytes, to_json,
+};
 
 /// The service name every stored password is filed under.
 pub const SERVICE: &str = "save-relay";
 
 /// A password or token. `Debug` and `Display` print `***`, so it cannot leak through a log line.
 /// On purpose: the redaction must exist before anything can print one.
+///
+/// Dropping one overwrites its bytes with zeros first (the `zeroize` crate's volatile writes,
+/// which the compiler cannot remove), so a password or token does not stay in freed memory
+/// (K8). A copy made through `expose` (a header, a form body) is the caller's to wipe.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Secret(String);
+
+impl Secret {
+    /// Overwrite every byte of the allocation with zeros (what `Drop` does).
+    fn wipe(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        self.wipe();
+    }
+}
+
+/// A marker the tests check: `Secret` wipes itself when dropped.
+impl ZeroizeOnDrop for Secret {}
 
 impl Secret {
     pub fn new(value: impl Into<String>) -> Secret {
@@ -56,6 +83,23 @@ pub trait CredentialStore {
     fn set(&self, account: &str, secret: &Secret) -> Result<()>;
     /// Remove it; removing a missing one is `Ok`.
     fn delete(&self, account: &str) -> Result<()>;
+    /// Keep only `accounts`, for a store that keeps them in one file (`FileStore`). Used by
+    /// "turn off save sync" when a delete failed, so a healthy file keeps only the game-files
+    /// account. A store with no file cannot do it.
+    fn retain(&self, _accounts: &[&str]) -> Result<()> {
+        Err(Error::Credentials(format!(
+            "the {} credential store cannot keep a subset of accounts",
+            self.kind()
+        )))
+    }
+    /// Remove the store's whole login file (`FileStore`); a missing file is fine. Used by
+    /// "turn off save sync" when a credential file does not read.
+    fn remove_file(&self) -> Result<()> {
+        Err(Error::Credentials(format!(
+            "the {} credential store keeps no login file",
+            self.kind()
+        )))
+    }
     /// A short name for `setup`'s output: "memory", "secret-service", "windows-credential-manager",
     /// "macos-keychain".
     fn kind(&self) -> &'static str;
@@ -234,6 +278,28 @@ impl CredentialStore for KeyringStore {
         } else {
             "secret-service"
         }
+    }
+}
+
+#[cfg(test)]
+mod wipe_tests {
+    use super::*;
+
+    fn wipes_on_drop<T: ZeroizeOnDrop>() {}
+
+    #[test]
+    fn a_secret_is_wiped_when_dropped() {
+        // Compile-time: `Secret` carries the wipe-on-drop marker, and `Drop` calls `wipe`.
+        wipes_on_drop::<Secret>();
+        let mut secret = Secret::new(String::from("hunter2-refresh-token"));
+        let (pointer, capacity) = (secret.0.as_ptr(), secret.0.capacity());
+        secret.wipe();
+        // SAFETY: the allocation is still owned by `secret` (wiping keeps the capacity), and
+        // `zeroize` wrote every byte of it, so all `capacity` bytes are initialised.
+        let bytes = unsafe { std::slice::from_raw_parts(pointer, capacity) };
+        assert_eq!(secret.0.as_ptr(), pointer, "the same allocation");
+        assert!(bytes.iter().all(|&b| b == 0), "{bytes:?}");
+        assert_eq!(secret.expose(), "");
     }
 }
 

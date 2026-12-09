@@ -257,7 +257,7 @@ fn a_hash_mismatch_is_never_installed_and_a_fresh_bad_download_is_integrity_fail
         .files
         .lock()
         .unwrap()
-        .insert(format!("game-files/{APP}/files/big.bin"), bad);
+        .insert(format!("game-files/{APP}/{OS}/files/big.bin"), bad);
     let error = s.run().unwrap_err();
     assert!(matches!(error, Error::IntegrityFailed(_)), "{error:?}");
     assert_eq!(error.code(), "integrity_failed");
@@ -268,11 +268,10 @@ fn a_hash_mismatch_is_never_installed_and_a_fresh_bad_download_is_integrity_fail
         "a bad part is removed, not kept for resuming"
     );
     // A fixed service installs on the next run.
-    s.source
-        .files
-        .lock()
-        .unwrap()
-        .insert(format!("game-files/{APP}/files/big.bin"), s.big.clone());
+    s.source.files.lock().unwrap().insert(
+        format!("game-files/{APP}/{OS}/files/big.bin"),
+        s.big.clone(),
+    );
     s.run().unwrap();
     s.assert_installed();
 }
@@ -283,11 +282,10 @@ fn a_changed_revision_stops_before_the_chunk_is_appended_and_the_next_run_restar
     s.run_until_chunks(2);
     let part = s.part_files().remove(0);
     let before = fs::metadata(&part).unwrap().len();
-    s.source
-        .revs
-        .lock()
-        .unwrap()
-        .insert(format!("game-files/{APP}/files/big.bin"), "rev-2".into());
+    s.source.revs.lock().unwrap().insert(
+        format!("game-files/{APP}/{OS}/files/big.bin"),
+        "rev-2".into(),
+    );
     let error = s.run().unwrap_err();
     assert!(matches!(error, Error::RemoteRevised(_)), "{error:?}");
     assert_eq!(error.code(), "remote_changed"); // the contract's code (docs/assets.md); class stays retryable
@@ -405,7 +403,7 @@ fn files_not_on_the_service_yet_say_so_and_do_not_retry() {
         .files
         .lock()
         .unwrap()
-        .remove(&format!("game-files/{APP}/files/dir/small.bin"));
+        .remove(&format!("game-files/{APP}/{OS}/files/dir/small.bin"));
     let error = s.run().unwrap_err();
     assert!(matches!(error, Error::NotYetUploaded(_)), "{error:?}");
     assert_eq!(error.class(), Class::NotYetUploaded);
@@ -419,7 +417,7 @@ fn files_not_on_the_service_yet_say_so_and_do_not_retry() {
         .files
         .lock()
         .unwrap()
-        .remove(&format!("game-files/{APP}/manifest.json"));
+        .remove(&format!("game-files/{APP}/{OS}/manifest.json"));
     let error = s.run().unwrap_err();
     assert!(matches!(error, Error::NotYetUploaded(_)), "{error:?}");
 }
@@ -589,17 +587,16 @@ fn the_state_folder_belongs_to_one_game_and_a_new_manifest_drops_stale_parts() {
     s.run_until_chunks(2);
     assert_eq!(s.part_files().len(), 1);
     let new_big = body(5, 4500);
-    s.source
-        .files
-        .lock()
-        .unwrap()
-        .insert(format!("game-files/{APP}/files/big.bin"), new_big.clone());
+    s.source.files.lock().unwrap().insert(
+        format!("game-files/{APP}/{OS}/files/big.bin"),
+        new_big.clone(),
+    );
     let other = [
         ("big.bin", new_big.as_slice()),
         ("dir/small.bin", s.small.as_slice()),
     ];
     s.source.files.lock().unwrap().insert(
-        format!("game-files/{APP}/manifest.json"),
+        format!("game-files/{APP}/{OS}/manifest.json"),
         manifest(APP, &other),
     );
     s.source.clear_log();
@@ -694,4 +691,386 @@ fn part_files_are_named_by_a_hash_of_the_path_and_never_carry_a_game_path() {
         part_name("big.bin")
     );
     assert!(!parts[0].to_string_lossy().contains("big"));
+}
+
+// ---------------------------------------------------------------------------------------
+// #371: the `<os>` layout, the flat layout read in place, free space.
+// ---------------------------------------------------------------------------------------
+
+/// `setup`, with the game staged as 1.0.0-rc.3 staged it: `game-files/<app>/`, no `<os>` folder.
+fn setup_flat(name: &str) -> Setup {
+    let s = setup(name);
+    {
+        let mut files = s.source.files.lock().unwrap();
+        let moved: Vec<(String, Vec<u8>)> = files.drain().collect();
+        for (path, bytes) in moved {
+            let flat = path.replacen(
+                &format!("game-files/{APP}/{OS}/"),
+                &format!("game-files/{APP}/"),
+                1,
+            );
+            files.insert(flat, bytes);
+        }
+    }
+    s
+}
+
+fn session_layout(s: &Setup) -> String {
+    let session: serde_json::Value =
+        serde_json::from_slice(&fs::read(s.state.join("session.json")).unwrap()).unwrap();
+    session["layout"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn a_download_begun_in_the_flat_layout_resumes_there_from_its_checkpoint() {
+    let s = setup_flat("flat-resume");
+    assert_eq!(s.run_until_chunks(2).state, State::Cancelled);
+    // The key 1.0.0-rc.3 wrote (and the default of a session with none): staging is kept.
+    assert_eq!(session_layout(&s), "standard");
+    s.source.clear_log();
+    assert_eq!(s.run().unwrap().state, State::Complete);
+    s.assert_installed();
+    let fetches = s.source.fetches();
+    assert_eq!(
+        fetches[0],
+        (format!("game-files/{APP}/files/big.bin"), 2 * CHUNK, CHUNK),
+        "resumed mid-file, in place"
+    );
+    assert!(fetches
+        .iter()
+        .all(|(path, _, _)| path.starts_with(&format!("game-files/{APP}/files/"))));
+}
+
+#[test]
+fn a_host_that_pins_the_flat_layout_never_reads_the_os_folder() {
+    let s = setup("flat-pinned");
+    // Only the `<os>` folder holds the game: the flat layout has nothing.
+    let pinned = Options {
+        layout: save_relay::gamefiles::Layout::Flat,
+        ..s.options.clone()
+    };
+    let error = engine::run(
+        &*s.source,
+        APP,
+        &s.dest,
+        &s.state,
+        &pinned,
+        &AtomicBool::new(false),
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert!(matches!(error, Error::NotYetUploaded(_)), "{error:?}");
+    assert!(s.source.fetches().is_empty());
+}
+
+#[test]
+fn the_os_folder_is_the_hosts_option_and_a_system_without_a_name_is_refused() {
+    let s = setup("os-option");
+    // The same game staged for another system is what a host of that system reads.
+    let other = if OS == "android" { "ios" } else { "android" };
+    let elsewhere = body(7, 64);
+    {
+        let mut files = s.source.files.lock().unwrap();
+        files.insert(
+            format!("game-files/{APP}/{other}/manifest.json"),
+            manifest(APP, &[("there.bin", &elsewhere)]),
+        );
+        files.insert(
+            format!("game-files/{APP}/{other}/files/there.bin"),
+            elsewhere.clone(),
+        );
+    }
+    let as_other = Options {
+        os: save_relay::gamefiles::HostOs::from_token(other),
+        ..s.options.clone()
+    };
+    let plan = engine::plan(&*s.source, APP, &s.dest, &s.state, &as_other).unwrap();
+    assert_eq!(plan.remote_root, format!("game-files/{APP}/{other}"));
+    assert_eq!(plan.files_total, 1);
+    // This host's own plan reads its own folder.
+    let plan = engine::plan(&*s.source, APP, &s.dest, &s.state, &s.options).unwrap();
+    assert_eq!(plan.remote_root, format!("game-files/{APP}/{OS}"));
+    assert_eq!(plan.files_total, 4);
+
+    let nameless = Options {
+        os: None,
+        ..s.options.clone()
+    };
+    let error = engine::plan(&*s.source, APP, &s.dest, &s.state, &nameless).unwrap_err();
+    assert_eq!(error.code(), "usage", "{error:?}");
+}
+
+fn with_free(s: &Setup, free: Option<u64>) -> Options {
+    Options {
+        free_space: Some(Arc::new(move || free)),
+        ..s.options.clone()
+    }
+}
+
+fn run_options(s: &Setup, options: &Options) -> save_relay::Result<Progress> {
+    engine::run(
+        &*s.source,
+        APP,
+        &s.dest,
+        &s.state,
+        options,
+        &AtomicBool::new(false),
+        &mut |_| {},
+    )
+}
+
+#[test]
+fn too_little_free_space_is_storage_full_before_any_byte_and_counts_only_what_is_left() {
+    let s = setup("space");
+    let total = (s.big.len() + s.small.len() + 1000) as u64;
+    // One byte short of the whole game: nothing is requested.
+    let error = run_options(&s, &with_free(&s, Some(total - 1))).unwrap_err();
+    assert!(matches!(error, Error::StorageFull(_)), "{error:?}");
+    assert_eq!(error.code(), "storage_full");
+    assert_eq!(error.class(), Class::Fatal);
+    let text = error.to_string();
+    assert!(
+        text.contains(&total.to_string()) && text.contains(&(total - 1).to_string()),
+        "the bytes needed and the bytes free: {text}"
+    );
+    assert!(s.source.fetches().is_empty(), "nothing was fetched");
+    let plan = engine::plan(&*s.source, APP, &s.dest, &s.state, &with_free(&s, Some(7))).unwrap();
+    assert_eq!(plan.bytes_free, Some(7));
+    assert_eq!(plan.bytes_to_fetch, total);
+
+    // Two chunks of big.bin are durable: the check now asks for the rest only, and a run that
+    // is refused keeps the checkpoint.
+    assert_eq!(s.run_until_chunks(2).state, State::Cancelled);
+    let left = total - 2 * CHUNK;
+    s.source.clear_log();
+    let error = run_options(&s, &with_free(&s, Some(left - 1))).unwrap_err();
+    assert_eq!(error.code(), "storage_full", "{error:?}");
+    assert!(s.source.fetches().is_empty());
+    assert_eq!(fs::metadata(&s.part_files()[0]).unwrap().len(), 2 * CHUNK);
+    // Exactly enough: it continues from the checkpoint and finishes.
+    assert_eq!(
+        run_options(&s, &with_free(&s, Some(left))).unwrap().state,
+        State::Complete
+    );
+    s.assert_installed();
+    assert_eq!(s.source.fetches()[0].1, 2 * CHUNK, "resumed mid-file");
+
+    // Everything is installed: a full disk no longer matters.
+    assert_eq!(
+        run_options(&s, &with_free(&s, Some(0))).unwrap().state,
+        State::Complete
+    );
+}
+
+#[test]
+fn an_unknown_amount_of_free_space_checks_nothing() {
+    let s = setup("space-unknown");
+    assert_eq!(
+        run_options(&s, &with_free(&s, None)).unwrap().state,
+        State::Complete
+    );
+    s.assert_installed();
+    let plan = engine::plan(&*s.source, APP, &s.dest, &s.state, &with_free(&s, None)).unwrap();
+    assert_eq!(plan.bytes_free, None);
+}
+
+// ---------------------------------------------------------------------------------------
+// #486: refuse a manifest for another build id or runtime ABI before the first payload byte.
+// Ported from ACNH-Universal (MIT), `crates/core/tests/appgame_download.rs`
+// (`download_refuses_mismatched_build_id_or_abi`), commit
+// d088071a0c69674ad3d38ca55c1cb2a9a44c6b2e.
+// ---------------------------------------------------------------------------------------
+
+fn labeled_manifest(build_id: Option<&str>, abi: Option<&str>, big: &[u8]) -> Vec<u8> {
+    let mut value = serde_json::json!({
+        "version": 1,
+        "app_id": APP,
+        "files": [{"path": "big.bin", "size": big.len(), "sha256": sha(big)}],
+    });
+    if let Some(build_id) = build_id {
+        value["build_id"] = serde_json::Value::String(build_id.into());
+    }
+    if let Some(abi) = abi {
+        value["nx_game_abi"] = serde_json::Value::String(abi.into());
+    }
+    serde_json::to_vec(&value).unwrap()
+}
+
+fn set_labels(s: &Setup, build_id: Option<&str>, abi: Option<&str>) {
+    s.source.files.lock().unwrap().insert(
+        format!("game-files/{APP}/{OS}/manifest.json"),
+        labeled_manifest(build_id, abi, &s.big),
+    );
+}
+
+fn expectations(s: &Setup, build_ids: &[&str], abi: Option<&str>) -> Options {
+    Options {
+        expect_build_ids: build_ids.iter().map(|id| id.to_string()).collect(),
+        expect_abi: abi.map(str::to_string),
+        ..s.options.clone()
+    }
+}
+
+fn assert_only_the_manifest_was_read(s: &Setup) {
+    assert!(
+        s.source.fetches().is_empty(),
+        "no payload byte may be requested: {:?}",
+        s.source.fetches()
+    );
+    assert!(
+        s.source
+            .reads()
+            .iter()
+            .all(|path| path.ends_with("/manifest.json")),
+        "only the manifest may be read: {:?}",
+        s.source.reads()
+    );
+    assert_eq!(s.source.reads().len(), 1, "{:?}", s.source.reads());
+    assert!(!s.dest.exists(), "the destination must not be created");
+    assert!(!s.state.exists(), "the state folder must not be created");
+}
+
+#[test]
+fn a_mismatched_build_id_is_refused_by_plan_before_any_payload_or_folder() {
+    let s = setup("refuse-build-plan");
+    set_labels(&s, Some("OTHER_BUILD"), Some("abi-v1"));
+    let error = engine::plan(
+        &*s.source,
+        APP,
+        &s.dest,
+        &s.state,
+        &expectations(&s, &["THE_BUILD"], Some("abi-v1")),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, Error::IncompatibleGameFiles(_)),
+        "{error:?}"
+    );
+    assert_eq!(error.code(), "incompatible_game_files");
+    assert_eq!(error.class(), Class::Fatal);
+    let message = error.to_string();
+    assert!(message.contains("THE_BUILD"), "{message}");
+    assert!(message.contains("OTHER_BUILD"), "{message}");
+    assert_only_the_manifest_was_read(&s);
+}
+
+#[test]
+fn a_mismatched_abi_is_refused_by_run_before_any_payload_or_folder() {
+    let s = setup("refuse-abi-run");
+    set_labels(&s, Some("THE_BUILD"), Some("deadbeef0000"));
+    let error = run_options(&s, &expectations(&s, &["the_build"], Some("abi-v1"))).unwrap_err();
+    assert!(
+        matches!(error, Error::IncompatibleGameFiles(_)),
+        "{error:?}"
+    );
+    assert_eq!(error.code(), "incompatible_game_files");
+    assert_eq!(error.class(), Class::Fatal);
+    let message = error.to_string();
+    assert!(message.contains("abi-v1"), "{message}");
+    assert!(message.contains("deadbeef0000"), "{message}");
+    assert_only_the_manifest_was_read(&s);
+}
+
+#[test]
+fn a_missing_label_the_host_requires_is_refused_the_same_way() {
+    let s = setup("refuse-missing-build");
+    set_labels(&s, None, Some("abi-v1"));
+    let error = run_options(&s, &expectations(&s, &["THE_BUILD"], None)).unwrap_err();
+    assert!(
+        matches!(error, Error::IncompatibleGameFiles(_)),
+        "{error:?}"
+    );
+    assert_eq!(error.code(), "incompatible_game_files");
+    assert!(error.to_string().contains("THE_BUILD"), "{error}");
+    assert_only_the_manifest_was_read(&s);
+
+    let s = setup("refuse-missing-abi");
+    set_labels(&s, Some("THE_BUILD"), None);
+    let error = engine::plan(
+        &*s.source,
+        APP,
+        &s.dest,
+        &s.state,
+        &expectations(&s, &[], Some("abi-v1")),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, Error::IncompatibleGameFiles(_)),
+        "{error:?}"
+    );
+    assert_eq!(error.code(), "incompatible_game_files");
+    assert!(error.to_string().contains("abi-v1"), "{error}");
+    assert_only_the_manifest_was_read(&s);
+}
+
+#[test]
+fn a_matching_build_id_ignores_case_and_any_one_of_several_passes() {
+    let s = setup("accept-build");
+    set_labels(&s, Some("Build-ABC"), Some("abi-v1"));
+    let done = run_options(
+        &s,
+        &expectations(&s, &["other", "bUILD-abc"], Some("abi-v1")),
+    )
+    .unwrap();
+    assert_eq!(done.state, State::Complete);
+    assert_eq!(fs::read(s.dest.join("big.bin")).unwrap(), s.big);
+}
+
+#[test]
+fn plan_reports_the_manifests_labels_or_null_when_absent() {
+    let s = setup("plan-labels");
+    let plan = engine::plan(&*s.source, APP, &s.dest, &s.state, &s.options).unwrap();
+    assert_eq!(plan.build_id, None);
+    assert_eq!(plan.nx_game_abi, None);
+
+    set_labels(&s, Some("Build-ABC"), Some("abi-v1"));
+    let plan = engine::plan(&*s.source, APP, &s.dest, &s.state, &s.options).unwrap();
+    assert_eq!(plan.build_id.as_deref(), Some("Build-ABC"));
+    assert_eq!(plan.nx_game_abi.as_deref(), Some("abi-v1"));
+}
+
+/// The manifest is read before the run's folders are made (#486), but the observer still hears
+/// how a run that ends there ends: `error` for a refusal or a failed read, `cancelled` for a
+/// stop while waiting to retry the read (a C host's progress would otherwise stay `running`).
+#[test]
+fn a_run_that_ends_at_the_manifest_still_tells_the_observer() {
+    let s = setup("observe-refusal");
+    set_labels(&s, Some("OTHER_BUILD"), None);
+    let mut seen = Vec::new();
+    let error = engine::run(
+        &*s.source,
+        APP,
+        &s.dest,
+        &s.state,
+        &expectations(&s, &["THE_BUILD"], None),
+        &AtomicBool::new(false),
+        &mut |p| seen.push(p.state),
+    )
+    .unwrap_err();
+    assert_eq!(error.code(), "incompatible_game_files");
+    assert_eq!(seen.last(), Some(&State::Error), "{seen:?}");
+    assert_only_the_manifest_was_read(&s);
+
+    let s = setup("observe-stop");
+    *s.source.fail_reads.lock().unwrap() = 1;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopper = stop.clone();
+    let options = Options {
+        sleep: Arc::new(move |_| stopper.store(true, Ordering::SeqCst)),
+        ..s.options.clone()
+    };
+    let mut seen = Vec::new();
+    let done = engine::run(
+        &*s.source,
+        APP,
+        &s.dest,
+        &s.state,
+        &options,
+        &stop,
+        &mut |p| seen.push(p.state),
+    )
+    .unwrap();
+    assert_eq!(done.state, State::Cancelled);
+    assert_eq!(seen.last(), Some(&State::Cancelled), "{seen:?}");
+    assert!(s.source.fetches().is_empty());
 }

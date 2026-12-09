@@ -131,6 +131,8 @@ enum SessionError {
     /// The commit target is missing (`path/not_found`), e.g. `Precondition::Match` on a
     /// deleted or absent file.
     NotFound,
+    /// The account is full (`path/insufficient_space`).
+    InsufficientSpace,
     /// Anything else, by its summary.
     Other(String),
 }
@@ -158,6 +160,11 @@ fn session_error(body: &str) -> SessionError {
         Some("not_found" | "closed" | "not_closed" | "too_large") => SessionError::Lost,
         _ if summary.starts_with("path/conflict") => SessionError::Conflict,
         _ if summary.starts_with("path/not_found") => SessionError::NotFound,
+        _ if summary.split('/').any(|tag| tag == "insufficient_space")
+            || error["path"][".tag"] == "insufficient_space" =>
+        {
+            SessionError::InsufficientSpace
+        }
         _ => SessionError::Other(summary),
     }
 }
@@ -433,6 +440,9 @@ impl Dropbox {
                         return Err(Error::Changed);
                     }
                     SessionError::NotFound => return Err(Error::NotFound(path.into())),
+                    SessionError::InsufficientSpace => {
+                        return Err(Error::AccountFull("Dropbox".into()))
+                    }
                     // Never echo service-controlled text (such as `error_summary`), which may
                     // contain a token.
                     SessionError::Other(_) => return Err(Error::Server("dropbox 409".into())),
@@ -540,6 +550,12 @@ mod tests {
                 r#"{"error_summary":"path/not_found/..","error":{".tag":"path","path":{".tag":"not_found"}}}"#
             ),
             SessionError::NotFound
+        );
+        assert_eq!(
+            session_error(
+                r#"{"error_summary":"path/insufficient_space/..","error":{".tag":"path","path":{".tag":"insufficient_space"}}}"#
+            ),
+            SessionError::InsufficientSpace
         );
         assert_eq!(
             session_error("not json"),

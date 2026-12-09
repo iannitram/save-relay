@@ -21,7 +21,9 @@ use crate::oauth::TokenSource;
 use crate::remote::{Precondition, Remote, RemoteEntry};
 use crate::stamp::Clock;
 use crate::webdav::encode_segment;
+use md5::{Digest, Md5};
 use serde_json::{json, Value};
+use sha2::Sha256;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -225,8 +227,116 @@ pub const UPLOAD_CHUNK: usize = 32 * RESUMABLE_GRANULE;
 pub const RESUMABLE_GRANULE: usize = 256 * 1024;
 /// How many answers in a row may confirm no new byte before a resumable upload gives up.
 const MAX_STALLS: u32 = 3;
+/// How many times one upload may start a new session after the old one was lost.
+const MAX_RESTARTS: u32 = 2;
 
 const FILE_FIELDS: &str = "id,name,mimeType,size,version,createdTime,appProperties";
+/// The fields a resumable upload asks for, with the checksums the commit is checked against.
+const UPLOAD_FIELDS: &str =
+    "id,name,mimeType,size,version,createdTime,appProperties,md5Checksum,sha256Checksum";
+/// The fields the post-commit check reads.
+const CHECKSUM_FIELDS: &str = "id,size,md5Checksum,sha256Checksum";
+
+/// Where a Drive resumable upload session stands: the session URL Drive returned, the total
+/// length of the file, and the offset Drive has confirmed. A caller that keeps it (on disk,
+/// say) passes it back to `Drive::upload_large` to carry on after a crash or a process restart.
+/// A session lasts about a week; a lost one starts over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriveUploadCursor {
+    pub session: String,
+    pub total: u64,
+    pub offset: u64,
+}
+
+/// A committed Drive upload: the file's id, size, and `md5Checksum`, which is the MD5 of the
+/// bytes read (the SHA-256 of those bytes was checked too).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriveUploaded {
+    pub id: String,
+    pub size: u64,
+    pub md5: String,
+}
+
+/// The MD5 and SHA-256 of the bytes read, kept for the commit check.
+#[derive(Clone)]
+struct Checksums {
+    md5: Md5,
+    sha256: Sha256,
+}
+
+impl Default for Checksums {
+    fn default() -> Checksums {
+        Checksums {
+            md5: Md5::new(),
+            sha256: Sha256::new(),
+        }
+    }
+}
+
+impl Checksums {
+    fn reset(&mut self) {
+        *self = Checksums::default();
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        self.md5.update(bytes);
+        self.sha256.update(bytes);
+    }
+
+    fn finish(self) -> (String, String) {
+        (hex(&self.md5.finalize()), hex(&self.sha256.finalize()))
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn is_hex(text: &str, len: usize) -> bool {
+    text.len() == len && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// A checksum as it may be shown in an error: the value itself only when it is the expected
+/// hex shape, so service-controlled text is never echoed.
+fn checksum_label(text: &str, len: usize) -> &str {
+    if is_hex(text, len) {
+        text
+    } else if text.is_empty() {
+        "missing"
+    } else {
+        "invalid"
+    }
+}
+
+/// Fill `buffer` from `source`; fewer bytes than asked is `Error::Io`, since the size was
+/// measured before the upload started.
+fn read_exact_upload(source: &mut dyn crate::remote::ReadSeek, buffer: &mut [u8]) -> Result<()> {
+    source.read_exact(buffer).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::UnexpectedEof {
+            Error::Io("the file got shorter while it was uploaded".into())
+        } else {
+            error.into()
+        }
+    })
+}
+
+/// Hash `source` from byte 0 up to `offset` (the part a resumed session already holds).
+fn hash_prefix(
+    source: &mut dyn crate::remote::ReadSeek,
+    offset: u64,
+    sums: &mut Checksums,
+) -> Result<()> {
+    source.seek(std::io::SeekFrom::Start(0))?;
+    let mut left = offset;
+    let mut buffer = vec![0u8; 1024 * 1024];
+    while left > 0 {
+        let take = left.min(buffer.len() as u64) as usize;
+        read_exact_upload(source, &mut buffer[..take])?;
+        sums.update(&buffer[..take]);
+        left -= take as u64;
+    }
+    Ok(())
+}
 
 fn split_path(path: &str) -> (&str, &str) {
     path.rsplit_once('/').unwrap_or(("", path))
@@ -359,13 +469,14 @@ impl Drive {
             {
                 return Err(too_slow());
             }
-            let outgoing = request
-                .clone()
-                .header("Authorization", &format!("Bearer {}", token.expose()));
+            // `bearer` pre-sizes the header and the `Request` wipes it when dropped (K8).
+            let outgoing = request.clone().bearer(token.expose());
+            drop(token);
             let sent = match sink.as_mut() {
                 Some((out, max)) => self.transport.send_to(&outgoing, &mut **out, *max),
                 None => self.transport.send(&outgoing),
             };
+            drop(outgoing);
             let response = sent.map_err(|error| {
                 let limit = sink.as_ref().map_or(limit, |(_, max)| *max);
                 crate::http::too_large(error, &format!("the drive answer for {path}"), limit)
@@ -427,6 +538,10 @@ impl Drive {
                 200..=299 => Ok(response),
                 status if pass.contains(&status) => Ok(response),
                 404 => Err(Error::NotFound(path.into())),
+                // An upload to a full account: say so, instead of a bare 403.
+                403 if reasons.iter().any(|r| r == "storageQuotaExceeded") => {
+                    Err(Error::AccountFull("Google Drive".into()))
+                }
                 403 => Err(Error::Server(match reasons.first() {
                     Some(reason) => format!("drive: HTTP 403 ({reason})"),
                     None => "drive: HTTP 403".into(),
@@ -559,12 +674,11 @@ impl Drive {
         Ok((parse_file(&response.text())?, server_secs(&response)))
     }
 
-    /// A resumable upload (`uploadType=resumable`) of the `len` bytes of `source`: a session
-    /// is opened with `metadata`, then the bytes go up `upload_chunk` at a time, each request
-    /// carrying `Content-Range`; Drive's 308 `Range` says how much it holds, and the next
-    /// request starts there (so a chunk that landed in part is not sent twice). The session
-    /// URL must be under `UPLOAD`, so the token is never sent anywhere else. Memory is one
-    /// chunk, whatever `len` is (K5).
+    /// A resumable upload (`uploadType=resumable`) of the `len` bytes of `source`, used by
+    /// `Remote::put_file`: the bytes go up `upload_chunk` at a time, each request carrying
+    /// `Content-Range`; Drive's 308 `Range` says how much it holds, and the next request starts
+    /// there (so a chunk that landed in part is not sent twice). Memory is one chunk, whatever
+    /// `len` is (K5).
     fn upload_resumable(
         &self,
         file: Option<&DriveFile>,
@@ -573,6 +687,29 @@ impl Drive {
         len: u64,
     ) -> Result<(DriveFile, Option<u64>)> {
         let name = file.map_or("", |file| file.name.as_str());
+        let (written, now, _) = self.resumable_session(
+            file,
+            metadata,
+            name,
+            source,
+            len,
+            self.upload_chunk,
+            None,
+            false,
+            &mut |_| {},
+        )?;
+        Ok((written, now))
+    }
+
+    /// Open a resumable upload session for `len` bytes and return its URL. The session URL must
+    /// be under `UPLOAD`, so the token is never sent anywhere else.
+    fn open_session(
+        &self,
+        file: Option<&DriveFile>,
+        metadata: &Value,
+        len: u64,
+        name: &str,
+    ) -> Result<String> {
         let (method, endpoint) = match file {
             Some(file) => ("PATCH", format!("files/{}", encode_segment(&file.id))),
             None => ("POST", "files".into()),
@@ -580,7 +717,7 @@ impl Drive {
         let opened = self.send(
             Request::new(
                 method,
-                &format!("{UPLOAD}/{endpoint}?uploadType=resumable&fields={FILE_FIELDS}"),
+                &format!("{UPLOAD}/{endpoint}?uploadType=resumable&fields={UPLOAD_FIELDS}"),
             )
             .header("Content-Type", "application/json; charset=UTF-8")
             .header("X-Upload-Content-Type", "application/octet-stream")
@@ -589,93 +726,301 @@ impl Drive {
             name,
             None,
         )?;
-        let session = opened
+        opened
             .header_value("Location")
             .map(str::trim)
             .filter(|url| url.starts_with(&format!("{UPLOAD}/")))
-            .ok_or_else(|| Error::Server("drive: no upload session in the answer".into()))?
-            .to_string();
-        let mut offset = 0u64;
-        let mut stalls = 0;
-        // Keep the current chunk across retries/partial acks so `source` is read once in order
-        // and never sought backward (keeping `HashingReader`'s bytes identical to what is sent).
-        let mut chunk = Vec::new();
-        let mut chunk_start = 0u64;
-        loop {
-            let take = (len - offset).min(self.upload_chunk as u64) as usize;
-            if offset >= chunk_start && offset <= chunk_start + chunk.len() as u64 {
-                chunk.drain(..(offset - chunk_start) as usize);
-                chunk_start = offset;
-            } else {
-                chunk.clear();
-                chunk_start = offset;
-            }
-            if chunk.len() < take {
-                let have = chunk.len();
-                let read_at = chunk_start + have as u64;
-                chunk.resize(take, 0);
-                source.seek(std::io::SeekFrom::Start(read_at))?;
-                source.read_exact(&mut chunk[have..]).map_err(|error| {
-                    if error.kind() == std::io::ErrorKind::UnexpectedEof {
-                        Error::Io("the file got shorter while it was uploaded".into())
-                    } else {
-                        error.into()
+            .map(str::to_string)
+            .ok_or_else(|| Error::Server("drive: no upload session in the answer".into()))
+    }
+
+    /// One resumable upload from `source`: a session (or the kept `resume` cursor), then
+    /// `chunk_size` bytes per `PUT`, with Drive's 308 `Range` as the server-confirmed offset.
+    /// A lost session (404/410) starts over, at most `MAX_RESTARTS` times. With `verify`, keep
+    /// the MD5 and SHA-256 of the bytes read and return them for the caller to check.
+    #[allow(clippy::too_many_arguments)]
+    fn resumable_session(
+        &self,
+        file: Option<&DriveFile>,
+        metadata: &Value,
+        name: &str,
+        source: &mut dyn crate::remote::ReadSeek,
+        len: u64,
+        chunk_size: usize,
+        resume: Option<DriveUploadCursor>,
+        verify: bool,
+        progress: &mut dyn FnMut(&DriveUploadCursor),
+    ) -> Result<(DriveFile, Option<u64>, Option<Checksums>)> {
+        let mut sums = verify.then(Checksums::default);
+        // A kept cursor comes from outside (a file on disk), so its session URL is held to `UPLOAD`
+        // like a fresh one: the token is never sent to another host.
+        let mut resume = resume.filter(|cursor| {
+            cursor.total == len
+                && cursor.offset <= len
+                && cursor.session.starts_with(&format!("{UPLOAD}/"))
+        });
+        let mut restarts = 0u32;
+        'sessions: loop {
+            let mut session = match resume.take() {
+                Some(cursor) => {
+                    if let Some(sums) = sums.as_mut() {
+                        sums.reset();
+                        hash_prefix(source, cursor.offset, sums)?;
                     }
-                })?;
-            }
-            let range = if take == 0 {
-                format!("bytes */{len}")
-            } else {
-                format!("bytes {offset}-{}/{len}", offset + take as u64 - 1)
-            };
-            let response = self.send_inner(
-                Request::new("PUT", &session)
-                    .header("Content-Range", &range)
-                    .body(chunk.clone()),
-                name,
-                None,
-                &[308],
-                SYNC_RETRIES,
-            )?;
-            if response.status != 308 {
-                let written = parse_file(&response.text())?;
-                if written.size != len {
-                    return Err(Error::Server(format!(
-                        "drive: the uploaded file is {} bytes, expected {len}",
-                        written.size
-                    )));
+                    cursor
                 }
-                return Ok((written, server_secs(&response)));
-            }
-            let sent_end = offset + take as u64;
-            // `Range: bytes=0-<last>`; none means no byte is held yet.
-            let held = match response.header_value("Range") {
-                None => 0,
-                Some(range) => range
-                    .trim()
-                    .strip_prefix("bytes=0-")
-                    .and_then(|last| last.parse::<u64>().ok())
-                    .and_then(|last| last.checked_add(1))
-                    .ok_or_else(|| Error::Server("drive: a bad upload range".into()))?,
-            };
-            if held < offset || held > sent_end {
-                return Err(Error::Server("drive: a bad upload range".into()));
-            }
-            if held == offset && take > 0 {
-                stalls += 1;
-                if stalls > MAX_STALLS {
-                    return Err(Error::Server("drive: the upload made no progress".into()));
+                None => {
+                    if let Some(sums) = sums.as_mut() {
+                        sums.reset();
+                    }
+                    DriveUploadCursor {
+                        session: self.open_session(file, metadata, len, name)?,
+                        total: len,
+                        offset: 0,
+                    }
                 }
-            } else {
-                stalls = 0;
-            }
-            offset = held;
-            if take == 0 && held == len {
-                return Err(Error::Server(
-                    "drive: the upload holds every byte but did not finish".into(),
-                ));
+            };
+            let mut stalls = 0;
+            // Keep the current chunk across retries/partial acks so `source` is read once in
+            // order and never sought backward (the bytes hashed are exactly those sent).
+            let mut chunk = Vec::new();
+            let mut chunk_start = session.offset;
+            loop {
+                let offset = session.offset;
+                let take = (len - offset).min(chunk_size as u64) as usize;
+                if offset >= chunk_start && offset <= chunk_start + chunk.len() as u64 {
+                    chunk.drain(..(offset - chunk_start) as usize);
+                    chunk_start = offset;
+                } else {
+                    chunk.clear();
+                    chunk_start = offset;
+                }
+                if chunk.len() < take {
+                    let have = chunk.len();
+                    let read_at = chunk_start + have as u64;
+                    chunk.resize(take, 0);
+                    source.seek(std::io::SeekFrom::Start(read_at))?;
+                    read_exact_upload(source, &mut chunk[have..])?;
+                }
+                let range = if take == 0 {
+                    format!("bytes */{len}")
+                } else {
+                    format!("bytes {offset}-{}/{len}", offset + take as u64 - 1)
+                };
+                let response = self.send_inner(
+                    Request::new("PUT", &session.session)
+                        .header("Content-Range", &range)
+                        .body(chunk.clone()),
+                    name,
+                    None,
+                    &[308, 404, 410],
+                    SYNC_RETRIES,
+                )?;
+                if response.status == 404 || response.status == 410 {
+                    if restarts < MAX_RESTARTS {
+                        restarts += 1;
+                        resume = None;
+                        continue 'sessions;
+                    }
+                    return Err(Error::Server(
+                        "drive: the upload session was lost again; try again later".into(),
+                    ));
+                }
+                if response.status != 308 {
+                    if let Some(sums) = sums.as_mut() {
+                        sums.update(&chunk[..take.min(chunk.len())]);
+                    }
+                    let written = parse_file(&response.text())?;
+                    if written.size != len {
+                        return Err(Error::Server(format!(
+                            "drive: the uploaded file is {} bytes, expected {len}",
+                            written.size
+                        )));
+                    }
+                    if session.offset != len {
+                        session.offset = len;
+                        progress(&session);
+                    }
+                    return Ok((written, server_secs(&response), sums));
+                }
+                let sent_end = offset + take as u64;
+                // `Range: bytes=0-<last>`; none means no byte is held yet.
+                let held = match response.header_value("Range") {
+                    None => 0,
+                    Some(range) => range
+                        .trim()
+                        .strip_prefix("bytes=0-")
+                        .and_then(|last| last.parse::<u64>().ok())
+                        .and_then(|last| last.checked_add(1))
+                        .ok_or_else(|| Error::Server("drive: a bad upload range".into()))?,
+                };
+                if held < offset || held > sent_end {
+                    return Err(Error::Server("drive: a bad upload range".into()));
+                }
+                if let Some(sums) = sums.as_mut() {
+                    let landed = (held - offset) as usize;
+                    if landed > 0 {
+                        sums.update(&chunk[..landed.min(chunk.len())]);
+                    }
+                }
+                if held == offset && take > 0 {
+                    stalls += 1;
+                    if stalls > MAX_STALLS {
+                        return Err(Error::Server("drive: the upload made no progress".into()));
+                    }
+                } else {
+                    stalls = 0;
+                }
+                session.offset = held;
+                progress(&session);
+                if take == 0 && held == len {
+                    return Err(Error::Server(
+                        "drive: the upload holds every byte but did not finish".into(),
+                    ));
+                }
             }
         }
+    }
+
+    /// Upload everything `source` holds to `path` through a resumable session, `chunk` bytes per
+    /// request (1 to `http::MAX_REQUEST_BODY`; every chunk but the last should be a multiple of
+    /// `RESUMABLE_GRANULE` for Drive itself). The size is measured first by seeking to the end,
+    /// and the file is created under the folder `path` names (as `Remote::put` would).
+    ///
+    /// After each confirmed request `progress` gets the cursor; passing a kept cursor as
+    /// `resume` carries on from it (the bytes before it are read again to hash them, not sent).
+    /// A retried request that had already landed moves on from Drive's `Range`; a lost session
+    /// (404/410) starts over, at most `MAX_RESTARTS` times.
+    ///
+    /// The committed file must be the size, MD5 and SHA-256 of the bytes read, else
+    /// `Error::Server` names both: the file changed while it was read, or Drive holds
+    /// something else. When Drive gives no `sha256Checksum` the file is read back to hash it.
+    pub fn upload_large(
+        &self,
+        path: &str,
+        source: &mut dyn crate::remote::ReadSeek,
+        chunk: usize,
+        resume: Option<DriveUploadCursor>,
+        progress: &mut dyn FnMut(&DriveUploadCursor),
+    ) -> Result<DriveUploaded> {
+        if path.is_empty() {
+            return Err(Error::Server("drive: cannot write the files root".into()));
+        }
+        if chunk == 0 || chunk > crate::http::MAX_REQUEST_BODY {
+            return Err(Error::Usage(format!(
+                "the upload chunk must be 1 to {} bytes",
+                crate::http::MAX_REQUEST_BODY
+            )));
+        }
+        let len = source.seek(std::io::SeekFrom::End(0))?;
+        let (parent, name) = split_path(path);
+        let parent = self.folder(parent)?;
+        let existing = pick(&self.children(&parent.id, Some(name))?, name).cloned();
+        if existing.as_ref().is_some_and(|file| file.is_dir) {
+            return Err(Error::Server("drive: a folder is there".into()));
+        }
+        let metadata = match &existing {
+            None => json!({"name": name, "parents": [parent.id]}),
+            Some(_) => json!({}),
+        };
+        let (written, _, sums) = self.resumable_session(
+            existing.as_ref(),
+            &metadata,
+            name,
+            source,
+            len,
+            chunk,
+            resume,
+            true,
+            progress,
+        )?;
+        let sums = sums.ok_or_else(|| Error::Server("drive: no checksums were kept".into()))?;
+        self.check_upload(&written, path, len, sums)
+    }
+
+    /// Check a committed upload against Drive's size and `md5Checksum`, and against the
+    /// SHA-256 of the bytes read (Drive's `sha256Checksum` when present, else the file read
+    /// back and hashed). A mismatch is `Error::Server` naming both values.
+    fn check_upload(
+        &self,
+        written: &DriveFile,
+        path: &str,
+        len: u64,
+        sums: Checksums,
+    ) -> Result<DriveUploaded> {
+        let response = self.send(
+            Request::new(
+                "GET",
+                &format!(
+                    "{API}/files/{}?fields={CHECKSUM_FIELDS}",
+                    encode_segment(&written.id)
+                ),
+            ),
+            path,
+            None,
+        )?;
+        let value: Value = serde_json::from_slice(&response.body)
+            .map_err(|_| Error::Server("drive: bad checksum answer".into()))?;
+        let got_size = match &value["size"] {
+            Value::String(text) if is_digits(text) => text.parse::<u64>().ok(),
+            Value::Number(number) => number.as_u64(),
+            _ => None,
+        };
+        let (md5, sha256) = sums.finish();
+        let got_md5 = value["md5Checksum"].as_str().unwrap_or_default();
+        if got_size != Some(len) || !got_md5.eq_ignore_ascii_case(&md5) {
+            let got_size = got_size.map_or("an unknown number of".to_string(), |n| n.to_string());
+            return Err(Error::Server(format!(
+                "drive: the uploaded file is {got_size} bytes with md5 {}, but {len} bytes with md5 {md5} were read",
+                checksum_label(got_md5, 32)
+            )));
+        }
+        match value["sha256Checksum"].as_str() {
+            Some(got) if is_hex(got, 64) => {
+                if !got.eq_ignore_ascii_case(&sha256) {
+                    return Err(Error::Server(format!(
+                        "drive: the uploaded file has sha256 {got}, but {sha256} was read"
+                    )));
+                }
+            }
+            Some(_) => {
+                return Err(Error::Server(format!(
+                    "drive: the uploaded file has an invalid sha256 checksum, but {sha256} was read"
+                )));
+            }
+            None => {
+                let got = self.read_back_sha256(&written.id, path, len)?;
+                if !got.eq_ignore_ascii_case(&sha256) {
+                    return Err(Error::Server(format!(
+                        "drive: the uploaded file reads back as sha256 {got}, but {sha256} was read"
+                    )));
+                }
+            }
+        }
+        Ok(DriveUploaded {
+            id: written.id.clone(),
+            size: len,
+            md5,
+        })
+    }
+
+    /// The SHA-256 of the file `id` read back from Drive, for a commit Drive gave no
+    /// `sha256Checksum` for.
+    fn read_back_sha256(&self, id: &str, path: &str, len: u64) -> Result<String> {
+        let bound = usize::try_from(len)
+            .map_err(|_| Error::TooLarge("the uploaded file is too large to read back".into()))?;
+        let response = self.send(
+            Request::new(
+                "GET",
+                &format!("{API}/files/{}?alt=media", encode_segment(id)),
+            )
+            .max_response_bytes(bound),
+            path,
+            None,
+        )?;
+        let mut hasher = Sha256::new();
+        hasher.update(&response.body);
+        Ok(hex(&hasher.finalize()))
     }
 
     fn guarded_put(

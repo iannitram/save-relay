@@ -12,6 +12,7 @@ use std::fmt;
 use std::io::{Read, Write};
 #[cfg(feature = "http")]
 use std::time::Duration;
+use zeroize::Zeroize;
 
 /// One HTTP request. `Debug` prints `***` for the value of an `Authorization` header, so a
 /// token or password cannot leak through a log line. On purpose: the redaction must exist
@@ -46,6 +47,16 @@ impl Request {
         self
     }
 
+    /// Add an `Authorization: Bearer <token>` header, pre-sized so the token never reallocates
+    /// into an unwiped buffer and wiped when this `Request` is dropped (K8).
+    pub fn bearer(mut self, token: &str) -> Request {
+        let mut value = String::with_capacity("Bearer ".len() + token.len());
+        value.push_str("Bearer ");
+        value.push_str(token);
+        self.headers.push(("Authorization".to_string(), value));
+        self
+    }
+
     /// Set the body (builder style).
     pub fn body(mut self, body: Vec<u8>) -> Request {
         self.body = body;
@@ -61,6 +72,26 @@ impl Request {
     /// The first header called `name`, compared without case.
     pub fn header_value(&self, name: &str) -> Option<&str> {
         find(&self.headers, name)
+    }
+
+    /// Overwrite every header value with zeros (what `Drop` does, K8).
+    fn wipe_headers(&mut self) {
+        for (_, value) in &mut self.headers {
+            value.zeroize();
+            #[cfg(test)]
+            HEADER_WIPES.with(|count| count.set(count.get() + 1));
+        }
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static HEADER_WIPES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl Drop for Request {
+    fn drop(&mut self) {
+        self.wipe_headers();
     }
 }
 
@@ -417,22 +448,21 @@ fn read_answer(
             let limit = request
                 .max_response_bytes
                 .or(sink.map(|_| ERROR_BODY_BYTES));
+            // `read_wiping`, not `read_to_end`: a token answer comes through here too and must
+            // not leave unwiped copies in the buffers a growing body outgrows (K8).
             if let Some(limit) = limit {
-                response
-                    .into_reader()
-                    .take(limit.saturating_add(1) as u64)
-                    .read_to_end(&mut body)
-                    .map_err(reading)?;
+                body = crate::creds::read_wiping(
+                    response.into_reader().take(limit.saturating_add(1) as u64),
+                )
+                .map_err(reading)?;
                 if body.len() > limit {
+                    body.zeroize();
                     return Err(Error::Server(format!(
                         "HTTP response body exceeds the {limit}-byte limit"
                     )));
                 }
             } else {
-                response
-                    .into_reader()
-                    .read_to_end(&mut body)
-                    .map_err(reading)?;
+                body = crate::creds::read_wiping(response.into_reader()).map_err(reading)?;
             }
         }
     }
@@ -451,4 +481,57 @@ fn host_of(url: &str) -> &str {
         .or_else(|| url.strip_prefix("http://"))
         .unwrap_or(url);
     rest.split(['/', '?', '#']).next().unwrap_or(rest)
+}
+
+#[cfg(test)]
+mod wipe_tests {
+    use super::*;
+
+    #[test]
+    fn request_header_values_are_wiped_on_drop_and_bearer_is_pre_sized() {
+        let mut request = Request::new("GET", "https://example.invalid/files")
+            .bearer("secret-access-token-12345")
+            .header("X-Extra", "extra-value");
+
+        let auth = &request.headers[0].1;
+        assert_eq!(auth, "Bearer secret-access-token-12345");
+        assert_eq!(
+            auth.capacity(),
+            auth.len(),
+            "bearer value must be pre-sized without extra growth"
+        );
+        assert!(format!("{request:?}").contains("***"));
+        assert!(!format!("{request:?}").contains("secret-access-token-12345"));
+
+        // Inspect the allocation in place after `wipe_headers()` (same as `Drop`).
+        let (auth_ptr, auth_cap) = (
+            request.headers[0].1.as_ptr(),
+            request.headers[0].1.capacity(),
+        );
+        let (extra_ptr, extra_cap) = (
+            request.headers[1].1.as_ptr(),
+            request.headers[1].1.capacity(),
+        );
+        request.wipe_headers();
+        // SAFETY: `zeroize` keeps the allocation and initializes every byte of capacity to zero.
+        let auth_bytes = unsafe { std::slice::from_raw_parts(auth_ptr, auth_cap) };
+        let extra_bytes = unsafe { std::slice::from_raw_parts(extra_ptr, extra_cap) };
+        assert_eq!(request.headers[0].1.as_ptr(), auth_ptr);
+        assert!(auth_bytes.iter().all(|&b| b == 0), "{auth_bytes:?}");
+        assert_eq!(request.headers[1].1.as_ptr(), extra_ptr);
+        assert!(extra_bytes.iter().all(|&b| b == 0), "{extra_bytes:?}");
+        assert_eq!(request.header_value("Authorization"), Some(""));
+        drop(request);
+
+        // Verify `Drop` itself invokes `wipe_headers` for both an original `Request` and a clone.
+        let before = HEADER_WIPES.with(|c| c.get());
+        let original = Request::new("POST", "https://example.invalid/upload")
+            .bearer("another-secret-token")
+            .header("Content-Type", "application/json");
+        let cloned = original.clone();
+        drop(cloned);
+        assert_eq!(HEADER_WIPES.with(|c| c.get()) - before, 2);
+        drop(original);
+        assert_eq!(HEADER_WIPES.with(|c| c.get()) - before, 4);
+    }
 }
