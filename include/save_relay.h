@@ -166,6 +166,13 @@ char *save_relay_where_open(void);
  * save_relay_sign_in_finish is dropped. Saves and remembered games stay. */
 char *save_relay_sign_out(void);
 
+/* `sync-off` (command "sync-off", empty data): save sync is turned off and the sync setup is
+ * forgotten, but a game-files setup record and a game-files credential account keep the secret,
+ * so game-file installs keep working through `cred_get`; save-sync commands answer `not_set_up`.
+ * A browser sign-in waiting for save_relay_sign_in_finish is dropped first. Saves and remembered
+ * games stay. */
+char *save_relay_sync_off(void);
+
 /* `status` with no game (command "status"): data.configured, data.service and data.account
  * from the saved setup, without asking the credential store or the network. */
 char *save_relay_account_status(void);
