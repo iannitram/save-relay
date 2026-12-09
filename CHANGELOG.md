@@ -5,6 +5,7 @@ Newest first. One line per change of stage, release or decision that the next se
 ## Unreleased
 
 - 2026-12-08 CHANGELOG.md merges with git's union driver (`.gitattributes`), so parallel PRs that each add a line at the top no longer conflict.
+- 2026-12-08 Add `save-relay game-files publish` (#328, #386): scan a prepared folder, upload its payload through `Remote::put_file` (Dropbox upload session, Drive resumable, streamed WebDAV PUT) in path order, skip a file already accounted for by a `.publishing.json` resume record or a same-digest `manifest.json`, and write `manifest.json` last; standard `<os>` layout or an explicit `--legacy-root`; `game-files-publish` envelope (`PublishData`). An interrupted publish resumes and an unchanged republish uploads no payload. Fake-tested on all three services, synthetic bytes only.
 - 2026-12-08 C interface: `save_relay_sync_off()` turns save sync off while keeping game-file installs working through the kept game-files setup record and account, with JNI, Kotlin and Swift wrappers (#506).
 
 - 2026-12-08 Sign-in: `save-relay sync-off` turns save sync off but keeps a game-files setup record and a `game-files:<service>:<user>` credential account, so game-file installs keep working; `sign-out` ends both, and a new sign-in deletes them (#493, ported from ACNH's keep_for_download and sign_out split).
