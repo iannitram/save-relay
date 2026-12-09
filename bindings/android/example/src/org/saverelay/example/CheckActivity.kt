@@ -1,11 +1,11 @@
 package org.saverelay.example
 
 import android.app.Activity
+import android.content.Intent
 import android.os.Bundle
 import android.util.Log
 import java.io.File
 import org.saverelay.FileCredentialStore
-import org.saverelay.HttpUrlConnectionHost
 import org.saverelay.SaveRelay
 
 /**
@@ -18,16 +18,18 @@ import org.saverelay.SaveRelay
  * adb shell run-as org.saverelay.example cat files/results/interfaceVersion.json
  * ```
  *
- * Every call runs on a worker thread. The extra `arg` is accepted for checks that take one; none
- * do yet, so it is ignored. No secret is written to a result or a log line.
+ * Every call runs on a worker thread. `setup`, `pull` and `push` read their own extras (see
+ * `docs/android.md`); the extra `arg` is accepted and ignored. The password is read from the
+ * `password` extra and never written to a result or a log line.
  */
 class CheckActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val check = intent?.getStringExtra("check") ?: "list"
+        val extras = extrasFrom(intent)
         Thread {
             val envelope = try {
-                envelopeFor(check)
+                envelopeFor(check, extras)
             } catch (t: Throwable) {
                 errorEnvelope("internal", "the ${safeName(check)} check failed: ${t.javaClass.simpleName}")
             }
@@ -36,10 +38,10 @@ class CheckActivity : Activity() {
         }.start()
     }
 
-    private fun envelopeFor(check: String): String = when (check) {
+    private fun envelopeFor(check: String, extras: Extras): String = when (check) {
         "list" -> LIST_ENVELOPE
         "interfaceVersion" -> interfaceVersionEnvelope()
-        "status", "where", "syncOff" -> withRelay(check)
+        "status", "where", "syncOff", "setup", "pull", "push" -> withRelay(check, extras)
         else -> errorEnvelope("usage", "unknown check: ${safeName(check)}")
     }
 
@@ -49,9 +51,9 @@ class CheckActivity : Activity() {
     }
 
     /** Creates the one library instance over the app's private folders, as `docs/android.md` shows. */
-    private fun withRelay(check: String): String {
+    private fun withRelay(check: String, extras: Extras): String {
         val files = filesDir
-        val host = HttpUrlConnectionHost(
+        val host = CleartextTestHost(
             FileCredentialStore(File(files, "save-relay-credentials")),
             log = { line -> Log.w("SaveRelayCheck", line) },
         )
@@ -60,10 +62,45 @@ class CheckActivity : Activity() {
             when (check) {
                 "status" -> it.accountStatus()
                 "where" -> it.whereOpen()
-                else -> it.syncOff()
+                "syncOff" -> it.syncOff()
+                "setup" -> setupEnvelope(it, extras)
+                "pull", "push" -> syncEnvelope(it, check, extras)
+                else -> errorEnvelope("usage", "unknown check: ${safeName(check)}")
             }
         }
     }
+
+    /** `setup`: reads the three required extras by name and passes the password once, to the library. */
+    private fun setupEnvelope(relay: SaveRelay, extras: Extras): String {
+        val server = extras.server ?: return missingExtra("setup", "server")
+        val user = extras.user ?: return missingExtra("setup", "user")
+        val password = extras.password ?: return missingExtra("setup", "password")
+        return relay.setup(server, user, password, extras.device, extras.root)
+    }
+
+    /** `pull` / `push`: the harness's own manifest and saves folder, built from the `game` extra. */
+    private fun syncEnvelope(relay: SaveRelay, check: String, extras: Extras): String {
+        val game = extras.game ?: return missingExtra(check, "game")
+        if (!GAME_ID.matches(game)) {
+            return errorEnvelope(
+                "usage",
+                "the $check check needs a game of 1 to 64 letters, digits or dashes, starting with a letter or digit",
+            )
+        }
+        val saves = File(filesDir, "saves/$game")
+        saves.mkdirs()
+        val manifest = "{\"format\":1,\"id\":\"$game\",\"name\":\"Harness test game\"," +
+            "\"saves\":{},\"saves_from\":\"launcher\",\"include\":[\"**/*\"]}"
+        return if (check == "pull") {
+            relay.pull(manifest, saves.path, extras.resolve)
+        } else {
+            relay.push(manifest, saves.path, extras.resolve)
+        }
+    }
+
+    /** A missing required extra answers `usage` with its name only, never a value. */
+    private fun missingExtra(check: String, name: String): String =
+        errorEnvelope("usage", "the $check check needs --es $name")
 
     /** Writes `<filesDir>/results/<check>.json` (overwrite) and logs one `RESULT` line. */
     private fun publish(check: String, envelope: String) {
@@ -99,10 +136,33 @@ class CheckActivity : Activity() {
     /** A check name is a file name and a log token: keep to the known names. */
     private fun safeName(check: String): String = if (check in CHECKS) check else "unknown"
 
+    /** The extras `onCreate` reads, by name. A plain class: `toString` never prints a value. */
+    private class Extras(
+        val server: String?,
+        val user: String?,
+        val password: String?,
+        val device: String?,
+        val root: String?,
+        val game: String?,
+        val resolve: String?,
+    )
+
+    private fun extrasFrom(intent: Intent?): Extras = Extras(
+        server = intent?.getStringExtra("server"),
+        user = intent?.getStringExtra("user"),
+        password = intent?.getStringExtra("password"),
+        device = intent?.getStringExtra("device"),
+        root = intent?.getStringExtra("root"),
+        game = intent?.getStringExtra("game"),
+        resolve = intent?.getStringExtra("resolve"),
+    )
+
     private companion object {
-        val CHECKS = setOf("interfaceVersion", "status", "where", "syncOff", "list")
+        val CHECKS =
+            setOf("interfaceVersion", "status", "where", "syncOff", "setup", "pull", "push", "list")
+        val GAME_ID = Regex("[a-z0-9][a-z0-9-]{0,63}")
         const val LIST_ENVELOPE =
             "{\"ok\":true,\"command\":\"list\",\"data\":{\"checks\":" +
-                "[\"interfaceVersion\",\"status\",\"where\",\"syncOff\",\"list\"]}}"
+                "[\"interfaceVersion\",\"status\",\"where\",\"syncOff\",\"setup\",\"pull\",\"push\",\"list\"]}}"
     }
 }
