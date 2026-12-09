@@ -639,6 +639,91 @@ JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeGameFilesDownloadLega
   return (jlong)(intptr_t)line;
 }
 
+/* #501: the same game-files functions with `expect_build_ids` (a JSON array of the build ids
+ * this host accepts; compared without regard to case, any one matching passes) and
+ * `expect_abi` (the runtime ABI, compared exactly) as trailing arguments. Null means none. */
+JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeGameFilesPlanExpecting(
+    JNIEnv *env, jobject thiz, jstring app, jstring dest, jstring state,
+    jstring expect_build_ids, jstring expect_abi) {
+  (void)thiz;
+  const char *app_text = ENTER_STRING(app);
+  const char *dest_text = ENTER_STRING(dest);
+  const char *state_text = ENTER_STRING(state);
+  const char *expect_build_ids_text = ENTER_STRING(expect_build_ids);
+  const char *expect_abi_text = ENTER_STRING(expect_abi);
+  char *line = save_relay_game_files_plan_expecting(app_text, dest_text, state_text,
+                                                     expect_build_ids_text, expect_abi_text);
+  LEAVE_STRING(app, app_text);
+  LEAVE_STRING(dest, dest_text);
+  LEAVE_STRING(state, state_text);
+  LEAVE_STRING(expect_build_ids, expect_build_ids_text);
+  LEAVE_STRING(expect_abi, expect_abi_text);
+  return (jlong)(intptr_t)line;
+}
+
+JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeGameFilesPlanLegacyExpecting(
+    JNIEnv *env, jobject thiz, jstring app, jstring dest, jstring state, jstring root,
+    jstring expect_build_ids, jstring expect_abi) {
+  (void)thiz;
+  const char *app_text = ENTER_STRING(app);
+  const char *dest_text = ENTER_STRING(dest);
+  const char *state_text = ENTER_STRING(state);
+  const char *root_text = ENTER_STRING(root);
+  const char *expect_build_ids_text = ENTER_STRING(expect_build_ids);
+  const char *expect_abi_text = ENTER_STRING(expect_abi);
+  char *line = save_relay_game_files_plan_legacy_expecting(app_text, dest_text, state_text,
+                                                            root_text, expect_build_ids_text,
+                                                            expect_abi_text);
+  LEAVE_STRING(app, app_text);
+  LEAVE_STRING(dest, dest_text);
+  LEAVE_STRING(state, state_text);
+  LEAVE_STRING(root, root_text);
+  LEAVE_STRING(expect_build_ids, expect_build_ids_text);
+  LEAVE_STRING(expect_abi, expect_abi_text);
+  return (jlong)(intptr_t)line;
+}
+
+JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeGameFilesDownloadExpecting(
+    JNIEnv *env, jobject thiz, jstring app, jstring dest, jstring state,
+    jstring expect_build_ids, jstring expect_abi) {
+  (void)thiz;
+  const char *app_text = ENTER_STRING(app);
+  const char *dest_text = ENTER_STRING(dest);
+  const char *state_text = ENTER_STRING(state);
+  const char *expect_build_ids_text = ENTER_STRING(expect_build_ids);
+  const char *expect_abi_text = ENTER_STRING(expect_abi);
+  char *line = save_relay_game_files_download_expecting(app_text, dest_text, state_text,
+                                                          expect_build_ids_text, expect_abi_text);
+  LEAVE_STRING(app, app_text);
+  LEAVE_STRING(dest, dest_text);
+  LEAVE_STRING(state, state_text);
+  LEAVE_STRING(expect_build_ids, expect_build_ids_text);
+  LEAVE_STRING(expect_abi, expect_abi_text);
+  return (jlong)(intptr_t)line;
+}
+
+JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeGameFilesDownloadLegacyExpecting(
+    JNIEnv *env, jobject thiz, jstring app, jstring dest, jstring state, jstring root,
+    jstring expect_build_ids, jstring expect_abi) {
+  (void)thiz;
+  const char *app_text = ENTER_STRING(app);
+  const char *dest_text = ENTER_STRING(dest);
+  const char *state_text = ENTER_STRING(state);
+  const char *root_text = ENTER_STRING(root);
+  const char *expect_build_ids_text = ENTER_STRING(expect_build_ids);
+  const char *expect_abi_text = ENTER_STRING(expect_abi);
+  char *line = save_relay_game_files_download_legacy_expecting(app_text, dest_text, state_text,
+                                                                 root_text, expect_build_ids_text,
+                                                                 expect_abi_text);
+  LEAVE_STRING(app, app_text);
+  LEAVE_STRING(dest, dest_text);
+  LEAVE_STRING(state, state_text);
+  LEAVE_STRING(root, root_text);
+  LEAVE_STRING(expect_build_ids, expect_build_ids_text);
+  LEAVE_STRING(expect_abi, expect_abi_text);
+  return (jlong)(intptr_t)line;
+}
+
 JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeGameFilesProgress(
     JNIEnv *env, jobject thiz) {
   (void)env;
