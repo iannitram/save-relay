@@ -197,6 +197,7 @@ The JSON records `LocalStore` writes, and `steam/cloud.json` through the same wr
 | `src/layout.rs` | present | every server path, entry names, `device_slug` | `stamp` |
 | `src/plan.rs` | present | pure decision table: `decide`, `decide_for_folder`, `decide_with_mark` | `scan`, `state`, `presence` |
 | `src/retention.rs` | present | pure `to_drop`, `markers_to_drop`; `KEEP = 10` | `layout` |
+| `src/safety.rs` | present (#496 step 1) | `copy_verified` (a staged, read-back-checked copy of a folder under `root/<stamp>`), `prune` (keep the newest N, drop staging), `count_files`, `GAMEFILES_SAFETY_KEEP = 10`; nothing calls it yet | `stamp` |
 | `src/presence.rs` | present | pure `Mark`, `check` -> Free, Mine, Elsewhere. The mark never expires | `plan`, `sync` |
 | `src/card.rs` | present | pure `Card`, `Sidecar`, picture check (512 KiB), `is_reserved` | `stamp` |
 | `src/remote.rs` | present | the `Remote` trait (list, get, put with `Precondition`, mkcol, copy, move_to, delete, plus two backend-specific repair hooks; K5: `get_to` streams a file to a writer under a size bound, `put_file` uploads from a reader, with in-memory defaults), `MemoryRemote`; bounds `MAX_GET_BYTES` (64 MiB, a whole-file `get`), `MAX_IN_MEMORY_PUT` (256 MiB), `STREAM_THRESHOLD` (8 MiB) | implemented by the three backends; depends on `local` for Drive claim evidence |
