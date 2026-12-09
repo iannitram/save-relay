@@ -8,6 +8,7 @@
 //! <data>/save-relay/session/<game>.json  Session: when this machine's last `pull` ran (M14 playtime)
 //! <data>/save-relay/pending/<game>.json  pending::PendingChoice: a choice `wrap` waits on (M12)
 //! <data>/save-relay/waiting/<game>       a live `wrap` wait, so a late answer can resolve itself
+//! <data>/save-relay/mark-waiting/<game>.json  MarkWaiting: a mark a checkpoint could not write back (#490)
 //! <data>/save-relay/ludusavi/            the ludusavi data cache (`ludusavi::Cache`, M13)
 //! <data>/save-relay/steam/cloud.json     Steam Cloud answers (`steam::cloud::Cache`, F73)
 //! ```
@@ -93,6 +94,17 @@ pub struct PushWaiting {
     pub format: u32,
     pub game: String,
     /// Seconds since the Unix epoch: when the push that is waiting began.
+    pub since: u64,
+}
+
+/// `mark-waiting/<game>.json` (#490): a checkpoint could not write this machine's
+/// open-elsewhere mark back (the write failed, or the server was unreachable), so a later
+/// `sync::remark` or checkpoint writes it. Its existence is the flag; `since` is for people.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkWaiting {
+    pub format: u32,
+    pub game: String,
+    /// Seconds since the Unix epoch: when the mark that is waiting was due.
     pub since: u64,
 }
 
@@ -231,6 +243,12 @@ impl LocalStore {
     /// sync off drops a push an older setup left waiting, so the next sign-in starts with a pull.
     pub fn clear_all_push_waiting(&self) -> Result<()> {
         clear_folder_files(&self.dirs.data.join("push-waiting"))
+    }
+
+    /// Lower every mark-waiting flag (`mark-waiting/<game>.json`); none there is fine. Signing out
+    /// or turning sync off drops a mark a checkpoint left waiting (#490).
+    pub fn clear_all_mark_waiting(&self) -> Result<()> {
+        clear_folder_files(&self.dirs.data.join("mark-waiting"))
     }
 
     /// Remove every `session/<game>.json`; none there is fine.
@@ -492,6 +510,43 @@ impl LocalStore {
     /// Lowers the push-waiting flag of `game`; none there is fine.
     pub fn clear_push_waiting(&self, game: &str) -> Result<()> {
         match fs::remove_file(self.push_waiting_path(game)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn mark_waiting_path(&self, game: &str) -> std::path::PathBuf {
+        self.dirs
+            .data
+            .join("mark-waiting")
+            .join(format!("{game}.json"))
+    }
+
+    /// Raises the mark-waiting flag of `game` (#490), keeping the `since` of one already raised.
+    pub fn mark_mark_waiting(&self, game: &str, now: u64) -> Result<()> {
+        let path = self.mark_waiting_path(game);
+        if path.exists() {
+            return Ok(());
+        }
+        write_json(
+            &path,
+            &MarkWaiting {
+                format: FORMAT,
+                game: game.to_string(),
+                since: now,
+            },
+        )
+    }
+
+    /// Whether the mark-waiting flag of `game` is up. A flag file that does not read still counts.
+    pub fn mark_waiting(&self, game: &str) -> bool {
+        self.mark_waiting_path(game).exists()
+    }
+
+    /// Lowers the mark-waiting flag of `game`; none there is fine.
+    pub fn clear_mark_waiting(&self, game: &str) -> Result<()> {
+        match fs::remove_file(self.mark_waiting_path(game)) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error.into()),

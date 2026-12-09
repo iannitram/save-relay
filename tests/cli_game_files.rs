@@ -951,6 +951,7 @@ fn help_lists_the_game_files_commands() {
         "game-files download",
         "game-files cleanup",
         "game-files manifest",
+        "game-files publish",
     ] {
         assert!(text.contains(needle), "{needle}: {text}");
     }

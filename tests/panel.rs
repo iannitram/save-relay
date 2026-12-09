@@ -6,8 +6,8 @@
 use save_relay::api::PanelData;
 use save_relay::cli::{self, Command};
 use save_relay::panel::{
-    self, api_args, parse_request, response, route, token_from_bytes, Request, Route, API_COMMANDS,
-    TOKEN_HEADER,
+    self, api_args, api_call, parse_request, response, route, token_from_bytes, Request, Route,
+    API_COMMANDS, TOKEN_HEADER,
 };
 use serde_json::Value;
 use std::fs;
@@ -483,6 +483,104 @@ fn setup_signs_in_to_drive_or_dropbox_without_a_browser_of_its_own() {
 }
 
 #[test]
+fn setup_finishes_a_sign_in_and_dropbox_code_goes_to_standard_input() {
+    // #440: a controller can finish the sign-in the panel started.
+    assert_eq!(
+        args("setup", r#"{"service":"gdrive","finish":true}"#),
+        ["setup", "--service", "gdrive", "--finish", "--json"]
+    );
+    let call = api_call("setup", br#"{"service":"gdrive","finish":true}"#).expect("gdrive");
+    assert!(call.stdin.is_empty());
+    let call = api_call(
+        "setup",
+        br#"{"service":"dropbox","finish":true,"code":"  aBc-123_x \t"}"#,
+    )
+    .expect("dropbox");
+    assert_eq!(
+        call.argv,
+        ["setup", "--service", "dropbox", "--finish", "--json"]
+    );
+    assert_eq!(&call.stdin[..], b"aBc-123_x\n");
+    assert!(
+        !call.argv.iter().any(|word| word.contains("aBc")),
+        "the code never goes into argv"
+    );
+    let call = api_call("setup", br#"{"service":"dropbox","no-browser":true}"#).expect("start");
+    assert!(call.stdin.is_empty());
+
+    // Match Decky's UTF-8 byte limit and Rust's Unicode White_Space trimming.
+    for (code, expected) in [
+        ("x".repeat(512), "x".repeat(512)),
+        ("\u{e9}".repeat(256), "\u{e9}".repeat(256)),
+        ("\u{2003}abc\u{3000}".into(), "abc".into()),
+        ("\u{1c}abc\u{1f}".into(), "\u{1c}abc\u{1f}".into()),
+    ] {
+        let body = serde_json::json!({"service":"dropbox","finish":true,"code":code});
+        let call = api_call("setup", body.to_string().as_bytes()).expect("valid code");
+        assert_eq!(&call.stdin[..], format!("{expected}\n").as_bytes());
+        assert_eq!(
+            call.argv,
+            ["setup", "--service", "dropbox", "--finish", "--json"]
+        );
+    }
+    for code in ["\u{e9}".repeat(257), "\u{1f600}".repeat(129)] {
+        refused(
+            "setup",
+            &serde_json::json!({"service":"dropbox","finish":true,"code":code}).to_string(),
+        );
+    }
+
+    refused("setup", r#"{"service":"dropbox","finish":true,"code":""}"#);
+    refused(
+        "setup",
+        r#"{"service":"dropbox","finish":true,"code":"   "}"#,
+    );
+    refused(
+        "setup",
+        r#"{"service":"dropbox","finish":true,"code":"a\nb"}"#,
+    );
+    refused(
+        "setup",
+        r#"{"service":"dropbox","finish":true,"code":"a\u0000b"}"#,
+    );
+    refused("setup", r#"{"service":"dropbox","finish":true,"code":7}"#);
+    refused(
+        "setup",
+        &serde_json::json!({"service":"dropbox","finish":true,"code":"x".repeat(513)}).to_string(),
+    );
+    refused(
+        "setup",
+        r#"{"service":"dropbox","no-browser":true,"code":"abc"}"#,
+    );
+    refused(
+        "setup",
+        r#"{"service":"gdrive","finish":true,"code":"abc"}"#,
+    );
+    refused("setup", r#"{"service":"gdrive","finish":false}"#);
+    refused("setup", r#"{"service":"nextcloud","finish":true}"#);
+    refused("status", r#"{"game":"g","code":"abc"}"#);
+}
+
+#[test]
+fn a_dropbox_finish_posted_to_the_server_runs_with_the_code_on_standard_input() {
+    let data = start(fake_run(Vec::new()));
+    let header = format!("{TOKEN_HEADER}: {}", token_in(&data.url));
+    let (status, body) = post(
+        data.port,
+        "/api/setup",
+        Some(header),
+        r#"{"service":"dropbox","finish":true,"code":"abc123"}"#,
+    );
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    let envelope: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(
+        envelope["data"]["argv"],
+        serde_json::json!(["setup", "--service", "dropbox", "--finish", "--json"])
+    );
+    assert_eq!(envelope["data"]["stdin"], "abc123\n");
+}
+
+#[test]
 fn a_body_that_is_not_a_json_object_is_refused() {
     refused("status", "[]");
     refused("status", "\"game\"");
@@ -663,8 +761,10 @@ fn panel_refuses_a_bad_port_and_stray_words() {
 
 /// The fake command runner: a `--json` envelope that echoes its arguments. `picture` writes
 /// `picture_bytes` to its `--out` file (an empty file for "no picture"); `status` with `game`
-/// `broken` prints no envelope.
-fn fake_run(picture_bytes: Vec<u8>) -> impl Fn(&[String]) -> (i32, Vec<u8>) + Send + 'static {
+/// `broken` prints no envelope. The envelope's `stdin` is what the command was given on it.
+fn fake_run(
+    picture_bytes: Vec<u8>,
+) -> impl Fn(&[String], &[u8]) -> (i32, Vec<u8>) + Send + 'static {
     fake_run_seen(picture_bytes, None)
 }
 
@@ -672,8 +772,8 @@ fn fake_run(picture_bytes: Vec<u8>) -> impl Fn(&[String]) -> (i32, Vec<u8>) + Se
 fn fake_run_seen(
     picture_bytes: Vec<u8>,
     seen: Option<mpsc::Sender<Vec<String>>>,
-) -> impl Fn(&[String]) -> (i32, Vec<u8>) + Send + 'static {
-    move |args: &[String]| {
+) -> impl Fn(&[String], &[u8]) -> (i32, Vec<u8>) + Send + 'static {
+    move |args: &[String], stdin: &[u8]| {
         if args[0] == "picture" {
             if let Some(seen) = &seen {
                 let _ = seen.send(args.to_vec());
@@ -689,7 +789,7 @@ fn fake_run_seen(
         let envelope = serde_json::json!({
             "ok": true,
             "command": args[0],
-            "data": { "argv": args },
+            "data": { "argv": args, "stdin": String::from_utf8_lossy(stdin) },
         });
         (0, envelope.to_string().into_bytes())
     }
@@ -703,7 +803,7 @@ const PANEL_DEADLINE: Duration = Duration::from_secs(60);
 
 /// Serve on port 0 in a thread; the announcement gives the port and the URL with the token.
 /// The thread serves until the test process ends.
-fn start(run: impl Fn(&[String]) -> (i32, Vec<u8>) + Send + Sync + 'static) -> PanelData {
+fn start(run: impl Fn(&[String], &[u8]) -> (i32, Vec<u8>) + Send + Sync + 'static) -> PanelData {
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
         let announce = |data: &PanelData| {
@@ -1072,7 +1172,7 @@ fn a_malformed_request_is_a_400_and_the_next_connection_is_still_served() {
 
 #[test]
 fn a_panicking_request_gets_500_and_the_server_serves_the_next_request() {
-    let server = start(|args| {
+    let server = start(|args, _stdin| {
         if args.get(1).map(String::as_str) == Some("panic") {
             panic!("scripted request panic");
         }
@@ -1107,7 +1207,7 @@ fn a_slow_request_does_not_block_another_connection() {
     let gate = Arc::new((Mutex::new(false), Condvar::new()));
     let slow_gate = Arc::clone(&gate);
     let (started, started_rx) = mpsc::channel();
-    let server = start(move |args| {
+    let server = start(move |args, _stdin| {
         if args.get(1).map(String::as_str) == Some("slow") {
             let _ = started.send(());
             let (lock, ready) = &*slow_gate;

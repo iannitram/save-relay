@@ -29,6 +29,7 @@
 //! save-relay game-files installed <app-id> --dest <dir> --state <dir> [--json]
 //! save-relay game-files cleanup  --state <dir> [--json]
 //! save-relay game-files manifest <app-id> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>] [--json]
+//! save-relay game-files publish  <app-id> <os> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>] [--json]
 //! save-relay help | --help | -h
 //! save-relay version | --version | -V
 //! ```
@@ -264,8 +265,8 @@ pub enum Command {
         port: Option<u16>,
         open: bool,
     },
-    /// #310, #485: `game-files plan|download|cleanup|manifest`, the installer engine from the
-    /// command line.
+    /// #310, #485, #328: `game-files plan|download|cleanup|manifest|publish`, the installer
+    /// engine from the command line.
     GameFiles(GameFilesCommand),
     Help,
     Version,
@@ -1076,6 +1077,7 @@ Commands:
   game-files installed <app-id> --dest <dir> --state <dir>
   game-files cleanup  --state <dir>
   game-files manifest <app-id> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>]
+  game-files publish  <app-id> <os> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>]
   setup   [nextcloud] (--server|--url) <url> --user <name> [--password-stdin] [--device <name>] [--root <folder>]
           (reads the app password from the first line of standard input)
   setup   (gdrive|dropbox | --service gdrive|dropbox) [--no-browser | --finish] [--device <name>] [--root <folder>]
@@ -1638,9 +1640,9 @@ fn panel_command(port: Option<u16>, open: bool, json: bool, stdout: &mut dyn Wri
         let mut sink = out.borrow_mut();
         let _ = writeln!(sink, "{line}");
     };
-    let run_line = |args: &[String]| -> (i32, Vec<u8>) {
+    let run_line = |args: &[String], mut stdin: &[u8]| -> (i32, Vec<u8>) {
         let mut captured = Vec::new();
-        let code = run(args, &mut std::io::empty(), &mut captured);
+        let code = run(args, &mut stdin, &mut captured);
         (code, captured)
     };
     match crate::panel::serve(port, open, &announce, &run_line) {
@@ -2197,11 +2199,24 @@ fn sign_in_accounts(cx: &Context) -> Result<BTreeSet<String>> {
 }
 
 fn sign_out(cx: &Context) -> Result<Outcome> {
+    let mut leftover: Vec<String> = Vec::new();
     for account in sign_in_accounts(cx)? {
-        cx.creds.delete(&account)?;
+        if cx.creds.delete(&account).is_err() {
+            leftover.push(account);
+        }
     }
-    clear_game_files_sign_in(cx.store, cx.creds)?;
+    if let Some(account) = clear_game_files_sign_in(cx.store, cx.creds)? {
+        leftover.push(account);
+    }
+    if !leftover.is_empty() {
+        return Err(Error::Credentials(format!(
+            "signed out, but the {} credential store still holds: {}",
+            cx.creds.kind(),
+            leftover.join(", ")
+        )));
+    }
     cx.store.clear_config()?;
+    cx.store.clear_all_mark_waiting()?;
     Ok(outcome(
         "sign-out",
         &serde_json::json!({}),
@@ -2273,6 +2288,7 @@ fn sync_off(cx: &Context) -> Result<Outcome> {
 
     cx.store.clear_config()?;
     cx.store.clear_all_push_waiting()?;
+    cx.store.clear_all_mark_waiting()?;
     cx.store.clear_all_sessions()?;
     cx.store.clear_all_pending()?;
 
@@ -2296,16 +2312,25 @@ fn sync_off_outcome() -> Outcome {
 }
 
 /// A new sign-in, or a sign-out, replaces what "turn off save sync" kept for game installs: the
-/// record's game-files account and the record. The delete is best effort, like ACNH's `signedIn`.
-fn clear_game_files_sign_in(store: &LocalStore, creds: &dyn CredentialStore) -> Result<()> {
+/// record's game-files account and the record. The delete is best effort, like ACNH's
+/// `signedIn`; the record is cleared regardless, and the account whose delete failed is
+/// returned, if any.
+fn clear_game_files_sign_in(
+    store: &LocalStore,
+    creds: &dyn CredentialStore,
+) -> Result<Option<String>> {
+    let mut leftover = None;
     if let Some(setup) = store.load_game_files_setup()? {
         if let Ok(service) = Service::from_server(&setup.server) {
             if let Ok(account) = service::game_files_account(service, &setup.user) {
-                let _ = creds.delete(&account);
+                if creds.delete(&account).is_err() {
+                    leftover = Some(account);
+                }
             }
         }
     }
-    store.clear_game_files_setup()
+    store.clear_game_files_setup()?;
+    Ok(leftover)
 }
 
 /// Switching service or account starts fresh (docs/adr/0002-storage-backends.md): the credentials
@@ -2517,7 +2542,7 @@ fn sign_in_client(
 fn sign_in_message(service: Service, pending: &Pending) -> String {
     match (service, &pending.user_code) {
         (Service::Gdrive, Some(code)) => format!(
-            "On a phone or computer, open {} and enter {code}. Then run setup --service gdrive --finish.",
+            "On a phone or computer, open {} and enter {code}. Then the panel finishes sign-in by itself; on the command line, run save-relay setup --service gdrive --finish.",
             pending.url
         ),
         _ => format!(

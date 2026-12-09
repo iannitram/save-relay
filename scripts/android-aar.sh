@@ -18,7 +18,7 @@
 #
 # The .aar holds one shared library, jni/arm64-v8a/libsave_relay.so: the JNI file
 # (bindings/android/src/main/cpp/save_relay_jni.c) linked with the static C interface
-# (`--no-default-features --features ffi`), named for SaveRelay.kt's System.loadLibrary("save_relay").
+# (`--no-default-features --features ffi`), named for SaveRelayLibrary.kt's default library name ("save_relay").
 # The Kotlin standard library is not inside: the app depends on it, as every Kotlin app does.
 set -euo pipefail
 
@@ -128,7 +128,8 @@ check() {
   local so="jni/$ABI/lib${LIB}.so"
   local f
   for f in AndroidManifest.xml classes.jar R.txt "$so" LICENSE NOTICE \
-           sources/kotlin/org/saverelay/SaveRelay.kt sources/kotlin/org/saverelay/SaveRelayHost.kt \
+           sources/kotlin/org/saverelay/SaveRelay.kt sources/kotlin/org/saverelay/SaveRelayLibrary.kt \
+           sources/kotlin/org/saverelay/SaveRelayHost.kt \
            sources/kotlin/org/saverelay/HttpUrlConnectionHost.kt sources/kotlin/org/saverelay/LoopbackSignIn.kt \
            sources/cpp/save_relay_jni.c sources/include/save_relay.h; do
     [ -f "$dir/$f" ] || die "the .aar lacks $f"
@@ -137,10 +138,10 @@ check() {
   grep -q 'package="org.saverelay"' "$dir/AndroidManifest.xml" || die "the manifest's package is not org.saverelay"
   grep -q "android:minSdkVersion=\"${MIN_SDK}\"" "$dir/AndroidManifest.xml" || die "the manifest's minSdkVersion is not ${MIN_SDK}"
 
-  # The name the wrapper loads is the file's name.
+  # The name the wrapper loads by default is the file's name.
   local loaded
-  loaded="$(sed -n 's/.*System\.loadLibrary("\([^"]*\)").*/\1/p' "$dir/sources/kotlin/org/saverelay/SaveRelay.kt")"
-  [ "$loaded" = "$LIB" ] || die "SaveRelay.kt loads \"$loaded\", the .aar carries lib${LIB}.so"
+  loaded="$(sed -n 's/.*const val DEFAULT_NAME = "\([^"]*\)".*/\1/p' "$dir/sources/kotlin/org/saverelay/SaveRelayLibrary.kt")"
+  [ "$loaded" = "$LIB" ] || die "SaveRelayLibrary.kt defaults to \"$loaded\", the .aar carries lib${LIB}.so"
   unzip -l "$dir/classes.jar" | grep -q 'org/saverelay/SaveRelay.class' || die "classes.jar lacks org/saverelay/SaveRelay.class"
   if unzip -l "$dir/classes.jar" | grep -q ' kotlin/'; then die "classes.jar carries the Kotlin standard library"; fi
 

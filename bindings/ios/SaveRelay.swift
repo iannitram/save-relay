@@ -171,6 +171,14 @@ private func withOptionalCString<T>(
     return value.withCString { body($0) }
 }
 
+/// The `expect_build_ids` argument of the `_expecting` C functions: a JSON array of the
+/// build ids, or null when there are none.
+private func jsonStringArray(_ items: [String]?) -> String? {
+    guard let items = items, !items.isEmpty else { return nil }
+    let quoted = items.map { "\"" + $0.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\"" }
+    return "[" + quoted.joined(separator: ",") + "]"
+}
+
 private func hostCredentialGet(
     _ userData: UnsafeMutableRawPointer!,
     _ account: UnsafePointer<CChar>!,
@@ -287,6 +295,9 @@ public final class SaveRelay {
     /// The `error.code` when another sync holds this game's lock past the 10-second wait, or
     /// another game-file download runs (class "retryable"; retry after a short wait).
     public static let errorBusy = "busy"
+    /// The `error.code` of a game-files answer when the manifest's `build_id` or
+    /// `nx_game_abi` is not one the caller expects (class "fatal").
+    public static let errorIncompatibleGameFiles = "incompatible_game_files"
 
     public let initialized: String
     /// Whether the native library accepted this instance's host. It refuses (error code "busy")
@@ -672,6 +683,124 @@ public final class SaveRelay {
                         takeString(
                             save_relay_game_files_download_legacy(
                                 appPointer, destPointer, statePointer, rootPointer))
+                    }
+                }
+            }
+        }
+    }
+
+    /// `gameFilesPlan` with build id and ABI expectations: `expectBuildIds` is the list of
+    /// build ids this host accepts (compared without regard to case; any one matching
+    /// passes), or nil for none; `expectAbi` is the runtime ABI this host accepts
+    /// (compared exactly), or nil for none.
+    public func gameFilesPlanExpecting(
+        appId: String?,
+        destDir: String?,
+        stateDir: String?,
+        expectBuildIds: [String]? = nil,
+        expectAbi: String? = nil
+    ) -> String {
+        withOptionalCString(appId) { appPointer in
+            withOptionalCString(destDir) { destPointer in
+                withOptionalCString(stateDir) { statePointer in
+                    withOptionalCString(jsonStringArray(expectBuildIds)) { expectBuildIdsPointer in
+                        withOptionalCString(expectAbi) { expectAbiPointer in
+                            takeString(
+                                save_relay_game_files_plan_expecting(
+                                    appPointer, destPointer, statePointer,
+                                    expectBuildIdsPointer, expectAbiPointer))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// `gameFilesDownload` with build id and ABI expectations: `expectBuildIds` is the
+    /// list of build ids this host accepts (compared without regard to case; any one
+    /// matching passes), or nil for none; `expectAbi` is the runtime ABI this host
+    /// accepts (compared exactly), or nil for none.
+    public func gameFilesDownloadExpecting(
+        appId: String?,
+        destDir: String?,
+        stateDir: String?,
+        expectBuildIds: [String]? = nil,
+        expectAbi: String? = nil
+    ) -> String {
+        withOptionalCString(appId) { appPointer in
+            withOptionalCString(destDir) { destPointer in
+                withOptionalCString(stateDir) { statePointer in
+                    withOptionalCString(jsonStringArray(expectBuildIds)) { expectBuildIdsPointer in
+                        withOptionalCString(expectAbi) { expectAbiPointer in
+                            takeString(
+                                save_relay_game_files_download_expecting(
+                                    appPointer, destPointer, statePointer,
+                                    expectBuildIdsPointer, expectAbiPointer))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// `gameFilesPlanLegacy` with build id and ABI expectations: `legacyRoot` names
+    /// the legacy folder; `expectBuildIds` is the list of build ids this host accepts
+    /// (compared without regard to case; any one matching passes), or nil for none;
+    /// `expectAbi` is the runtime ABI this host accepts (compared exactly), or nil
+    /// for none.
+    public func gameFilesPlanLegacyExpecting(
+        appId: String?,
+        destDir: String?,
+        stateDir: String?,
+        legacyRoot: String?,
+        expectBuildIds: [String]? = nil,
+        expectAbi: String? = nil
+    ) -> String {
+        withOptionalCString(appId) { appPointer in
+            withOptionalCString(destDir) { destPointer in
+                withOptionalCString(stateDir) { statePointer in
+                    withOptionalCString(legacyRoot) { rootPointer in
+                        withOptionalCString(jsonStringArray(expectBuildIds)) { expectBuildIdsPointer in
+                            withOptionalCString(expectAbi) { expectAbiPointer in
+                                takeString(
+                                    save_relay_game_files_plan_legacy_expecting(
+                                        appPointer, destPointer, statePointer,
+                                        rootPointer, expectBuildIdsPointer,
+                                        expectAbiPointer))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// `gameFilesDownloadLegacy` with build id and ABI expectations: `legacyRoot`
+    /// names the legacy folder; `expectBuildIds` is the list of build ids this
+    /// host accepts (compared without regard to case; any one matching passes),
+    /// or nil for none; `expectAbi` is the runtime ABI this host accepts
+    /// (compared exactly), or nil for none.
+    public func gameFilesDownloadLegacyExpecting(
+        appId: String?,
+        destDir: String?,
+        stateDir: String?,
+        legacyRoot: String?,
+        expectBuildIds: [String]? = nil,
+        expectAbi: String? = nil
+    ) -> String {
+        withOptionalCString(appId) { appPointer in
+            withOptionalCString(destDir) { destPointer in
+                withOptionalCString(stateDir) { statePointer in
+                    withOptionalCString(legacyRoot) { rootPointer in
+                        withOptionalCString(jsonStringArray(expectBuildIds)) { expectBuildIdsPointer in
+                            withOptionalCString(expectAbi) { expectAbiPointer in
+                                takeString(
+                                    save_relay_game_files_download_legacy_expecting(
+                                        appPointer, destPointer, statePointer,
+                                        rootPointer, expectBuildIdsPointer,
+                                        expectAbiPointer))
+                            }
+                        }
                     }
                 }
             }
