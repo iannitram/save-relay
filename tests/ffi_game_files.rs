@@ -1184,6 +1184,39 @@ fn installed_envelope(app: &CString, dest: &CString, state: &CString) -> Value {
 }
 
 #[test]
+fn ffi_installed_refuses_null_non_utf8_and_invalid_app_ids() {
+    let rig = rig("ffi-installed-arguments");
+    let (dest, state) = rig.folders("ios-two");
+    let app = c("ios-two");
+    let valid = [app.as_ptr(), dest.as_ptr(), state.as_ptr()];
+    let non_utf8 = CString::new(vec![0xff]).unwrap();
+    for (index, name) in ["app_id", "dest_dir", "state_dir"].into_iter().enumerate() {
+        for (bad, problem) in [
+            (std::ptr::null(), "is null"),
+            (non_utf8.as_ptr(), "is not valid UTF-8"),
+        ] {
+            let mut args = valid;
+            args[index] = bad;
+            let answer =
+                envelope(unsafe { save_relay_game_files_installed(args[0], args[1], args[2]) });
+            assert_eq!(answer["ok"], false, "{answer}");
+            assert_eq!(answer["command"], "game-files-installed", "{answer}");
+            assert_eq!(answer["error"]["code"], "usage", "{answer}");
+            assert_eq!(answer["error"]["class"], "fatal", "{answer}");
+            assert_eq!(answer["error"]["message"], format!("{name} {problem}"));
+        }
+    }
+    for bad_id in ["", "Bad/Id", "../escape", &"a".repeat(129)] {
+        let answer = installed_envelope(&c(bad_id), &dest, &state);
+        assert_eq!(answer["ok"], false, "{answer}");
+        assert_eq!(answer["error"]["code"], "usage", "{answer}");
+        assert_eq!(answer["error"]["class"], "fatal", "{answer}");
+    }
+    assert!(!rig.root.join("game").exists());
+    assert!(!rig.root.join("state").exists());
+}
+
+#[test]
 fn ffi_installed_matches_the_engine_for_ready_truncated_and_busy() {
     let rig = rig("ffi-installed");
     let (dest_c, state_c) = rig.folders("ios-two");
