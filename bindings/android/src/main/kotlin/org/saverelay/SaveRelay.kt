@@ -20,6 +20,10 @@ class SaveRelay(
     documents: String? = null,
     host: SaveRelayHost,
 ) : AutoCloseable {
+    init {
+        SaveRelayLibrary.ensureLoaded()
+    }
+
     /**
      * The answer of the native init. The library and this wrapper's own bookkeeping change the
      * current host under one lock, so several instances created at once agree with the library
@@ -466,12 +470,25 @@ class SaveRelay(
         const val FINAL_PUSH_TIMEOUT_MS = 3000
 
         /**
+         * Selects the native library name loaded on first use (by default
+         * [SaveRelayLibrary.DEFAULT_NAME], `"save_relay"`). Call before the first [SaveRelay] is
+         * created or [interfaceVersion] is called; for a game that links save-relay's JNI glue
+         * into its own native library (never also ship `libsave_relay.so`: two copies hold two
+         * hosts).
+         */
+        @JvmStatic
+        fun useLibrary(name: String) = SaveRelayLibrary.useLibrary(name)
+
+        /**
          * The version of the whole C interface (save sync and game files) the loaded native library
          * speaks; compare it with [INTERFACE_VERSION] at start-up, before creating a [SaveRelay],
          * and refuse a library that answers something else.
          */
         @JvmStatic
-        fun interfaceVersion(): Int = nativeInterfaceVersion()
+        fun interfaceVersion(): Int {
+            SaveRelayLibrary.ensureLoaded()
+            return nativeInterfaceVersion()
+        }
 
         @JvmStatic
         private external fun nativeInterfaceVersion(): Int
@@ -494,9 +511,5 @@ class SaveRelay(
 
         private val registry = Any()
         private var current: SaveRelay? = null
-
-        init {
-            System.loadLibrary("save_relay")
-        }
     }
 }
