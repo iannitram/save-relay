@@ -873,3 +873,204 @@ fn an_unknown_amount_of_free_space_checks_nothing() {
     let plan = engine::plan(&*s.source, APP, &s.dest, &s.state, &with_free(&s, None)).unwrap();
     assert_eq!(plan.bytes_free, None);
 }
+
+// ---------------------------------------------------------------------------------------
+// #486: refuse a manifest for another build id or runtime ABI before the first payload byte.
+// Ported from ACNH-Universal (MIT), `crates/core/tests/appgame_download.rs`
+// (`download_refuses_mismatched_build_id_or_abi`), commit
+// d088071a0c69674ad3d38ca55c1cb2a9a44c6b2e.
+// ---------------------------------------------------------------------------------------
+
+fn labeled_manifest(build_id: Option<&str>, abi: Option<&str>, big: &[u8]) -> Vec<u8> {
+    let mut value = serde_json::json!({
+        "version": 1,
+        "app_id": APP,
+        "files": [{"path": "big.bin", "size": big.len(), "sha256": sha(big)}],
+    });
+    if let Some(build_id) = build_id {
+        value["build_id"] = serde_json::Value::String(build_id.into());
+    }
+    if let Some(abi) = abi {
+        value["nx_game_abi"] = serde_json::Value::String(abi.into());
+    }
+    serde_json::to_vec(&value).unwrap()
+}
+
+fn set_labels(s: &Setup, build_id: Option<&str>, abi: Option<&str>) {
+    s.source.files.lock().unwrap().insert(
+        format!("game-files/{APP}/{OS}/manifest.json"),
+        labeled_manifest(build_id, abi, &s.big),
+    );
+}
+
+fn expectations(s: &Setup, build_ids: &[&str], abi: Option<&str>) -> Options {
+    Options {
+        expect_build_ids: build_ids.iter().map(|id| id.to_string()).collect(),
+        expect_abi: abi.map(str::to_string),
+        ..s.options.clone()
+    }
+}
+
+fn assert_only_the_manifest_was_read(s: &Setup) {
+    assert!(
+        s.source.fetches().is_empty(),
+        "no payload byte may be requested: {:?}",
+        s.source.fetches()
+    );
+    assert!(
+        s.source
+            .reads()
+            .iter()
+            .all(|path| path.ends_with("/manifest.json")),
+        "only the manifest may be read: {:?}",
+        s.source.reads()
+    );
+    assert_eq!(s.source.reads().len(), 1, "{:?}", s.source.reads());
+    assert!(!s.dest.exists(), "the destination must not be created");
+    assert!(!s.state.exists(), "the state folder must not be created");
+}
+
+#[test]
+fn a_mismatched_build_id_is_refused_by_plan_before_any_payload_or_folder() {
+    let s = setup("refuse-build-plan");
+    set_labels(&s, Some("OTHER_BUILD"), Some("abi-v1"));
+    let error = engine::plan(
+        &*s.source,
+        APP,
+        &s.dest,
+        &s.state,
+        &expectations(&s, &["THE_BUILD"], Some("abi-v1")),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, Error::IncompatibleGameFiles(_)),
+        "{error:?}"
+    );
+    assert_eq!(error.code(), "incompatible_game_files");
+    assert_eq!(error.class(), Class::Fatal);
+    let message = error.to_string();
+    assert!(message.contains("THE_BUILD"), "{message}");
+    assert!(message.contains("OTHER_BUILD"), "{message}");
+    assert_only_the_manifest_was_read(&s);
+}
+
+#[test]
+fn a_mismatched_abi_is_refused_by_run_before_any_payload_or_folder() {
+    let s = setup("refuse-abi-run");
+    set_labels(&s, Some("THE_BUILD"), Some("deadbeef0000"));
+    let error = run_options(&s, &expectations(&s, &["the_build"], Some("abi-v1"))).unwrap_err();
+    assert!(
+        matches!(error, Error::IncompatibleGameFiles(_)),
+        "{error:?}"
+    );
+    assert_eq!(error.code(), "incompatible_game_files");
+    assert_eq!(error.class(), Class::Fatal);
+    let message = error.to_string();
+    assert!(message.contains("abi-v1"), "{message}");
+    assert!(message.contains("deadbeef0000"), "{message}");
+    assert_only_the_manifest_was_read(&s);
+}
+
+#[test]
+fn a_missing_label_the_host_requires_is_refused_the_same_way() {
+    let s = setup("refuse-missing-build");
+    set_labels(&s, None, Some("abi-v1"));
+    let error = run_options(&s, &expectations(&s, &["THE_BUILD"], None)).unwrap_err();
+    assert!(
+        matches!(error, Error::IncompatibleGameFiles(_)),
+        "{error:?}"
+    );
+    assert_eq!(error.code(), "incompatible_game_files");
+    assert!(error.to_string().contains("THE_BUILD"), "{error}");
+    assert_only_the_manifest_was_read(&s);
+
+    let s = setup("refuse-missing-abi");
+    set_labels(&s, Some("THE_BUILD"), None);
+    let error = engine::plan(
+        &*s.source,
+        APP,
+        &s.dest,
+        &s.state,
+        &expectations(&s, &[], Some("abi-v1")),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, Error::IncompatibleGameFiles(_)),
+        "{error:?}"
+    );
+    assert_eq!(error.code(), "incompatible_game_files");
+    assert!(error.to_string().contains("abi-v1"), "{error}");
+    assert_only_the_manifest_was_read(&s);
+}
+
+#[test]
+fn a_matching_build_id_ignores_case_and_any_one_of_several_passes() {
+    let s = setup("accept-build");
+    set_labels(&s, Some("Build-ABC"), Some("abi-v1"));
+    let done = run_options(
+        &s,
+        &expectations(&s, &["other", "bUILD-abc"], Some("abi-v1")),
+    )
+    .unwrap();
+    assert_eq!(done.state, State::Complete);
+    assert_eq!(fs::read(s.dest.join("big.bin")).unwrap(), s.big);
+}
+
+#[test]
+fn plan_reports_the_manifests_labels_or_null_when_absent() {
+    let s = setup("plan-labels");
+    let plan = engine::plan(&*s.source, APP, &s.dest, &s.state, &s.options).unwrap();
+    assert_eq!(plan.build_id, None);
+    assert_eq!(plan.nx_game_abi, None);
+
+    set_labels(&s, Some("Build-ABC"), Some("abi-v1"));
+    let plan = engine::plan(&*s.source, APP, &s.dest, &s.state, &s.options).unwrap();
+    assert_eq!(plan.build_id.as_deref(), Some("Build-ABC"));
+    assert_eq!(plan.nx_game_abi.as_deref(), Some("abi-v1"));
+}
+
+/// The manifest is read before the run's folders are made (#486), but the observer still hears
+/// how a run that ends there ends: `error` for a refusal or a failed read, `cancelled` for a
+/// stop while waiting to retry the read (a C host's progress would otherwise stay `running`).
+#[test]
+fn a_run_that_ends_at_the_manifest_still_tells_the_observer() {
+    let s = setup("observe-refusal");
+    set_labels(&s, Some("OTHER_BUILD"), None);
+    let mut seen = Vec::new();
+    let error = engine::run(
+        &*s.source,
+        APP,
+        &s.dest,
+        &s.state,
+        &expectations(&s, &["THE_BUILD"], None),
+        &AtomicBool::new(false),
+        &mut |p| seen.push(p.state),
+    )
+    .unwrap_err();
+    assert_eq!(error.code(), "incompatible_game_files");
+    assert_eq!(seen.last(), Some(&State::Error), "{seen:?}");
+    assert_only_the_manifest_was_read(&s);
+
+    let s = setup("observe-stop");
+    *s.source.fail_reads.lock().unwrap() = 1;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopper = stop.clone();
+    let options = Options {
+        sleep: Arc::new(move |_| stopper.store(true, Ordering::SeqCst)),
+        ..s.options.clone()
+    };
+    let mut seen = Vec::new();
+    let done = engine::run(
+        &*s.source,
+        APP,
+        &s.dest,
+        &s.state,
+        &options,
+        &stop,
+        &mut |p| seen.push(p.state),
+    )
+    .unwrap();
+    assert_eq!(done.state, State::Cancelled);
+    assert_eq!(seen.last(), Some(&State::Cancelled), "{seen:?}");
+    assert!(s.source.fetches().is_empty());
+}

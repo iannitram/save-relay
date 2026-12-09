@@ -136,6 +136,7 @@ fn each_game_files_function_has_a_native_and_a_wrapper_in_both_languages() {
     for method in [
         "gameFilesPlan",
         "gameFilesDownload",
+        "gameFilesInstalled",
         "gameFilesPlanLegacy",
         "gameFilesDownloadLegacy",
         "gameFilesProgress",
@@ -668,4 +669,38 @@ class SaveRelay {
         "public func pull() -> String {\n    // save_relay_pull(nil, nil, nil)\n    return \"\"\n}\n",
     );
     assert!(!swift_body(&swift_commented, "public func pull(").contains("save_relay_pull("));
+}
+
+#[test]
+fn the_kotlin_wrapper_loads_the_default_library_lazily() {
+    let library_kt = without_comments(&read(
+        "bindings/android/src/main/kotlin/org/saverelay/SaveRelayLibrary.kt",
+    ));
+    let relay_kt = without_comments(&read(
+        "bindings/android/src/main/kotlin/org/saverelay/SaveRelay.kt",
+    ));
+    let aar_sh = read("scripts/android-aar.sh");
+
+    let default_name = library_kt
+        .split("const val DEFAULT_NAME")
+        .nth(1)
+        .expect("SaveRelayLibrary.kt lacks DEFAULT_NAME")
+        .split('"')
+        .nth(1)
+        .expect("SaveRelayLibrary.kt DEFAULT_NAME is not a string literal");
+    let aar_lib = aar_sh
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("LIB="))
+        .expect("scripts/android-aar.sh lacks LIB=")
+        .trim_matches('"');
+    assert_eq!(default_name, aar_lib);
+
+    assert!(
+        !relay_kt.contains("loadLibrary"),
+        "SaveRelay.kt must not call loadLibrary directly"
+    );
+    assert!(
+        relay_kt.matches("SaveRelayLibrary.ensureLoaded()").count() >= 2,
+        "SaveRelay.kt must call SaveRelayLibrary.ensureLoaded() in both init and interfaceVersion()"
+    );
 }

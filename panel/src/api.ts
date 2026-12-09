@@ -53,6 +53,8 @@ export interface SyncReport {
   held: Held | null;
   server_card: Card | null;
   local_card: Card | null;
+  /** The folder holding the local files this pull replaced (K6); `null` when none were. */
+  safety_copy: string | null;
 }
 
 export type ChoiceKind = "conflict" | "held";
@@ -87,6 +89,8 @@ export interface StatusData {
   pending: PendingChoice | null;
   /** A push on this machine has not yet left the saves in step (#365). */
   push_waiting?: boolean;
+  /** A checkpoint could not write this machine's open-elsewhere mark back (#490). */
+  mark_waiting?: boolean;
 }
 
 export interface HistoryEntry {
@@ -107,6 +111,8 @@ export interface WhereGame {
   game: string;
   held: Held | null;
   server: Side | null;
+  /** This machine's safety copies of the files pulls replaced (K6), newest first. */
+  safety_copies: string[];
 }
 
 export interface WhereData {
@@ -121,6 +127,20 @@ export interface RestoreData {
   backup: string | null;
   counts: Counts;
   message: string;
+  /** The folder holding the local files this restore replaced, as they were (K6); null when
+   * nothing was replaced. */
+  safety_copy: string | null;
+}
+
+/** `data` of `setup` (src/api.rs `SetupData`): never the password or a token. */
+export interface SetupData {
+  service: string;
+  server: string;
+  /** For Google Drive and Dropbox, the account's e-mail address. */
+  user: string;
+  device: string;
+  root: string;
+  credential_store: string;
 }
 
 /** `data` of `setup --no-browser`: show `url` as a QR code and `code` as text. */

@@ -57,6 +57,9 @@ pub enum Resolve {
     KeepLocal,
 }
 
+/// How many safety copies of replaced saves a pull keeps per game (K6).
+pub const SAFETY_KEEP: usize = 3;
+
 /// Before Play (M1, M3, M5, M11). Read the server state, then the mark when reachable
 /// (`read_mark`: no file, or one that does not parse, is no mark), then
 /// `plan::decide_with_mark(Intent::Launch, ..)`: Noop; Adopt (record
@@ -201,6 +204,7 @@ fn sync(
         message: "No saves transferred.".into(),
     };
     let mut held = None;
+    let mut safety_copy = None;
     // The entry `state.json` names once this command is done; `None` without a server state.
     let mut server_entry = state.as_ref().map(|state| state.entry.clone());
     let folder = canonical_saves_folder(&game.saves_dir);
@@ -257,7 +261,10 @@ fn sync(
             })?;
             let files = if decision == Decision::Pull {
                 let wanted = transfer::without_reserved(&state.save_set());
-                let counts = transfer::download_entry(
+                // K6: the replaced files are kept first, and a save the game writes meanwhile
+                // stops the pull with nothing replaced.
+                let root = store.safety_root(id);
+                let (counts, copy, leftovers) = transfer::download_entry_guarded(
                     s.remote,
                     &s.layout,
                     id,
@@ -265,7 +272,16 @@ fn sync(
                     &wanted,
                     &game.saves_dir,
                     &local,
+                    transfer::Safety {
+                        root: &root,
+                        now: s.now,
+                    },
                 )?;
+                if copy.is_some() {
+                    store.prune_safety(id, SAFETY_KEEP);
+                }
+                safety_copy = copy.map(|dir| dir.display().to_string());
+                found.notes.extend(leftovers);
                 data.counts.downloaded = counts.downloaded;
                 data.counts.deleted = counts.deleted;
                 data.action = Action::Pulled;
@@ -321,7 +337,9 @@ fn sync(
                 if error == Error::Changed
                     && claim_looks_stranded(s, id, revision, &pre, state.as_ref())
                 {
-                    return Err(Error::ChangedRepair(format!("another machine changed the saves on the server meanwhile; if a revision claim was stranded, inspect it with `save-relay repair {id}`")));
+                    return Err(Error::ChangedRepair(format!(
+                        "another machine changed the saves on the server meanwhile; if a revision claim was stranded, inspect it with `save-relay repair {id}`"
+                    )));
                 }
                 return Err(error);
             }
@@ -377,7 +395,7 @@ fn sync(
         let outcome = match (intent, ending) {
             (Intent::Launch, _) => write_mark(s, id, data.revision),
             (Intent::Exit, Ending::Quit) => clear_mark(s, id),
-            (Intent::Exit, Ending::Checkpoint) => keep_mark(s, id, data.revision),
+            (Intent::Exit, Ending::Checkpoint) => keep_mark(s, store, id, data.revision),
         };
         if let Err(error) = outcome {
             let verb = match (intent, ending) {
@@ -386,6 +404,15 @@ fn sync(
             };
             // The saves are already in step; the mark is advice, so this is not the command's error.
             data.message = format!("{} Could not {verb} playing.json: {error}.", data.message);
+        }
+        // A quit ends the game, so a mark a checkpoint left waiting is no longer wanted (#490).
+        if (intent, ending) == (Intent::Exit, Ending::Quit) {
+            if let Err(error) = store.clear_mark_waiting(id) {
+                data.message = format!(
+                    "{} Could not clear the mark-waiting flag: {error}.",
+                    data.message
+                );
+            }
         }
         // The playtime start follows the mark (M14): a launch that synced starts the session, an
         // exit that synced ends it. Not the command's error either.
@@ -425,6 +452,7 @@ fn sync(
         held,
         server_card,
         local_card,
+        safety_copy,
     })
 }
 
@@ -652,16 +680,153 @@ fn clear_mark(s: &Session, game: &str) -> Result<()> {
     }
 }
 
-/// After a checkpoint that synced: this device's mark stays as it is. When no mark is there (it
-/// was removed meanwhile, or does not parse, which `read_mark` counts as none), this device's is
-/// written back, so the game still reads as open here. Another machine's mark and an unreachable
-/// server are left alone.
-fn keep_mark(s: &Session, game: &str, revision: Option<u64>) -> Result<()> {
-    match read_mark(s, game) {
-        Ok(None) => write_mark(s, game, revision),
-        Ok(Some(_)) | Err(Error::Unreachable(_)) => Ok(()),
-        Err(error) => Err(error),
+/// After a checkpoint that synced (#490): this device's mark stays as it is. When no mark is
+/// there, this device's is written back with ACNH's conditional write (`Precondition::Absent`,
+/// read and retry twice), unless another machine has pushed a newer revision (`moved_on`). Another
+/// machine's mark is left alone. A settled outcome clears the mark-waiting flag; a failed write or
+/// an unreachable server raises it for `remark`, but the push result itself is unchanged.
+fn keep_mark(s: &Session, store: &LocalStore, game: &str, revision: Option<u64>) -> Result<()> {
+    match keep_or_write_mark(s, store, game, revision) {
+        Ok(_) => {
+            let _ = store.clear_mark_waiting(game);
+            Ok(())
+        }
+        Err(Error::Unreachable(_)) => {
+            // Today this dropped the mark; the flag remembers it for `remark` (#490).
+            let _ = store.mark_mark_waiting(game, s.now);
+            Ok(())
+        }
+        Err(error) => {
+            let _ = store.mark_mark_waiting(game, s.now);
+            Err(error)
+        }
     }
+}
+
+/// A delayed write of this machine's open-elsewhere mark, ported from ACNH's `remark()` and the
+/// runtime's `resume()` (#490). It runs only when a checkpoint left the mark waiting: it writes
+/// the mark with `write_mark_absent`, checks `moved_on` first, and clears the mark-waiting flag on
+/// `Kept`, `Elsewhere` or `MovedOn`. An unreachable server or a failed write keeps the flag for the
+/// next try.
+pub fn remark(s: &Session, game: &str, store: &LocalStore) -> Result<RemarkOutcome> {
+    if !store.mark_waiting(game) {
+        return Ok(RemarkOutcome::NotWaiting);
+    }
+    let _lock = crate::lock::acquire(&store.dirs().data, game)?;
+    if !store.mark_waiting(game) {
+        return Ok(RemarkOutcome::NotWaiting);
+    }
+    let revision_read = store.load_last(game)?.map(|last| last.revision);
+    let hold = keep_or_write_mark(s, store, game, revision_read)?;
+    store.clear_mark_waiting(game)?;
+    Ok(match hold {
+        MarkHold::Kept => RemarkOutcome::Kept,
+        MarkHold::Elsewhere => RemarkOutcome::Elsewhere,
+        MarkHold::MovedOn => RemarkOutcome::MovedOn,
+    })
+}
+
+/// What happened to this machine's open-elsewhere mark in a delayed write (#490).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MarkHold {
+    /// This machine's mark is on the server (written now, or already there).
+    Kept,
+    /// Another machine's mark is there; it was left alone.
+    Elsewhere,
+    /// Another machine pushed a newer revision; nothing was written.
+    MovedOn,
+}
+
+/// The result of `remark` (#490).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemarkOutcome {
+    /// The mark-waiting flag was not set: nothing to do.
+    NotWaiting,
+    /// This machine's mark is on the server.
+    Kept,
+    /// Another machine's mark is there; it was left alone.
+    Elsewhere,
+    /// Another machine pushed a newer revision; nothing was written.
+    MovedOn,
+}
+
+/// The mark logic shared by `keep_mark` and `remark` (#490): leave another machine's mark, leave
+/// this machine's own mark as it is, and only write a missing one when the server has not moved on.
+fn keep_or_write_mark(
+    s: &Session,
+    store: &LocalStore,
+    game: &str,
+    revision_read: Option<u64>,
+) -> Result<MarkHold> {
+    match read_mark(s, game)? {
+        Some(mark) => Ok(if presence::check(Some(&mark), &s.device) == Hold::Mine {
+            MarkHold::Kept
+        } else {
+            MarkHold::Elsewhere
+        }),
+        None => {
+            if moved_on(s, game, store)? {
+                return Ok(MarkHold::MovedOn);
+            }
+            write_mark_absent(s, game, revision_read)
+        }
+    }
+}
+
+/// ACNH's moved-on check (#490): another machine has pushed a revision newer than the one this
+/// machine last synced (or any revision when this machine has never synced), so a delayed mark
+/// write must not happen. An unreachable server is an error, so the caller keeps the mark-waiting
+/// flag.
+fn moved_on(s: &Session, game: &str, store: &LocalStore) -> Result<bool> {
+    let last_rev = store.load_last(game)?.map_or(0, |last| last.revision);
+    let (state, _, reachable) = read_server(s, game)?;
+    if !reachable {
+        return Err(Error::Unreachable(format!(
+            "cannot check whether {game} moved on"
+        )));
+    }
+    Ok(state.is_some_and(|state| state.revision > last_rev))
+}
+
+/// ACNH's conditional write (#490): read `playing.json`, `ensure_dir`, then `put` with
+/// `Precondition::Absent`, tried twice and re-reading each time, so a mark another machine writes
+/// between the read and the write survives and two devices racing leave exactly one mark.
+fn write_mark_absent(s: &Session, game: &str, revision_read: Option<u64>) -> Result<MarkHold> {
+    let mark = Mark {
+        format: presence::FORMAT,
+        device: s.device.clone(),
+        since: stamp::rfc3339(s.now),
+        revision_read,
+    };
+    let path = s.layout.playing_path(game);
+    for _ in 0..2 {
+        match s.remote.get(&path) {
+            Ok((bytes, _)) => {
+                let parsed = std::str::from_utf8(&bytes)
+                    .ok()
+                    .and_then(|text| Mark::from_json(text).ok());
+                return Ok(
+                    if presence::check(parsed.as_ref(), &s.device) == Hold::Mine {
+                        MarkHold::Kept
+                    } else {
+                        MarkHold::Elsewhere
+                    },
+                );
+            }
+            Err(Error::NotFound(_)) => {}
+            Err(error) => return Err(error),
+        }
+        ensure_dir(s.remote, &s.layout.game_dir(game))?;
+        match s
+            .remote
+            .put(&path, mark.to_json().as_bytes(), &Precondition::Absent)
+        {
+            Ok(_) => return Ok(MarkHold::Kept),
+            Err(Error::Changed) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(MarkHold::Elsewhere)
 }
 
 fn server_side(state: &ServerState) -> Side {
@@ -1108,6 +1273,7 @@ pub fn status(s: &Session, game: &Game, store: &LocalStore) -> Result<StatusData
         held,
         pending: store.load_pending(id)?,
         push_waiting: store.push_waiting(id),
+        mark_waiting: store.mark_waiting(id),
     })
 }
 
@@ -1442,6 +1608,16 @@ pub fn restore(s: &Session, game: &Game, store: &LocalStore, entry: &str) -> Res
         &game.saves_dir,
         &local,
     )?;
+    // K6: the safety copy and the game-write check run before the server is touched, so a
+    // restore that would be refused leaves the server's state and history unchanged.
+    let safety_root = store.safety_root(id);
+    let guarded = transfer::preflight(
+        &staged,
+        transfer::Safety {
+            root: &safety_root,
+            now: s.now,
+        },
+    )?;
     let mut taken = listed;
     let mut counts = transfer::Counts::default();
     // Notes from the backup's card (sidecar, picture, a failed card write); never an error.
@@ -1479,9 +1655,13 @@ pub fn restore(s: &Session, game: &Game, store: &LocalStore, entry: &str) -> Res
         files: wanted.files.clone(),
     };
     write_state(s, Some(store), id, revision, &new_entry, &next, &pre)?;
-    let downloaded = transfer::commit_staged(staged)?;
+    let (downloaded, copy, leftovers) = transfer::commit_staged_prepared(staged, guarded)?;
+    if copy.is_some() {
+        store.prune_safety(id, SAFETY_KEEP);
+    }
     counts.downloaded = downloaded.downloaded;
     counts.deleted = downloaded.deleted;
+    notes.extend(leftovers);
     record_sync(s, store, id, revision, &wanted, &game.saves_dir)?;
     prune_after_publish(s, id, backup.as_deref(), &new_entry, revision);
     let mut message = format!("Restored {entry} as revision {revision}.");
@@ -1496,6 +1676,7 @@ pub fn restore(s: &Session, game: &Game, store: &LocalStore, entry: &str) -> Res
         new_entry,
         backup,
         counts,
+        safety_copy: copy.map(|dir| dir.display().to_string()),
     })
 }
 
@@ -1518,6 +1699,7 @@ pub fn where_open(s: &Session, games: &[String]) -> Result<WhereData> {
             game: game.clone(),
             held,
             server: state.as_ref().map(server_side),
+            safety_copies: Vec::new(),
         });
     }
     Ok(WhereData { games: rows })
