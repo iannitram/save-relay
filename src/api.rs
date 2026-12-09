@@ -127,6 +127,10 @@ pub struct StatusData {
     /// sends them first, or asks (#365).
     #[serde(default)]
     pub push_waiting: bool,
+    /// A checkpoint could not write this machine's open-elsewhere mark back (the write failed,
+    /// or the server was unreachable), so a later `remark` or checkpoint writes it (#490).
+    #[serde(default)]
+    pub mark_waiting: bool,
 }
 
 /// One row of `history`.

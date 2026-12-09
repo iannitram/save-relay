@@ -247,6 +247,73 @@ class SaveRelay(
         }
 
     /**
+     * [gameFilesPlan] with build id and ABI expectations: `expectBuildIds` is the list of
+     * build ids this host accepts (compared without regard to case; any one matching
+     * passes), or null for none; `expectAbi` is the runtime ABI this host accepts
+     * (compared exactly), or null for none.
+     */
+    fun gameFilesPlanExpecting(
+        appId: String?,
+        destDir: String?,
+        stateDir: String?,
+        expectBuildIds: List<String>? = null,
+        expectAbi: String? = null,
+    ): String =
+        take(nativeGameFilesPlanExpecting(appId, destDir, stateDir, jsonStringArray(expectBuildIds), expectAbi))
+
+    /**
+     * [gameFilesDownload] with build id and ABI expectations: `expectBuildIds` is the
+     * list of build ids this host accepts (compared without regard to case; any one
+     * matching passes), or null for none; `expectAbi` is the runtime ABI this host
+     * accepts (compared exactly), or null for none.
+     */
+    fun gameFilesDownloadExpecting(
+        appId: String?,
+        destDir: String?,
+        stateDir: String?,
+        expectBuildIds: List<String>? = null,
+        expectAbi: String? = null,
+    ): String =
+        trackedDownload("game-files-download") {
+            take(nativeGameFilesDownloadExpecting(appId, destDir, stateDir, jsonStringArray(expectBuildIds), expectAbi))
+        }
+
+    /**
+     * [gameFilesPlanLegacy] with build id and ABI expectations: `legacyRoot` names the
+     * legacy folder, `expectBuildIds` is the list of build ids this host accepts (compared
+     * without regard to case; any one matching passes), or null for none; `expectAbi`
+     * is the runtime ABI this host accepts (compared exactly), or null for none.
+     */
+    fun gameFilesPlanLegacyExpecting(
+        appId: String?,
+        destDir: String?,
+        stateDir: String?,
+        legacyRoot: String?,
+        expectBuildIds: List<String>? = null,
+        expectAbi: String? = null,
+    ): String =
+        take(nativeGameFilesPlanLegacyExpecting(appId, destDir, stateDir, legacyRoot, jsonStringArray(expectBuildIds), expectAbi))
+
+    /**
+     * [gameFilesDownloadLegacy] with build id and ABI expectations: `legacyRoot` names
+     * the legacy folder, `expectBuildIds` is the list of build ids this host accepts
+     * (compared without regard to case; any one matching passes), or null for none;
+     * `expectAbi` is the runtime ABI this host accepts (compared exactly), or null for
+     * none.
+     */
+    fun gameFilesDownloadLegacyExpecting(
+        appId: String?,
+        destDir: String?,
+        stateDir: String?,
+        legacyRoot: String?,
+        expectBuildIds: List<String>? = null,
+        expectAbi: String? = null,
+    ): String =
+        trackedDownload("game-files-download") {
+            take(nativeGameFilesDownloadLegacyExpecting(appId, destDir, stateDir, legacyRoot, jsonStringArray(expectBuildIds), expectAbi))
+        }
+
+    /**
      * The latest progress of the running or last download (`data` is null before any): `state`
      * (`running`, `complete`, `cancelled` or `error`), `app_id`, `files_done`, `files_total`,
      * `bytes_done`, `bytes_total`, `current`. Returns at once; poll about twice a second from a
@@ -302,6 +369,15 @@ class SaveRelay(
             }
         }
         releaseHost()
+    }
+
+    /** The `expect_build_ids` argument of the `_expecting` externals: a JSON array of the
+     * build ids, or null when there are none. */
+    private fun jsonStringArray(items: List<String>?): String? {
+        if (items == null || items.isEmpty()) return null
+        return "[" + items.joinToString(",") { item ->
+            "\"" + item.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+        } + "]"
     }
 
     /** Runs a download call, counting it so [close] cannot release the host under it. */
@@ -447,6 +523,40 @@ class SaveRelay(
         legacyRoot: String?,
     ): Long
 
+    private external fun nativeGameFilesPlanExpecting(
+        appId: String?,
+        destDir: String?,
+        stateDir: String?,
+        expectBuildIds: String?,
+        expectAbi: String?,
+    ): Long
+
+    private external fun nativeGameFilesDownloadExpecting(
+        appId: String?,
+        destDir: String?,
+        stateDir: String?,
+        expectBuildIds: String?,
+        expectAbi: String?,
+    ): Long
+
+    private external fun nativeGameFilesPlanLegacyExpecting(
+        appId: String?,
+        destDir: String?,
+        stateDir: String?,
+        legacyRoot: String?,
+        expectBuildIds: String?,
+        expectAbi: String?,
+    ): Long
+
+    private external fun nativeGameFilesDownloadLegacyExpecting(
+        appId: String?,
+        destDir: String?,
+        stateDir: String?,
+        legacyRoot: String?,
+        expectBuildIds: String?,
+        expectAbi: String?,
+    ): Long
+
     private external fun nativeGameFilesProgress(): Long
 
     private external fun nativeGameFilesCancel(): Long
@@ -505,6 +615,12 @@ class SaveRelay(
          * another game-file download runs (`class` is `retryable`; retry after a short wait).
          */
         const val ERROR_BUSY = "busy"
+
+        /**
+         * The `error.code` of a game-files answer when the manifest's `build_id` or
+         * `nx_game_abi` is not one the caller expects (class "fatal").
+         */
+        const val ERROR_INCOMPATIBLE_GAME_FILES = "incompatible_game_files"
 
         /** How often [close] repeats its cancel while it waits for a download to return. */
         private const val CANCEL_REPEAT_MS = 200L

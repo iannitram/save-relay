@@ -150,7 +150,11 @@ beforeEach(() => {
   document.body.appendChild(headerBtn);
   document.body.appendChild(container);
   root = createRoot(container);
-  sim.run.mockImplementation(async (command: string, args: { game?: string }) => {
+  sim.run.mockImplementation(async (command: string, args: { game?: string; finish?: boolean }) => {
+    // #447: after `setup --no-browser`, the panel calls `setup --finish`, which the CLI keeps
+    // polling (Google) until the code is entered on the phone. Answer "still waiting" by never
+    // resolving, so the QR stays on screen while waiting.
+    if (command === "setup" && args.finish) return new Promise<string>(() => {});
     const fixture = command === "where" ? where
       : command === "history" ? history
       : command === "steam-games" ? steamGames
@@ -298,11 +302,12 @@ describe("Steam navigation tree drives every panel control directly (#475, Desig
     expect(steamFocusId()).toBe("back");
     expect(ringedFocusId()).toBe("back");
 
-    // Down to Google Drive, A triggers setup exactly once.
+    // Down to Google Drive, A starts the sign-in exactly once (the start `setup`, not the
+    // `setup --finish` the panel keeps polling while waiting).
     await steamPress(DIR_DOWN);
     expect(steamFocusId()).toBe("gdrive");
     await steamPress(OK);
-    expect(sim.run.mock.calls.filter(([cmd]) => cmd === "setup")).toEqual([
+    expect(sim.run.mock.calls.filter(([cmd, args]) => cmd === "setup" && !args.finish)).toEqual([
       ["setup", { service: "gdrive", "no-browser": true }],
     ]);
     expect(container.querySelector('svg[role="img"]')).not.toBeNull();

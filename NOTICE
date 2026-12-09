@@ -32,6 +32,13 @@ addresses, and the hub's byte streams (renamed from `Transport` to `Stream`), po
 from crates/core/src/hub.rs and crates/core/src/hub/host.rs at commit
 5d403cb8482ff1f558d18790abf856a815b4292d;
 tests/hub_home_network.rs from crates/core/tests/hub_home_network.rs.
+
+Used in src/hub/discover.rs (the hub's mDNS announce and discover, #433 piece 2):
+`announce`, `discover`, `Announcement` and the daemon guard, ported from
+crates/core/src/hub.rs and crates/core/src/hub/tests.rs at commit
+d088071a0c69674ad3d38ca55c1cb2a9a44c6b2e, with one service for every app and the
+app id, hub name and HostOs targets in TXT; tests/hub_discover.rs from
+crates/core/tests/hub_discover.rs.
 Used in src/hub/peers.rs (the paired-devices file, from crates/core/src/hub.rs) and
 src/hub/session.rs (the hub's pairing window, from crates/core/src/hub/pair.rs, ACNH
 #822), at the same commit. Used in src/hub/pair.rs: the pairing exchange by numeric

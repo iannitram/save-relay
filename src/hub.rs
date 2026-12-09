@@ -13,6 +13,8 @@
 //! - `stream`: the byte stream every hub protocol runs over (`Stream`), a TCP one that refuses a
 //!   peer outside the home network before a byte is sent (`TcpHubStream`), and an in-memory pair
 //!   for tests (`MemoryHubStream`).
+//! - `discover`: announce a hub, and find one, over mDNS: one service for every app, the app id
+//!   in the TXT record (`announce`, `discover`, `SERVICE`).
 //! - `peers`: the devices this one paired with (`peers.json` in a folder the app names, private,
 //!   keys wiped from memory once used).
 //! - `session`: a hub's pairing window (`PairingSession`: open five minutes, one attempt at a
@@ -35,6 +37,7 @@
 //! a peer; both are code `hub`, and a message never carries a key or a file's bytes.
 
 pub mod channel;
+pub mod discover;
 pub mod host;
 pub mod net;
 pub mod pair;
@@ -48,6 +51,7 @@ pub use channel::{
     handshake, handshake_device_in, handshake_hub_in, handshake_peer, transfer_error, Channel,
     ChannelWire, CHUNK_SIZE, SAVE_RELAY_CHANNEL_TAG,
 };
+pub use discover::{announce, discover, Announcement, Found, SERVICE};
 pub use host::{HostStatus, RequestHook, RequestRecord};
 pub use net::{is_home_network, local_home_address, local_tailnet_address, pick_listen_addresses};
 pub use pair::{
