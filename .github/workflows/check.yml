@@ -435,7 +435,10 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ matrix.os == 'macos-latest' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS"]') || matrix.os }}
+    # Plain `matrix.os`, NOT the self-hosted expression the other jobs use: this job swaps the
+    # default keychain on macOS, and the Mac mini runners belong to the owner's own account, so the
+    # macOS leg stays on GitHub's hosted, disposable runner (owner's machine, PM ruling 2026-12-09).
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
@@ -476,8 +479,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # This leg may run on a self-hosted Mac whose user keychain is the owner's real one: record
-          # the default keychain and the search list first, so the last step can put both back.
+          # This leg runs on GitHub's hosted macOS only (see runs-on above), never on the owner's Mac.
+          # Still record the default keychain and the search list first, so the last step puts both
+          # back and a re-run on a reused machine finds nothing changed.
           security default-keychain -d user \
             | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//' > "$RUNNER_TEMP/default-keychain.txt"
           security list-keychains -d user \
@@ -495,7 +499,7 @@ jobs:
         if: runner.os == 'macOS'
         run: cargo test --locked --features keyring --lib -- --ignored keyring_round_trip
       - name: Restore the user keychain and delete the throwaway (macOS)
-        # Runs even when an earlier step failed or was cancelled. Nothing here may stop the rest:
+        # Hosted runners are disposable, but put things back anyway. Runs even when an earlier step failed or was cancelled. Nothing here may stop the rest:
         # the search list goes back first (the default must be in it), then the default, and the
         # throwaway is deleted only if it exists.
         if: always() && runner.os == 'macOS'
