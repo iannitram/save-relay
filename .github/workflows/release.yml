@@ -558,7 +558,8 @@ jobs:
       - name: The hub subcommand is in this build (Linux)
         # #613: releases build with `--features hub`. The `hub` subcommand lands with a later
         # PR, so while it is absent (the CLI answers "unknown command 'hub'") this warns
-        # instead of failing; once it is there, `hub --help` must exit 0.
+        # instead of failing; once it is there, `hub --help` must exit 0 or name the hub's own
+        # subcommands ("unknown hub command ...: use publish" means the dispatcher is built in).
         if: matrix.target == 'x86_64-unknown-linux-musl'
         shell: bash
         working-directory: download
@@ -566,6 +567,9 @@ jobs:
           set -euo pipefail
           if out="$(./"$ASSET" hub --help 2>&1)"; then
             echo "the hub subcommand is in this build"
+          elif grep -qF "unknown hub command" <<<"$out"; then
+            # the `hub` dispatcher is there (#593's `hub publish`) but has no --help yet
+            echo "the hub subcommand is in this build (no hub --help yet): $out"
           elif grep -qF "unknown command 'hub'" <<<"$out"; then
             echo "::warning::the hub subcommand is not in this build yet"
           else
