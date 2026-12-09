@@ -10,7 +10,7 @@ save-relay's one contract for 3DS saves (#393). The console app (#341, `3ds/`), 
 
 Rulings of 2026-12-05 by the owner and the PM, recorded on #341, #393, Azahar-Universal #4, #6, #22 and #23.
 
-1. **One relay game per title.** The game id is `3ds-<title id>`, the title id as 16 lowercase hex digits (`3ds-00040000000abc00`). Only application titles (high half `00040000`) have one. Update (`0004000e`) and DLC (`0004008c`) title ids are refused: they carry no save. Any other high half is refused too, demos (`00040002`) included: they are after 1.0 (PM ruling 2026-12-05), because a demo's save rarely carries over to the full game and a demo has its own title id.
+1. **One relay game per title.** The game id is `3ds-<title id>`, the title id as 16 lowercase hex digits (`3ds-00040000e00abc00`). Only application titles (high half `00040000`) have one. Update (`0004000e`) and DLC (`0004008c`) title ids are refused: they carry no save. Any other high half is refused too, demos (`00040002`) included: they are after 1.0 (PM ruling 2026-12-05), because a demo's save rarely carries over to the full game and a demo has its own title id.
 2. **Two kinds of file in the save set:**
    - `savedata/<path>`: the files of the title's save data archive. On Azahar they live in `sdmc/Nintendo 3DS/<32 zeros>/<32 zeros>/title/00040000/<title id low>/data/00000001/`.
    - `extdata/<extdata id, 8 lowercase hex>/<path>`: the files of the title's extdata archive. On Azahar they are the files of `user/` in the title's extdata folder.
@@ -22,7 +22,7 @@ Rulings of 2026-12-05 by the owner and the PM, recorded on #341, #393, Azahar-Un
 
    A pull into a device without the save's metadata is refused with "start the game once": the values are the ones the game passed when it formatted its save, and without the file Azahar's `Format` deletes `00000001/`, pulled files and all. When the device has no extdata folder at all for the title, the save is pulled and the extdata waits and is retried on every later sync. An extdata folder without its `metadata` is refused.
 4. **The extdata id.** By default it is the title id's low half shifted right by 8 (the unique id), as Azahar's own "Open extra data" menu and console save managers use. A client that can read the title's exheader passes the exheader's id instead; a title with more than one gets one `extdata/<id>/` folder for each (Azahar-Universal #4). Refused: `0`, anything over 32 bits, and `0xF0000000` and up (shared and system extdata, never synced). When the set's extdata id is not the one this device expects for the title, the pull is refused and the message names both ids.
-5. **First sync.** A title's first sync on a device (no last-synced record for that title there) prefers the service's copy whenever one exists; the local save goes to the backups. After that, the 3DS route's conflict rule applies: newest wins, the older copy is kept as a restorable backup (#300, Q9; SPEC M21). In the engine's words: on a `Conflict` with no last-synced record, the client passes `Resolve::KeepServer`, which uploads the local save as a history entry before it pulls.
+5. **First sync.** A title's first sync on a device (no last-synced record for that title there) prefers the service's copy whenever one exists; the local save goes to the backups. After that, the 3DS route's conflict rule applies: newest wins, the older copy is kept as a restorable backup (#300, Q9; SPEC M21). In the engine's words: on a `Conflict` with no last-synced record, the client passes `Resolve::KeepServer`, which uploads the local save as a history entry before it pulls. **A tie goes to the service's copy** too, so the local copy goes to the backups (PM ruling on #428). The rule is code: `threeds::tie` (`newest_wins(local, service)` on two times, `resolve_conflict(&report)` on the engine's `Conflict` report). The console app and the Azahar fork must call this one rule, never their own.
 6. **The manifest.** Format `"2"` (a string, as `Manifest` writes it), `saves_from: "launcher"` with `saves: {}`, `include: ["savedata/**", "extdata/**"]` (either order), `exclude: []`, `strict_scope: true`. `threeds::layout::manifest` builds it.
 7. **Hashing and JSON exactly as `scan` does.** SHA-256 of the raw bytes as 64 lowercase hex digits, `size` in bytes, `mtime` in whole seconds, files sorted by the bytes of their UTF-8 path, any path segment starting `.save-relay-` skipped (`card::is_reserved`), and the save set's JSON is `{"files":[{"path","size","mtime","sha256"}]}`. `same_content` ignores `mtime`.
 
@@ -65,7 +65,7 @@ The console holds each save inside an encrypted, signed archive (DISA for save d
 | Shared or NAND extdata | never opened | refused | from source |
 | Secure value, cartridge saves | out of v1 (owner ruling 2026-11-25, #330) | none | |
 
-**A console snapshot** is Checkpoint-style: one folder per archive per backup, holding that archive's files at their archive paths, with no metadata. A save backup folder's `a/b.bin` is `savedata/a/b.bin`; an extdata backup folder's `c.dat` for extdata id `00000abc` is `extdata/00000abc/c.dat`. A Checkpoint backup taken by hand maps the same way (shown on one title for save data).
+**A console snapshot** is Checkpoint-style: one folder per archive per backup, holding that archive's files at their archive paths, with no metadata. A save backup folder's `a/b.bin` is `savedata/a/b.bin`; an extdata backup folder's `c.dat` for extdata id `00e00abc` is `extdata/00e00abc/c.dat`. A Checkpoint backup taken by hand maps the same way (shown on one title for save data).
 
 ### Azahar on Android (Azahar-Universal, the 1.0 emulator)
 
@@ -133,11 +133,12 @@ Both sides, before writing anything: check every path (`threeds::layout::from_se
 - **`threeds::layout`:** `TitleId`, `ExtdataId`, `ArchiveFile` with `set_path` and `emulator_path`, `from_set_path`, `from_emulator_path`, `manifest`, `check_manifest`, `check_set`. Pure, so the console app and #394's fixture generator use the same mapping.
 - **`Manifest::validate`:** a game id of `3ds-` and 16 hex digits must pass `check_manifest`. Other ids that start `3ds-` are ordinary games.
 - **The engine** (`sync`): beside the strict scope, every remote save set of a 3DS game (state, history entry, restore) and the local set before a pull or push must pass `check_set`. A refusal is `state_invalid`, and nothing is written.
-- **Not in the engine:** the per-device extdata id, the metadata rules, the pending extdata and the first-sync choice. Those belong to each client, which knows its own device.
+- **`threeds::tie`:** the conflict rule (first sync and ties to the service's copy, else newest wins). The engine does not apply it on its own: each client calls it on a `Conflict` report and passes the answer back as `--resolve`.
+- **Not in the engine:** the per-device extdata id, the metadata rules and the pending extdata. Those belong to each client, which knows its own device.
 
-## For the test plan (#394)
+## Tests
 
-Build the synthetic trees with `ArchiveFile::emulator_path` (emulator), `ArchiveFile::path` (a Checkpoint-style backup folder) and `ArchiveFile::set_path` (a staged save set). Use invented title ids (high `00040000`, a low half nobody uses) and random bytes. `tests/threeds_layout.rs` is the place for the mapping cases. The round trips, interruption, clock and conflict cases belong to #394.
+The plan is `docs/3ds-testing.md` (#394). The contract's cases are in `tests/threeds_layout.rs`; the synthetic fixture generator (`tests/support/threeds_fixtures.rs`) builds whole Checkpoint-style, emulator and save-set trees with `ArchiveFile::path`, `emulator_path` and `set_path`, from invented title ids (unique ids `0xE00000` to `0xEFFFFF`) and random bytes, and `tests/threeds_fixtures.rs` runs the round trips, pull rules, first sync, newest wins, interruption and corruption cases. An extdata folder names no title, so `from_emulator_path` maps any own extdata id: a client reading its tree keeps only the ids it expects for the title.
 
 ## Open questions
 

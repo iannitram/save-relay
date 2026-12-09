@@ -31,6 +31,29 @@ env:
   RUST_TOOLCHAIN: "1.100.1"
 
 jobs:
+  no-game-data:
+    # The owner's no-game-data rule (#394, docs/3ds-testing.md): no game files, saves, dumps or
+    # keys in this repo. One std-only file built with the runner's rustc, so it answers before
+    # any cargo build. `tests/no_game_data.rs` runs the same rules under `cargo test`.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Build the check
+        run: rustc --edition 2021 -O scripts/no_game_data.rs -o "$RUNNER_TEMP/no-game-data"
+      - name: Check every tracked file
+        run: '"$RUNNER_TEMP/no-game-data"'
+      - name: The check still fails on a planted movable.sed
+        run: |
+          set -euo pipefail
+          plant="$RUNNER_TEMP/plant"
+          mkdir -p "$plant/tests/fixtures"
+          printf 'made up' > "$plant/tests/fixtures/movable.sed"
+          if "$RUNNER_TEMP/no-game-data" --dir "$plant"; then
+            echo "::error::the no-game-data check passed a planted movable.sed"
+            exit 1
+          fi
+
   rust:
     # A public repo: GitHub-hosted runners only. Linux, Windows and macOS are all 1.0 platforms
     # (macOS is a Must, M17), so each one builds and runs the whole suite.
