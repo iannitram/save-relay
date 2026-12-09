@@ -197,6 +197,7 @@ The JSON records `LocalStore` writes, and `steam/cloud.json` through the same wr
 | `src/manifest.rs` | present | `Manifest` JSON: format 1, or 2 with `strict_scope` (#303); id, name, per-platform saves template, `saves_from: "launcher"`, include, exclude; placeholder expansion | `platform`; read by `scan`, `sync`, `cli` |
 | `src/mirror.rs` | present (X4) | the two-cloud mirror: `Which`, `Side`, `Verdict`, `compare`; later copy, reconcile, run, tree | `state`, `stamp` |
 | `src/mirror/tree.rs` | present (X11) | `verify_tree` (`VerifyReport`: same bytes under a folder on two clouds, each file hashed as it streams through `get_to`) and `copy_tree` (`CopyOptions`, `CopyTreeReport`: plan, copy only missing files with `Precondition::Absent`, read back and verify; never delete or overwrite a different file) | `remote`, `scan`, `error` |
+| `src/mirror/copy.rs` | present (X5) | `copy_entry` (`CopyReport`: copy one whole history entry of one game from one cloud to another, walking the entry folder, checking each file the list names, staging in `incoming/mirror-<entry>/` and moving it into place; skipped when the destination already lists the entry; never writes `state.json`) | `remote`, `scan`, `transfer`, `error`, `layout` |
 | `src/glob.rs` | present | `matches`, `selected` | `scan` |
 | `src/scan.rs` | present | `FileEntry`, `SaveSet`, `scan`; skips reserved names; skips symlinks silently | `glob`, `card` |
 | `src/stamp.rs` | present | UTC text both ways | `layout`, `state`, `sync` |
