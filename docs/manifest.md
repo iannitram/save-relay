@@ -136,6 +136,8 @@ before using a shared directory; old clients with a separate, previously remembe
 manifest remain unsafe. With format 1, S12 behavior above remains unchanged.
 For launcher-managed slots, also pass the selected slot folder and `--slot <n>` as described above.
 
+A 3DS title's id, `3ds-` and its 16-hex title id, has one fixed manifest (`docs/3ds-layouts.md`).
+
 ## Sidecar
 
 The sidecar file is `.save-relay-meta.json`, in the saves folder. It is read at the start of each sync. If it is missing, nothing happens.
