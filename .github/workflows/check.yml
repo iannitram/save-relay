@@ -27,6 +27,7 @@ permissions:
 # (repository setting: approval for all external contributors), so a stranger's pull request never
 # runs on the Mac mini unreviewed; and a pull request from a fork always uses hosted macos-latest,
 # so code from outside this repository never runs on the Mac mini even after approval.
+# Exception: the `keyring` job's macOS leg swaps the default keychain, so it stays on hosted macOS.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -476,3 +477,106 @@ jobs:
           cargo test --locked --test cli_webdav -- --ignored --test-threads=1
           # The publisher's upload falls back to one PUT on rclone, which has no chunked upload (#385).
           cargo test --locked --test webdav_chunked_live -- --ignored --test-threads=1 --nocapture
+
+  keyring:
+    # Exercise `KeyringStore` against each OS's real credential store (#617): Windows Credential
+    # Manager, a throwaway keychain on macOS, and a temporary Secret Service session on Linux. No
+    # secret is read or written; everything lives in a temporary keychain or a dbus session.
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    # Plain `matrix.os`, NOT the self-hosted expression the other jobs use: this job swaps the
+    # default keychain on macOS, and the Mac mini runners belong to the owner's own account, so the
+    # macOS leg stays on GitHub's hosted, disposable runner (owner's machine, PM ruling 2026-12-09).
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-bin: false
+      - name: Install a Secret Service (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y gnome-keyring dbus dbus-x11 libsecret-tools
+      - name: Run the keyring round trip (Linux, a temporary Secret Service)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # One session bus, one keyring daemon that creates and unlocks the login keyring (the
+          # Secret Service "default" collection) with a throwaway password, then the test, all in the
+          # same session. The probe fails early, with a clear message, if no usable store came up.
+          # shellcheck disable=SC2016
+          dbus-run-session -- bash -c '
+            set -euo pipefail
+            eval "$(printf "%s" "ci-throwaway" | gnome-keyring-daemon --daemonize --unlock --components=secrets)"
+            export GNOME_KEYRING_CONTROL
+            printf "%s" probe | secret-tool store --label "save-relay ci probe" ci probe \
+              || { echo "::error::no usable Secret Service default collection on this runner"; exit 1; }
+            secret-tool clear ci probe
+            cargo test --locked --features keyring --lib -- --ignored keyring_round_trip
+          '
+      - name: Run the keyring round trip (Windows, Credential Manager)
+        if: runner.os == 'Windows'
+        run: cargo test --locked --features keyring --lib -- --ignored keyring_round_trip
+      - name: Create a throwaway keychain (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # This leg runs on GitHub's hosted macOS only (see runs-on above), never on the owner's Mac.
+          # Still record the default keychain and the search list first, so the last step puts both
+          # back and a re-run on a reused machine finds nothing changed.
+          security default-keychain -d user \
+            | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//' > "$RUNNER_TEMP/default-keychain.txt"
+          security list-keychains -d user \
+            | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//' > "$RUNNER_TEMP/list-keychains.txt"
+          password="$(openssl rand -hex 32)"
+          echo "::add-mask::$password"
+          keychain="$RUNNER_TEMP/save-relay-keychain.keychain-db"
+          echo "$keychain" > "$RUNNER_TEMP/keychain-path.txt"
+          security create-keychain -p "$password" "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security set-keychain-settings "$keychain"
+          security list-keychains -d user -s "$keychain"
+          security default-keychain -d user -s "$keychain"
+      - name: Run the keyring round trip (macOS, the throwaway keychain)
+        if: runner.os == 'macOS'
+        run: cargo test --locked --features keyring --lib -- --ignored keyring_round_trip
+      - name: Restore the user keychain and delete the throwaway (macOS)
+        # Hosted runners are disposable, but put things back anyway. Runs even when an earlier step failed or was cancelled. Nothing here may stop the rest:
+        # the search list goes back first (the default must be in it), then the default, and the
+        # throwaway is deleted only if it exists.
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        run: |
+          status=0
+          keychain="$RUNNER_TEMP/save-relay-keychain.keychain-db"
+          if [ -s "$RUNNER_TEMP/keychain-path.txt" ]; then
+            keychain="$(cat "$RUNNER_TEMP/keychain-path.txt")"
+          fi
+          keys=()
+          if [ -f "$RUNNER_TEMP/list-keychains.txt" ]; then
+            while IFS= read -r line; do
+              if [ -n "$line" ]; then
+                keys+=("$line")
+              fi
+            done < "$RUNNER_TEMP/list-keychains.txt"
+          fi
+          if [ "${#keys[@]}" -gt 0 ]; then
+            security list-keychains -d user -s "${keys[@]}" || status=1
+          fi
+          if [ -s "$RUNNER_TEMP/default-keychain.txt" ]; then
+            security default-keychain -d user -s "$(cat "$RUNNER_TEMP/default-keychain.txt")" || status=1
+          fi
+          if [ -e "$keychain" ]; then
+            security delete-keychain "$keychain" || status=1
+          fi
+          exit "$status"
