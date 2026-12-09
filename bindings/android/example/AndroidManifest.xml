@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The debug harness app (#484). Test-only: it is never shipped in a release. It has no launcher
+  icon; an agent starts it by component, after installing the APK over adb:
+
+    adb shell am start -n org.saverelay.example/.CheckActivity, with a string extra named check
+    (the checks and their names are in docs/android.md).
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.saverelay.example">
+
+    <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="35" />
+
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <application
+        android:debuggable="true"
+        android:extractNativeLibs="true">
+        <!-- No intent filter: the only entry point is an explicit `am start -n`. -->
+        <activity
+            android:name=".CheckActivity"
+            android:exported="true" />
+    </application>
+</manifest>
