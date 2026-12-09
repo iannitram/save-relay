@@ -45,6 +45,26 @@ impl SaveSet {
     pub fn is_empty(&self) -> bool {
         self.files.is_empty()
     }
+
+    /// The entries of `self` whose path does not appear in `previous`, or whose `sha256` differs
+    /// from the `previous` entry with the same path. In `self.files` order. Paths that only
+    /// exist in `previous` (deleted) are not returned; `mtime` and `size` are ignored.
+    pub fn changed_since(&self, previous: &SaveSet) -> Vec<FileEntry> {
+        // Lookup by path: a repeated path in `previous` keeps the last occurrence.
+        let previous_hashes: std::collections::HashMap<String, String> = previous
+            .files
+            .iter()
+            .map(|file| (file.path.clone(), file.sha256.clone()))
+            .collect();
+        self.files
+            .iter()
+            .filter(|file| match previous_hashes.get(file.path.as_str()) {
+                None => true,
+                Some(previous_hash) => previous_hash != &file.sha256,
+            })
+            .cloned()
+            .collect()
+    }
 }
 
 /// SHA-256 of `bytes`, lowercase hex.
