@@ -56,6 +56,18 @@ The same tree is written under each user folder the layouts doc lists (`azahar-e
 | Corrupted data | `corrupted_data_on_the_service_is_refused_and_nothing_is_replaced` | a file changed on the service fails its hash; nothing local is replaced |
 | No game data | `tests/no_game_data.rs` | the tracked tree and the generator's output pass the check; planted names, formats, sizes and title ids fail |
 
+### The console app's host tests
+
+`3ds/tests/sync_core.rs` (#677, the sync core's first slice): one title's save set over `MemConsole`, the in-memory console. Run by `cargo test --manifest-path 3ds/Cargo.toml` (step 4), in CI's `threeds-host` job.
+
+| Case | Test | What it shows |
+|---|---|---|
+| The set | `a_title_becomes_the_shared_set_with_extdata_and_an_empty_file` | the save data and extdata files become the shared set, sorted by set path, an empty file kept as an empty file |
+| No extdata ids | `a_title_with_no_extdata_ids_reads_only_its_save` | only the save archive is opened and read |
+| Refused before any read | `skip_listed_titles_and_ids_outside_the_contract_are_refused_before_any_read` | a skip-listed title, an update title, shared extdata, id 0 and an id over 32 bits are refused; nothing is opened |
+| A bad path, extdata without a save | `a_bad_path_or_extdata_without_a_save_is_refused` | a path outside the contract and a set with extdata but no `savedata/` file are refused |
+| No files | `a_title_with_no_files_gives_an_empty_set` | a title with no files gives an empty set |
+
 ### What the host cases do not cover
 
 - **The real clients.** The pull rules above are checked against a reference model. The fork's Kotlin code (Azahar-Universal #22, #23) and the console app's FS code (#341, `3ds/`) each need their own tests on the same shapes.
@@ -112,5 +124,6 @@ The allowlists, each with why (in the script):
 |---|---|
 | `docs/design/`, `panel/src/fonts/`: binaries over 64 KiB | design mock-ups (PNG) and the panel's bundled fonts. The name, extension and magic rules still apply |
 | any title id in `3ds/src/skip.rs` | the console app's list of titles never synced, from Cloudpoint (MIT, #405): ids and reasons, no game data |
+| any title id in `3ds/tests/sync_core.rs` | #677's locked tests: a skip-listed title and an update title, to check the skip and the refusal; the ids are numbers, no game data |
 
 Both allowlists stay by PM ruling on #428. Add to one only with a reason, and never for a file taken from a console, a dump or a title database. Planted samples in `tests/no_game_data.rs` are built at run time, so the test's own text passes.
