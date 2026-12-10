@@ -19,7 +19,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// How many published builds of one app and OS stay on the hub: the newest and the one before it.
 const KEEP_BUILDS: usize = 2;
@@ -34,6 +34,10 @@ const BUILD_RECORD: &str = "hub-build.json";
 
 /// The copy buffer: a file is streamed, never read into memory whole.
 const BUFFER: usize = 64 * 1024;
+
+/// How old a `.publishing-*` folder must be before a publish treats it as a leftover of a
+/// killed publish and removes it: younger, it may belong to a publish running now.
+const LEFTOVER: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// What one publish did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,8 +73,11 @@ pub fn is_build_name(name: &str) -> bool {
 /// `<hub_dir>/<app_id>/<os>/<build>/`: every payload is copied, the hub's own logs are left out,
 /// and `manifest.json` is written last. When `from` brings its own `manifest.json`, every listed
 /// file's size and SHA-256 is checked while copying; without one, the manifest writer scans the
-/// folder. A failure leaves no build folder behind. The newest two builds of this app and OS are
-/// kept.
+/// folder. A failure leaves no build folder behind: the staging folder and the `<app-id>` and
+/// `<app-id>/<os>` folders this publish made are removed again. A killed publish cannot clean up
+/// after itself, so at the start of a publish the `.publishing-*` folders of this app and OS
+/// whose last change is older than 24 hours are removed; a younger one may belong to a publish
+/// running now and is kept. The newest two builds of this app and OS are kept.
 pub fn publish(
     hub_dir: &Path,
     app_id: &str,
@@ -100,6 +107,11 @@ pub fn publish(
     let app_dir = hub_dir.join(app_id);
     let app_os = app_dir.join(os.token());
     let dest = app_os.join(&build_name);
+
+    // A killed publish cannot clean up after itself, and staging names are unique per call, so
+    // no running publish will ever remove its leftover: `.publishing-*` folders whose last
+    // change is older than 24 hours go; younger ones may belong to a publish running now.
+    clear_old_staging(&app_os);
 
     // Publishing the same files again changes nothing: the build folder is already there.
     if is_same_build(&dest, &manifest.digest) {
@@ -187,6 +199,45 @@ pub fn publish(
         manifest_digest: manifest.digest,
         pruned,
     })
+}
+
+/// Remove the `.publishing-*` folders in `app_os` whose last change (the folder's modified time)
+/// is older than [`LEFTOVER`]: leftovers of publishes that were killed, which no running publish
+/// will ever remove. A folder younger than that may belong to a publish running now and is kept;
+/// a link is never followed and never removed; any other name is never touched. Best effort: a
+/// folder that cannot be removed is left alone and the publish goes on. Each removal prints one
+/// line to stderr naming the folder, without a path.
+fn clear_old_staging(app_os: &Path) {
+    let Ok(entries) = fs::read_dir(app_os) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(".publishing-") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        // Only plain folders: a link is never followed, and a `.publishing-*` file is not a
+        // staging folder of this hub.
+        if !meta.is_dir() || is_link(&meta) {
+            continue;
+        }
+        let Some(modified) = meta.modified().ok() else {
+            continue;
+        };
+        // When in doubt it is kept: only a folder certainly older than the limit goes, so a
+        // staging folder of a publish running now (or one whose time cannot be read) stays.
+        if !now.duration_since(modified).is_ok_and(|age| age > LEFTOVER) {
+            continue;
+        }
+        if fs::remove_dir_all(&path).is_ok() {
+            eprintln!("removed the leftover staging folder {name}");
+        }
+    }
 }
 
 /// The newest valid build of `app_id` and `os` on the hub, or `None` when there is none. Newest

@@ -611,3 +611,51 @@ fn the_code_map_says_what_a_supplied_manifest_does() {
     assert!(row.contains("--build-id"), "{row}");
     assert!(row.contains("ignored"), "{row}");
 }
+
+/// Backdate a folder's modified time by `by` (std only: open it and `set_modified`). On Windows a
+/// directory handle needs FILE_FLAG_BACKUP_SEMANTICS (`0x0200_0000`) and write access.
+fn backdate(dir: &Path, by: Duration) {
+    let when = std::time::SystemTime::now() - by;
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(0x0200_0000)
+            .open(dir)
+            .unwrap()
+    };
+    #[cfg(not(windows))]
+    let file = std::fs::File::open(dir).unwrap();
+    file.set_modified(when).unwrap();
+}
+
+/// #600 review: a `.publishing-*` folder left by a KILLED publish is removed by the next publish
+/// once its last change is older than 24 hours; a fresh one may belong to a publish running now
+/// and is kept.
+#[test]
+fn an_old_leftover_staging_folder_is_removed_and_a_fresh_one_is_kept() {
+    let folders = Folders::new();
+    let install = install_folder(&folders, "install", 10, 6);
+    let hub = folders.path("hub");
+    // A killed publish left these two staging folders in the app-and-OS folder.
+    let old = app_os(&hub).join(".publishing-old");
+    let fresh = app_os(&hub).join(".publishing-fresh");
+    fs::create_dir_all(&old).unwrap();
+    fs::write(old.join("half"), b"half a file").unwrap();
+    fs::create_dir_all(&fresh).unwrap();
+    fs::write(fresh.join("half"), b"half a file").unwrap();
+    backdate(&old, Duration::from_secs(48 * 60 * 60));
+
+    let published = publish(&hub, APP, OS, &install, None).unwrap();
+
+    assert!(
+        !old.exists(),
+        "a leftover older than 24 hours is removed by the next publish"
+    );
+    assert!(
+        fresh.is_dir(),
+        "a fresh leftover may belong to a publish running now"
+    );
+    assert!(published.build_dir.join("manifest.json").is_file());
+}
