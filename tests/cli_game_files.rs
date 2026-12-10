@@ -4,15 +4,16 @@
 //! Envelopes, text progress, exit codes, the folder refusals, busy, resume after an
 //! interruption and after Ctrl-C, and the explicit legacy root.
 #![cfg(feature = "http")]
+#![allow(clippy::arc_with_non_send_sync)]
 
 mod support_gamefiles;
 
 use save_relay::cli::{request_interrupt, run_with_net, Net, EXIT_CANCELLED};
 use save_relay::clients::{Client, ClientSet};
 use save_relay::creds::{CredentialStore, MemoryStore, Secret};
-use save_relay::fake::REFRESH_TOKEN;
+use save_relay::fake::{FakeDrive, REFRESH_TOKEN};
 use save_relay::http::{Request, Response, Transport};
-use save_relay::local::{Config, GameRecord, LocalStore};
+use save_relay::local::{Config, GameRecord, LocalStore, MirrorConfig};
 use save_relay::manifest::Manifest;
 use save_relay::platform::{AppDirs, PathVars};
 use save_relay::remote::MemoryRemote;
@@ -1531,4 +1532,127 @@ fn installed_is_offline_and_answers_busy_with_exit_0_while_locked() {
     assert_eq!(code, 0, "{text}");
     assert!(text.contains("busy"), "{text}");
     drop(held);
+}
+
+// ---------------------------------------------------------------------------------------
+// X14 (ADR 0012): installing from either of two clouds.
+// ---------------------------------------------------------------------------------------
+
+/// A machine with two clouds set up: a primary Google Drive whose host is down and a second
+/// cloud (Dropbox) that holds the game, so `game-files download` must fall back per request.
+/// The primary is a `FakeDrive` set unreachable; the second cloud is a `RangeServer` reached
+/// through the real transport, painted as Dropbox.
+#[test]
+fn download_falls_back_to_the_second_cloud_when_the_primary_is_down() {
+    let _turn = serial();
+    let (big, small) = two_files();
+    let root = std::env::temp_dir().join(format!(
+        "sr-cli-gf-mirror-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let vars = PathVars {
+        home: root.join("home"),
+        data: root.join("data"),
+        config: root.join("config"),
+        documents: None,
+    };
+    let store = LocalStore::new(AppDirs {
+        config: root.join("config").join("save-relay"),
+        data: root.join("data").join("save-relay"),
+    });
+    let creds = MemoryStore::new();
+
+    // The primary cloud: Google Drive, whose fake is offline.
+    let drive = FakeDrive::new();
+    drive.set_reachable(false);
+    // The second cloud: Dropbox, on a local server that speaks ranged downloads.
+    let server = RangeServer::start();
+    server.put_game(APP, &[("data/big.bin", &big), ("small.bin", &small)]);
+
+    // Both clouds are set up; the game is only reachable on the second.
+    store
+        .save_config(&Config {
+            format: 1,
+            server: "gdrive".into(),
+            user: ACCOUNT.into(),
+            root: "save-relay".into(),
+            device: "desk".into(),
+        })
+        .unwrap();
+    store
+        .save_mirror(&MirrorConfig {
+            format: 1,
+            server: "dropbox".into(),
+            user: ACCOUNT.into(),
+        })
+        .unwrap();
+    creds
+        .set(
+            &token_account(Service::Gdrive, ACCOUNT).unwrap(),
+            &Secret::new(REFRESH_TOKEN.to_string()),
+        )
+        .unwrap();
+    creds
+        .set(
+            &token_account(Service::Dropbox, ACCOUNT).unwrap(),
+            &Secret::new(REFRESH_TOKEN.to_string()),
+        )
+        .unwrap();
+
+    struct TwoClouds {
+        drive: FakeDrive,
+        dropbox: Arc<LocalTransport>,
+    }
+    impl Transport for TwoClouds {
+        fn send(&self, request: &Request) -> Result<Response> {
+            if request.url.contains("google") {
+                self.drive.send(request)
+            } else {
+                self.dropbox.send(request)
+            }
+        }
+    }
+    let transport: Arc<dyn Transport> = Arc::new(TwoClouds {
+        drive,
+        dropbox: server.transport(),
+    });
+    let net = Net {
+        transport,
+        open_browser: &no_browser,
+        clients: clients(),
+        game_mode: false,
+        clock,
+    };
+
+    let game = root.join("game");
+    let state = root.join("state");
+    let args: Vec<String> = format!(
+        "game-files download {APP} --dest {} --state {} --chunk {CHUNK} --json",
+        game.display(),
+        state.display()
+    )
+    .split_whitespace()
+    .map(String::from)
+    .collect();
+    let mut output = Vec::new();
+    let code = run_with_net(
+        &args,
+        &mut std::io::empty(),
+        &mut output,
+        &MemoryRemote::new(),
+        &creds,
+        &store,
+        &vars,
+        T0,
+        &net,
+    );
+    let out = String::from_utf8(output).unwrap();
+    let envelope: Value = serde_json::from_str(out.trim()).unwrap_or_else(|e| panic!("{e}: {out}"));
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(envelope["data"]["downloaded_files"], 2, "{envelope}");
+    assert_eq!(fs::read(game.join("data/big.bin")).unwrap(), big);
+    assert_eq!(fs::read(game.join("small.bin")).unwrap(), small);
 }

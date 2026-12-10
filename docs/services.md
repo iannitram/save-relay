@@ -18,6 +18,12 @@ save-relay setup --service dropbox
 
 Nextcloud takes an address and user name as flags and reads an app password from standard input. Google Drive and Dropbox open a browser so you can sign in and approve access. Their sign-in uses PKCE and returns to save-relay through a small local web page. The browser page is on this machine; it passes the sign-in result back to the app.
 
+## A second cloud
+
+You can keep a second copy of prepared game files on another service and let the installer read from either. Set up the primary service as above, then add the second with `setup --service <gdrive|dropbox> --mirror` and finish the sign-in the same way; it must be a different service from the primary. `sign-out --mirror` removes only the second cloud, while plain `sign-out` removes both, and `status` names the second cloud. The second cloud's service and account are kept in `<config>/mirror.json`, beside the primary's config, with no password or token in it.
+
+`save-relay game-files plan` and `download` then read the primary and fall back to the second whenever the primary cannot answer: a dropped connection, a missing file, a service error, a busy service, or an expired sign-in. A download that started on one cloud finishes on the other, and the engine's own final size and SHA-256 check still decides what is installed. When only one of the two is signed in, that one is used alone. The C interface (`save_relay_game_files_plan` and `_download`) and the Kotlin and Swift wrappers do the same.
+
 ## Nextcloud
 
 Use your Nextcloud address and user name. Create an app password in Nextcloud and supply it on standard input. An app password is separate from your normal account password and can be revoked in Nextcloud.
@@ -105,7 +111,7 @@ For Nextcloud, run `setup nextcloud --url <url> --user <name> --password-stdin -
 `sign-out --json` deletes the current service's stored credentials and pending Google and Dropbox sign-ins before removing configuration. It leaves game records and save history in place. If deletion fails, configuration remains so the operation can be retried.
 ## Game-file downloads
 
-Prepared game-file downloads are implemented for Dropbox, Nextcloud over WebDAV and Google Drive in `src/gamefiles/`, exposed by `save-relay game-files plan`, `save-relay game-files download`, `save-relay game-files cleanup` and the C interface in `src/ffi.rs` with Kotlin and Swift wrappers. They use the same service and sign-in as save sync. The standard source is `game-files/<app-id>/<os>/manifest.json` with payloads under `files/`; the host chooses `<os>`. The flat rc.3 layout is read in place as a fallback, and explicitly configured legacy roots are supported. Assets remain separate from save data.
+Prepared game-file downloads are implemented for Dropbox, Nextcloud over WebDAV and Google Drive in `src/gamefiles/`, exposed by `save-relay game-files plan`, `save-relay game-files download`, `save-relay game-files cleanup` and the C interface in `src/ffi.rs` with Kotlin and Swift wrappers. They use the same service and sign-in as save sync. When a [second cloud](#a-second-cloud) is set up and signed in, they read from either: the primary first, then the second whenever the primary cannot answer. The standard source is `game-files/<app-id>/<os>/manifest.json` with payloads under `files/`; the host chooses `<os>`. The flat rc.3 layout is read in place as a fallback, and explicitly configured legacy roots are supported. Assets remain separate from save data.
 
 Downloads resume from durable checkpoints, check exact size and SHA-256 before publication, and refuse to overwrite a different existing file. Cancel keeps the checkpoint; calling download again resumes. The current installer contract is game-files interface version 3 (#502 adds the offline installed check); version 2 introduced the OS layout and legacy calls. Use a release containing the interface your host requires. Code and fake/local-server tests are not evidence of a real-account or phone run.
 
