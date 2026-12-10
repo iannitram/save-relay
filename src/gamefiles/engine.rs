@@ -875,7 +875,7 @@ fn load_manifest(
         Layout::Standard => {
             let os = options.os.ok_or_else(|| {
                 Error::Usage(
-                    "this system has no game-files folder name (android, ios, linux, macos or windows)"
+                    "this system has no game-files folder name (android, ios, linux, macos, windows or 3ds)"
                         .into(),
                 )
             })?;

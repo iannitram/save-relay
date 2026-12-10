@@ -4,6 +4,7 @@ Newest first. One line per change of stage, release or decision that the next se
 
 ## Unreleased
 
+- 2026-12-09 Game files: a `3ds` folder token (`HostOs::Threeds`), so `game-files/<app-id>/3ds/` can be published and installed beside the other five systems (#723).
 - 2026-12-09 Hub: `hub publish`'s prune now counts only valid builds, leaves a broken build folder alone, never removes the build just published and never takes the last valid build; `pruned` lists only the folders it deleted (Refs #601).
 - 2026-12-09 Android wrapper: add the Android shells around `GameFilesWorker` (#513): `GameFilesDownloadJob` (14+, user-initiated, unmetered, persisted, rescheduled, a timeout stopping with the host's pause message), `GameFilesDownloadService` (pre-14 `dataSync` foreground service with a partial wake lock, ended exactly once), and pure `GameFilesNetwork`/`GameFilesNetworkRun` that wait for an unmetered Wi-Fi or Ethernet network (VPN-aware) and, on the service, cancel and relaunch when it becomes metered; a JVM test fakes the network, the host supplies all wording, the CI Kotlin compile gains android-35's `android.jar`, and `docs/android.md` carries the seven permissions and declarations.
 - 2026-12-09 3DS: a 3DS game id (`3ds-` and 16 hex digits) refuses `--slot` and a `-slot-<n>` id with `Error::Usage`, because one title is one relay game (`docs/3ds-layouts.md`); `GameArg::load` also checks a remembered 3DS game's manifest against `threeds::layout::check_manifest`, so the save-set contract checks can no longer be skipped through a slot suffix (#425).
