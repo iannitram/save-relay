@@ -1,0 +1,161 @@
+//! Push to both clouds, pull from either (X7): the engine runs on the primary (the secondary when
+//! the primary cannot be reached) and the two clouds are reconciled around it. Invented saves only.
+#[path = "support/mirror_machine.rs"]
+mod mirror_machine;
+use mirror_machine::{history_of, layout, state_of, Machine, GAME};
+use save_relay::api::Action;
+use save_relay::layout::Layout;
+use save_relay::mirror::run::{pull_mirrored, push_mirrored, retry_pending, Ctx, Pair};
+use save_relay::mirror::Which::{Primary, Secondary};
+use save_relay::remote::MemoryRemote;
+use std::path::{Path, PathBuf};
+
+fn scratch() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("save-relay-run-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn ctx<'a>(m: &'a Machine, lay: &'a Layout, scratch: &'a Path) -> Ctx<'a> {
+    Ctx {
+        layout: lay,
+        device: m.device,
+        now: m.tick(),
+        game: &m.game,
+        store: &m.store,
+        scratch,
+    }
+}
+
+fn pair<'a>(a: &'a MemoryRemote, b: &'a MemoryRemote) -> Pair<'a> {
+    Pair {
+        primary: a,
+        secondary: b,
+    }
+}
+
+#[test]
+fn a_push_lands_on_both_clouds_with_the_same_state() {
+    let (a, b) = (MemoryRemote::new(), MemoryRemote::new());
+    let (one, lay, s) = (Machine::new("device-one"), layout(), scratch());
+    one.write("first");
+    let out = push_mirrored(&pair(&a, &b), &ctx(&one, &lay, &s), None).unwrap();
+    assert_eq!(out.report.sync.action, Action::Pushed);
+    assert_eq!(out.served_by, Primary);
+    assert!(out.pending.is_empty() && one.store.mirror_pending().unwrap().is_empty());
+    assert_eq!(state_of(&a), state_of(&b));
+    assert_eq!(history_of(&a), history_of(&b));
+}
+
+#[test]
+fn a_secondary_that_is_down_is_remembered_and_caught_up_later() {
+    let (a, b) = (MemoryRemote::new(), MemoryRemote::new());
+    let (one, lay, s) = (Machine::new("device-one"), layout(), scratch());
+    one.write("first");
+    b.set_reachable(false);
+    let out = push_mirrored(&pair(&a, &b), &ctx(&one, &lay, &s), None).unwrap();
+    assert_eq!(out.report.sync.action, Action::Pushed);
+    assert_eq!(one.store.mirror_pending().unwrap(), vec![GAME.to_string()]);
+    b.set_reachable(true);
+    let done = retry_pending(&pair(&a, &b), &ctx(&one, &lay, &s)).unwrap();
+    assert_eq!(done.len(), 1);
+    assert!(one.store.mirror_pending().unwrap().is_empty());
+    assert_eq!(state_of(&b), state_of(&a));
+    let v = save_relay::mirror::tree::verify_tree(&a, &b, "save-relay").unwrap();
+    assert!(v.ok(), "byte for byte, cards and marks included: {v:?}");
+}
+
+#[test]
+fn a_primary_that_is_down_lets_the_push_land_on_the_secondary() {
+    let (a, b) = (MemoryRemote::new(), MemoryRemote::new());
+    let (one, lay, s) = (Machine::new("device-one"), layout(), scratch());
+    one.write("first");
+    a.set_reachable(false);
+    let out = push_mirrored(&pair(&a, &b), &ctx(&one, &lay, &s), None).unwrap();
+    assert_eq!(
+        (out.report.sync.action, out.served_by),
+        (Action::Pushed, Secondary)
+    );
+    assert!(state_of(&b).is_some());
+    assert_eq!(one.store.mirror_pending().unwrap(), vec![GAME.to_string()]);
+    a.set_reachable(true);
+    retry_pending(&pair(&a, &b), &ctx(&one, &lay, &s)).unwrap();
+    assert_eq!(state_of(&a), state_of(&b));
+}
+
+#[test]
+fn both_clouds_down_defers_the_push_and_writes_nothing() {
+    let (a, b) = (MemoryRemote::new(), MemoryRemote::new());
+    let (one, lay, s) = (Machine::new("device-one"), layout(), scratch());
+    one.write("first");
+    a.set_reachable(false);
+    b.set_reachable(false);
+    let out = push_mirrored(&pair(&a, &b), &ctx(&one, &lay, &s), None).unwrap();
+    assert_eq!(out.report.sync.action, Action::Deferred);
+    assert!(a.file_paths().is_empty() && b.file_paths().is_empty());
+}
+
+#[test]
+fn a_pull_comes_from_the_secondary_when_the_primary_is_down() {
+    let (a, b) = (MemoryRemote::new(), MemoryRemote::new());
+    let (one, two, lay, s) = (
+        Machine::new("device-one"),
+        Machine::new("device-two"),
+        layout(),
+        scratch(),
+    );
+    one.write("first");
+    push_mirrored(&pair(&a, &b), &ctx(&one, &lay, &s), None).unwrap();
+    a.set_reachable(false);
+    let out = pull_mirrored(&pair(&a, &b), &ctx(&two, &lay, &s), None, false).unwrap();
+    assert_eq!(
+        (out.report.sync.action, out.served_by),
+        (Action::Pulled, Secondary)
+    );
+    assert_eq!(two.saves(), "first");
+}
+
+#[test]
+fn the_open_elsewhere_mark_is_on_both_clouds_after_a_pull_and_off_both_after_the_push() {
+    let (a, b) = (MemoryRemote::new(), MemoryRemote::new());
+    let (one, two, lay, s) = (
+        Machine::new("device-one"),
+        Machine::new("device-two"),
+        layout(),
+        scratch(),
+    );
+    one.write("first");
+    push_mirrored(&pair(&a, &b), &ctx(&one, &lay, &s), None).unwrap();
+    pull_mirrored(&pair(&a, &b), &ctx(&two, &lay, &s), None, false).unwrap();
+    let mark = lay.playing_path(GAME);
+    assert!(
+        a.read(&mark).is_some() && b.read(&mark).is_some(),
+        "{:?} {:?}",
+        a.file_paths(),
+        b.file_paths()
+    );
+    push_mirrored(&pair(&a, &b), &ctx(&two, &lay, &s), None).unwrap();
+    assert!(a.read(&mark).is_none() && b.read(&mark).is_none());
+}
+
+#[test]
+fn clouds_that_diverged_while_apart_settle_on_the_newer_save_and_the_pull_gets_it() {
+    let (a, b) = (MemoryRemote::new(), MemoryRemote::new());
+    let (one, two, lay, s) = (
+        Machine::new("device-one"),
+        Machine::new("device-two"),
+        layout(),
+        scratch(),
+    );
+    one.write("from-one");
+    one.push_to(&a);
+    two.write("from-two");
+    two.clock.set(two.clock.get() + 3_600);
+    two.push_to(&b);
+    let out = pull_mirrored(&pair(&a, &b), &ctx(&one, &lay, &s), None, false).unwrap();
+    assert_eq!(out.report.sync.action, Action::Pulled);
+    assert_eq!(one.saves(), "from-two");
+    assert_eq!(state_of(&a), state_of(&b));
+    assert_eq!(history_of(&a).len(), 2);
+    assert_eq!(history_of(&b).len(), 2);
+}
