@@ -15,8 +15,9 @@
 //!   for tests (`MemoryHubStream`).
 //! - `discover`: announce a hub, and find one, over mDNS: one service for every app, the app id
 //!   in the TXT record (`announce`, `discover`, `SERVICE`).
-//! - `peers`: the devices this one paired with (`peers.json` in a folder the app names, private,
-//!   keys wiped from memory once used).
+//! - `peers`: the devices this one paired with: names in `peers.json` in a folder the app names
+//!   (private), each pairing key in the host's credential store, wiped from memory once used; the
+//!   remembered hub in `hub.json` (`HubPeers`, `remember_peer`, `forget_peer`).
 //! - `session`: a hub's pairing window (`PairingSession`: open five minutes, one attempt at a
 //!   time, closed by a success or three failures) and the owner's answer.
 //! - `pair`: the pairing exchange by numeric comparison (X25519, HKDF-SHA256, a commitment so a
@@ -62,7 +63,10 @@ pub use pair::{
     pair_device_in, pair_failure, pair_hub_in, DeviceAttempt, PairWire, PAIR_VERSION,
     SAVE_RELAY_MAGIC,
 };
-pub use peers::{add_peer, find_peer, peers_path, read_peers, remove_peer, Peer, PEERS_FILE};
+pub use peers::{
+    find_peer, forget_peer, pairing_key, peers_path, read_peers, remember_hub, remember_peer,
+    remove_peer, HubPeers, Peer, HUB_FILE, PEERS_FILE,
+};
 pub use publish::{is_build_name, newest, Published};
 pub use service::{
     connect, name_ok, read_route, serve_request, serve_request_hooked, serve_request_reported,

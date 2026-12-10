@@ -1188,7 +1188,7 @@ pub fn command_name(command: &Command) -> &'static str {
 /// The help text printed by `help`.
 pub fn usage() -> &'static str {
     #[cfg(feature = "hub")]
-    const HUB: &str = "  hub publish --app <id> --os <os> --from <dir> [--build-id <id>]\n  hub find --app <id> [--wait-ms <n>] [--os <os>]\n          (default --wait-ms 2000; plain text is one line per hub, `<name> <addr>:<port> <targets>`, or `no hubs found`)\n";
+    const HUB: &str = "  hub publish --app <id> --os <os> --from <dir> [--build-id <id>]\n  hub find --app <id> [--wait-ms <n>] [--os <os>]\n          (default --wait-ms 2000; plain text is one line per hub, `<name> <addr>:<port> <targets comma-joined>`, or `no hubs found`)\n";
     #[cfg(not(feature = "hub"))]
     const HUB: &str = "";
     static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();

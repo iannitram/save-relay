@@ -1,13 +1,14 @@
 #![cfg(feature = "hub")]
 
+use save_relay::creds::MemoryStore;
 use save_relay::hub::{
-    pair_device_in, pair_hub_in, read_peers, MemoryHubStream, PairFailure, PairWire,
+    pair_device_in, pair_hub_in, read_peers, HubPeers, MemoryHubStream, PairFailure, PairWire,
     PairingSession, Stream,
 };
 use save_relay::Error;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex};
 use std::thread;
@@ -30,8 +31,44 @@ impl Folders {
         Self(path)
     }
 
-    fn side(&self, name: &str) -> PathBuf {
-        self.0.join(name)
+    fn side(&self, name: &str) -> Side {
+        Side {
+            dir: self.0.join(name),
+            store: MemoryStore::new(),
+        }
+    }
+}
+
+/// The app id the pairing keys are filed under.
+const APP: &str = "test-app";
+
+/// One side's hub folder and its own credential store, as two devices have. It reads as its
+/// folder where only the path matters.
+struct Side {
+    dir: PathBuf,
+    store: MemoryStore,
+}
+
+impl Side {
+    fn peers(&self) -> HubPeers<'_> {
+        HubPeers {
+            hub_dir: &self.dir,
+            store: &self.store,
+            app: APP,
+        }
+    }
+
+    /// The names this side remembers.
+    fn names(&self) -> Vec<String> {
+        read_peers(&self.dir, &self.store, APP).unwrap()
+    }
+}
+
+impl std::ops::Deref for Side {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.dir
     }
 }
 
@@ -200,9 +237,10 @@ fn not_mine_after_device_accept_refuses_and_records_nothing() {
     let (mut left, right) = MemoryHubStream::pair();
     let (mut right, paused, resume) = pause_after_accept(right);
     thread::scope(|scope| {
-        let hub_side = scope.spawn(|| pair_hub_in(&mut right, &wire, &session, "client", &hub));
+        let hub_side =
+            scope.spawn(|| pair_hub_in(&mut right, &wire, &session, "client", &hub.peers()));
         let device_side =
-            scope.spawn(|| pair_device_in(&mut left, &wire, "hub", &device, &mut |_| true));
+            scope.spawn(|| pair_device_in(&mut left, &wire, "hub", &device.peers(), &mut |_| true));
         paused.recv_timeout(Duration::from_secs(5)).unwrap();
         let waiting = session.lock().unwrap().waiting().unwrap();
         assert!(session.lock().unwrap().answer(waiting.id, false));
@@ -218,6 +256,6 @@ fn not_mine_after_device_accept_refuses_and_records_nothing() {
     });
     assert!(!device.join("peers.json").exists());
     assert!(!hub.join("peers.json").exists());
-    assert!(read_peers(&device).unwrap().is_empty());
-    assert!(read_peers(&hub).unwrap().is_empty());
+    assert!(device.names().is_empty());
+    assert!(hub.names().is_empty());
 }
