@@ -123,6 +123,13 @@ pub fn account(server: &str, user: &str) -> Result<String> {
     Ok(format!("{user}@{host}"))
 }
 
+/// The account a home-network hub pairing key is filed under (issue #510): `hub/<app-id>/<peer>`,
+/// namespaced so it never collides with the `user@host` accounts of `account`. The app id and peer
+/// name are checked by the caller (`hub::peers`) so neither can carry a `/`, `\`, `..` or NUL.
+pub fn hub_account(app: &str, peer: &str) -> String {
+    format!("hub/{app}/{peer}")
+}
+
 /// Passwords in a map, for tests. Interior mutability, used through `&self`.
 #[derive(Debug, Default)]
 pub struct MemoryStore {

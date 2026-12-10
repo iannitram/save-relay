@@ -3,7 +3,8 @@
 // ACNH #822; it replaced totk-universal's SPAKE2 pairing). See NOTICE. Changes here: the magic
 // and every label come from a per-app `PairWire` (an app passes its own, so ACNH-Universal keeps
 // its values and its devices still pair); a failure is a typed `Error::Pairing(PairFailure)`; peers go to the app's hub
-// folder (`hub::peers`); random bytes come from `getrandom`; secrets are wiped once used (K8).
+// folder and keys to the host's credential store (`hub::peers`); random bytes come from
+// `getrandom`; secrets are wiped once used (K8).
 //! Pairing by numeric comparison: both screens show the same six digits and the person presses
 //! Accept on each when they match. Nothing is typed.
 //!
@@ -42,7 +43,7 @@
 //! keys until the two screens' digits agree: one guess in a million per attempt, and every
 //! attempt needs a person's Accept on both screens.
 
-use super::peers::{add_peer, Peer};
+use super::peers::{remember_peer, HubPeers, Peer};
 use super::session::{Clock, PairingSession, Refused, SystemClock, PAIR_WAIT};
 use super::stream::Stream;
 use crate::error::{Error, PairFailure, Result};
@@ -50,7 +51,6 @@ use curve25519_dalek::montgomery::MontgomeryPoint;
 use hmac::digest::CtOutput;
 use sha2_hub::{Digest, Sha256};
 use std::io;
-use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
@@ -314,11 +314,10 @@ fn read_waiting(
     Ok(true)
 }
 
-/// Record `device` with `key` in `hub_dir`; the record.
-fn remember(hub_dir: &Path, device: &str, key: &[u8; 32]) -> Result<Peer> {
-    let peer = Peer::new(device, key);
-    add_peer(hub_dir, peer.clone())?;
-    Ok(peer)
+/// Record `device` in `peers`, its `key` in the credential store; the record.
+fn remember(peers: &HubPeers<'_>, device: &str, key: &[u8; 32]) -> Result<Peer> {
+    remember_peer(peers.hub_dir, peers.store, peers.app, device, key)?;
+    Ok(Peer::new(device, key))
 }
 
 /// The device's side of one attempt, after the keys moved: show `digits`, then `finish` with the
@@ -414,7 +413,7 @@ impl<C: Clock> DeviceAttempt<C> {
     }
 
     /// Send the person's answer and, on Accept, wait for the hub's. The hub is recorded as
-    /// `hub_name` in `hub_dir` only after its MAC'd answer checks out. `cancel` ends the wait
+    /// `hub_name` in `peers` only after its MAC'd answer checks out. `cancel` ends the wait
     /// (Back) with nothing recorded; before the Accept it sends the refusal, after it nothing
     /// (the hub reads nothing more, so it may still record this device; see the module doc).
     pub fn finish(
@@ -422,7 +421,7 @@ impl<C: Clock> DeviceAttempt<C> {
         t: &mut dyn Stream,
         accept: bool,
         hub_name: &str,
-        hub_dir: &Path,
+        peers: &HubPeers<'_>,
         cancel: &dyn Fn() -> bool,
     ) -> Result<Peer> {
         let deadline = self.shown + PAIR_WAIT;
@@ -452,35 +451,35 @@ impl<C: Clock> DeviceAttempt<C> {
         if !complete || !self.derived.accepted(b"hub-accept", &answer) {
             return Err(fail(PairFailure::Mismatch));
         }
-        remember(hub_dir, hub_name, &self.derived.peer_key)
+        remember(peers, hub_name, &self.derived.peer_key)
     }
 }
 
 /// Pair as the device over `t`: `confirm` is shown the digits and returns the person's answer
-/// (Codes match or not). The hub is recorded as `hub_name` in `hub_dir`.
+/// (Codes match or not). The hub is recorded as `hub_name` in `peers`.
 pub fn pair_device_in(
     t: &mut dyn Stream,
     wire: &PairWire,
     hub_name: &str,
-    hub_dir: &Path,
+    peers: &HubPeers<'_>,
     confirm: &mut dyn FnMut(&str) -> bool,
 ) -> Result<Peer> {
     let attempt = DeviceAttempt::begin(t, wire)?;
     let accept = confirm(attempt.digits());
-    attempt.finish(t, accept, hub_name, hub_dir, &|| false)
+    attempt.finish(t, accept, hub_name, peers, &|| false)
 }
 
 /// Pair as the hub over `t` with the device that calls itself `device`: the digits wait in
 /// `pairing` (`PairingSession::waiting`) for the owner's `PairingSession::answer`. The device is
-/// recorded in `hub_dir` only after that Accept and the device's own.
+/// recorded in `peers` only after that Accept and the device's own.
 pub fn pair_hub_in<C: Clock>(
     t: &mut dyn Stream,
     wire: &PairWire,
     pairing: &Mutex<PairingSession<C>>,
     device: &str,
-    hub_dir: &Path,
+    peers: &HubPeers<'_>,
 ) -> Result<Peer> {
-    hub_side(t, wire, Some(pairing), device, hub_dir, wire.context())
+    hub_side(t, wire, Some(pairing), device, peers, wire.context())
 }
 
 /// The hub's side of one attempt, bound to `context`. No `pairing` window is a closed one.
@@ -489,7 +488,7 @@ pub(crate) fn hub_side<C: Clock>(
     wire: &PairWire,
     pairing: Option<&Mutex<PairingSession<C>>>,
     device: &str,
-    hub_dir: &Path,
+    peers: &HubPeers<'_>,
     context: &[u8],
 ) -> Result<Peer> {
     let lock = || pairing.map(|p| p.lock().unwrap_or_else(|e| e.into_inner()));
@@ -510,7 +509,7 @@ pub(crate) fn hub_side<C: Clock>(
             return Err(fail(failure));
         }
     };
-    let result = hub_exchange(t, wire, &lock, id, device, hub_dir, context);
+    let result = hub_exchange(t, wire, &lock, id, device, peers, context);
     if let Some(mut session) = lock() {
         session.finish(id, result.is_ok());
     }
@@ -523,7 +522,7 @@ fn hub_exchange<'a, C: Clock + 'a>(
     lock: &dyn Fn() -> Option<MutexGuard<'a, PairingSession<C>>>,
     id: u64,
     device: &str,
-    hub_dir: &Path,
+    peers: &HubPeers<'_>,
     context: &[u8],
 ) -> Result<Peer> {
     let secret = random32()?;
@@ -605,7 +604,7 @@ fn hub_exchange<'a, C: Clock + 'a>(
             None => std::thread::sleep(POLL),
         }
     }
-    let peer = remember(hub_dir, device, &derived.peer_key)?;
+    let peer = remember(peers, device, &derived.peer_key)?;
     t.write_all(&derived.accept(b"hub-accept"))?;
     t.flush()?;
     Ok(peer)

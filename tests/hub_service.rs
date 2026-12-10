@@ -5,24 +5,31 @@
 // implementations over `MemoryHubStream` and loopback `TcpHubStream`.
 #![cfg(feature = "hub")]
 
+use save_relay::creds::MemoryStore;
 use save_relay::gamefiles::HostOs;
 use save_relay::hub::{
-    add_peer, connect, read_route, serve_request, serve_request_reported, write_route,
-    MemoryHubStream, Operation, PairFailure, Peer, RequestHandler, RequestReport, RouteWire,
-    Stream, TcpHubStream, IO_TIMEOUT, MAX_DEVICE_NAME_LEN, REQUEST_TIMEOUT, UNPAIRED_DEVICE,
+    connect, read_route, remember_peer, serve_request, serve_request_reported, write_route,
+    HubPeers, MemoryHubStream, Operation, PairFailure, Peer, RequestHandler, RequestReport,
+    RouteWire, Stream, TcpHubStream, IO_TIMEOUT, MAX_DEVICE_NAME_LEN, REQUEST_TIMEOUT,
+    UNPAIRED_DEVICE,
 };
 use save_relay::{Error, Result};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
-struct HubDir(PathBuf);
+/// The app id the hub files its pairing keys under.
+const APP: &str = "example-game";
+
+/// A hub folder and the credential store that goes with it.
+struct HubDir(PathBuf, Arc<MemoryStore>);
 
 impl HubDir {
     fn new() -> Self {
@@ -32,11 +39,19 @@ impl HubDir {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&path).unwrap();
-        Self(path)
+        Self(path, Arc::new(MemoryStore::new()))
     }
 
-    fn path(&self) -> &std::path::Path {
+    fn path(&self) -> &Path {
         &self.0
+    }
+
+    fn peers(&self) -> HubPeers<'_> {
+        HubPeers {
+            hub_dir: &self.0,
+            store: &*self.1,
+            app: APP,
+        }
     }
 }
 
@@ -65,6 +80,11 @@ fn key(seed: u8) -> [u8; 32] {
 
 fn peer(device: &str, seed: u8) -> Peer {
     Peer::new(device, &key(seed))
+}
+
+/// Record `peer` in `hub_dir`, its key in `store`.
+fn remember(hub_dir: &Path, store: &MemoryStore, peer: Peer) -> Result<()> {
+    remember_peer(hub_dir, store, APP, &peer.device, &*peer.key()?)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,7 +222,7 @@ impl Stream for ObserveFirstRead {
 #[test]
 fn header_routes_to_right_handler_with_device_name_and_target_for_both_operations() {
     let dir = HubDir::new();
-    add_peer(dir.path(), peer("paired-phone", 1)).unwrap();
+    remember(dir.path(), &dir.1, peer("paired-phone", 1)).unwrap();
     let w = wire();
 
     // 1. Files routes to `files` handler for a paired device across all five targets.
@@ -219,7 +239,7 @@ fn header_routes_to_right_handler_with_device_name_and_target_for_both_operation
 
         let mut handler = StubHandler::new();
         let (report, res) =
-            serve_request_reported(&mut server, &w, dir.path(), REQUEST_TIMEOUT, &mut handler);
+            serve_request_reported(&mut server, &w, &dir.peers(), REQUEST_TIMEOUT, &mut handler);
         res.unwrap();
         assert_eq!(
             report,
@@ -239,13 +259,15 @@ fn header_routes_to_right_handler_with_device_name_and_target_for_both_operation
     // 2. Pair routes to `pair` handler even for an unpaired device; if the handler records the
     //    peer, the returned report names the newly paired device.
     let hub_path = dir.path().to_path_buf();
+    let hub_store = Arc::clone(&dir.1);
     let (mut server, mut client) = MemoryHubStream::pair();
     write_route(&mut client, &w, Operation::Pair, "new-tablet", HostOs::Ios).unwrap();
     drop(client);
-    let mut handler = StubHandler::new()
-        .with_pair(move |_stream, device, _target| add_peer(&hub_path, peer(device, 2)));
+    let mut handler = StubHandler::new().with_pair(move |_stream, device, _target| {
+        remember(&hub_path, &hub_store, peer(device, 2))
+    });
     let (report, res) =
-        serve_request_reported(&mut server, &w, dir.path(), REQUEST_TIMEOUT, &mut handler);
+        serve_request_reported(&mut server, &w, &dir.peers(), REQUEST_TIMEOUT, &mut handler);
     res.unwrap();
     assert_eq!(
         report,
@@ -273,7 +295,7 @@ fn header_routes_to_right_handler_with_device_name_and_target_for_both_operation
     .unwrap();
     drop(client);
     let mut handler = StubHandler::new();
-    serve_request(&mut server, &w, dir.path(), &mut handler).unwrap();
+    serve_request(&mut server, &w, &dir.peers(), &mut handler).unwrap();
     assert_eq!(handler.calls.len(), 1);
     assert_eq!(handler.calls[0].op, Operation::Files);
     assert_eq!(handler.calls[0].device, "new-tablet");
@@ -283,7 +305,7 @@ fn header_routes_to_right_handler_with_device_name_and_target_for_both_operation
 #[test]
 fn unknown_operation_and_bad_magic_are_refused_without_calling_any_handler() {
     let dir = HubDir::new();
-    add_peer(dir.path(), peer("phone", 3)).unwrap();
+    remember(dir.path(), &dir.1, peer("phone", 3)).unwrap();
     let w = wire();
 
     // Unknown operations, explicitly including 2 (Bundle) and 4 (Report).
@@ -298,7 +320,7 @@ fn unknown_operation_and_bad_magic_are_refused_without_calling_any_handler() {
 
         let mut handler = StubHandler::new();
         let (report, res) =
-            serve_request_reported(&mut server, &w, dir.path(), REQUEST_TIMEOUT, &mut handler);
+            serve_request_reported(&mut server, &w, &dir.peers(), REQUEST_TIMEOUT, &mut handler);
         assert_eq!(report, None, "op byte {op_byte}");
         assert_eq!(
             res.unwrap_err(),
@@ -324,7 +346,7 @@ fn unknown_operation_and_bad_magic_are_refused_without_calling_any_handler() {
 
         let mut handler = StubHandler::new();
         let (report, res) =
-            serve_request_reported(&mut server, &w, dir.path(), REQUEST_TIMEOUT, &mut handler);
+            serve_request_reported(&mut server, &w, &dir.peers(), REQUEST_TIMEOUT, &mut handler);
         assert_eq!(report, None);
         let err = res.unwrap_err();
         assert_eq!(err, Error::Hub("unsupported hub request".into()));
@@ -349,7 +371,7 @@ fn bad_device_name_is_refused_without_calling_any_handler() {
 
         let mut handler = StubHandler::new();
         let (report, res) =
-            serve_request_reported(&mut server, &w, dir.path(), REQUEST_TIMEOUT, &mut handler);
+            serve_request_reported(&mut server, &w, &dir.peers(), REQUEST_TIMEOUT, &mut handler);
         assert_eq!(report, None);
         let err = res.unwrap_err();
         assert_eq!(err, Error::Hub("invalid device name".into()));
@@ -404,8 +426,8 @@ fn bad_device_name_is_refused_without_calling_any_handler() {
 #[test]
 fn paired_device_asking_under_another_name_is_refused_for_files() {
     let dir = HubDir::new();
-    add_peer(dir.path(), peer("device-a", 10)).unwrap();
-    add_peer(dir.path(), peer("device-b", 11)).unwrap();
+    remember(dir.path(), &dir.1, peer("device-a", 10)).unwrap();
+    remember(dir.path(), &dir.1, peer("device-b", 11)).unwrap();
     let w = wire();
 
     // Asking under a name that is not in peers.json is refused even though other devices are paired.
@@ -417,7 +439,7 @@ fn paired_device_asking_under_another_name_is_refused_for_files() {
         Ok(())
     });
     let (report, res) =
-        serve_request_reported(&mut server, &w, dir.path(), REQUEST_TIMEOUT, &mut handler);
+        serve_request_reported(&mut server, &w, &dir.peers(), REQUEST_TIMEOUT, &mut handler);
     drop(server);
 
     assert_eq!(
@@ -446,7 +468,7 @@ fn paired_device_asking_under_another_name_is_refused_for_files() {
         Ok(())
     });
     let (report, res) =
-        serve_request_reported(&mut server, &w, dir.path(), REQUEST_TIMEOUT, &mut handler);
+        serve_request_reported(&mut server, &w, &dir.peers(), REQUEST_TIMEOUT, &mut handler);
     drop(server);
     res.unwrap();
     assert_eq!(
@@ -466,7 +488,12 @@ fn paired_device_asking_under_another_name_is_refused_for_files() {
 fn unpaired_name_is_reported_as_unpaired_and_gets_nothing_for_files() {
     let empty_dir = HubDir::new();
     let populated_dir = HubDir::new();
-    add_peer(populated_dir.path(), peer("real-owner", 20)).unwrap();
+    remember(
+        populated_dir.path(),
+        &populated_dir.1,
+        peer("real-owner", 20),
+    )
+    .unwrap();
     let w = wire();
 
     for dir in [&empty_dir, &populated_dir] {
@@ -486,7 +513,7 @@ fn unpaired_name_is_reported_as_unpaired_and_gets_nothing_for_files() {
             Ok(())
         });
         let (report, res) =
-            serve_request_reported(&mut server, &w, dir.path(), REQUEST_TIMEOUT, &mut handler);
+            serve_request_reported(&mut server, &w, &dir.peers(), REQUEST_TIMEOUT, &mut handler);
         drop(server);
 
         assert_eq!(
@@ -521,7 +548,7 @@ fn unpaired_name_is_reported_as_unpaired_and_gets_nothing_for_files() {
 
         let mut handler = StubHandler::new();
         let (report, res) =
-            serve_request_reported(&mut server, &w, dir.path(), REQUEST_TIMEOUT, &mut handler);
+            serve_request_reported(&mut server, &w, &dir.peers(), REQUEST_TIMEOUT, &mut handler);
         res.unwrap();
         assert_eq!(
             report,
@@ -552,7 +579,7 @@ fn loopback_tcp_silent_client_is_dropped_after_shortened_request_timeout() {
     let mut handler = StubHandler::new();
     let started = Instant::now();
     let (report, res) =
-        serve_request_reported(&mut server, &w, dir.path(), short_timeout, &mut handler);
+        serve_request_reported(&mut server, &w, &dir.peers(), short_timeout, &mut handler);
     let elapsed = started.elapsed();
 
     assert_eq!(report, None);
@@ -575,7 +602,7 @@ fn loopback_tcp_silent_client_is_dropped_after_shortened_request_timeout() {
     let mut handler = StubHandler::new();
     let started = Instant::now();
     let (report, res) =
-        serve_request_reported(&mut server, &w, dir.path(), short_timeout, &mut handler);
+        serve_request_reported(&mut server, &w, &dir.peers(), short_timeout, &mut handler);
     let elapsed = started.elapsed();
 
     assert_eq!(report, None);
@@ -590,7 +617,7 @@ fn loopback_tcp_silent_client_is_dropped_after_shortened_request_timeout() {
 #[test]
 fn loopback_tcp_read_timeout_is_request_timeout_before_header_and_io_timeout_after_for_files() {
     let dir = HubDir::new();
-    add_peer(dir.path(), peer("deck", 30)).unwrap();
+    remember(dir.path(), &dir.1, peer("deck", 30)).unwrap();
     let w = wire();
     // Whole seconds avoid OS SO_RCVTIMEO jiffy rounding across Linux, macOS and Windows.
     let request_timeout = Duration::from_secs(2);
@@ -617,8 +644,13 @@ fn loopback_tcp_read_timeout_is_request_timeout_before_header_and_io_timeout_aft
             stream.flush()?;
             Ok(())
         });
-        let (report, res) =
-            serve_request_reported(&mut observed, &w, dir.path(), request_timeout, &mut handler);
+        let (report, res) = serve_request_reported(
+            &mut observed,
+            &w,
+            &dir.peers(),
+            request_timeout,
+            &mut handler,
+        );
         res.unwrap();
         let reply = client.join().unwrap();
         (
@@ -657,7 +689,7 @@ fn loopback_tcp_read_timeout_is_request_timeout_before_header_and_io_timeout_aft
         let mut server = TcpHubStream::from_stream(accepted).unwrap();
         let mut handler = StubHandler::new();
         let (report, res) =
-            serve_request_reported(&mut server, &w, dir.path(), request_timeout, &mut handler);
+            serve_request_reported(&mut server, &w, &dir.peers(), request_timeout, &mut handler);
         res.unwrap();
         assert_eq!(
             report,
@@ -682,7 +714,7 @@ fn loopback_tcp_read_timeout_is_request_timeout_before_header_and_io_timeout_aft
         let mut server = TcpHubStream::from_stream(accepted).unwrap();
         let mut handler = StubHandler::new();
         let (report, res) =
-            serve_request_reported(&mut server, &w, dir.path(), request_timeout, &mut handler);
+            serve_request_reported(&mut server, &w, &dir.peers(), request_timeout, &mut handler);
         res.unwrap();
         assert_eq!(
             report,
@@ -704,7 +736,7 @@ fn loopback_tcp_read_timeout_is_request_timeout_before_header_and_io_timeout_aft
 fn acnh_magic_wire_writes_exact_header_bytes_and_two_apps_do_not_route_each_other() {
     let acnh = acnh_wire();
     let dir = HubDir::new();
-    add_peer(dir.path(), peer("island-phone", 40)).unwrap();
+    remember(dir.path(), &dir.1, peer("island-phone", 40)).unwrap();
 
     // 1. Exact ACNH header bytes for every operation and target.
     for (op, op_byte) in [(Operation::Pair, 1u8), (Operation::Files, 3)] {
@@ -764,7 +796,7 @@ fn acnh_magic_wire_writes_exact_header_bytes_and_two_apps_do_not_route_each_othe
         let (report, res) = serve_request_reported(
             &mut server,
             server_wire,
-            dir.path(),
+            &dir.peers(),
             REQUEST_TIMEOUT,
             &mut handler,
         );
@@ -780,7 +812,7 @@ fn acnh_magic_wire_writes_exact_header_bytes_and_two_apps_do_not_route_each_othe
 #[test]
 fn handler_io_error_is_sanitized_while_pairing_failure_is_preserved() {
     let dir = HubDir::new();
-    add_peer(dir.path(), peer("phone", 50)).unwrap();
+    remember(dir.path(), &dir.1, peer("phone", 50)).unwrap();
     let w = wire();
 
     // An I/O error with a filesystem path from a files handler is stripped to a plain Error::Hub.
@@ -793,7 +825,7 @@ fn handler_io_error_is_sanitized_while_pairing_failure_is_preserved() {
         ))
     });
     let (report, res) =
-        serve_request_reported(&mut server, &w, dir.path(), REQUEST_TIMEOUT, &mut handler);
+        serve_request_reported(&mut server, &w, &dir.peers(), REQUEST_TIMEOUT, &mut handler);
     assert_eq!(
         report,
         Some(RequestReport {
@@ -813,7 +845,7 @@ fn handler_io_error_is_sanitized_while_pairing_failure_is_preserved() {
     let mut handler =
         StubHandler::new().with_pair(|_, _, _| Err(Error::Pairing(PairFailure::Closed)));
     let (report, res) =
-        serve_request_reported(&mut server, &w, dir.path(), REQUEST_TIMEOUT, &mut handler);
+        serve_request_reported(&mut server, &w, &dir.peers(), REQUEST_TIMEOUT, &mut handler);
     assert_eq!(
         report,
         Some(RequestReport {
