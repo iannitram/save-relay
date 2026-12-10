@@ -4,6 +4,7 @@ Newest first. One line per change of stage, release or decision that the next se
 
 ## Unreleased
 
+- 2026-12-10 CI: the `threeds-console` job restores the devkitPro portlibs from the Actions cache and syncs from `pkg.devkitpro.org` only on a miss (the server answered 403 to the runners), failing loudly if neither works; `docs/3ds.md` says what to do when devkitPro is down (#764).
 - 2026-12-09 v1.0.0-rc.4 prepared (#387): the gate release candidate after the installer, iOS entry point, release gates, Android asset and publisher; the version is `1.0.0-rc.4` in `Cargo.toml`, `Cargo.lock` (the save-relay package), `decky/package.json` and `panel/package.json`; the tag follows the merge.
 - 2026-12-09 Add the before-Play session controller (`src/session.rs`, ported from ACNH-Universal) over `sync::status` and `sync::pull` with a `Prompt` trait, `decide`, first-start "Not now" / `ask_off` settings in `LocalStore` (`settings.json`), Turn off save sync, sign-in-again delegation to existing sign-in calls, and `busy` shown as an error with Retry rather than offline (`tests/session.rs`, not device-verified, #491).
 - 2026-12-09 3DS: `save-relay 3ds pack` cuts a CIA into pieces a cloud and the console can handle and writes `install.json`; a plain file tool with no sign-in (#724).
