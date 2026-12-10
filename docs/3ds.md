@@ -133,7 +133,7 @@ Under the same direct-to-service route (ADR 0005), the console app installs a pu
 ### What was not run on a real console
 
 - Only host unit tests have been run (`cargo test --manifest-path 3ds/Cargo.toml install`), with an in-memory `GameSource` and `InstallTarget` over invented bytes.
-- The console's real install service (`InstallTarget` over libctru: free space on `sdmc:`, the installed title version, and a CIA streamed into the title install service) is not written here, and no game has been installed on a console.
+- The console's real install target is written (`3ds/src/ctr_am.rs`, X21, #729: `CtrTarget` over libctru's AM service, `amInit`, `AM_GetTitleCount`/`AM_GetTitleList`/`AM_GetTitleInfo`, `AM_StartCiaInstall`, `FSFILE_Write`, `AM_FinishCiaInstall`, `AM_CancelCIAInstall`, and `FSUSER_GetSdmcArchiveResource` for free space). It is only built in the console CI job, never run on a real console: no game has been installed by it. SD-card installs only, never NAND. Before any byte reaches the install service the CIA's own title id is read from its start (`ctr_am/cia.rs`, host-tested) and a CIA that is not the title `install.json` named is refused.
 - Not built for `armv6k-nintendo-3ds` and not run on a real Nintendo 3DS or New 3DS XL.
 
 ## When devkitPro is down

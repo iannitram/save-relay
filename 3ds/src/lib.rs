@@ -26,5 +26,12 @@ pub mod skip;
 #[path = "ctr_fs/path.rs"]
 mod ctr_path;
 
+#[cfg_attr(not(target_os = "horizon"), allow(dead_code))]
+#[path = "ctr_am/cia.rs"]
+mod ctr_cia;
+
+#[cfg(target_os = "horizon")]
+pub mod ctr_am;
+
 #[cfg(target_os = "horizon")]
 pub mod ctr_fs;
