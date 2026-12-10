@@ -310,19 +310,19 @@ impl Session<'_> {
             // A resume must be answered with the bytes from `have`: anything else (a refusal's
             // error page, the whole file again, an encoded body) is a source error, and the
             // `.part` stays for a later resume.
+            let starts_here = |range: &str| range.trim().starts_with(&format!("bytes {have}-"));
             let range_ok = if have == 0 {
-                matches!(answer.status, 200 | 206)
+                // A 200 is the whole file; a 206 must say it starts at the beginning.
+                answer.status == 200
+                    || (answer.status == 206
+                        && answer.content_range.as_deref().is_none_or(starts_here))
             } else {
-                answer.status == 206
-                    && answer
-                        .content_range
-                        .as_deref()
-                        .is_some_and(|range| range.starts_with(&format!("bytes {have}-")))
+                answer.status == 206 && answer.content_range.as_deref().is_some_and(starts_here)
             };
-            let plain = answer
-                .content_encoding
-                .as_deref()
-                .is_none_or(|encoding| encoding.is_empty() || encoding == "identity");
+            let plain = answer.content_encoding.as_deref().is_none_or(|encoding| {
+                let encoding = encoding.trim();
+                encoding.is_empty() || encoding.eq_ignore_ascii_case("identity")
+            });
             if !range_ok || !plain {
                 return Err(InstallError::Source(format!(
                     "the service did not answer the range for {path} as asked (status {})",
@@ -454,7 +454,8 @@ fn prepare(
     let mut names = std::collections::HashSet::new();
     for piece in &doc.pieces {
         check_piece_name(&piece.name)?;
-        if !names.insert(piece.name.as_str()) {
+        // The SD card is FAT: names that differ only in case are the same file.
+        if !names.insert(piece.name.to_ascii_lowercase()) {
             return Err(InstallError::Source(format!(
                 "install.json names the piece {:?} twice",
                 piece.name
@@ -513,7 +514,9 @@ fn check_piece_name(name: &str) -> Result<(), InstallError> {
         || name.contains('/')
         || name.contains('\\')
         || matches!(name, "." | "..")
-        || name.ends_with(".part");
+        || name.contains(':')
+        || name.contains('\0')
+        || name.to_ascii_lowercase().ends_with(".part");
     if unsafe_name {
         return Err(InstallError::Source(format!(
             "install.json names an unsafe piece: {name:?}"
@@ -568,6 +571,14 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn piece_names_are_safe_on_a_fat_card() {
+        for bad in ["", "a/b", "a\\b", "..", "x.part", "x.PART", "c:x", "a\0b"] {
+            assert!(check_piece_name(bad).is_err(), "{bad:?}");
+        }
+        assert!(check_piece_name("title.cia.001").is_ok());
     }
 
     #[test]
