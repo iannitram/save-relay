@@ -1,6 +1,6 @@
 [package]
 name = "save-relay"
-version = "1.0.0-rc.3"
+version = "1.0.0-rc.4"
 edition = "2021"
 # The oldest toolchain the crate builds with: the highest `rust-version` among its dependencies
 # (craft-atomic). CI's `msrv` job checks it; the rest of CI uses one newer pinned toolchain.
