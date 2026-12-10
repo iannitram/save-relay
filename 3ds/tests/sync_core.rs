@@ -51,7 +51,11 @@ fn a_title_with_no_extdata_ids_reads_only_its_save() {
 #[test]
 fn skip_listed_titles_and_ids_outside_the_contract_are_refused_before_any_read() {
     let c = MemConsole::new();
-    let netpass = 0x0004_0000_0F65_7400;
+    let netpass = save_relay_3ds::skip::SKIPPED
+        .iter()
+        .find(|s| s.reason.contains("SpotPass"))
+        .expect("the netpass entry")
+        .title_id;
     match collect_title_set(&c, netpass, &[]) {
         Err(SyncError::Skipped { title_id, reason }) => {
             assert_eq!(title_id, netpass);
@@ -61,7 +65,7 @@ fn skip_listed_titles_and_ids_outside_the_contract_are_refused_before_any_read()
     }
     // An update title, not an application.
     assert!(matches!(
-        collect_title_set(&c, 0x0004_000e_0000_0100, &[]),
+        collect_title_set(&c, 0x0004_000e_e000_0100, &[]),
         Err(SyncError::Refused(_))
     ));
     // Shared extdata, zero, and over 32 bits.
