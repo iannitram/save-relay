@@ -51,7 +51,7 @@ describe("httpBridge with a reply that is not JSON", () => {
 it("exposes only the shared panel commands and matches the Rust HTTP contract", () => {
   expect([...API_COMMANDS]).toEqual([
     "status", "history", "restore", "pull", "answer", "where", "setup",
-    "steam-games", "install-wrap", "launch-option",
+    "steam-games", "install-wrap", "launch-option", "mirror-status", "mirror-sync",
   ]);
   const rust = readFileSync(new URL("../../src/panel.rs", import.meta.url), "utf8");
   const list = rust.match(/pub const API_COMMANDS[^=]*= \[([\s\S]*?)\];/)![1]!;

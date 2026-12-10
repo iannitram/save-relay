@@ -7,6 +7,7 @@ import type {
   HistoryData,
   InstallWrapData,
   LaunchOptionData,
+  MirrorStatus,
   PendingChoice,
   SetupData,
   SignInPrompt,
@@ -52,6 +53,8 @@ export function App({ bridge, pictureUrl, token }: AppProps) {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [addedOverrides, setAddedOverrides] = useState<Record<number, boolean>>({});
+  const [mirror, setMirror] = useState<MirrorStatus | null>(null);
+  const [mirrorBusy, setMirrorBusy] = useState(false);
 
   // The last rows shown: a `status` that fails keeps that game's pending choice from them.
   const shown = useRef<GameRow[]>([]);
@@ -59,6 +62,11 @@ export function App({ bridge, pictureUrl, token }: AppProps) {
   const load = useCallback(async () => {
     try {
       const { games } = await call<WhereData>(bridge, "where", {});
+      // The second cloud is optional (X9): a failure (no second cloud, or the call throws)
+      // hides the row and shows no error. A bridge that answers with anything else (an old
+      // backend, or a test double) leaves no row too.
+      const mirrorStatus = await call<MirrorStatus>(bridge, "mirror-status", {}).catch(() => null);
+      setMirror(mirrorStatus && Array.isArray(mirrorStatus.games) && Array.isArray(mirrorStatus.pending) ? mirrorStatus : null);
       const loaded = await Promise.all(
         games.map(async (g): Promise<GameRow> => {
           const status = await call<StatusData>(bridge, "status", { game: g.game }).catch(() => undefined);
@@ -76,6 +84,18 @@ export function App({ bridge, pictureUrl, token }: AppProps) {
       setError(message(e));
     }
   }, [bridge]);
+
+  const syncMirror = useCallback(async () => {
+    setMirrorBusy(true);
+    try {
+      await call(bridge, "mirror-sync", {});
+    } catch {
+      // A failed sync leaves the row as it was; the reload below re-reads the status.
+    } finally {
+      setMirrorBusy(false);
+    }
+    await load();
+  }, [bridge, load]);
 
   useEffect(() => {
     void load();
@@ -102,6 +122,9 @@ export function App({ bridge, pictureUrl, token }: AppProps) {
           onPending={() => go({ view: "pending" })}
           onSignIn={() => go({ view: "signin" })}
           onAddGames={() => go({ view: "add-games" })}
+          mirror={mirror}
+          mirrorBusy={mirrorBusy}
+          onSync={() => void syncMirror()}
         />
       );
     case "add-games":

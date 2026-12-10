@@ -75,8 +75,10 @@ pub const TOKEN_HEADER: &str = "X-Save-Relay-Token";
 /// sign-in with `no-browser` and completes it with `finish` (Dropbox's typed `code` goes to
 /// standard input); never `wrap`, `panel` or a Nextcloud setup (its password stays on standard
 /// input). Steam game commands are
-/// available to the M16 panel, which delegates launch-option writes to Steam's own client.
-pub const API_COMMANDS: [&str; 10] = [
+/// available to the M16 panel, which delegates launch-option writes to Steam's own client. The
+/// two mirror commands (X9, ADR 0012) run `save-relay mirror status` and `save-relay mirror
+/// sync` for the second cloud; they take no fields.
+pub const API_COMMANDS: [&str; 12] = [
     "status",
     "history",
     "restore",
@@ -87,6 +89,8 @@ pub const API_COMMANDS: [&str; 10] = [
     "steam-games",
     "install-wrap",
     "launch-option",
+    "mirror-status",
+    "mirror-sync",
 ];
 
 /// Request headers larger than this are refused.
@@ -308,9 +312,11 @@ pub struct ApiCall {
 
 /// The command-line arguments for an API call: `<command>` with its fields as flags
 /// (`{"game":"g","entry":"e"}` for `restore` -> `["restore","g","e","--json"]`), always ending
-/// in `--json`. An empty body is `{}`. A field the command does not take, or a missing one, is
-/// `Error::Usage`; so is a Nextcloud setup, a setup with neither or both of `no-browser` and
-/// `finish`, and any command not in `API_COMMANDS`. `api_call` also gives the standard input.
+/// in `--json`. The mirror commands run a two-word command (`mirror-status` ->
+/// `["mirror","status","--json"]`). An empty body is `{}`. A field the command does not take, or
+/// a missing one, is `Error::Usage`; so is a Nextcloud setup, a setup with neither or both of
+/// `no-browser` and `finish`, and any command not in `API_COMMANDS`. `api_call` also gives the
+/// standard input.
 pub fn api_args(command: &str, body: &[u8]) -> Result<Vec<String>> {
     api_call(command, body).map(|call| call.argv)
 }
@@ -339,7 +345,7 @@ pub fn api_call(command: &str, body: &[u8]) -> Result<ApiCall> {
     } else {
         Vec::new()
     };
-    let mut argv = vec![command.to_string()];
+    let mut argv = command_words(command);
     for name in positionals {
         if *name == "app-ids" {
             if let Some(Value::Array(values)) = fields.get(*name) {
@@ -701,6 +707,16 @@ fn body_fields(body: &[u8]) -> Result<serde_json::Map<String, Value>> {
         Ok(Value::Object(fields)) => Ok(fields),
         Ok(_) => Err(usage_error("the body must be a JSON object")),
         Err(error) => Err(usage_error(format!("the body is not JSON: {error}"))),
+    }
+}
+
+/// The first words of a command's command line: most commands are one word, but the panel's
+/// mirror commands (`mirror-status`, `mirror-sync`) run the two-word `save-relay mirror ...`.
+fn command_words(command: &str) -> Vec<String> {
+    match command {
+        "mirror-status" => vec!["mirror".to_string(), "status".to_string()],
+        "mirror-sync" => vec!["mirror".to_string(), "sync".to_string()],
+        _ => vec![command.to_string()],
     }
 }
 

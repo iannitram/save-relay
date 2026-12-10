@@ -5,6 +5,7 @@ import answer from "./fixtures/answer.json";
 import history from "./fixtures/history.json";
 import installWrap from "./fixtures/install-wrap.json";
 import launchOption from "./fixtures/launch-option.json";
+import mirrorStatus from "./fixtures/mirror-status.json";
 import pullConflict from "./fixtures/pull-conflict.json";
 import pullPulled from "./fixtures/pull-pulled.json";
 import restore from "./fixtures/restore.json";
@@ -55,6 +56,8 @@ function pick(command: ApiCommand, args: ApiArgs, added: Set<number>): unknown {
     }
     case "launch-option":
       return launchOption;
+    case "mirror-status":
+      return mirrorStatus;
     case "status":
       if (args.game === "hades") return statusPending;
       if (args.game === "celeste") return statusHeld;
