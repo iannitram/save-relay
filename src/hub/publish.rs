@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// How many published builds of one app and OS stay on the hub: the newest and the one before it.
@@ -96,7 +97,8 @@ pub fn publish(
         check_source(from, &entry.path)?;
     }
 
-    let app_os = hub_dir.join(app_id).join(os.token());
+    let app_dir = hub_dir.join(app_id);
+    let app_os = app_dir.join(os.token());
     let dest = app_os.join(&build_name);
 
     // Publishing the same files again changes nothing: the build folder is already there.
@@ -111,14 +113,38 @@ pub fn publish(
         });
     }
 
-    fs::create_dir_all(&app_os)?;
-    let staging = app_os.join(format!(".publishing-{build_name}"));
-    if staging.exists() {
-        fs::remove_dir_all(&staging)?;
-    }
-    make_dir(&staging)?;
+    // The staging folder is unique per call (the process id plus a counter): a folder already
+    // under `.publishing-<build_name>` belongs to another publish and is left alone.
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let staging = app_os.join(format!(
+        ".publishing-{build_name}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
 
+    // The hub root, `<app-id>` and `<app-id>/<os>` are made one at a time and remembered: a
+    // failed publish removes the folders it made, innermost first, and only those.
+    let mut created: Vec<PathBuf> = Vec::new();
     let made = (|| -> Result<()> {
+        for dir in [hub_dir.to_path_buf(), app_dir.clone(), app_os.clone()] {
+            match fs::create_dir(&dir) {
+                Ok(()) => created.push(dir),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let meta = fs::symlink_metadata(&dir)?;
+                    if !meta.is_dir() || is_link(&meta) {
+                        return Err(Error::Hub("a build folder is not a plain directory".into()));
+                    }
+                }
+                // The hub root may sit under missing folders: `create_dir_all` makes the whole
+                // chain. The two folders below it were just made above, so they never hit this.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    fs::create_dir_all(&dir)?;
+                    created.push(dir);
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        make_dir(&staging)?;
         for entry in &manifest.files {
             copy_verified(from, &staging, entry)?;
         }
@@ -128,14 +154,27 @@ pub fn publish(
         write_json(&staging.join(BUILD_RECORD), &record)?;
         // Last, after every file is copied and verified.
         write_new(&staging.join(MANIFEST), &manifest_bytes)?;
-        if dest.exists() {
-            fs::remove_dir_all(&dest)?;
+        // The name may be taken: a concurrent publish of this exact build finished while we
+        // copied and put the build folder in place. Then our staging is redundant and the
+        // build folder stays; only a different build in the way is replaced.
+        match fs::rename(&staging, &dest) {
+            Ok(()) => Ok(()),
+            Err(_) if is_same_build(&dest, &manifest.digest) => {
+                let _ = fs::remove_dir_all(&staging);
+                Ok(())
+            }
+            Err(_) => {
+                fs::remove_dir_all(&dest)?;
+                fs::rename(&staging, &dest)?;
+                Ok(())
+            }
         }
-        fs::rename(&staging, &dest)?;
-        Ok(())
     })();
     if let Err(error) = made {
         let _ = fs::remove_dir_all(&staging);
+        for dir in created.iter().rev() {
+            let _ = fs::remove_dir(dir);
+        }
         return Err(error);
     }
 
@@ -250,6 +289,12 @@ fn names_hub_log(path: &str) -> bool {
 /// Copy one listed file into the staging folder, streaming it and checking its size and SHA-256
 /// as it goes, so a file that changed after the scan (or a folder-supplied manifest that lies)
 /// fails the publish before the manifest is written.
+///
+/// The pre-flight `check_source` and the `File::open` below are separate steps, so a local
+/// source folder mutated in between is a TOCTOU window (the one `gamefiles::manifest::collect_files`
+/// has too). A file that changed after its check still fails the size or SHA-256 comparison
+/// below; closing the window entirely would mean handle-relative opens (`gamefiles::fsx::Dir`)
+/// or rechecking type and size on the opened handle.
 fn copy_verified(from: &Path, staging: &Path, entry: &Entry) -> Result<()> {
     let mut target = staging.to_path_buf();
     let parts: Vec<&str> = entry.path.split('/').collect();
