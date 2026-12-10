@@ -2,6 +2,7 @@
 //! game, say what to do. No I/O.
 
 pub mod copy;
+pub mod reconcile;
 pub mod tree;
 
 use crate::stamp;
