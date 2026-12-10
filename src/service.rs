@@ -12,7 +12,7 @@ use crate::error::{Error, Result};
 use crate::gamefiles::GameSource;
 use crate::gdrive::Drive;
 use crate::http::Transport;
-use crate::local::Config;
+use crate::local::{Config, MirrorConfig};
 use crate::oauth::{self, TokenSource};
 use crate::remote::Remote;
 use crate::stamp::Clock;
@@ -231,6 +231,26 @@ pub fn open_with(
         remote: backend(service, tokens, transport, clock)?,
         tokens: Some(handle),
     })
+}
+
+/// The second cloud opened like `open_with` opens the first: the mirror's service and user, the
+/// primary's root and device. No credential stored is `Error::NotSetUp`.
+pub fn open_mirror(
+    primary: &Config,
+    mirror: &MirrorConfig,
+    store: &dyn CredentialStore,
+    transport: Arc<dyn Transport>,
+    clock: Clock,
+    clients: &ClientSet,
+) -> Result<Opened> {
+    let config = Config {
+        format: crate::local::FORMAT,
+        server: mirror.server.clone(),
+        user: mirror.user.clone(),
+        root: primary.root.clone(),
+        device: primary.device.clone(),
+    };
+    open_with(&config, store, transport, clock, clients)
 }
 
 /// A game-file source opened for the configured service, with the token source (when the
