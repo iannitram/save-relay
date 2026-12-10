@@ -115,53 +115,59 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_arguments_for_every_command_and_json_last(self):
         cases = [
-            ("where", {}, []),
-            ("status", {"game": "g"}, ["g"]),
-            ("history", {"game": "g"}, ["g"]),
-            ("restore", {"game": "g", "entry": "e"}, ["g", "e"]),
-            ("pull", {"game": "g", "anyway": True}, ["g", "--anyway"]),
-            ("pull", {"game": "g", "anyway": False}, ["g"]),
-            ("answer", {"game": "g", "answer": "play-anyway"}, ["g", "play-anyway"]),
-            ("steam-games", {"refresh": True}, ["--refresh"]),
+            ("where", {}, ["where"]),
+            ("status", {"game": "g"}, ["status", "g"]),
+            ("history", {"game": "g"}, ["history", "g"]),
+            ("restore", {"game": "g", "entry": "e"}, ["restore", "g", "e"]),
+            ("pull", {"game": "g", "anyway": True}, ["pull", "g", "--anyway"]),
+            ("pull", {"game": "g", "anyway": False}, ["pull", "g"]),
+            (
+                "answer",
+                {"game": "g", "answer": "play-anyway"},
+                ["answer", "g", "play-anyway"],
+            ),
+            ("steam-games", {"refresh": True}, ["steam-games", "--refresh"]),
             (
                 "install-wrap",
                 {"app-ids": [42, 43], "remove": True},
-                ["42", "43", "--remove"],
+                ["install-wrap", "42", "43", "--remove"],
             ),
             (
                 "launch-option",
                 {"appid": 42, "remove": True, "current": "-novid %command%"},
-                ["42", "--remove", "--current=-novid %command%"],
+                ["launch-option", "42", "--remove", "--current=-novid %command%"],
             ),
+            ("mirror-status", {}, ["mirror", "status"]),
+            ("mirror-sync", {}, ["mirror", "sync"]),
             (
                 "setup",
                 {"service": "gdrive", "no-browser": True},
-                ["--service", "gdrive", "--no-browser"],
+                ["setup", "--service", "gdrive", "--no-browser"],
             ),
             (
                 "setup",
                 {"service": "gdrive", "no-browser": True, "finish": False},
-                ["--service", "gdrive", "--no-browser"],
+                ["setup", "--service", "gdrive", "--no-browser"],
             ),
             (
                 "setup",
                 {"service": "dropbox", "no-browser": True},
-                ["--service", "dropbox", "--no-browser"],
+                ["setup", "--service", "dropbox", "--no-browser"],
             ),
             (
                 "setup",
                 {"service": "gdrive", "finish": True},
-                ["--service", "gdrive", "--finish"],
+                ["setup", "--service", "gdrive", "--finish"],
             ),
             (
                 "setup",
                 {"service": "dropbox", "finish": True, "code": "abc"},
-                ["--service", "dropbox", "--finish"],
+                ["setup", "--service", "dropbox", "--finish"],
             ),
             (
                 "picture",
                 {"game": "g", "entry": "e"},
-                ["g", "e", "--out", "owned-output"],
+                ["picture", "g", "e", "--out", "owned-output"],
             ),
         ]
         for command, args, expected in cases:
@@ -173,7 +179,7 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
                 await self.plugin._run(command, args, "owned-output")
                 self.assertEqual(
                     self.spawn.call_args.args,
-                    ("/fake/save-relay", command, *expected, "--json"),
+                    ("/fake/save-relay", *expected, "--json"),
                 )
                 self.assertNotIn("shell", self.spawn.call_args.kwargs)
 

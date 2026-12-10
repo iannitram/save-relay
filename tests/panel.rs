@@ -380,12 +380,19 @@ fn every_panel_command_is_accepted_by_its_own_shape() {
             "where" => args(command, "{}"),
             "launch-option" => args(command, r#"{"appid":1}"#),
             "install-wrap" | "steam-games" => args(command, "{}"),
+            "mirror-status" | "mirror-sync" => args(command, "{}"),
             "restore" => args(command, r#"{"game":"g","entry":"e"}"#),
             "answer" => args(command, r#"{"game":"g","answer":"wait"}"#),
             "setup" => args(command, r#"{"service":"gdrive","no-browser":true}"#),
             _ => args(command, r#"{"game":"g"}"#),
         };
-        assert_eq!(line[0], command);
+        let words: Vec<&str> = match command {
+            "mirror-status" => vec!["mirror", "status"],
+            "mirror-sync" => vec!["mirror", "sync"],
+            other => vec![other],
+        };
+        let got: Vec<&str> = line[..words.len()].iter().map(String::as_str).collect();
+        assert_eq!(got, words);
         assert_eq!(line.last().map(String::as_str), Some("--json"));
     }
 }

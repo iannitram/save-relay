@@ -3,8 +3,8 @@
 //! reads the same files (`panel/src/api.test.ts`).
 
 use save_relay::api::{
-    AnswerData, HistoryData, InstallWrapData, LaunchOptionData, PictureData, RestoreData,
-    SignInPrompt, StatusData, SteamGamesData, SyncReport, WhereData, WhichData,
+    AnswerData, HistoryData, InstallWrapData, LaunchOptionData, MirrorStatus, PictureData,
+    RestoreData, SignInPrompt, StatusData, SteamGamesData, SyncReport, WhereData, WhichData,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
@@ -89,6 +89,7 @@ fn every_fixture_round_trips() {
             "answer" => round_trip::<AnswerData>(&name, data),
             "picture" => round_trip::<PictureData>(&name, data),
             "setup" => round_trip::<SignInPrompt>(&name, data),
+            "mirror-status" => round_trip::<MirrorStatus>(&name, data),
             other => panic!("{name}: no Rust type for command {other}"),
         }
         seen += 1;
