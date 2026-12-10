@@ -53,7 +53,14 @@ impl MirrorSummary {
     /// display names.
     pub(super) fn line(&self, primary: &str, secondary: &str) -> String {
         if self.pending {
-            format!("Mirror: {secondary} is behind; run save-relay mirror sync.")
+            // When the primary was unreachable the operation was served by the secondary, so it
+            // is the primary that is behind, not the cloud that succeeded.
+            let behind = if self.served_by == "secondary" {
+                primary
+            } else {
+                secondary
+            };
+            format!("Mirror: {behind} is behind; run save-relay mirror sync.")
         } else {
             format!("Mirror: {primary} and {secondary} in sync.")
         }
@@ -188,6 +195,7 @@ struct StatusData {
     secondary: String,
     games: Vec<GameVerdict>,
     pending: Vec<String>,
+    secondary_unreachable: bool,
 }
 
 /// `data` of `mirror sync`.
@@ -207,6 +215,7 @@ pub(super) fn status(cx: &Context) -> Result<Outcome> {
     let pending = cx.store.mirror_pending()?;
     let games = cx.store.list_games()?;
     let mut rows = Vec::new();
+    let mut secondary_unreachable = false;
     with_mirror(cx, &config, &mirror, |primary_remote, secondary_remote| {
         for game in &games {
             let primary_side = read_cloud(primary_remote, &layout, game, "primary")?;
@@ -215,7 +224,10 @@ pub(super) fn status(cx: &Context) -> Result<Outcome> {
             // it. The primary is the one that must be reachable.
             let secondary_side = match read_cloud(secondary_remote, &layout, game, "secondary") {
                 Ok(side) => side,
-                Err(Error::Unreachable(_)) => continue,
+                Err(Error::Unreachable(_)) => {
+                    secondary_unreachable = true;
+                    continue;
+                }
                 Err(error) => return Err(error),
             };
             rows.push(GameVerdict {
@@ -230,6 +242,7 @@ pub(super) fn status(cx: &Context) -> Result<Outcome> {
         secondary: secondary.key().to_string(),
         games: rows,
         pending,
+        secondary_unreachable,
     };
     let text = status_text(&data);
     Ok(outcome("mirror", &data, text, 0))
@@ -308,7 +321,14 @@ fn status_text(data: &StatusData) -> String {
         format!("Second: {}", data.secondary),
     ];
     if data.games.is_empty() {
-        lines.push("No games on this machine yet.".to_string());
+        if data.secondary_unreachable {
+            lines.push(format!(
+                "The second cloud ({}) could not be reached.",
+                data.secondary
+            ));
+        } else {
+            lines.push("No games on this machine yet.".to_string());
+        }
     } else {
         for row in &data.games {
             lines.push(format!("{}: {}", row.game, row.verdict.replace('_', " ")));
@@ -328,13 +348,22 @@ fn status_text(data: &StatusData) -> String {
 /// The one line `mirror sync` prints.
 fn sync_text(data: &SyncData) -> String {
     let mut line = if data.synced.is_empty() {
-        "The two clouds were already in step.".to_string()
+        if data.pending.is_empty() {
+            "The two clouds were already in step.".to_string()
+        } else {
+            // Nothing was caught up and something is still behind (a cloud was unreachable):
+            // do not claim the clouds were in step.
+            String::new()
+        }
     } else {
         format!("Caught up {}.", data.synced.join(", "))
     };
     if !data.pending.is_empty() {
+        if !line.is_empty() {
+            line.push(' ');
+        }
         line.push_str(&format!(
-            " Still behind: {}. Run `save-relay mirror sync` again.",
+            "Still behind: {}. Run `save-relay mirror sync` again.",
             data.pending.join(", ")
         ));
     }
