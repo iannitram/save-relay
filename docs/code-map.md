@@ -199,6 +199,7 @@ The JSON records `LocalStore` writes, and `steam/cloud.json` through the same wr
 | `src/error.rs` | present | `Error`, one stable `code()` per variant (31 codes, § Error codes); `TooLarge` (K5) shares `server_error` | all |
 | `src/platform.rs` | present | `Platform`, `PathVars` (home, data, config, documents), `AppDirs` | `manifest`, `local`, `cli` |
 | `src/manifest.rs` | present | `Manifest` JSON: format 1, or 2 with `strict_scope` (#303); id, name, per-platform saves template, `saves_from: "launcher"`, include, exclude; placeholder expansion | `platform`; read by `scan`, `sync`, `cli` |
+| `src/mirror.rs` | present (X4) | the two-cloud mirror: `Which`, `Side`, `Verdict`, `compare`; later copy, reconcile, run, tree | `state`, `stamp` |
 | `src/glob.rs` | present | `matches`, `selected` | `scan` |
 | `src/scan.rs` | present | `FileEntry`, `SaveSet`, `scan`; skips reserved names; skips symlinks silently | `glob`, `card` |
 | `src/stamp.rs` | present | UTC text both ways | `layout`, `state`, `sync` |
