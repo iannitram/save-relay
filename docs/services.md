@@ -54,6 +54,8 @@ Setup opens your browser. Sign in to the Dropbox account you want to use and app
 
 The folder belongs to the app registration, not to one game. Bundled games using the same registration and account share it; save sync and prepared game files use separate paths within it. A separate game does not get an isolated Dropbox permission boundary.
 
+Dropbox treats paths as case-insensitive (`/Saves/Game/Save.sav` and `/saves/game/save.sav` are one file), so a save set holding two names that differ only in case is refused before anything is uploaded.
+
 ```text
 save-relay setup --service dropbox
 ```

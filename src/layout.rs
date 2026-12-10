@@ -95,6 +95,26 @@ impl Layout {
     }
 }
 
+/// Split a set-aside name into `(number, entry)`. The name starts with the exact prefix `rev`,
+/// then splits once at the first `-`; the number is a canonical positive decimal and the entry
+/// is an entry name (`parse_entry_name`). Else `None`.
+pub fn parse_set_aside_name(name: &str) -> Option<(u64, String)> {
+    let rest = name.strip_prefix("rev")?;
+    let (number, entry) = rest.split_once('-')?;
+    if number.is_empty() || entry.is_empty() {
+        return None;
+    }
+    let parsed = match number.parse::<u64>() {
+        Ok(parsed) => parsed,
+        Err(_) => return None,
+    };
+    if parsed == 0 || parsed.to_string() != number {
+        return None;
+    }
+    parse_entry_name(entry)?;
+    Some((parsed, entry.to_string()))
+}
+
 /// `"<stamp>-<device>"`: `entry_name("20261031T195100Z", "amd-handheld")` ->
 /// `"20261031T195100Z-amd-handheld"`.
 pub fn entry_name(stamp: &str, device: &str) -> String {

@@ -46,8 +46,8 @@ hub = ["dep:chacha20poly1305", "dep:curve25519-dalek", "dep:hkdf", "dep:hmac", "
 [dependencies]
 getrandom = "0.2"
 # Crash-safe file writes shared with my other repos (craft-libs, MIT OR Apache-2.0), pinned to a commit.
-craft-atomic = { git = "https://github.com/iannitram/craft-libs", rev = "72ae8f3640bc605f489a5eb46bcc0f4aa9dc649c" }
-quick-xml = "0.32"
+craft-atomic = { git = "https://github.com/iannitram/craft-libs", rev = "9735436ab8299e2631bec99bb497d420a0b4ad6e" }
+quick-xml = "0.42"
 serde = { version = "1", features = ["derive"] }
 # `raw_value`: a secret's JSON string is read from the input itself (`creds::json_str`), never
 # through serde_json's scratch buffer, which it frees unwiped (K8). A feature, no new crate.
@@ -88,8 +88,12 @@ poly1305 = { version = "0.9", optional = true, features = ["zeroize"] }
 sha2-hub = { package = "sha2", version = "0.11", optional = true, features = ["zeroize"] }
 
 # Handle-relative, no-follow file operations for the game-file engine (src/gamefiles/fsx.rs).
-[target.'cfg(unix)'.dependencies]
+[target.'cfg(all(unix, not(target_os = "horizon")))'.dependencies]
 rustix = { version = "1.1", features = ["fs"] }
+
+# `std` has no `AtomicU64` where the target has no 64-bit atomics (the 3DS): `src/lock.rs`.
+[target.'cfg(not(target_has_atomic = "64"))'.dependencies]
+portable-atomic = { version = "1.15", default-features = false, features = ["fallback"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_UI_Shell"] }

@@ -21,6 +21,9 @@ const ACCOUNT_EMAIL: &str = "fake@example.com";
 /// Drive's token endpoint (`oauth::GOOGLE.token_url`).
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 
+/// Google's revocation endpoint (`oauth::GOOGLE.revoke_url`).
+const REVOKE_URL: &str = "https://oauth2.googleapis.com/revoke";
+
 /// Google's device-code endpoint (`oauth::GOOGLE.device_url`).
 const DEVICE_URL: &str = "https://oauth2.googleapis.com/device/code";
 
@@ -687,6 +690,16 @@ impl Inner {
         children.into_iter().map(|node| node.id.clone()).collect()
     }
 
+    fn handle_revoke(&mut self, request: &Request) -> Response {
+        let body = String::from_utf8_lossy(&request.body);
+        let fields = form_fields(&body);
+        if fields.get("token").map(String::as_str) == Some(REFRESH_TOKEN) {
+            self.revoked = true;
+            return Response::new(200, "{}");
+        }
+        Response::new(400, json!({"error": "invalid_token"}).to_string())
+    }
+
     fn handle_token(&mut self, request: &Request) -> Response {
         if self.revoked {
             return invalid_grant();
@@ -1322,6 +1335,9 @@ impl Inner {
         let base = request.url.split('?').next().unwrap_or("");
         if base == TOKEN_URL {
             return self.handle_token(request);
+        }
+        if base == REVOKE_URL {
+            return self.handle_revoke(request);
         }
         if base == DEVICE_URL {
             return self.handle_device(request);

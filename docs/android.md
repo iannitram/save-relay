@@ -11,7 +11,7 @@ Each release tag carries `save-relay-<version>-aarch64-linux-android.aar` (#375)
 | Entry | What |
 |---|---|
 | `AndroidManifest.xml` | package `org.saverelay`, `minSdkVersion` 29, the `INTERNET` permission |
-| `classes.jar` | the Kotlin wrapper: `SaveRelay`, `SaveRelayLibrary`, `SaveRelayHost`, `HttpUrlConnectionHost`, `FileCredentialStore`, `LoopbackSignIn` |
+| `classes.jar` | the Kotlin wrapper: `SaveRelay`, `SaveRelayLibrary`, `SaveRelayHost`, `HttpUrlConnectionHost`, `FileCredentialStore`, `LoopbackSignIn`, `GameFilesWorker`, `GameFilesNetwork`, `GameFilesDownloadJob`, `GameFilesDownloadService` |
 | `jni/arm64-v8a/libsave_relay.so` | the JNI file and the C interface in one library, the name `System.loadLibrary("save_relay")` loads; 16 KB page aligned; only `JNI_OnLoad` and the `Java_org_saverelay_SaveRelay_*` entries are exported |
 | `R.txt` | empty: no resources |
 | `LICENSE`, `NOTICE` | save-relay's licence and the projects it uses |
@@ -85,12 +85,50 @@ Keep everything in the app's private files folder (`Context.getFilesDir()`), apa
 
 ### The game-file download in the background
 
-`gameFilesDownload` runs for minutes to hours. ACNH-Universal runs its download ([`2f72295`](https://github.com/iannitram/ACNH-Universal/commit/2f72295c), #230):
+`gameFilesDownload` runs for minutes to hours. The reference shells in `bindings/android/src/main/kotlin/org/saverelay/` wrap `GameFilesWorker` (#513):
 
-- on Android 14 and later (API 34+), as a **user-initiated data transfer job** (`JobInfo.Builder.setUserInitiated(true)`, permission `RUN_USER_INITIATED_JOBS`, a `JobService` whose `onStopJob` cancels and asks to be rescheduled), which is not held to the daily time limit Android 15 puts on `dataSync` foreground services;
-- before that, as a **foreground service** of type `dataSync` with a progress notification and a partial wake lock.
+- on Android 14 and later (API 34+), `GameFilesDownloadJob` is a **user-initiated data transfer job** (`setUserInitiated(true)`, `NETWORK_TYPE_UNMETERED`, `setPersisted(true)`), whose `onStopJob` cancels and reschedules; a timeout (`JobParameters.STOP_REASON_TIMEOUT`) stops with the host's `pauseMessage` on a separate notification and is not rescheduled. It attaches its progress notification with `JobService.setNotification(params, id, notification, JOB_END_NOTIFICATION_POLICY_REMOVE)` (Android 14+ requires this for user-initiated jobs) and leaves `onNetworkChanged` empty: JobScheduler calls it while the network still meets the constraints, and the unmetered constraint stops the job through `onStopJob` when the network really leaves it. It is not held to the daily time limit Android 15 puts on `dataSync` foreground services;
+- before that, `GameFilesDownloadService` is a **foreground service** of type `dataSync` with the host's progress notification and a partial wake lock, ended exactly once. A `ConnectivityManager.NetworkCallback` cancels the run when the network becomes metered and relaunches it, for the same sink, after the unmetered wait (Wi-Fi or Ethernet, VPN-aware, as ACNH's `awaitUnmetered`), so gigabytes never go over mobile data. The metered cancel does not end the service (the cancelled run's interrupted finish is suppressed) and an interrupt during the wait ends it quietly; Android 15's daily `dataSync` limit arrives in `onTimeout`, which stops with the host's `pauseMessage`, releases the wake lock and ends once. `GameFilesDownload.start(context)` picks the job on 14+ and otherwise the service.
 
-In both, call `gameFilesCancel` when the system stops the work, and `gameFilesDownload` again when it runs again: it continues where it stopped. Starting the download's service before the browser opens for the sign-in also keeps the app's network while the browser is in front (see Browser OAuth below).
+The host app declares the job, the service and these seven permissions. The `.aar` manifest is not changed; `scripts/android-aar.sh check` confirms that.
+
+```xml
+<uses-permission android:name="android.permission.RUN_USER_INITIATED_JOBS"/>
+<uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+<uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
+<uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+<uses-permission android:name="android.permission.WAKE_LOCK"/>
+<uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+
+<service android:name="org.saverelay.GameFilesDownloadService"
+         android:exported="false"
+         android:foregroundServiceType="dataSync"/>
+<service android:name="org.saverelay.GameFilesDownloadJob"
+         android:permission="android.permission.BIND_JOB_SERVICE"
+         android:exported="false"/>
+```
+
+`RECEIVE_BOOT_COMPLETED` is what `setPersisted(true)` needs. The shells build the notification from the host's `notificationTitle`, `notificationText`, `notificationIcon`, `tapScreen` and `pauseMessage`; no wording lives in save-relay. In both, call `gameFilesCancel` when the system stops the work, and `gameFilesDownload` again when it runs again: it continues where it stopped. Starting the download's service before the browser opens for the sign-in also keeps the app's network while the browser is in front (see Browser OAuth below).
+
+### The download worker (`GameFilesWorker`)
+
+`bindings/android/src/main/kotlin/org/saverelay/GameFilesWorker.kt` is the pure-Kotlin state machine that keeps one download moving, with no Android class in it. The job and service shells above drive it; this file only decides when to start, stop and restart the engine call.
+
+```kotlin
+val engine = SaveRelayGameFilesEngine(relay, appId, destDir, stateDir)
+val host = object : GameFilesWorkerHost { /* the app's strings and sink */ }
+GameFilesDownload.install(context, engine, host)
+GameFilesDownload.start(context) // the job on 14+, else the service
+```
+
+- **One per process.** The worker's companion guard refuses a second live one; create it once, alongside the `SaveRelay` singleton, and keep it.
+- **Start, stop, restart in place.** A `start` while the old run is winding down marks a restart instead of launching a second run. A stopped run reports `interrupted` to its sink; a restarted run reports nothing so the fresh run speaks for it.
+- **The stuck rule.** A run that reports no new bytes for 60 s (`GameFilesWorker.STUCK_MILLIS`) is stuck. `restartIfStuck()` cancels it and relaunches for the same sink once its download call returns. A fresh run counts as moving before its first byte. Poll it while a download may be running; it answers `false` when the run is moving, already stopping, or gone (the caller then starts a run itself).
+- **The generation check.** Each run has a generation. A stale run, such as a progress poll still returning after its run ended, can neither report progress to nor end a newer run.
+- **Restart order.** A restart calls `gameFilesCancel`, waits for the old `gameFilesDownload` call to return, then launches the next one. It never calls download while the old call runs, so the engine never answers `busy`. Cancel stops after the current chunk is durable; a blocked read ends at the host's 60 s read timeout.
+
+The **`GameFilesWorkerHost`** supplies everything the user sees: `notificationTitle`, `notificationText`, `notificationIcon`, `tapScreen`, `pauseMessage`, and `sink()`, the `GameFilesProgressSink` that receives `onProgress(done, total)` and `onFinish(fail, interrupted)`. No notification wording lives in save-relay; `fail` comes from the library's error (or null) and the host chooses the message for an interrupted run.
 
 ## Browser OAuth (`signInStart` / `signInFinish`) on Android 15+
 
@@ -211,7 +249,7 @@ Before `pushBounded` spawns its worker (and before `push` or `checkpoint` sends 
 
 `bindings/android/example/` is a test-only app for running save-relay calls on a real phone or tablet from adb, without a game app. Its first users are the hub's device check (#536) and the download job's (#518). CI's `bindings` job builds it in its "Build the debug harness APK (Android)" step, from the Kotlin binding and the `.aar`, with `bindings/android/example/build.sh` (kotlinc, `d8`, `aapt2`, `zipalign`, `apksigner`; no Gradle); the APK lands at `build/example/save-relay-check.apk` (download the job's artifact if the workflow uploads one, or run the script from a checkout).
 
-Never shipped in a release; debug key; no recorded device run yet.
+Never shipped in a release; debug key; the first device run is recorded on #484.
 
 ```sh
 # Install it over an arm64 device, then run one check; the activity finishes by itself.
@@ -223,7 +261,9 @@ adb logcat -d -s SaveRelayCheck
 adb shell run-as org.saverelay.example cat files/results/interfaceVersion.json
 ```
 
-Checks: `interfaceVersion`, `status`, `where`, `syncOff`, `list`.
+Checks: `interfaceVersion`, `status`, `where`, `syncOff`, `setup`, `pull`, `push`, `list`.
+
+The harness builds `CleartextTestHost`, so an `http://` URL goes out over a plain socket with any method (WebDAV's PROPFIND, MKCOL, MOVE and COPY included); every other URL still goes through `HttpUrlConnectionHost`. It is for a local test container only.
 
 Each check returns the library's own JSON envelope and writes it to `<filesDir>/results/<check>.json` and one logcat line `RESULT <check> <json>`:
 
@@ -231,6 +271,11 @@ Each check returns the library's own JSON envelope and writes it to `<filesDir>/
 - `status`: `SaveRelay.accountStatus()` (whether this device is set up, and for which service and account).
 - `where`: `SaveRelay.whereOpen()` (every game this device remembers and who has it open).
 - `syncOff`: `SaveRelay.syncOff()` (turns save sync off but keeps a game-files setup).
+- `setup`: `SaveRelay.setup(server, user, password, device, root)` from `--es server`, `--es user` and `--es password` (all required) and optional `--es device` and `--es root`. A missing extra answers `usage` naming it. The password is read from the extra, passed to `setup`, and never logged or written to a result file or an envelope. `adb shell am start -n org.saverelay.example/.CheckActivity --es check setup --es server https://HOST --es user USER --es password PASS`
+
+  `adb` itself records the whole `am start ... --es password ...` command line in the device's log (`adbd` in logcat), so use a throwaway account and a throwaway app password only.
+- `pull`: `SaveRelay.pull(manifestJson, savesDir, resolve)` for the `--es game` id and optional `--es resolve` (`keep-server` or `keep-local`). The harness builds the manifest and uses `<filesDir>/saves/<game>` (created if missing). The id is 1 to 64 characters of `a-z`, `0-9` and `-`, starting with a letter or digit; anything else answers `usage` without calling the library. `adb shell am start -n org.saverelay.example/.CheckActivity --es check pull --es game demo --es resolve keep-server`
+- `push`: `SaveRelay.push(manifestJson, savesDir, resolve)` with the same `--es game` and `--es resolve` and the same manifest and saves folder as `pull`. `adb shell am start -n org.saverelay.example/.CheckActivity --es check push --es game demo`
 - `list`: names the checks, as `{"ok":true,"command":"list","data":{"checks":[...]}}`.
 
-An unknown check answers `{"ok":false,"error":{"code":"usage",...}}`. The extra `arg` is reserved for checks that take one; none do yet, so it is accepted and ignored. No secret is written to a result or a log line.
+An unknown check answers `{"ok":false,"error":{"code":"usage",...}}`. A missing required extra answers `usage` naming the extra, never its value. The extra `arg` is reserved and ignored. No secret is written to a result or a log line.

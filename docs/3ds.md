@@ -2,7 +2,42 @@
 
 > **Superseded for the 3DS ↔ Azahar on Android route** by [ADR 0005](adr/0005-3ds-direct-to-dropbox.md) (2026-12-05): the console talks to Dropbox directly, with no bridge. The bridge design below stays as the fallback if the console's TLS proof fails (#341).
 
-This is a design for [#300](https://github.com/iannitram/save-relay/issues/300), not a shipped feature. Implementation is tracked by [#319](https://github.com/iannitram/save-relay/issues/319). No real 3DS, emulator, TLS, or account validation has been performed for this proposal.
+The save-set contract both sides use (game id, `savedata/` and `extdata/<id>/`, metadata, first sync) is `docs/3ds-layouts.md` (#393).
+
+This is a design for [#300](https://github.com/iannitram/save-relay/issues/300), not a shipped feature. Implementation is tracked by [#319](https://github.com/iannitram/save-relay/issues/319). No real 3DS, emulator, TLS, or account validation has been performed for this proposal. The Android route is the Azahar-Universal link guide below; the rest of this page is the bridge fallback.
+
+## Linking save-relay into Azahar-Universal
+
+The Android app in [Azahar-Universal](https://github.com/iannitram/Azahar-Universal) links save-relay from its release asset; no source copy of save-relay is made in the fork. [ADR 0006](adr/0006-fork-azahar-for-3ds-sync.md) is the decision, and [The 3DS save set and layouts](3ds-layouts.md) is the contract both sides follow.
+
+**The release asset.** Pin the first release tag that carries the `.aar`, **`v1.0.0-rc.4`**, and take **`save-relay-1.0.0-rc.4-aarch64-linux-android.aar`** (the asset name is `save-relay-<version>-aarch64-linux-android.aar` for later tags too). `v1.0.0-rc.3` and earlier have no `.aar`. Check the file against the release's `SHA256SUMS` before use. The asset is arm64-v8a only, and its manifest sets **minimum API level 29 (Android 10)**, so the fork keeps `minSdk = 29` or higher and includes `arm64-v8a` in its ABI filter. In the fork, `src/android/app/save-relay.properties` holds `version`, `url` and `sha256`; release mode downloads the `.aar`, verifies the SHA-256, and uses its `classes.jar` and `jni/arm64-v8a/libsave_relay.so` as they are. The `-PsaveRelayDir=...` path is the fork's local-source development mode, not this release link.
+
+**Calls, in the order the fork uses them.** The `.aar` carries every call the fork needs; the build check found none missing, so no code in this repo changed for the fork. The calls are:
+
+| Call | When the fork uses it |
+|---|---|
+| `SaveRelay.setup(server, user, password, device, root)` | One-time password setup for the chosen service (Nextcloud's WebDAV, or an app password). |
+| `SaveRelay.signInStart(service, redirectUri, device, root)` / `SaveRelay.signInFinish(redirectUrl)` | Dropbox or Google Drive browser sign-in: start it, then finish with the redirect the app received. On Android 15+, return the app to the foreground before `signInFinish`. |
+| `SaveRelay.pull(manifestJson, savesDir, resolve)` | Before a title starts. Start the game only on `ok` (or when save sync is not set up). `conflict`: ask and pull again with `keep-server` or `keep-local`. `held`: show the other device and offer `pullAnyway`. Offline: retry rather than start on old saves. |
+| `SaveRelay.push(manifestJson, savesDir, resolve)` | After the title stops. A successful push clears this device's open-elsewhere mark. Use `pushBounded` when an activity is being destroyed. |
+| `SaveRelay.checkpoint(manifestJson, savesDir, resolve)` | When the app goes to the background while the game keeps running: the saves go up, but this device keeps its mark and play session. |
+| `SaveRelay.remark(game)` | On resume, before a pull, when `status` reports `data.mark_waiting`: retry the open-elsewhere mark a checkpoint could not write. |
+| `SaveRelay.status(manifestJson, savesDir)` | Next start, before a pull: read `data.push_waiting` (a pull then uploads local saves first) and `data.mark_waiting`. |
+| `SaveRelay.history(game)` | List the server's history of the relay game, newest first. |
+| `SaveRelay.restore(manifestJson, savesDir, entry)` | Bring a history entry back as the newest revision; unsynced local changes are kept first as an entry. |
+
+**Game id and folders.** Every synced title is one relay game, `3ds-<title id>`, with the title id as 16 lowercase hex digits (`3ds-00040000e00abc00`); only application titles (high half `00040000`) get one. Save data is `savedata/<path>` and extdata is `extdata/<extdata id, 8 lowercase hex>/<path>` in the set. On Azahar under the Storage Access Framework user folder:
+
+- save data: `sdmc/Nintendo 3DS/<32 zeros>/<32 zeros>/title/00040000/<title id low>/data/00000001/<path>`;
+- extdata: `sdmc/Nintendo 3DS/<32 zeros>/<32 zeros>/extdata/00000000/<ID, 8 hex>/user/<path>` (match the folder without regard to case, write upper case).
+
+Archive metadata (`data/00000001.metadata`, and the extdata folder's `metadata`, `icon` and `boss/`) never goes in the set. A pull into a title that lacks the save's metadata is refused with "start the game once". The extdata id rule, the pending extdata retry and the full mapping are in [The 3DS save set and layouts](3ds-layouts.md).
+
+**Conflicts: newest wins, the older copy is kept.** The 3DS route has one rule, `threeds::tie`: the newest copy wins, the older copy remains a restorable backup, and a tie goes to the service's copy. On a first sync with no last-synced record the service's copy is preferred and the local copy goes to the backups. When `pull` or `push` reports `conflict`, the fork resolves it with this rule and passes `keep-server` or `keep-local` back as `resolve`; it must not invent its own policy. The losing copy stays in history and can be brought back with `restore`. See [ADR 0006](adr/0006-fork-azahar-for-3ds-sync.md) and [The 3DS save set and layouts](3ds-layouts.md).
+
+**No game data.** No game files, saves from real games, `boot9.bin`, `movable.sed`, `seeddb.bin`, `aes_keys.txt`, seeds or other keys or dumps go into the fork, this repo, a PR, CI, a release, a log or an issue. Tests and build checks use invented title ids (unique ids `0xE00000` to `0xEFFFFF`) and synthetic bytes only. The owner's own dumps stay on the owner's storage for the device gate.
+
+**Fork state and open issues.** The fork's open issues carry the remaining work: the sync hooks and save map ([#25](https://github.com/iannitram/Azahar-Universal/issues/25), [#23](https://github.com/iannitram/Azahar-Universal/issues/23)), the sign-in screens ([#27 Dropbox](https://github.com/iannitram/Azahar-Universal/issues/27), [#28 Drive](https://github.com/iannitram/Azahar-Universal/issues/28), [#29 Nextcloud](https://github.com/iannitram/Azahar-Universal/issues/29)), the Nextcloud WebDAV host ([#30](https://github.com/iannitram/Azahar-Universal/issues/30)), the conflict rule ([#6](https://github.com/iannitram/Azahar-Universal/issues/6)), the background checkpoint ([#12](https://github.com/iannitram/Azahar-Universal/issues/12)), the per-game switch ([#17](https://github.com/iannitram/Azahar-Universal/issues/17)), the follow-ups ([#26](https://github.com/iannitram/Azahar-Universal/issues/26), [#31](https://github.com/iannitram/Azahar-Universal/issues/31), [#32](https://github.com/iannitram/Azahar-Universal/issues/32)) and the device gate ([#9](https://github.com/iannitram/Azahar-Universal/issues/9)). The fork's hooks, sign-in screens and device gate stay in the fork; this repo ships only the `.aar` and this guide.
 
 ## Route and trust boundary
 
@@ -29,3 +64,30 @@ When both copies changed, the owner's rule for this 3DS route is newest timestam
 3. With privately held real saves for at least one explicitly mapped title, the owner verifies a 3DS → Azahar round trip and the reverse, launches both sides to confirm the saves load, and verifies both-changed resolution and backup recovery. Record versions, steps and outcomes without publishing save contents or credentials.
 
 Neither source review nor synthetic tests satisfy the real-device gate. Keep #300 open until its complete acceptance criteria, including this owner-run check, are met.
+
+## Signing in on the console
+
+Under [ADR 0005](adr/0005-3ds-direct-to-dropbox.md), the 3DS console app talks to Dropbox directly without a bridge. Because the console has no usable browser for OAuth, `3ds/src/signin.rs` (#619) implements a host-testable Dropbox OAuth 2.0 + PKCE (`S256`) sign-in core built on save-relay's existing `src/oauth.rs` helpers (`DROPBOX`, `authorize_url`, `finish_code`):
+
+1. **Start (`signin::start`):** generates 32 random bytes for the PKCE verifier (43 unreserved base64url characters), its `S256` challenge, a random `state`, and the Dropbox authorization URL for save-relay's App folder scope (`account_info.read files.metadata.read files.metadata.write files.content.read files.content.write`) with `token_access_type=offline`, no `redirect_uri`, and no verifier or client secret in the URL.
+2. **QR payload and link (`signin::qr_payload`, `signin::short_link`):** `qr_payload` returns the exact UTF-8 URL bytes for the console screen layer (a separate issue) to encode as a QR code, without pulling a QR rendering dependency into `3ds/`. `short_link` returns the same URL unchanged because save-relay does not use a third-party URL shortener in the sign-in flow.
+3. **Approve and enter the code:** the person scans the QR code (or opens the link) on a phone, approves access to the save-relay App folder on Dropbox, and types or pastes the resulting authorization code on the console.
+4. **Exchange and atomic token storage (`signin::finish`, `signin::TokenStore`):** `finish` exchanges the code and PKCE verifier through `save_relay::oauth::finish_code` over the caller's `Transport` (`CurlTransport` on the console). Only the refresh token is persisted on disk, written atomically to a sibling temp file in the same folder, flushed/synced, and renamed into place (`0600` on Unix hosts, `0700` for newly created folders; on the console's FAT32 SD card there are no Unix permission bits, so protection relies on Dropbox's App folder scope and revocation from Dropbox or sign-out). A refused, empty, or expired code writes no token file; a half-written temp file or truncated target file is never read back; nothing logs the code, verifier, or any token.
+
+### Google Drive: the device-code flow (X19)
+
+The console signs in to Google Drive with no browser too, through the device-code flow save-relay already uses for Steam's Game Mode: `3ds/src/drive_signin.rs` (X19, superseding the Drive half of #398, which stays for Nextcloud, after 1.0) is built on save-relay's `src/oauth.rs` helpers (`GOOGLE`, `start_code`, `finish_code_with_sleep`) with the "TVs and Limited Input devices" client `save_relay::clients::GOOGLE_DEVICE` and the `drive.file` scope only:
+
+1. **Start (`drive_signin::start`):** asks Google's device endpoint for a device code and returns the `DriveSession`: the short user code to show on the console screen, the page (`https://www.google.com/device`) and its exact bytes as a QR payload (`qr_payload`, the same rule as Dropbox; the console screen layer renders it, and this crate pulls in no QR dependency), and when the sign-in expires.
+2. **Approve on a phone:** the owner opens the page on a phone, types the code, and approves the narrow `drive.file` access (only the files this app created, never the rest of the Drive).
+3. **Poll and store (`drive_signin::finish`):** polls the token endpoint every interval seconds through the caller's sleep until the person approved, was refused, or the code expired, then stores only the refresh token, alone, through the same `signin::TokenStore` (the same atomic write and framing) in its own file `sdmc:/3ds/save-relay/gdrive.token` (`drive_signin::DRIVE_TOKEN_PATH`), beside, never inside, the Dropbox token file. An expired session, a refusal, or a reply without a refresh token is `Error::SignInFailed` and writes no file; nothing logs the device code or any token.
+
+To revoke: remove save-relay's access at [myaccount.google.com](https://myaccount.google.com/) under Third-party access, or delete the token file on the SD card.
+
+### What was not run on a real console
+
+- Only host unit tests have been run (`cargo test --manifest-path 3ds/Cargo.toml signin`), using `save_relay::fake::FakeDropbox` and local temporary folders.
+- Not built for `armv6k-nintendo-3ds` and not run on a real Nintendo 3DS or New 3DS XL.
+- Not exercised over `CurlTransport` with a real TLS handshake to `api.dropboxapi.com`, nor against a live Dropbox account or the live Dropbox app registration's no-redirect code flow.
+- Not connected to a console QR rendering screen or on-screen keyboard UI (those are separate issues).
+- The Google Drive device-code flow (`3ds/src/drive_signin.rs`, X19) has only been host unit tested (`cargo test --manifest-path 3ds/Cargo.toml drive_signin`), against `save_relay::fake::FakeDrive` with invented tokens: not built for the console, not exercised over `CurlTransport` with a real TLS handshake to `oauth2.googleapis.com`, nor run against a live Google account or the live device flow.

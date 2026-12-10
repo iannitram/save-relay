@@ -311,8 +311,33 @@ else
 fi
 expect 0 "1 of 2 secret(s) set" "secrets: a tag run counts them" \
   guard GITHUB_EVENT_NAME=push GITHUB_REF_NAME=v2.3.4 SECRET_ONE=x
+expect 1 "can see secret(s) it must not: SECRET_TWO" "secrets: a push to main that sees one fails" \
+  guard GITHUB_EVENT_NAME=push GITHUB_REF_NAME=main SECRET_TWO=not-a-real-secret
+expect 0 "this push run sees no secret" "secrets: a push to main with none passes and says so" \
+  guard GITHUB_EVENT_NAME=push GITHUB_REF_NAME=main
+if out="$(guard GITHUB_EVENT_NAME=push GITHUB_REF_NAME=main 2>&1)"; then :; fi
+if grep -q 'release-secret-guard: tag run' <<<"$out"; then
+  failed=$((failed + 1)); echo "FAIL secrets: a push to main is not called a tag run"
+else
+  passed=$((passed + 1)); echo "ok   secrets: a push to main is not called a tag run"
+fi
+expect 0 "this pull_request run sees no secret" "secrets: a pull request is still a dry run" \
+  guard GITHUB_EVENT_NAME=pull_request
 expect 2 "is not a variable name" "secrets: a bad name is a usage error" \
   env GITHUB_EVENT_NAME=pull_request bash "$here/release-secret-guard.sh" 'bad-name'
+
+# --- check-hub-tests.sh ---------------------------------------------------------------------
+
+expect 0 "every hub test file is run" "hub tests: this repo's files are all listed" \
+  bash "$here/check-hub-tests.sh"
+
+hub_dir="$work/hub-tests"
+mkdir -p "$hub_dir"
+cp "$repo"/tests/hub_*.rs "$hub_dir/"
+cp "$repo"/tests/cli_hub*.rs "$hub_dir/" 2>/dev/null || true
+echo 'fn a_planted_test() {}' >"$hub_dir/hub_zz.rs"
+expect 1 "hub_zz" "hub tests: an unlisted file fails" \
+  env TESTS_DIR="$hub_dir" bash "$here/check-hub-tests.sh"
 
 # --- release-notes.sh -----------------------------------------------------------------------
 

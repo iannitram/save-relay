@@ -137,6 +137,99 @@ fn the_build_script_uses_every_input_its_header_names() {
     }
 }
 
+/// Every regular file below `root`, as paths relative to the working directory.
+fn files_under(root: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut dirs = vec![std::path::PathBuf::from(root)];
+    while let Some(dir) = dirs.pop() {
+        let entries =
+            std::fs::read_dir(&dir).unwrap_or_else(|error| panic!("{}: {error}", dir.display()));
+        for entry in entries {
+            let path = entry
+                .unwrap_or_else(|error| panic!("{}: {error}", dir.display()))
+                .path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                out.push(path.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// #594: the cleartext host is a debug-only socket client. Android's cleartext switch and network
+/// security config stay out of every manifest and script, `CleartextTestHost` is referenced only
+/// inside `bindings/android/example/`, and the example's build compiles it.
+#[test]
+fn the_cleartext_host_stays_in_the_example_app() {
+    for root in ["bindings", "scripts"] {
+        for path in files_under(root) {
+            let text =
+                std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{path}: {error}"));
+            for word in ["usesCleartextTraffic", "networkSecurityConfig"] {
+                assert!(
+                    !text.contains(word),
+                    "{path} names {word}; the harness sends cleartext through its own socket only"
+                );
+            }
+            if path.starts_with("bindings/android/example/") {
+                continue;
+            }
+            assert!(
+                !text.contains("CleartextTestHost"),
+                "{path} references CleartextTestHost outside bindings/android/example/"
+            );
+        }
+    }
+    let build = read(BUILD);
+    assert!(
+        build.contains("CleartextTestHost.kt"),
+        "build.sh must compile CleartextTestHost.kt"
+    );
+}
+
+/// The text of a Kotlin declaration, from `start` up to `end` (or the file's end).
+fn declaration<'a>(text: &'a str, start: &str, end: &str) -> &'a str {
+    let from = text
+        .find(start)
+        .unwrap_or_else(|| panic!("CheckActivity.kt has no `{start}`"));
+    let rest = &text[from..];
+    let to = rest.find(end).unwrap_or(rest.len());
+    &rest[..to]
+}
+
+/// #594: the harness names `setup`, `pull` and `push` in its `CHECKS` set and its `list`
+/// envelope, validates a game id with the documented regex, and `docs/android.md` names them.
+#[test]
+fn the_activity_names_the_setup_pull_and_push_checks() {
+    let activity = read(ACTIVITY);
+    let checks = declaration(&activity, "val CHECKS", "val GAME_ID");
+    let list = declaration(&activity, "const val LIST_ENVELOPE", "\n    }");
+    let docs = read(DOC);
+    let documented = documented_checks(&docs);
+    for check in ["setup", "pull", "push"] {
+        let quoted = format!("\"{check}\"");
+        assert!(
+            checks.contains(&quoted),
+            "CheckActivity.kt's CHECKS does not name {check}"
+        );
+        assert!(
+            list.contains(&format!("\\\"{check}\\\"")),
+            "CheckActivity.kt's LIST_ENVELOPE does not name {check}"
+        );
+        assert!(
+            documented.iter().any(|name| name == check),
+            "docs/android.md does not name the {check} check"
+        );
+    }
+    assert!(
+        activity.contains(r#"Regex("[a-z0-9][a-z0-9-]{0,63}")"#),
+        "CheckActivity.kt's GAME_ID must be the regex [a-z0-9][a-z0-9-]{{0,63}}"
+    );
+}
+
 /// CI's first real build of the APK failed because a comment in the manifest held `--es`: XML
 /// forbids `--` inside a comment, and aapt2 answers "not well-formed". Check every comment.
 #[test]

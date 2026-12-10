@@ -3,7 +3,8 @@ name: check
 # Every job here runs on each pull request and on each push to `main`; `main`'s branch protection
 # requires them by name (#376), so a renamed job or a changed matrix value needs the same change
 # in the repository's rule. The weekly run is for the `audit` job (a new advisory against an
-# unchanged Cargo.lock) and for runner-image drift.
+# unchanged Cargo.lock) and for runner-image drift. The nightly run is for `memcheck` (K13),
+# which also runs on every pull request and skips pushes to `main`.
 on:
   push:
     branches: [main]
@@ -11,6 +12,8 @@ on:
   workflow_dispatch:
   schedule:
     - cron: "17 5 * * 1"
+    # Nightly, for `memcheck` (K13); it also runs on every pull request.
+    - cron: "37 4 * * *"
 
 permissions:
   contents: read
@@ -27,6 +30,7 @@ permissions:
 # (repository setting: approval for all external contributors), so a stranger's pull request never
 # runs on the Mac mini unreviewed; and a pull request from a fork always uses hosted macos-latest,
 # so code from outside this repository never runs on the Mac mini even after approval.
+# Exception: the `keyring` job's macOS leg swaps the default keychain, so it stays on hosted macOS.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -38,6 +42,29 @@ env:
   RUST_TOOLCHAIN: "1.100.1"
 
 jobs:
+  no-game-data:
+    # The owner's no-game-data rule (#394, docs/3ds-testing.md): no game files, saves, dumps or
+    # keys in this repo. One std-only file built with the runner's rustc, so it answers in seconds,
+    # with no cargo build. `tests/no_game_data.rs` runs the same rules under `cargo test`.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Build the check
+        run: rustc --edition 2021 -O scripts/no_game_data.rs -o "$RUNNER_TEMP/no-game-data"
+      - name: Check every tracked file
+        run: '"$RUNNER_TEMP/no-game-data"'
+      - name: The check still fails on a planted movable.sed
+        run: |
+          set -euo pipefail
+          plant="$RUNNER_TEMP/plant"
+          mkdir -p "$plant/tests/fixtures"
+          printf 'made up' > "$plant/tests/fixtures/movable.sed"
+          if "$RUNNER_TEMP/no-game-data" --dir "$plant"; then
+            echo "::error::the no-game-data check passed a planted movable.sed"
+            exit 1
+          fi
+
   rust:
     # Linux, Windows and macOS are all 1.0 platforms (macOS is a Must, M17), so each one builds
     # and runs the whole suite. The macOS leg runs on the owner's Mac mini (see MAC_RUNNER below).
@@ -69,7 +96,59 @@ jobs:
       # The home-network hub (#433): its own feature, so its lint and tests run here too.
       - run: cargo clippy --all-targets --features hub -- -D warnings
       - run: 'cargo test --features hub --lib hub::'
-      - run: cargo test --features hub --test hub_home_network --test hub_discover --test hub_pair --test hub_channel --test hub_service
+      - run: cargo test --features hub --test hub_channel --test hub_discover --test hub_home_network --test hub_pair --test hub_pair_followups --test hub_publish --test hub_service --test cli_hub
+      # Every hub test file must be named in the step above (or in a later PR's list): this
+      # fails on an unlisted one, so a new tests/hub_*.rs or tests/cli_hub*.rs cannot go unrun.
+      - name: Every hub test file is run
+        if: runner.os == 'Linux'
+        shell: bash
+        run: bash scripts/check-hub-tests.sh
+
+  memcheck:
+    # K13: the C interface (`src/ffi.rs`) and the installer's file code (`src/gamefiles/fsx.rs`)
+    # are the crate's unsafe and platform-specific parts, and nothing ran a memory checker over
+    # them. Two runs on Linux, on a pinned nightly (`MEMCHECK_NIGHTLY` below; the rest of the
+    # workflow stays on `RUST_TOOLCHAIN`): Miri over the library tests of the two modules, then
+    # AddressSanitizer over the C interface's integration tests. Miri has no network and no
+    # statfs, so a test it cannot run carries `#[cfg_attr(miri, ignore)]` with a one-line reason
+    # in the source (one today, in `src/gamefiles/fsx.rs`); none are silent. Runs on pull
+    # requests and on the nightly schedule, not on pushes to `main`.
+    if: github.event_name == 'pull_request' || github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # The pinned nightly Miri and AddressSanitizer need; raise by hand, like RUST_TOOLCHAIN.
+      MEMCHECK_NIGHTLY: "nightly-2026-12-04"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: ${{ env.MEMCHECK_NIGHTLY }}
+          components: rust-src, miri
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-bin: false
+          key: memcheck
+      - name: Miri over the unsafe modules' library tests
+        # The phone configuration the C interface builds for (no `http`, no `keyring`), over
+        # the two modules with unsafe code this job covers. The rest of what
+        # `git grep -n "unsafe" -- src` lists (cli::game_files, creds, http, hub::peers, oauth,
+        # platform, transfer, wrap) carry signals, sockets or Windows-only code and are
+        # follow-up.
+        run: |
+          set -euo pipefail
+          cargo miri test --locked --lib --no-default-features --features ffi ffi::
+          cargo miri test --locked --lib --no-default-features --features ffi gamefiles::fsx::
+      - name: AddressSanitizer over the C interface tests
+        # `tests/ffi.rs` and `tests/ffi_game_files.rs`: the C functions against the app's
+        # callbacks and a local server. Leak detection is off: the tests leak their app state on
+        # purpose (tests/ffi.rs, `Device::state`: the callbacks hold its address for the rest of
+        # the process), which LeakSanitizer would report at exit. Memory errors (overflows,
+        # use-after-free, invalid frees) are still caught.
+        env:
+          RUSTFLAGS: -Zsanitizer=address
+          ASAN_OPTIONS: detect_leaks=0
+        run: cargo test --locked --features ffi --target x86_64-unknown-linux-gnu --test ffi --test ffi_game_files
 
   msrv:
     # `rust-version` in Cargo.toml is the oldest toolchain the crate builds with. This job reads
@@ -164,10 +243,16 @@ jobs:
           echo "$KOTLIN_SHA256  $RUNNER_TEMP/kotlin.zip" | sha256sum -c -
           unzip -q "$RUNNER_TEMP/kotlin.zip" -d "$RUNNER_TEMP/kotlin"
           chmod +x "$RUNNER_TEMP/kotlin/kotlinc/bin/kotlinc"
+          # The download job and service use Android SDK classes, so the wrapper compiles against
+          # the same platform android.jar scripts/android-aar.sh uses (#513).
+          android_jar="$ANDROID_HOME/platforms/android-35/android.jar"
+          [ -f "$android_jar" ] || { yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-35" > /dev/null || true; }
+          [ -f "$android_jar" ] || { echo "::error::no android-35 android.jar"; exit 1; }
           # kotlinc 2.0.21 cannot parse the runner's default Java version; the image also ships JDK 17.
           export JAVA_HOME="$JAVA_HOME_17_X64"
           "$RUNNER_TEMP/kotlin/kotlinc/bin/kotlinc" \
             bindings/android/src/main/kotlin/org/saverelay/*.kt \
+            -classpath "$android_jar" \
             -d build/bindings/save-relay-android.jar
       - name: Run the Kotlin library-name test (JVM)
         if: matrix.name == 'android'
@@ -179,6 +264,51 @@ jobs:
             bindings/android/src/test/kotlin/org/saverelay/SaveRelayLibraryTest.kt \
             -include-runtime -d build/bindings/library-test.jar
           "$JAVA_HOME_17_X64/bin/java" -cp build/bindings/library-test.jar org.saverelay.SaveRelayLibraryTestKt
+      - name: Run the Kotlin game-files worker test (JVM)
+        if: matrix.name == 'android'
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          "$RUNNER_TEMP/kotlin/kotlinc/bin/kotlinc"             bindings/android/src/main/kotlin/org/saverelay/SaveRelay.kt             bindings/android/src/main/kotlin/org/saverelay/SaveRelayHost.kt             bindings/android/src/main/kotlin/org/saverelay/SaveRelayLibrary.kt             bindings/android/src/main/kotlin/org/saverelay/GameFilesWorker.kt             bindings/android/src/test/kotlin/org/saverelay/GameFilesWorkerTest.kt             -include-runtime -d build/bindings/game-files-worker-test.jar
+          "$JAVA_HOME_17_X64/bin/java" -cp build/bindings/game-files-worker-test.jar org.saverelay.GameFilesWorkerTestKt
+      - name: Run the Kotlin game-files network test (JVM)
+        # #513: GameFilesNetwork and its run are pure Kotlin, so a fake network state compiles and
+        # runs here without android.jar: a metered network cancels the run, and it relaunches
+        # after the unmetered wait (latches, no sleeps).
+        if: matrix.name == 'android'
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          "$RUNNER_TEMP/kotlin/kotlinc/bin/kotlinc" \
+            bindings/android/src/main/kotlin/org/saverelay/SaveRelay.kt \
+            bindings/android/src/main/kotlin/org/saverelay/SaveRelayHost.kt \
+            bindings/android/src/main/kotlin/org/saverelay/SaveRelayLibrary.kt \
+            bindings/android/src/main/kotlin/org/saverelay/GameFilesWorker.kt \
+            bindings/android/src/main/kotlin/org/saverelay/GameFilesNetwork.kt \
+            bindings/android/src/test/kotlin/org/saverelay/GameFilesNetworkTest.kt \
+            -include-runtime -d build/bindings/game-files-network-test.jar
+          "$JAVA_HOME_17_X64/bin/java" -cp build/bindings/game-files-network-test.jar org.saverelay.GameFilesNetworkTestKt
+      - name: Run the CleartextTestHost test (JVM)
+        # #594: CleartextTestHost imports no android.* class, so its loopback HTTP client is
+        # tested here against a java.net.ServerSocket before the harness APK is built.
+        if: matrix.name == 'android'
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          "$RUNNER_TEMP/kotlin/kotlinc/bin/kotlinc"             bindings/android/src/main/kotlin/org/saverelay/SaveRelayHost.kt             bindings/android/src/main/kotlin/org/saverelay/HttpUrlConnectionHost.kt             bindings/android/example/src/org/saverelay/example/CleartextTestHost.kt             bindings/android/example/src/test/kotlin/org/saverelay/example/CleartextTestHostTest.kt             -include-runtime -d build/bindings/cleartext-test.jar
+          "$JAVA_HOME_17_X64/bin/java" -cp build/bindings/cleartext-test.jar org.saverelay.example.CleartextTestHostTestKt
+      - name: Run the Kotlin JSON build-id test (JVM)
+        if: matrix.name == 'android'
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          "$RUNNER_TEMP/kotlin/kotlinc/bin/kotlinc" \
+            bindings/android/src/main/kotlin/org/saverelay/SaveRelay.kt \
+            bindings/android/src/main/kotlin/org/saverelay/SaveRelayHost.kt \
+            bindings/android/src/main/kotlin/org/saverelay/SaveRelayLibrary.kt \
+            bindings/android/src/test/kotlin/org/saverelay/JsonStringArrayTest.kt \
+            -include-runtime -d build/bindings/json-string-array-test.jar
+          "$JAVA_HOME_17_X64/bin/java" -cp build/bindings/json-string-array-test.jar org.saverelay.JsonStringArrayTestKt
       - name: Build the debug harness APK (Android)
         # #484: the Gradle-free harness in bindings/android/example. It builds the release .aar
         # (the way release.yml's `android` job does) and then the APK with the same pinned kotlinc
@@ -228,6 +358,92 @@ jobs:
           swiftc -target arm64-apple-ios15.0 -sdk "$sdk" -parse-as-library \
             -I bindings/ios -typecheck bindings/ios/SaveRelay.swift bindings/ios/example/RelayCheck.swift
 
+  threeds-host:
+    # The 3DS platform layer (#341, #614), its own workspace, so no other job builds it. Host
+    # tests only: nothing here builds for the console. Linux and macOS: the transport sets a
+    # TLS 1.2 floor on every handle, and libcurl refuses that option (error 48) in a build with no
+    # TLS backend, which is what curl-sys compiles from its bundled sources when it finds no system
+    # libcurl, as on the Windows image (a first run here failed that way on Windows, and on Linux
+    # until libcurl4-openssl-dev was installed). macOS links /usr/lib/libcurl. A Windows leg
+    # would need a libcurl with TLS from vcpkg first.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os == 'macos-latest' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS"]') || matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install libcurl with TLS (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libcurl4-openssl-dev
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-bin: false
+          workspaces: 3ds
+      - run: cargo fmt --check --manifest-path 3ds/Cargo.toml
+      - run: cargo clippy --locked --manifest-path 3ds/Cargo.toml --all-targets -- -D warnings
+      - run: cargo test --locked --manifest-path 3ds/Cargo.toml
+
+  # Console build only (#341): a CI artifact, never a release asset in 1.0, and nothing here has
+  # been run on a real console. The Cloudpoint-derived `libz-sys` stand-in (`3ds/patches/libz-sys`,
+  # which links devkitPro's zlib) is applied only by this job's `--config` below, not wired into
+  # `3ds/Cargo.toml`, because it breaks host builds; its pins (image tag, nightly, cargo-3ds) are
+  # raised by hand here and in `3ds/README.md`; Dependabot does not track them.
+  threeds-console:
+    runs-on: ubuntu-latest
+    container:
+      image: devkitpro/devkitarm:20260610
+    timeout-minutes: 45
+    # The container's default shell is sh, which has no `set -o pipefail`.
+    defaults:
+      run:
+        shell: bash
+    env:
+      NIGHTLY: nightly-2026-10-19
+      CARGO_3DS_VERSION: 0.1.5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install tools
+        run: |
+          set -euo pipefail
+          apt-get update && apt-get install -y --no-install-recommends curl ca-certificates clang pkg-config git python3 build-essential
+      - name: Install the portlibs
+        # pkg.devkitpro.org sometimes answers 403 to a runner: retry before failing.
+        run: |
+          for attempt in 1 2 3 4; do
+            dkp-pacman -Sy --noconfirm 3ds-curl 3ds-mbedtls 3ds-zlib && exit 0
+            echo "dkp-pacman failed (attempt $attempt); retrying in 30 s"
+            sleep 30
+          done
+          exit 1
+      - name: Install Rust
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain "$NIGHTLY" --profile minimal --component rust-src
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Install cargo-3ds
+        run: cargo install cargo-3ds --version "$CARGO_3DS_VERSION" --locked
+      - name: Check the CA bundle is not older than a year
+        run: python3 3ds/check_cacert.py
+      - name: Build the console app
+        working-directory: 3ds
+        run: cargo 3ds build --release --config 'patch.crates-io.libz-sys.path="patches/libz-sys"'
+      - name: Hash the artifact
+        run: sha256sum 3ds/target/armv6k-nintendo-3ds/release/save-relay-3ds.3dsx
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: save-relay-3ds
+          path: 3ds/target/armv6k-nintendo-3ds/release/save-relay-3ds.3dsx
+          retention-days: 14
+          if-no-files-found: error
+
   release-gates:
     # The release workflow's gate scripts (#374): shellcheck, then their tests, with a stub `gh`
     # and recorded codesign output, so they need neither GitHub nor a Mac.
@@ -239,9 +455,10 @@ jobs:
       - run: bash scripts/test-release-gates.sh
 
   audit:
-    # The dependency audit (#376, K16): Cargo.lock against the RustSec advisory database, with
-    # cargo-deny at the version this action's commit pins. `deny.toml` lists the advisories that
-    # are accepted for now, each with its reason; anything else fails the job.
+    # The dependency audit (#376, K16): the root Cargo.lock and the 3ds crate's own Cargo.lock
+    # (#457) against the RustSec advisory database, with cargo-deny at the version this action's
+    # commit pins. `deny.toml` lists the advisories that are accepted for now, each with its
+    # reason; anything else fails the job.
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -250,6 +467,12 @@ jobs:
         with:
           rust-version: ${{ env.RUST_TOOLCHAIN }}
           command: check advisories
+      # The 3ds crate is its own workspace with its own lock, so the step above never sees it.
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          rust-version: ${{ env.RUST_TOOLCHAIN }}
+          command: check advisories
+          manifest-path: 3ds/Cargo.toml
 
   frontend:
     # The panel (shared views and the desktop page) and the Decky plugin, as one pnpm
@@ -284,7 +507,8 @@ jobs:
   integration:
     # The built CLI against a real WebDAV server (tests/cli_webdav.rs, ignored by `cargo test`).
     # Linux runs Nextcloud in a container; Windows and macOS run rclone's WebDAV server, pinned.
-    # Every server answers at http://127.0.0.1:8080/remote.php/dav/files/admin/. Each rclone zip is
+    # Every server answers at http://127.0.0.1:<port>/remote.php/dav/files/admin/ (8080 on Linux and
+    # Windows; the macOS job picks a free port, since two jobs can share one host). Each rclone zip is
     # checked against its SHA-256 from https://downloads.rclone.org/<version>/SHA256SUMS before it
     # is unpacked.
     timeout-minutes: 30
@@ -396,11 +620,12 @@ jobs:
       - name: Integration tests (macOS, rclone)
         if: runner.os == 'macOS'
         env:
-          SR_WEBDAV_SERVER: http://127.0.0.1:8080
           SR_WEBDAV_USER: admin
           SR_WEBDAV_PASSWORD: ci-rclone-password
         run: |
           set -euo pipefail
+          port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
+          export SR_WEBDAV_SERVER="http://127.0.0.1:$port"
           version=v1.73.5
           case "$(uname -m)" in
             arm64) arch=arm64; sha256=b9e265eb7a098743d0726c05c73fe207d355950fb8481e0b226c0c00173da1e8 ;;
@@ -415,13 +640,122 @@ jobs:
           chmod +x "$rclone_bin"
           root="$dir/dav-root"
           mkdir -p "$root"
-          "$rclone_bin" serve webdav "$root" --addr 127.0.0.1:8080 --baseurl /remote.php/dav/files/admin --user admin --pass "$SR_WEBDAV_PASSWORD" > "$dir/rclone.log" 2>&1 &
+          "$rclone_bin" serve webdav "$root" --addr "127.0.0.1:$port" --baseurl /remote.php/dav/files/admin --user admin --pass "$SR_WEBDAV_PASSWORD" > "$dir/rclone.log" 2>&1 &
           server=$!
           trap 'kill "$server" 2>/dev/null || true' EXIT
+          ready=
           for _ in $(seq 1 30); do
-            if curl -s -o /dev/null http://127.0.0.1:8080/remote.php/dav/files/admin/; then break; fi
+            if curl -s -o /dev/null "$SR_WEBDAV_SERVER/remote.php/dav/files/admin/"; then ready=yes; break; fi
             sleep 1
           done
+          if [ -z "$ready" ]; then
+            cat "$dir/rclone.log"
+            exit 1
+          fi
           cargo test --locked --test cli_webdav -- --ignored --test-threads=1
           # The publisher's upload falls back to one PUT on rclone, which has no chunked upload (#385).
           cargo test --locked --test webdav_chunked_live -- --ignored --test-threads=1 --nocapture
+
+  keyring:
+    # Exercise `KeyringStore` against each OS's real credential store (#617): Windows Credential
+    # Manager, a throwaway keychain on macOS, and a temporary Secret Service session on Linux. No
+    # secret is read or written; everything lives in a temporary keychain or a dbus session.
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # The macOS leg runs on push, workflow_dispatch and schedule only; it swaps the default keychain.
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","windows-latest","macos-latest"]') }}
+    # Plain `matrix.os`, NOT the self-hosted expression the other jobs use: this job swaps the
+    # default keychain on macOS, and the Mac mini runners belong to the owner's own account, so the
+    # macOS leg stays on GitHub's hosted, disposable runner (owner's machine, PM ruling 2026-12-09).
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-bin: false
+      - name: Install a Secret Service (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y gnome-keyring dbus dbus-x11 libsecret-tools
+      - name: Run the keyring round trip (Linux, a temporary Secret Service)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # One session bus, one keyring daemon that creates and unlocks the login keyring (the
+          # Secret Service "default" collection) with a throwaway password, then the test, all in the
+          # same session. The probe fails early, with a clear message, if no usable store came up.
+          # shellcheck disable=SC2016
+          dbus-run-session -- bash -c '
+            set -euo pipefail
+            eval "$(printf "%s" "ci-throwaway" | gnome-keyring-daemon --daemonize --unlock --components=secrets)"
+            export GNOME_KEYRING_CONTROL
+            printf "%s" probe | secret-tool store --label "save-relay ci probe" ci probe \
+              || { echo "::error::no usable Secret Service default collection on this runner"; exit 1; }
+            secret-tool clear ci probe
+            cargo test --locked --features keyring --lib -- --ignored keyring_round_trip
+          '
+      - name: Run the keyring round trip (Windows, Credential Manager)
+        if: runner.os == 'Windows'
+        run: cargo test --locked --features keyring --lib -- --ignored keyring_round_trip
+      - name: Create a throwaway keychain (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # This leg runs on GitHub's hosted macOS only (see runs-on above), never on the owner's Mac.
+          # Still record the default keychain and the search list first, so the last step puts both
+          # back and a re-run on a reused machine finds nothing changed.
+          security default-keychain -d user \
+            | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//' > "$RUNNER_TEMP/default-keychain.txt"
+          security list-keychains -d user \
+            | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//' > "$RUNNER_TEMP/list-keychains.txt"
+          password="$(openssl rand -hex 32)"
+          echo "::add-mask::$password"
+          keychain="$RUNNER_TEMP/save-relay-keychain.keychain-db"
+          echo "$keychain" > "$RUNNER_TEMP/keychain-path.txt"
+          security create-keychain -p "$password" "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security set-keychain-settings "$keychain"
+          security list-keychains -d user -s "$keychain"
+          security default-keychain -d user -s "$keychain"
+      - name: Run the keyring round trip (macOS, the throwaway keychain)
+        if: runner.os == 'macOS'
+        run: cargo test --locked --features keyring --lib -- --ignored keyring_round_trip
+      - name: Restore the user keychain and delete the throwaway (macOS)
+        # Hosted runners are disposable, but put things back anyway. Runs even when an earlier step failed or was cancelled. Nothing here may stop the rest:
+        # the search list goes back first (the default must be in it), then the default, and the
+        # throwaway is deleted only if it exists.
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        run: |
+          status=0
+          keychain="$RUNNER_TEMP/save-relay-keychain.keychain-db"
+          if [ -s "$RUNNER_TEMP/keychain-path.txt" ]; then
+            keychain="$(cat "$RUNNER_TEMP/keychain-path.txt")"
+          fi
+          keys=()
+          if [ -f "$RUNNER_TEMP/list-keychains.txt" ]; then
+            while IFS= read -r line; do
+              if [ -n "$line" ]; then
+                keys+=("$line")
+              fi
+            done < "$RUNNER_TEMP/list-keychains.txt"
+          fi
+          if [ "${#keys[@]}" -gt 0 ]; then
+            security list-keychains -d user -s "${keys[@]}" || status=1
+          fi
+          if [ -s "$RUNNER_TEMP/default-keychain.txt" ]; then
+            security default-keychain -d user -s "$(cat "$RUNNER_TEMP/default-keychain.txt")" || status=1
+          fi
+          if [ -e "$keychain" ]; then
+            security delete-keychain "$keychain" || status=1
+          fi
+          exit "$status"

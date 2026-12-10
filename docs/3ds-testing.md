@@ -1,0 +1,116 @@
+# 3DS test plan
+
+How every 3DS route is tested (#394): the console ↔ service app (#341), Azahar on Android through the Azahar-Universal fork (#396), Azahar on the desktop (#397) and the other forks (#395, both after 1.0), and the bridge fallback (#319). It builds on the save-set contract in `docs/3ds-layouts.md` (#393) and its code, `threeds::layout`.
+
+**No game data, ever.** No game files, ROMs, decrypted titles, saves from real games, `boot9.bin`, `movable.sed`, `seeddb.bin`, `aes_keys.txt`, seeds or any other keys or dumps go into this repo, a PR, CI, a release, a log or an issue. Every automated test runs on synthetic fixtures: invented title ids and random bytes. Real saves are used only in the owner's local device steps (below), and nothing from them is committed, pasted or uploaded to CI.
+
+## The order
+
+1. **The contract** (#393, `tests/threeds_layout.rs`): title and extdata ids, path mapping, refusals, the manifest, the engine's `check_set`. Host, synthetic strings.
+2. **The fixture generator and the host cases** (#394, this plan): whole synthetic trees in every layout, round trips, the pull rules, and trips through the engine. Host, in CI.
+3. **The no-game-data check** (#394): in CI on every pull request, as a job of its own that builds one file with rustc and answers in seconds; the other jobs do not wait for it.
+4. **Each client's own tests**, on the same shapes: the fork's unit tests for its save map and pull (Azahar-Universal #22, #23; its own synthetic fixtures, under its own no-game-data rule), and the console app's host tests (`cargo test --manifest-path 3ds/Cargo.toml`, #341, #405).
+5. **Owner, console only:** the TLS proof on the New 3DS XL (#341, Done when 1).
+6. **Owner, the device gate:** #399 here and Azahar-Universal #9: the New 3DS XL and Azahar on the Galaxy Tab S12+ round-trip one title through Dropbox, then the tablet through all three services, then two changed copies.
+
+A later step starts only when the earlier ones pass. Steps 1 to 4 need no device and no game data.
+
+## On the host, with synthetic data
+
+### The fixture generator
+
+`tests/support/threeds_fixtures.rs`, included by the tests that use it (`#[path = "support/threeds_fixtures.rs"] mod threeds_fixtures;`). Std only, no new dependency.
+
+- **`Rng`** (SplitMix64): the same seed gives the same bytes on every machine. `bytes(len)` never starts a file like a 3DS or Switch format (the magics of the check below, at 0, 0x10 and 0x100).
+- **`invented_title(&mut Rng)`**: high `00040000`, a unique id from `0xE00000` to `0xEFFFFF`, variation `00`. Retail titles use unique ids up to `0xF7FFF` and homebrew `0xF8000` to `0xFFFFF` (3dbrew's title list, not checked against a database here), so no real title is in that range, and the no-game-data check accepts only that range in text files, with no exceptions for single ids.
+- **`TitleSave`** (`title`, a made-up `name`, `files: ArchiveFile -> bytes`): one title's save by archive, what every layout holds.
+  - `generate(seed)`: `main` plus up to three more save files of 0 to 4 KiB, names in printable ASCII with spaces and punctuation, some in folders; the default extdata on even seeds. `generate_with(seed, Extdata::None | Default | Ids(..))` picks the extdata.
+  - `played(seed)`: a later play's copy (`main` rewritten, sometimes a file added).
+  - `write_set` / `read_set`: the staged save set (`savedata/`, `extdata/<id>/`) through `ArchiveFile::set_path` and `from_set_path`.
+  - `write_checkpoint` / `read_checkpoint`: a Checkpoint-style console backup, `saves/0x<unique> <name>/<backup>/` and `extdata/0x<unique> <name>/<backup>/`, one folder per archive, no metadata. Only the default extdata id fits; another id is refused.
+  - `write_emulator` / `read_emulator`: an emulator's user folder through `ArchiveFile::emulator_path`, with the device's own archive metadata beside the files: a synthetic 16-byte `data/00000001.metadata` (the shape of Azahar's archive format info: total size, folder and file counts of the synthetic files) and each extdata folder's `metadata`, `icon` and `boss/` (random bytes). `read_emulator` takes the extdata ids this device expects and returns what it left out, with why.
+- **`azahar_pull`, `azahar_retry_pending`**: a small reference model of the emulator side's pull rules (`docs/3ds-layouts.md`, "Pull"), so a whole trip can run on the host. The fork's code and its own tests stay the authority for Azahar.
+- Helpers: `title_data_dir`, `extdata_dir`, `checkpoint_folder`, `synthetic_format_info`, `walk`, `write`, `scratch`.
+
+The same tree is written under each user folder the layouts doc lists (`azahar-emu`, `citra-emu`, `lime3ds-emu`, a libretro core's folder under RetroArch's saves): inside it, the layout is the same.
+
+### The automated cases
+
+`tests/threeds_fixtures.rs` (generator cases) and `tests/threeds_layout.rs` (#393's contract cases). All run in CI's `rust` job on Linux, Windows and macOS.
+
+| Case | Test | What it shows |
+|---|---|---|
+| The generator | `the_generator_is_deterministic_invented_and_inside_the_contract` | same seed, same save; invented ids only; every path maps through the contract; no file starts like a game format |
+| Console → set → emulator → set → console | `console_backup_to_set_to_emulator_to_set_to_console_is_the_same_save` | 48 seeds, four emulator roots: the final Checkpoint-style backup equals the first, byte for byte; only the device's metadata is left out |
+| Several extdata ids | `several_extdata_ids_map_through_the_emulator_but_not_a_checkpoint_backup` | an exheader's two ids round-trip through the emulator; a Checkpoint-style backup refuses the second |
+| Metadata kept, never in the set | `archive_metadata_never_enters_the_set_and_stays_on_the_device` | `00000001.metadata`, `metadata`, `icon` and `boss/` are left out of the set; a pull keeps the device's metadata byte for byte |
+| Metadata missing | `a_pull_without_the_save_metadata_writes_nothing` | refused with "start the game once"; the device's tree is unchanged |
+| Pending extdata | `extdata_waits_without_its_folder_and_lands_once_the_game_makes_it` | the save is written and the extdata waits in `00000001.save-relay-extdata-pending/<id>/` until the game makes the folder with its `metadata`, then lands |
+| Refusals | `an_extdata_folder_without_metadata_another_titles_extdata_and_stray_paths_are_refused` | an extdata folder without `metadata`; another title's extdata id (both ids named); another title's files on the same SD card; a stray file, shared extdata, an upper-case extdata key, extdata without a save. Nothing is written |
+| Wrong title, path escape, shared extdata, non-ASCII names | `tests/threeds_layout.rs` | refused by the contract, and by the engine (`state_invalid`, nothing uploaded) |
+| A trip through the engine | `a_console_save_reaches_the_emulator_through_the_engine_and_comes_back` | console backup → staged → `push` → `pull` on the tablet → emulator tree → played → `push` → `pull` on the console → a new backup equal to the played save; no metadata, `icon` or `boss/` file ever reaches the service |
+| Mis-mapped staging | `the_engine_uploads_nothing_from_a_mis_mapped_or_stray_staged_set` | an emulator tree staged as is is out of scope (nothing uploaded); an upper-case extdata key is refused |
+| First sync | `a_first_sync_prefers_the_service_copy_and_keeps_the_local_one` | no record on the tablet: `Conflict`, then `Resolve::KeepServer`; the service's copy lands and the tablet's own save is a history entry |
+| Two changed copies, clocks | `two_changed_copies_newest_wins_and_the_loser_is_kept_whatever_the_clocks_say` | newest wins by each device's own time; a tie goes to the service's copy (`threeds::tie`, PM ruling); a clock a day fast or slow picks the "newer" side wrongly, and the loser is still kept whole |
+| Interruption | `an_interrupted_pull_leaves_no_partial_save_and_the_next_one_completes` | the connection is cut after every possible number of reads: each cut leaves the staged save as it was; the next pull completes |
+| Corrupted data | `corrupted_data_on_the_service_is_refused_and_nothing_is_replaced` | a file changed on the service fails its hash; nothing local is replaced |
+| No game data | `tests/no_game_data.rs` | the tracked tree and the generator's output pass the check; planted names, formats, sizes and title ids fail |
+
+### What the host cases do not cover
+
+- **The real clients.** The pull rules above are checked against a reference model. The fork's Kotlin code (Azahar-Universal #22, #23) and the console app's FS code (#341, `3ds/`) each need their own tests on the same shapes.
+- **Emulator running.** Whether a title is running (`azahar_running`) is the fork's concern: it syncs at title start and stop (ADR 0006). Tested in the fork.
+- **Calling the conflict rule is client code.** The engine reports a `Conflict` with both sides' times; each client calls `threeds::tie::resolve_conflict` (first sync and ties to the service's copy, else newest wins; PM ruling on #428) and passes the answer back. The host tests call it the same way; its own cases are in `tests/threeds_tie.rs`. Whether the fork and the console app call it is checked in their repos.
+- **The console's FS and commit**, the secure value and cartridge saves (out of v1, #330), and the bridge fallback (#319).
+- **A real console snapshot's file shapes.** One title was mapped Checkpoint ↔ Azahar by hand on a device (#341). The generator's shapes follow that and the doc; other titles may differ.
+
+## Needs a real console and Azahar (owner steps)
+
+The owner runs these locally. Record versions, steps and outcomes only: never save contents, file listings with real names, title ids, keys or credentials. Nothing from the dump or the devices goes into a repo, PR, CI run, release or issue.
+
+**Before any step:** copy the owner's own 3DS dump (current saves, a copy of what is on the console) to a working folder, and run every test against the copy. Keep the original untouched and read-only.
+
+### A. The console app's TLS proof (#341)
+
+1. Install the console app's test build on the New 3DS XL.
+2. Run its TLS check against Dropbox's API, with certificate and hostname checks on.
+3. Record: the app's commit, the console's system version, pass or fail and the error text. On a failure, stop: #319 is the fallback.
+
+### B. The device gate (#399; Azahar-Universal #9)
+
+With the gate release candidate (#387), the console app on the New 3DS XL and Azahar-Universal on the Galaxy Tab S12+:
+
+1. **Console → tablet.** Pick one title that has a save on both devices' copies. On the console, push its save. On the tablet, start the title through the fork so it pulls first. The game loads the save. Then play briefly, quit (the fork pushes), and pull on the console; the game loads it there.
+2. **Tablet ↔ another device, three services.** Round-trip the same title's save between the tablet and another device through Dropbox, then Google Drive, then Nextcloud. The console stays on Dropbox.
+3. **Two changed copies.** Change the save on both devices without syncing, then sync. The newer copy wins; the older one is in the history; restore it once and check the game loads it.
+4. Also note: a first sync on a device that already had a save (it should take the service's copy and keep the local one), and a pull for a title the tablet never started (refused: "start the game once").
+
+Record in `docs/device-gate.md` of the fork and on #399: app and fork versions, the services, each step's outcome, and any error text.
+
+## The no-game-data check
+
+`scripts/no_game_data.rs`: one standalone file, standard library only. CI's `no-game-data` job builds it with `rustc` and runs it over the files git tracks. It needs no cargo build, so it answers in seconds; the other jobs do not wait for it. `tests/no_game_data.rs` runs the same rules under `cargo test`, on the tree, on the generator's output and on planted files.
+
+```sh
+rustc --edition 2021 -O scripts/no_game_data.rs -o no-game-data
+./no-game-data              # the tracked files, from the repo root
+./no-game-data --all        # tracked and untracked files (not ignored ones), from the repo root: run it before you stage
+./no-game-data --dir PATH   # every file under PATH
+```
+
+It fails on:
+
+- **Names** (any folder, any case): `boot9.bin`, `boot9_prot.bin`, `boot11.bin`, `movable.sed`, `seeddb.bin`, `aes_keys.txt`, `otp.bin`, `secret_sector.bin`, `sector0x96.bin`, `nand.bin`, `nand_minsize.bin`, `essential.exefs`, `encTitleKeys.bin`, `decTitleKeys.bin`, `ticket.db`, `title.db`, `import.db`, `prod.keys`, `dev.keys`, `title.keys`.
+- **Extensions:** `.3ds`, `.cci`, `.cia`, `.cxi`, `.cfa`, `.app`, `.tmd`, `.tik`, `.cetk`, `.3dsx`, `.smdh`, `.firm`, `.ncch`, `.nsp`, `.nsz`, `.xci`, `.xcz`, `.nca`, `.ncz`, `.nro`, `.nso`, `.keys`.
+- **Magic bytes,** in binary files (a NUL in the first 8 KiB, or not UTF-8): `SMDH`, `3DSX`, `FIRM`, `PFS0`, `NSO0` at 0; `NRO0` at 0x10; `NCSD`, `NCCH`, `DISA`, `DIFF` (encrypted console saves and extdata) and `HEAD` (XCI) at 0x100; a CIA header (header size 0x2020, certificate chain 0xA00).
+- **Size:** any file over 1 MiB; a binary over 64 KiB outside the allowed folders; a binary over 4 KiB under `tests/`.
+- **Title ids** in text files, of applications, demos, updates and DLC (high `00040000`, `00040002`, `0004000e`, `0004008c`), spelled as 16 hex digits, as an emulator folder pair (`00040000/<low>`) or as a Rust literal (`0004_0000_xxxx_xxxx`), unless the unique id is in the invented range (`0xE00000` to `0xEFFFFF`) or the file is allowlisted. There is no exception for a single id: every id made up for a test or a doc, #393's included, is drawn from the invented range (PM ruling on #428). The one test that needs a unique id of 0 builds it from its parts.
+
+The allowlists, each with why (in the script):
+
+| Allowed | Why |
+|---|---|
+| `docs/design/`, `panel/src/fonts/`: binaries over 64 KiB | design mock-ups (PNG) and the panel's bundled fonts. The name, extension and magic rules still apply |
+| any title id in `3ds/src/skip.rs` | the console app's list of titles never synced, from Cloudpoint (MIT, #405): ids and reasons, no game data |
+
+Both allowlists stay by PM ruling on #428. Add to one only with a reason, and never for a file taken from a console, a dump or a title database. Planted samples in `tests/no_game_data.rs` are built at run time, so the test's own text passes.

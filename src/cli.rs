@@ -31,6 +31,7 @@
 //! save-relay game-files cleanup  --state <dir> [--json]
 //! save-relay game-files manifest <app-id> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>] [--json]
 //! save-relay game-files publish  <app-id> <os> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>] [--json]
+//! save-relay hub publish --app <id> --os <os> --from <dir> [--build-id <id>] [--json]
 //! save-relay help | --help | -h
 //! save-relay version | --version | -V
 //! ```
@@ -66,8 +67,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 mod game_files;
+#[cfg(feature = "hub")]
+mod hub;
 
 pub use game_files::{install_interrupt, request_interrupt, GameFilesCommand, EXIT_CANCELLED};
+#[cfg(feature = "hub")]
+pub use hub::HubCommand;
 
 /// The default server folder that holds every game.
 pub const DEFAULT_ROOT: &str = "save-relay";
@@ -102,6 +107,11 @@ impl GameArg {
             .filter(|(_, slot)| (1..=10).any(|n| *slot == n.to_string()))
             .map(|(base, _)| base)
             .unwrap_or(&self.id);
+        if base_id != self.id && crate::threeds::layout::is_title_game(base_id) {
+            return Err(Error::Usage(format!(
+                "a 3DS game has no slots: '{base_id}' is one title and one relay game"
+            )));
+        }
         let record = store.load_game(&self.id)?;
         let mut manifest = match &self.manifest {
             Some(path) => {
@@ -123,6 +133,12 @@ impl GameArg {
             },
         };
         manifest.id = self.id.clone();
+        // A remembered manifest is not validated when it is read back, so a 3DS game's is
+        // checked against the contract here (a `--manifest` one was checked by `from_json`).
+        if crate::threeds::layout::is_title_game(&manifest.id) {
+            crate::threeds::layout::check_manifest(&manifest)
+                .map_err(|refused| Error::ManifestInvalid(refused.0))?;
+        }
         let saves_dir = match &self.saves_dir {
             Some(folder) => folder.clone(),
             None if manifest.saves_from.is_some() => {
@@ -274,6 +290,9 @@ pub enum Command {
     /// #310, #485, #328: `game-files plan|download|cleanup|manifest|publish`, the installer
     /// engine from the command line.
     GameFiles(GameFilesCommand),
+    /// #500: `hub publish`, offer a prepared folder on this build computer's home-network hub.
+    #[cfg(feature = "hub")]
+    Hub(HubCommand),
     Help,
     Version,
 }
@@ -757,6 +776,8 @@ pub fn parse(args: &[String]) -> Result<Args> {
             }
         }
         "game-files" => Command::GameFiles(game_files::parse(&args[1..])?),
+        #[cfg(feature = "hub")]
+        "hub" => Command::Hub(hub::parse(&args[1..])?),
         "panel" => {
             let flags = split(&args[1..], &["--port"], &["--no-open"])?;
             require(&flags.positionals, 0, &[])?;
@@ -1060,6 +1081,8 @@ pub fn command_name(command: &Command) -> &'static str {
         Command::Picture { .. } => "picture",
         Command::Panel { .. } => "panel",
         Command::GameFiles(command) => command.name(),
+        #[cfg(feature = "hub")]
+        Command::Hub(command) => command.name(),
         Command::Help => "help",
         Command::Version => "version",
     }
@@ -1067,7 +1090,14 @@ pub fn command_name(command: &Command) -> &'static str {
 
 /// The help text printed by `help`.
 pub fn usage() -> &'static str {
-    "save-relay <command> [--json]
+    #[cfg(feature = "hub")]
+    const HUB: &str = "  hub publish --app <id> --os <os> --from <dir> [--build-id <id>]\n";
+    #[cfg(not(feature = "hub"))]
+    const HUB: &str = "";
+    static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TEXT.get_or_init(|| {
+        format!(
+            "save-relay <command> [--json]
 
 Commands:
   pull    <game> [--manifest <file>] [--saves-dir <dir>] [--slot <n>] [--resolve keep-server|keep-local]
@@ -1097,7 +1127,7 @@ Commands:
   game-files cleanup  --state <dir>
   game-files manifest <app-id> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>]
   game-files publish  <app-id> <os> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>]
-  setup   [nextcloud] (--server|--url) <url> --user <name> [--password-stdin] [--device <name>] [--root <folder>]
+{HUB}  setup   [nextcloud] (--server|--url) <url> --user <name> [--password-stdin] [--device <name>] [--root <folder>]
           (reads the app password from the first line of standard input)
   setup   (gdrive|dropbox | --service gdrive|dropbox) [--no-browser | --finish] [--device <name>] [--root <folder>]
           (positional service with --json returns a challenge; --finish reads Dropbox's code from standard input)
@@ -1106,6 +1136,8 @@ Commands:
 
 --json prints exactly one envelope line for launchers.
 "
+        )
+    })
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1422,6 +1454,17 @@ pub fn run_with_net(
             Err(error) => print_failure(stdout, json, name, &error),
         };
     }
+    #[cfg(feature = "hub")]
+    if let Command::Hub(hub_command) = &command {
+        return match hub::execute(hub_command, json, stdout, &context) {
+            Ok(done) => {
+                let shown = if json { &done.json } else { &done.text };
+                let _ = writeln!(stdout, "{}", shown.trim_end());
+                done.code
+            }
+            Err(error) => print_failure(stdout, json, name, &error),
+        };
+    }
     match execute(command, stdin, &context) {
         Ok(mut done) => {
             // The positional launcher form adds aliases without changing the existing panel contract.
@@ -1534,6 +1577,14 @@ fn guess_command(args: &[String]) -> String {
     {
         return game_files::guess_name(args);
     }
+    #[cfg(feature = "hub")]
+    if args
+        .iter()
+        .find(|arg| arg.as_str() != "--json")
+        .is_some_and(|arg| arg == "hub")
+    {
+        return hub::guess_name(args);
+    }
     const NAMES: [&str; 22] = [
         "pull",
         "push",
@@ -1639,6 +1690,8 @@ fn execute(command: Command, stdin: &mut dyn Read, cx: &Context) -> Result<Outco
         Command::Where => where_command(cx),
         Command::Picture { game, entry, out } => picture_command(&game, &entry, &out, cx),
         Command::GameFiles(_) => unreachable!("run_with_net runs game-files itself"),
+        #[cfg(feature = "hub")]
+        Command::Hub(_) => unreachable!("run_with_net runs hub itself"),
         // `run_with_net` serves the panel before it gets here.
         Command::Panel { .. } => Err(Error::Usage("panel runs as `save-relay panel`".into())),
     }
@@ -2248,7 +2301,74 @@ fn sign_in_accounts(cx: &Context) -> Result<BTreeSet<String>> {
     Ok(accounts)
 }
 
+/// Revoke every OAuth token this machine still holds for the sign-out (K20), both the configured
+/// service's and the game-files copy "turn off save sync" kept: `"revoked"` when the provider
+/// accepted at least one and none failed, `"failed"` when any did not, and `"not_applicable"`
+/// when there was nothing to revoke (Nextcloud, no records, no stored token, or a store that does
+/// not read). A token held under both records is revoked once. Best effort: the sign-out carries
+/// on whatever this answers.
+fn revoke_on_sign_out(cx: &Context) -> &'static str {
+    let mut tokens: Vec<(Service, Secret)> = Vec::new();
+
+    // The configured sign-in, when it is an OAuth service that still has its token stored.
+    if let Some(config) = cx.store.load_config().ok().flatten() {
+        if let Ok(service) = Service::from_server(&config.server) {
+            if service.uses_oauth() {
+                if let Ok(account) = service::token_account(service, &config.user) {
+                    if let Ok(Some(token)) = cx.creds.get(&account) {
+                        remember_token(&mut tokens, service, token);
+                    }
+                }
+            }
+        }
+    }
+
+    // The game-files copy kept by "turn off save sync", when the service uses OAuth.
+    if let Some(setup) = cx.store.load_game_files_setup().ok().flatten() {
+        if let Ok(service) = Service::from_server(&setup.server) {
+            if service.uses_oauth() {
+                if let Ok(account) = service::game_files_account(service, &setup.user) {
+                    if let Ok(Some(token)) = cx.creds.get(&account) {
+                        remember_token(&mut tokens, service, token);
+                    }
+                }
+            }
+        }
+    }
+
+    if tokens.is_empty() {
+        return "not_applicable";
+    }
+    let mut revoked = false;
+    let mut failed = false;
+    for (service, token) in &tokens {
+        match oauth::revoke(*service, token, cx.net.transport.as_ref()) {
+            Ok(()) => revoked = true,
+            Err(_) => failed = true,
+        }
+    }
+    if failed {
+        "failed"
+    } else if revoked {
+        "revoked"
+    } else {
+        "not_applicable"
+    }
+}
+
+/// Add `token` for `service` to the sign-out's tokens unless the same service's token is already
+/// there, so a secret kept under both the sync and game-files records is revoked once.
+fn remember_token(tokens: &mut Vec<(Service, Secret)>, service: Service, token: Secret) {
+    let known = tokens
+        .iter()
+        .any(|(known_service, known_token)| *known_service == service && *known_token == token);
+    if !known {
+        tokens.push((service, token));
+    }
+}
+
 fn sign_out(cx: &Context) -> Result<Outcome> {
+    let revocation = revoke_on_sign_out(cx);
     let mut leftover: Vec<String> = Vec::new();
     for account in sign_in_accounts(cx)? {
         if cx.creds.delete(&account).is_err() {
@@ -2269,7 +2389,7 @@ fn sign_out(cx: &Context) -> Result<Outcome> {
     cx.store.clear_all_mark_waiting()?;
     Ok(outcome(
         "sign-out",
-        &serde_json::json!({}),
+        &serde_json::json!({ "revocation": revocation }),
         "Signed out.".into(),
         0,
     ))

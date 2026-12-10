@@ -3,17 +3,17 @@ name: release
 # Release binaries (#24, M8, M15). A `v*` tag builds the binaries, writes SHA256SUMS and attaches
 # them, with the Decky plugin zip, the panel zip, the iOS library zip and the Android .aar, to a
 # GitHub release. A workflow_dispatch run does the same builds and uploads the files as run
-# artifacts only: the dry run, and it makes no release. Every pull request gets the same dry run
-# (#376), so the release configuration (musl, `--release`, `panel-dist` on all three desktops, the
-# Decky, panel and iOS zips, the Android .aar) is built before a change reaches `main`, not first
-# on a tag.
+# artifacts only: the dry run, and it makes no release. Every pull request and every push to
+# `main` gets the same dry run (#376, #615), so the release configuration (musl, `--release`,
+# `panel-dist` on all three desktops, the Decky, panel and iOS zips, the Android .aar) is built
+# before a change reaches `main`, and every `main` commit has a release-shaped artifact set.
 #
 # Gates (#374; ROADMAP P5, risks K2, K3, K14, K17), each a script in scripts/ with its tests in
 # scripts/test-release-gates.sh (run by check.yml):
 # - Secrets reach a job only on a `v*` tag push, and then only in the protected `release`
-#   environment: every secret is read as `github.event_name == 'push' && secrets.X || ''`, and
-#   only the `build`, `ios` and `android` jobs read any. A pull-request or manual run sees none,
-#   and its log says so (release-secret-guard.sh).
+#   environment: every secret is read as `startsWith(github.ref, 'refs/tags/') && secrets.X || ''`,
+#   and only the `build`, `ios` and `android` jobs read any. A pull-request, manual or `main` push
+#   run sees none, and its log says so (release-secret-guard.sh).
 # - A tag, or a dry tag, passes the `gates` job before anything with a secret runs: the tag equals
 #   the version in Cargo.toml, panel/package.json and decky/package.json (release-version-check.sh);
 #   the commit is on `main` with a successful `check` run, and the `release` environment lets only
@@ -46,6 +46,7 @@ name: release
 on:
   push:
     tags: ["v*"]
+    branches: [main]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -57,11 +58,13 @@ on:
 permissions:
   contents: read
 
-# macOS jobs (owner ruling 2026-12-09): a pull request or manual dry run uses the self-hosted Mac
-# mini runner, as check.yml does; a `v*` tag push, the only run that reads a secret or signs,
-# stays on GitHub's hosted macos-latest so no signing key ever touches the Mac mini.
-# A newer push to a pull request cancels that pull request's running dry run. A tag push and a
-# manual run are never cancelled and never wait for another run: each has a group of its own.
+# macOS jobs (owner ruling 2026-12-09): a pull request, manual or `main` dry run uses the
+# self-hosted Mac mini runner, as check.yml does; a `v*` tag push, the only run that reads a
+# secret or signs, stays on GitHub's hosted macos-latest so no signing key ever touches the Mac
+# mini.
+# A newer push to a pull request cancels that pull request's running dry run. A tag push, a
+# `main` push and a manual run are never cancelled and never wait for another run: each has a
+# group of its own.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -90,11 +93,14 @@ jobs:
         run: |
           set -euo pipefail
           cargo_version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
-          case "$GITHUB_EVENT_NAME" in
-            push) tag="$GITHUB_REF_NAME" ;;
-            workflow_dispatch) tag="$DRY_TAG" ;;
-            *) tag="" ;;
-          esac
+          if [[ "${GITHUB_REF:-}" == refs/tags/* ]]; then
+            tag="$GITHUB_REF_NAME"
+          elif [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            tag="$DRY_TAG"
+          else
+            # A push to `main` (and a pull request) has no tag: a dry run.
+            tag=""
+          fi
           if [ -n "$tag" ]; then
             # The tag names the release and its files; the `gates` job checks it against the
             # three version files. It must be a plain version before it goes into a file name.
@@ -162,9 +168,9 @@ jobs:
     # A tag builds only once the gates pass, so no secret is read for a tag that fails them. A
     # dry run builds even when a dry tag's gates fail, so the Mac signature gate answers too.
     needs: [prepare, gates]
-    if: ${{ !cancelled() && needs.prepare.result == 'success' && (needs.gates.result == 'success' || github.event_name != 'push') }}
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && (needs.gates.result == 'success' || !startsWith(github.ref, 'refs/tags/')) }}
     # The protected environment holds the secrets; only a tag push enters it (see the top).
-    environment: ${{ github.event_name == 'push' && 'release' || '' }}
+    environment: ${{ startsWith(github.ref, 'refs/tags/') && 'release' || '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -181,7 +187,7 @@ jobs:
             target: aarch64-apple-darwin
             ext: ""
     timeout-minutes: 45
-    runs-on: ${{ matrix.os == 'macos-latest' && github.event_name != 'push' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS"]') || matrix.os }}
+    runs-on: ${{ matrix.os == 'macos-latest' && !startsWith(github.ref, 'refs/tags/') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS"]') || matrix.os }}
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       TARGET: ${{ matrix.target }}
@@ -195,14 +201,14 @@ jobs:
       - name: Secrets this run can see
         shell: bash
         env:
-          SAVE_RELAY_GOOGLE_DESKTOP_SECRET: ${{ github.event_name == 'push' && secrets.SAVE_RELAY_GOOGLE_DESKTOP_SECRET || '' }}
-          SAVE_RELAY_GOOGLE_DEVICE_SECRET: ${{ github.event_name == 'push' && secrets.SAVE_RELAY_GOOGLE_DEVICE_SECRET || '' }}
-          MACOS_CERTIFICATE_P12_BASE64: ${{ github.event_name == 'push' && secrets.MACOS_CERTIFICATE_P12_BASE64 || '' }}
-          MACOS_CERTIFICATE_PASSWORD: ${{ github.event_name == 'push' && secrets.MACOS_CERTIFICATE_PASSWORD || '' }}
-          MACOS_SIGNING_IDENTITY: ${{ github.event_name == 'push' && secrets.MACOS_SIGNING_IDENTITY || '' }}
-          APPLE_ID: ${{ github.event_name == 'push' && secrets.APPLE_ID || '' }}
-          APPLE_TEAM_ID: ${{ github.event_name == 'push' && secrets.APPLE_TEAM_ID || '' }}
-          APPLE_APP_PASSWORD: ${{ github.event_name == 'push' && secrets.APPLE_APP_PASSWORD || '' }}
+          SAVE_RELAY_GOOGLE_DESKTOP_SECRET: ${{ startsWith(github.ref, 'refs/tags/') && secrets.SAVE_RELAY_GOOGLE_DESKTOP_SECRET || '' }}
+          SAVE_RELAY_GOOGLE_DEVICE_SECRET: ${{ startsWith(github.ref, 'refs/tags/') && secrets.SAVE_RELAY_GOOGLE_DEVICE_SECRET || '' }}
+          MACOS_CERTIFICATE_P12_BASE64: ${{ startsWith(github.ref, 'refs/tags/') && secrets.MACOS_CERTIFICATE_P12_BASE64 || '' }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ startsWith(github.ref, 'refs/tags/') && secrets.MACOS_CERTIFICATE_PASSWORD || '' }}
+          MACOS_SIGNING_IDENTITY: ${{ startsWith(github.ref, 'refs/tags/') && secrets.MACOS_SIGNING_IDENTITY || '' }}
+          APPLE_ID: ${{ startsWith(github.ref, 'refs/tags/') && secrets.APPLE_ID || '' }}
+          APPLE_TEAM_ID: ${{ startsWith(github.ref, 'refs/tags/') && secrets.APPLE_TEAM_ID || '' }}
+          APPLE_APP_PASSWORD: ${{ startsWith(github.ref, 'refs/tags/') && secrets.APPLE_APP_PASSWORD || '' }}
         run: |
           bash scripts/release-secret-guard.sh SAVE_RELAY_GOOGLE_DESKTOP_SECRET SAVE_RELAY_GOOGLE_DEVICE_SECRET \
             MACOS_CERTIFICATE_P12_BASE64 MACOS_CERTIFICATE_PASSWORD MACOS_SIGNING_IDENTITY \
@@ -230,9 +236,9 @@ jobs:
           # pasted values are built in). The Google secrets are public by design too, but they are
           # only here, as secrets, so GitHub masks them in logs; only a tag push reads them.
           SAVE_RELAY_GOOGLE_DESKTOP_ID: ${{ vars.SAVE_RELAY_GOOGLE_DESKTOP_ID }}
-          SAVE_RELAY_GOOGLE_DESKTOP_SECRET: ${{ github.event_name == 'push' && secrets.SAVE_RELAY_GOOGLE_DESKTOP_SECRET || '' }}
+          SAVE_RELAY_GOOGLE_DESKTOP_SECRET: ${{ startsWith(github.ref, 'refs/tags/') && secrets.SAVE_RELAY_GOOGLE_DESKTOP_SECRET || '' }}
           SAVE_RELAY_GOOGLE_DEVICE_ID: ${{ vars.SAVE_RELAY_GOOGLE_DEVICE_ID }}
-          SAVE_RELAY_GOOGLE_DEVICE_SECRET: ${{ github.event_name == 'push' && secrets.SAVE_RELAY_GOOGLE_DEVICE_SECRET || '' }}
+          SAVE_RELAY_GOOGLE_DEVICE_SECRET: ${{ startsWith(github.ref, 'refs/tags/') && secrets.SAVE_RELAY_GOOGLE_DEVICE_SECRET || '' }}
           SAVE_RELAY_DROPBOX_APP_KEY: ${{ vars.SAVE_RELAY_DROPBOX_APP_KEY }}
         run: |
           # The ids and the Dropbox key are built in; the two Google secrets come only from the
@@ -241,7 +247,7 @@ jobs:
           # Google Drive saying it is not registered. Every value that is set is tested as it will
           # be compiled, and one with whitespace anywhere in it is refused. Nothing is trimmed, so a
           # padded value never reaches cargo.
-          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+          if [[ "${GITHUB_REF:-}" == refs/tags/* ]]; then
             for name in SAVE_RELAY_GOOGLE_DESKTOP_SECRET SAVE_RELAY_GOOGLE_DEVICE_SECRET; do
               if [ -z "${!name:-}" ]; then
                 echo "::error::$name is not set: a release needs the Google app registration (#36)"
@@ -260,7 +266,7 @@ jobs:
                 ;;
             esac
           done
-          cargo build --locked --release --target "$TARGET" --features panel-dist
+          cargo build --locked --release --target "$TARGET" --features panel-dist,hub
       - name: Smoke test (the runner runs this target)
         shell: bash
         run: |
@@ -286,12 +292,12 @@ jobs:
         if: matrix.target == 'aarch64-apple-darwin'
         shell: bash
         env:
-          MACOS_CERTIFICATE_P12_BASE64: ${{ github.event_name == 'push' && secrets.MACOS_CERTIFICATE_P12_BASE64 || '' }}
-          MACOS_CERTIFICATE_PASSWORD: ${{ github.event_name == 'push' && secrets.MACOS_CERTIFICATE_PASSWORD || '' }}
-          MACOS_SIGNING_IDENTITY: ${{ github.event_name == 'push' && secrets.MACOS_SIGNING_IDENTITY || '' }}
-          APPLE_ID: ${{ github.event_name == 'push' && secrets.APPLE_ID || '' }}
-          APPLE_TEAM_ID: ${{ github.event_name == 'push' && secrets.APPLE_TEAM_ID || '' }}
-          APPLE_APP_PASSWORD: ${{ github.event_name == 'push' && secrets.APPLE_APP_PASSWORD || '' }}
+          MACOS_CERTIFICATE_P12_BASE64: ${{ startsWith(github.ref, 'refs/tags/') && secrets.MACOS_CERTIFICATE_P12_BASE64 || '' }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ startsWith(github.ref, 'refs/tags/') && secrets.MACOS_CERTIFICATE_PASSWORD || '' }}
+          MACOS_SIGNING_IDENTITY: ${{ startsWith(github.ref, 'refs/tags/') && secrets.MACOS_SIGNING_IDENTITY || '' }}
+          APPLE_ID: ${{ startsWith(github.ref, 'refs/tags/') && secrets.APPLE_ID || '' }}
+          APPLE_TEAM_ID: ${{ startsWith(github.ref, 'refs/tags/') && secrets.APPLE_TEAM_ID || '' }}
+          APPLE_APP_PASSWORD: ${{ startsWith(github.ref, 'refs/tags/') && secrets.APPLE_APP_PASSWORD || '' }}
         run: bash scripts/macos-sign.sh "target/$TARGET/release/save-relay"
       - name: Name and pack the binary
         id: name
@@ -404,9 +410,9 @@ jobs:
     # its own zip before it uploads it. Like `build`, it reads secrets, so a tag waits for the
     # gates and runs in the protected environment.
     needs: [prepare, gates]
-    environment: ${{ github.event_name == 'push' && 'release' || '' }}
+    environment: ${{ startsWith(github.ref, 'refs/tags/') && 'release' || '' }}
     timeout-minutes: 30
-    runs-on: ${{ github.event_name != 'push' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS"]') || 'macos-latest' }}
+    runs-on: ${{ !startsWith(github.ref, 'refs/tags/') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS"]') || 'macos-latest' }}
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       # The oldest iOS the library supports; the Swift checks below compile for the same.
@@ -416,8 +422,8 @@ jobs:
       - name: Secrets this run can see
         shell: bash
         env:
-          SAVE_RELAY_GOOGLE_DESKTOP_SECRET: ${{ github.event_name == 'push' && secrets.SAVE_RELAY_GOOGLE_DESKTOP_SECRET || '' }}
-          SAVE_RELAY_GOOGLE_DEVICE_SECRET: ${{ github.event_name == 'push' && secrets.SAVE_RELAY_GOOGLE_DEVICE_SECRET || '' }}
+          SAVE_RELAY_GOOGLE_DESKTOP_SECRET: ${{ startsWith(github.ref, 'refs/tags/') && secrets.SAVE_RELAY_GOOGLE_DESKTOP_SECRET || '' }}
+          SAVE_RELAY_GOOGLE_DEVICE_SECRET: ${{ startsWith(github.ref, 'refs/tags/') && secrets.SAVE_RELAY_GOOGLE_DEVICE_SECRET || '' }}
         run: bash scripts/release-secret-guard.sh SAVE_RELAY_GOOGLE_DESKTOP_SECRET SAVE_RELAY_GOOGLE_DEVICE_SECRET
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
@@ -430,13 +436,13 @@ jobs:
         shell: bash
         env:
           SAVE_RELAY_GOOGLE_DESKTOP_ID: ${{ vars.SAVE_RELAY_GOOGLE_DESKTOP_ID }}
-          SAVE_RELAY_GOOGLE_DESKTOP_SECRET: ${{ github.event_name == 'push' && secrets.SAVE_RELAY_GOOGLE_DESKTOP_SECRET || '' }}
+          SAVE_RELAY_GOOGLE_DESKTOP_SECRET: ${{ startsWith(github.ref, 'refs/tags/') && secrets.SAVE_RELAY_GOOGLE_DESKTOP_SECRET || '' }}
           SAVE_RELAY_GOOGLE_DEVICE_ID: ${{ vars.SAVE_RELAY_GOOGLE_DEVICE_ID }}
-          SAVE_RELAY_GOOGLE_DEVICE_SECRET: ${{ github.event_name == 'push' && secrets.SAVE_RELAY_GOOGLE_DEVICE_SECRET || '' }}
+          SAVE_RELAY_GOOGLE_DEVICE_SECRET: ${{ startsWith(github.ref, 'refs/tags/') && secrets.SAVE_RELAY_GOOGLE_DEVICE_SECRET || '' }}
           SAVE_RELAY_DROPBOX_APP_KEY: ${{ vars.SAVE_RELAY_DROPBOX_APP_KEY }}
         run: |
           # The FFI uses ClientSet::shipped(), so embed the same registrations as the binaries.
-          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+          if [[ "${GITHUB_REF:-}" == refs/tags/* ]]; then
             for name in SAVE_RELAY_GOOGLE_DESKTOP_SECRET SAVE_RELAY_GOOGLE_DEVICE_SECRET; do
               if [ -z "${!name:-}" ]; then
                 echo "::error::$name is not set: a release needs the Google app registration (#36)"
@@ -512,7 +518,7 @@ jobs:
             target: aarch64-apple-darwin
             suffix: ".zip"
     timeout-minutes: 10
-    runs-on: ${{ matrix.os == 'macos-latest' && github.event_name != 'push' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS"]') || matrix.os }}
+    runs-on: ${{ matrix.os == 'macos-latest' && !startsWith(github.ref, 'refs/tags/') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS"]') || matrix.os }}
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       CARGO_VERSION: ${{ needs.prepare.outputs.cargo_version }}
@@ -555,6 +561,27 @@ jobs:
             echo "::error::$ASSET reports '$reported', not 'save-relay $CARGO_VERSION'"
             exit 1
           fi
+      - name: The hub subcommand is in this build (Linux)
+        # #613: releases build with `--features hub`. The `hub` subcommand lands with a later
+        # PR, so while it is absent (the CLI answers "unknown command 'hub'") this warns
+        # instead of failing; once it is there, `hub --help` must exit 0 or name the hub's own
+        # subcommands ("unknown hub command ...: use publish" means the dispatcher is built in).
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        shell: bash
+        working-directory: download
+        run: |
+          set -euo pipefail
+          if out="$(./"$ASSET" hub --help 2>&1)"; then
+            echo "the hub subcommand is in this build"
+          elif grep -qF "unknown hub command" <<<"$out"; then
+            # the `hub` dispatcher is there (#593's `hub publish`) but has no --help yet
+            echo "the hub subcommand is in this build (no hub --help yet): $out"
+          elif grep -qF "unknown command 'hub'" <<<"$out"; then
+            echo "::warning::the hub subcommand is not in this build yet"
+          else
+            echo "::error::save-relay hub --help failed: $out"
+            exit 1
+          fi
       - name: Unpack the Decky zip and run its binary (Linux)
         if: matrix.target == 'x86_64-unknown-linux-musl'
         shell: bash
@@ -577,7 +604,7 @@ jobs:
     # it runs the same way locally. Needs no panel, like the iOS job. Like `build` and `ios`, it
     # reads secrets, so a tag waits for the gates and runs in the protected environment (#374).
     needs: [prepare, gates]
-    environment: ${{ github.event_name == 'push' && 'release' || '' }}
+    environment: ${{ startsWith(github.ref, 'refs/tags/') && 'release' || '' }}
     timeout-minutes: 30
     runs-on: ubuntu-latest
     env:
@@ -591,8 +618,8 @@ jobs:
       - name: Secrets this run can see
         shell: bash
         env:
-          SAVE_RELAY_GOOGLE_DESKTOP_SECRET: ${{ github.event_name == 'push' && secrets.SAVE_RELAY_GOOGLE_DESKTOP_SECRET || '' }}
-          SAVE_RELAY_GOOGLE_DEVICE_SECRET: ${{ github.event_name == 'push' && secrets.SAVE_RELAY_GOOGLE_DEVICE_SECRET || '' }}
+          SAVE_RELAY_GOOGLE_DESKTOP_SECRET: ${{ startsWith(github.ref, 'refs/tags/') && secrets.SAVE_RELAY_GOOGLE_DESKTOP_SECRET || '' }}
+          SAVE_RELAY_GOOGLE_DEVICE_SECRET: ${{ startsWith(github.ref, 'refs/tags/') && secrets.SAVE_RELAY_GOOGLE_DEVICE_SECRET || '' }}
         run: bash scripts/release-secret-guard.sh SAVE_RELAY_GOOGLE_DESKTOP_SECRET SAVE_RELAY_GOOGLE_DEVICE_SECRET
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
@@ -629,13 +656,13 @@ jobs:
         shell: bash
         env:
           SAVE_RELAY_GOOGLE_DESKTOP_ID: ${{ vars.SAVE_RELAY_GOOGLE_DESKTOP_ID }}
-          SAVE_RELAY_GOOGLE_DESKTOP_SECRET: ${{ github.event_name == 'push' && secrets.SAVE_RELAY_GOOGLE_DESKTOP_SECRET || '' }}
+          SAVE_RELAY_GOOGLE_DESKTOP_SECRET: ${{ startsWith(github.ref, 'refs/tags/') && secrets.SAVE_RELAY_GOOGLE_DESKTOP_SECRET || '' }}
           SAVE_RELAY_GOOGLE_DEVICE_ID: ${{ vars.SAVE_RELAY_GOOGLE_DEVICE_ID }}
-          SAVE_RELAY_GOOGLE_DEVICE_SECRET: ${{ github.event_name == 'push' && secrets.SAVE_RELAY_GOOGLE_DEVICE_SECRET || '' }}
+          SAVE_RELAY_GOOGLE_DEVICE_SECRET: ${{ startsWith(github.ref, 'refs/tags/') && secrets.SAVE_RELAY_GOOGLE_DEVICE_SECRET || '' }}
           SAVE_RELAY_DROPBOX_APP_KEY: ${{ vars.SAVE_RELAY_DROPBOX_APP_KEY }}
         run: |
           # The FFI uses ClientSet::shipped(), so embed the same registrations as the binaries.
-          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+          if [[ "${GITHUB_REF:-}" == refs/tags/* ]]; then
             for name in SAVE_RELAY_GOOGLE_DESKTOP_SECRET SAVE_RELAY_GOOGLE_DEVICE_SECRET; do
               if [ -z "${!name:-}" ]; then
                 echo "::error::$name is not set: a release needs the Google app registration (#36)"
@@ -704,7 +731,7 @@ jobs:
           path: release-notes.md
           if-no-files-found: error
       - name: Attach to the GitHub release
-        if: github.event_name == 'push'
+        if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         env:
           GITHUB_TOKEN: ${{ github.token }}
