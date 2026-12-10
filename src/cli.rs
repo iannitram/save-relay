@@ -31,6 +31,8 @@
 //! save-relay game-files cleanup  --state <dir> [--json]
 //! save-relay game-files manifest <app-id> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>] [--json]
 //! save-relay game-files publish  <app-id> <os> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>] [--json]
+//! save-relay 3ds pack <file.cia> --title-id <16 hex> --version <n> --out <dir> [--piece-mib <n>] [--install-bytes <n>] [--json]
+//!                    (cut a CIA into pieces for the console and write install.json; no sign-in, no setup)
 //! save-relay hub publish --app <id> --os <os> --from <dir> [--build-id <id>] [--json]
 //! save-relay help | --help | -h
 //! save-relay version | --version | -V
@@ -69,10 +71,12 @@ use std::sync::Arc;
 mod game_files;
 #[cfg(feature = "hub")]
 mod hub;
+mod threeds;
 
 pub use game_files::{install_interrupt, request_interrupt, GameFilesCommand, EXIT_CANCELLED};
 #[cfg(feature = "hub")]
 pub use hub::HubCommand;
+pub use threeds::ThreeDsCommand;
 
 /// The default server folder that holds every game.
 pub const DEFAULT_ROOT: &str = "save-relay";
@@ -290,6 +294,9 @@ pub enum Command {
     /// #310, #485, #328: `game-files plan|download|cleanup|manifest|publish`, the installer
     /// engine from the command line.
     GameFiles(GameFilesCommand),
+    /// #724: `3ds pack`, cut a CIA into pieces for the console and write `install.json`. A plain
+    /// file tool: no sign-in, no setup.
+    ThreeDs(ThreeDsCommand),
     /// #500: `hub publish`, offer a prepared folder on this build computer's home-network hub.
     #[cfg(feature = "hub")]
     Hub(HubCommand),
@@ -776,6 +783,7 @@ pub fn parse(args: &[String]) -> Result<Args> {
             }
         }
         "game-files" => Command::GameFiles(game_files::parse(&args[1..])?),
+        "3ds" => Command::ThreeDs(threeds::parse(&args[1..])?),
         #[cfg(feature = "hub")]
         "hub" => Command::Hub(hub::parse(&args[1..])?),
         "panel" => {
@@ -1081,6 +1089,7 @@ pub fn command_name(command: &Command) -> &'static str {
         Command::Picture { .. } => "picture",
         Command::Panel { .. } => "panel",
         Command::GameFiles(command) => command.name(),
+        Command::ThreeDs(command) => command.name(),
         #[cfg(feature = "hub")]
         Command::Hub(command) => command.name(),
         Command::Help => "help",
@@ -1127,6 +1136,8 @@ Commands:
   game-files cleanup  --state <dir>
   game-files manifest <app-id> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>]
   game-files publish  <app-id> <os> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>]
+  3ds pack <file.cia> --title-id <16 hex> --version <n> --out <dir> [--piece-mib <n>] [--install-bytes <n>]
+          (cut a CIA into pieces for the console and write install.json; no sign-in, no setup)
 {HUB}  setup   [nextcloud] (--server|--url) <url> --user <name> [--password-stdin] [--device <name>] [--root <folder>]
           (reads the app password from the first line of standard input)
   setup   (gdrive|dropbox | --service gdrive|dropbox) [--no-browser | --finish] [--device <name>] [--root <folder>]
@@ -1577,6 +1588,13 @@ fn guess_command(args: &[String]) -> String {
     {
         return game_files::guess_name(args);
     }
+    if args
+        .iter()
+        .find(|arg| arg.as_str() != "--json")
+        .is_some_and(|arg| arg == "3ds")
+    {
+        return threeds::guess_name(args);
+    }
     #[cfg(feature = "hub")]
     if args
         .iter()
@@ -1690,6 +1708,7 @@ fn execute(command: Command, stdin: &mut dyn Read, cx: &Context) -> Result<Outco
         Command::Where => where_command(cx),
         Command::Picture { game, entry, out } => picture_command(&game, &entry, &out, cx),
         Command::GameFiles(_) => unreachable!("run_with_net runs game-files itself"),
+        Command::ThreeDs(command) => threeds::execute(&command, cx),
         #[cfg(feature = "hub")]
         Command::Hub(_) => unreachable!("run_with_net runs hub itself"),
         // `run_with_net` serves the panel before it gets here.

@@ -4,6 +4,7 @@ Newest first. One line per change of stage, release or decision that the next se
 
 ## Unreleased
 
+- 2026-12-09 3DS: `save-relay 3ds pack` cuts a CIA into pieces a cloud and the console can handle and writes `install.json`; a plain file tool with no sign-in (#724).
 - 2026-12-09 Game files: a `3ds` folder token (`HostOs::Threeds`), so `game-files/<app-id>/3ds/` can be published and installed beside the other five systems (#723).
 - 2026-12-09 Roadmap, code map and PIPELINE notes audited a second time on 2026-12-09, against `main` `b31389d`, where the second train (PR #643) has landed (main `6b454b8` plus #626, #628, #629, #630, #644, #645, #646, #647, #648): both trains shown as landed, the hub CI and release rows, the `threeds-host`, `keyring` and `memcheck` jobs, the closed advisories (#538), the 3DS console steps T10-T16 (#614, #619, #620, #622, #623, #624, #430's parts #649-#652), R3 (#615), N14, H8 and the new after-1.0 issues (#631-#640) added; the minimum Android, iOS and macOS versions and the Android reference credential store corrected; the CHANGELOG lines for #596, #597, #598, #599 and #604 that were missing added (refs #392).
 - 2026-12-09 Game files: `gamefiles::swap` (#599, part of #508): `is_sync_clutter`, `remove_tree_retrying` (and a version taking a remover closure) and `swap_into_place`, the retrying folder removal and the `<os>.new` to `<os>` swap for publishing into a synced folder; nothing calls it yet.
