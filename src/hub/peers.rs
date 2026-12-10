@@ -131,6 +131,13 @@ fn leaves(value: &str) -> bool {
     value.contains('/') || value.contains('\\') || value.contains("..") || value.contains('\0')
 }
 
+/// Whether two peer names are one device: some credential stores (Windows) ignore letter case,
+/// so names that differ only in case would share one entry there. They are treated as one on
+/// every platform.
+fn same_peer(one: &str, other: &str) -> bool {
+    one.to_lowercase() == other.to_lowercase()
+}
+
 /// The app id and the peer name may not carry `/`, `\`, `..` or NUL, so neither can leave the
 /// folder it names or file a key under a broken account (`Error::Hub`, naming nothing of the
 /// key). Checked by every function here that takes them.
@@ -282,8 +289,10 @@ fn migrate_unlocked(
     records: Vec<Peer>,
 ) -> Result<Vec<String>> {
     let mut names: Vec<String> = Vec::with_capacity(records.len());
-    for mut record in records {
-        if leaves(&record.device) {
+    // The last record of a device wins, as pairing it again would have.
+    let later: Vec<String> = records.iter().map(|r| r.device.clone()).collect();
+    for (i, mut record) in records.into_iter().enumerate() {
+        if leaves(&record.device) || later[i + 1..].iter().any(|n| same_peer(n, &record.device)) {
             continue;
         }
         let account = hub_account(app, &record.device);
@@ -295,7 +304,6 @@ fn migrate_unlocked(
                 "the credential store did not keep a pairing key".into(),
             ));
         }
-        names.retain(|known| *known != record.device);
         names.push(record.device.clone());
     }
     write_names(hub_dir, &names)?;
@@ -314,7 +322,8 @@ fn write_names(hub_dir: &Path, names: &[String]) -> Result<()> {
 /// Remember the peer `name` of the app `app` (issue #510, ported from ACNH's `remember`): its
 /// 32-byte key goes into `store` under the namespaced account `hub/<app>/<name>` and never into
 /// a file, and its name goes into `peers.json`, which holds names only. Pairing the same device
-/// again drops its old entry and sets the new key; a leftover key with no name is harmless and is
+/// again drops its old entry and sets the new key (a name differing only in case is the same
+/// device, and its old key is deleted first, see `same_peer`); a leftover key with no name is harmless and is
 /// replaced here. One lock covers the names file and the store, and the key is set before the
 /// file is written, so a store that fails leaves the names as they were. The app id and the peer
 /// name are checked as in `forget_peer`.
@@ -329,7 +338,11 @@ pub fn remember_peer(
     let account = hub_account(app, name);
     let _guard = lock()?;
     let mut names = read_names_unlocked(hub_dir, store, app)?;
-    names.retain(|known| known != name);
+    // Before the new key is set: where case is ignored, deleting after would delete it.
+    for other in names.iter().filter(|n| *n != name && same_peer(n, name)) {
+        store.delete(&hub_account(app, other))?;
+    }
+    names.retain(|known| !same_peer(known, name));
     names.push(name.to_string());
     store.set(&account, &Secret::new(key_to_hex(key)))?;
     write_names(hub_dir, &names)
@@ -368,7 +381,10 @@ pub fn forget_peer(
     if names.len() != before {
         write_names(hub_dir, &names)?;
     }
-    store.delete(&account)?;
+    // Not the key of a device still paired under the same name in another case.
+    if !names.iter().any(|known| same_peer(known, name)) {
+        store.delete(&account)?;
+    }
     Ok(names.len() != before)
 }
 
@@ -569,6 +585,58 @@ mod tests {
                 "{name}"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A store that ignores letter case in account names, as Windows Credential Manager does.
+    #[derive(Default)]
+    struct CaseBlindStore(MemoryStore);
+
+    impl CredentialStore for CaseBlindStore {
+        fn get(&self, account: &str) -> Result<Option<Secret>> {
+            self.0.get(&account.to_lowercase())
+        }
+        fn set(&self, account: &str, secret: &Secret) -> Result<()> {
+            self.0.set(&account.to_lowercase(), secret)
+        }
+        fn delete(&self, account: &str) -> Result<()> {
+            self.0.delete(&account.to_lowercase())
+        }
+        fn kind(&self) -> &'static str {
+            "case-blind"
+        }
+    }
+
+    #[test]
+    fn names_differing_only_in_case_are_one_device() {
+        let (sensitive, blind) = (MemoryStore::new(), CaseBlindStore::default());
+        let stores: [(&str, &dyn CredentialStore); 2] =
+            [("case-kept", &sensitive), ("case-blind", &blind)];
+        for (kind, store) in stores {
+            let dir = folder(kind);
+            remember_peer(&dir, store, APP, "phone", &key(1)).unwrap();
+            remember_peer(&dir, store, APP, "Phone", &key(2)).unwrap();
+            assert_eq!(names(&dir, store).unwrap(), ["Phone"], "{kind}");
+            assert_eq!(found(&dir, store, "phone"), None, "{kind}");
+            assert_eq!(*pairing_key(&dir, store, APP, "Phone").unwrap(), key(2));
+            // Forgetting another spelling removes nothing, the key included.
+            assert!(!forget_peer(&dir, store, APP, "PHONE").unwrap(), "{kind}");
+            assert_eq!(*pairing_key(&dir, store, APP, "Phone").unwrap(), key(2));
+            assert!(forget_peer(&dir, store, APP, "Phone").unwrap(), "{kind}");
+            assert!(store.get(&hub_account(APP, "Phone")).unwrap().is_none());
+            assert!(store.get(&hub_account(APP, "phone")).unwrap().is_none());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn an_old_file_with_names_differing_only_in_case_keeps_the_last() {
+        let dir = folder("migrate-case");
+        let (one, two) = (key_to_hex(&key(1)), key_to_hex(&key(2)));
+        old_file(&dir, &[("phone", &one), ("Phone", &two)]);
+        let store = CaseBlindStore::default();
+        assert_eq!(names(&dir, &store).unwrap(), ["Phone"]);
+        assert_eq!(*pairing_key(&dir, &store, APP, "Phone").unwrap(), key(2));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
