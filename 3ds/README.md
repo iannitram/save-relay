@@ -22,18 +22,18 @@ cargo clippy --manifest-path 3ds/Cargo.toml --all-targets -- -D warnings
 
 This crate is its own workspace, so the root crate's `cargo build`, `cargo test` and clippy never build it. CI's `threeds-host` job runs these commands, plus `cargo fmt --check`, on Linux and macOS on every pull request and push to `main` (#614).
 
-**Console** (`armv6k-nintendo-3ds`): needs devkitPro at `/opt/devkitpro` with the `3ds-curl`, `3ds-mbedtls` and `3ds-zlib` portlibs, a nightly Rust with `rust-src`, and [`cargo-3ds`](https://github.com/rust3ds/cargo-3ds). Cloudpoint pins `nightly-2026-10-19`. `.cargo/config.toml` holds devkitPro's linker and pkg-config settings. The console build also needs Cloudpoint's `libz-sys` stand-in, which links devkitPro's zlib. It is in `patches/libz-sys/` but not wired in, because it breaks host builds. For a console build, add this to `3ds/Cargo.toml`:
+**Console** (`armv6k-nintendo-3ds`): built in CI only, by the `threeds-console` job of `.github/workflows/check.yml`, in the `devkitpro/devkitarm:20260610` container with the `3ds-curl`, `3ds-mbedtls` and `3ds-zlib` portlibs. Rust is `nightly-2026-10-19` with `rust-src` (job env `NIGHTLY`) and `cargo-3ds` is pinned to 0.1.5 (job env `CARGO_3DS_VERSION`); `.cargo/config.toml` holds devkitPro's linker and pkg-config settings. Cloudpoint's `libz-sys` stand-in, which links devkitPro's zlib and breaks host builds, lives in `patches/libz-sys/` and is applied only by the CI command line, run from `3ds/` so `.cargo/config.toml` is read from there too:
 
 ```
-[patch.crates-io]
-libz-sys = { path = "patches/libz-sys" }
+cargo 3ds build --release --config 'patch.crates-io.libz-sys.path="patches/libz-sys"'
 ```
 
-Then run `cargo 3ds build --release` from `3ds/`. **Not yet built for the console by anyone on this repo.** The first console build and the TLS proof on a real New 3DS XL are #341's first step.
+The image tag, the nightly and the `cargo-3ds` version are raised by hand, in `check.yml` and here; Dependabot does not track them. `ctru-rs`'s own dependencies (`pthread-3ds`, `shim-3ds`) ask for `ctru-sys` from the upstream default branch, which moves past the pin, and two packages with `links = "ctru"` cannot coexist, so every request for it from rust3ds/ctru-rs is redirected to the pinned copy in `patches/ctru-sys/` (rust3ds/ctru-rs at the same commit, Zlib licence); see the comment in `Cargo.toml`. The build uploads its `target/armv6k-nintendo-3ds/release/save-relay-3ds.3dsx` as the CI artifact `save-relay-3ds` (kept 14 days), never a release asset in 1.0. **It has not been run on a real console.** The first TLS proof on a real New 3DS XL is #341's first step.
 
 ## Not here
 
-- **The CA bundle** (`romfs/cacert.pem`): add curl's published Mozilla bundle when the app is built, and record its date. It is not committed yet.
+`romfs/cacert.pem` is curl's published Mozilla bundle from https://curl.se/ca/cacert.pem, dated Thu Dec 3 04:12:02 2026 GMT, SHA-256 `e356a5219f234da64b8589947e3a6f1ed9fc0906358c8d354d804bf3c0ff2f12`; `check_cacert.py` fails CI when it is older than a year.
+
 - **DaeMoon** ([mirusu400/DaeMoon](https://github.com/mirusu400/DaeMoon), MIT, C11) is a reference only. Its QR and device-code pairing screens (`qr_scan.c` and the code-entry UI) and its console notes (a 256 KiB stack for a curl + mbedTLS handshake, and streaming because the heap is small) shape the sign-in screen, which has no peer to copy: no project does Dropbox PKCE on a 3DS. Its code comes in only if the console app is written in C. The peer search recommends Rust on rust3ds, with Cloudpoint as the template.
 - **GPL code** (Checkpoint, JKSM, Citrahold, 3DavSync, GameSync) is learn-only here: save-relay is MIT.
 
