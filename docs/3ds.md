@@ -74,9 +74,20 @@ Under [ADR 0005](adr/0005-3ds-direct-to-dropbox.md), the 3DS console app talks t
 3. **Approve and enter the code:** the person scans the QR code (or opens the link) on a phone, approves access to the save-relay App folder on Dropbox, and types or pastes the resulting authorization code on the console.
 4. **Exchange and atomic token storage (`signin::finish`, `signin::TokenStore`):** `finish` exchanges the code and PKCE verifier through `save_relay::oauth::finish_code` over the caller's `Transport` (`CurlTransport` on the console). Only the refresh token is persisted on disk, written atomically to a sibling temp file in the same folder, flushed/synced, and renamed into place (`0600` on Unix hosts, `0700` for newly created folders; on the console's FAT32 SD card there are no Unix permission bits, so protection relies on Dropbox's App folder scope and revocation from Dropbox or sign-out). A refused, empty, or expired code writes no token file; a half-written temp file or truncated target file is never read back; nothing logs the code, verifier, or any token.
 
+### Google Drive: the device-code flow (X19)
+
+The console signs in to Google Drive with no browser too, through the device-code flow save-relay already uses for Steam's Game Mode: `3ds/src/drive_signin.rs` (X19, superseding the Drive half of #398, which stays for Nextcloud, after 1.0) is built on save-relay's `src/oauth.rs` helpers (`GOOGLE`, `start_code`, `finish_code_with_sleep`) with the "TVs and Limited Input devices" client `save_relay::clients::GOOGLE_DEVICE` and the `drive.file` scope only:
+
+1. **Start (`drive_signin::start`):** asks Google's device endpoint for a device code and returns the `DriveSession`: the short user code to show on the console screen, the page (`https://www.google.com/device`) and its exact bytes as a QR payload (`qr_payload`, the same rule as Dropbox; the console screen layer renders it, and this crate pulls in no QR dependency), and when the sign-in expires.
+2. **Approve on a phone:** the owner opens the page on a phone, types the code, and approves the narrow `drive.file` access (only the files this app created, never the rest of the Drive).
+3. **Poll and store (`drive_signin::finish`):** polls the token endpoint every interval seconds through the caller's sleep until the person approved, was refused, or the code expired, then stores only the refresh token, alone, through the same `signin::TokenStore` (the same atomic write and framing) in its own file `sdmc:/3ds/save-relay/gdrive.token` (`drive_signin::DRIVE_TOKEN_PATH`), beside, never inside, the Dropbox token file. An expired session, a refusal, or a reply without a refresh token is `Error::SignInFailed` and writes no file; nothing logs the device code or any token.
+
+To revoke: remove save-relay's access at [myaccount.google.com](https://myaccount.google.com/) under Third-party access, or delete the token file on the SD card.
+
 ### What was not run on a real console
 
 - Only host unit tests have been run (`cargo test --manifest-path 3ds/Cargo.toml signin`), using `save_relay::fake::FakeDropbox` and local temporary folders.
 - Not built for `armv6k-nintendo-3ds` and not run on a real Nintendo 3DS or New 3DS XL.
 - Not exercised over `CurlTransport` with a real TLS handshake to `api.dropboxapi.com`, nor against a live Dropbox account or the live Dropbox app registration's no-redirect code flow.
 - Not connected to a console QR rendering screen or on-screen keyboard UI (those are separate issues).
+- The Google Drive device-code flow (`3ds/src/drive_signin.rs`, X19) has only been host unit tested (`cargo test --manifest-path 3ds/Cargo.toml drive_signin`), against `save_relay::fake::FakeDrive` with invented tokens: not built for the console, not exercised over `CurlTransport` with a real TLS handshake to `oauth2.googleapis.com`, nor run against a live Google account or the live device flow.
