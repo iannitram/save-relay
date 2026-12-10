@@ -24,7 +24,7 @@ use crate::state::LastSynced;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The config format this build reads and writes.
 pub const FORMAT: u32 = 1;
@@ -621,7 +621,7 @@ pub(crate) fn write_json<T: Serialize>(path: &std::path::Path, value: &T) -> Res
 const ATTRIBUTE_RACE_RETRIES: usize = 5;
 
 /// The temp files this process has made for the attribute-skipping fallback.
-static FALLBACK_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static FALLBACK_TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 /// [`write_json`]'s write: `attempt` is [`craft_atomic::atomic_write`] in production and a fake in
 /// the unit tests. A failure to keep the original's attributes because the original was replaced,
@@ -713,7 +713,7 @@ mod tests {
     use super::*;
     use std::path::Path;
 
-    static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+    static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
 
     struct TempDir(PathBuf);
 
