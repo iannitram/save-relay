@@ -408,21 +408,61 @@ jobs:
     env:
       NIGHTLY: nightly-2026-10-19
       CARGO_3DS_VERSION: 0.1.5
+      # The image tag above (the `container` block cannot read `env`): change both together, and
+      # `PORTLIBS_KEY` too (a step checks the image, the package list and the key agree).
+      DEVKITARM_IMAGE: "20260610"
+      PORTLIBS: "3ds-curl 3ds-mbedtls 3ds-zlib"
+      PORTLIBS_KEY: "dkp-portlibs-20260610-3ds-curl-3ds-mbedtls-3ds-zlib-v1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install tools
         run: |
           set -euo pipefail
           apt-get update && apt-get install -y --no-install-recommends curl ca-certificates clang pkg-config git python3 build-essential
-      - name: Install the portlibs
-        # pkg.devkitpro.org sometimes answers 403 to a runner: retry before failing.
+      # The portlibs come from pkg.devkitpro.org, which has answered 403 to GitHub's runners (#764),
+      # so a run restores them from the Actions cache and only syncs on a miss. The key (job env
+      # `PORTLIBS_KEY`) names the image tag and the package list; the next step fails if the key
+      # and those two values disagree, so changing either one rebuilds the cache.
+      - name: Check the portlibs cache key matches the image and package list
         run: |
+          # The `container.image` line cannot read `env`, so read it back from this file.
+          grep -q "^      image: devkitpro/devkitarm:${DEVKITARM_IMAGE}\$" .github/workflows/check.yml || { echo "::error::container.image is not devkitpro/devkitarm:${DEVKITARM_IMAGE} (DEVKITARM_IMAGE)"; exit 1; }
+          prefix="dkp-portlibs-${DEVKITARM_IMAGE}-$(echo "$PORTLIBS" | tr ' ' '-')-v"
+          case "$PORTLIBS_KEY" in
+            "$prefix"[0-9]*) ;;
+            *) echo "::error::PORTLIBS_KEY is $PORTLIBS_KEY, expected ${prefix}<n>"; exit 1 ;;
+          esac
+      - name: Restore the portlibs
+        id: portlibs
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: /opt/devkitpro/portlibs
+          key: ${{ env.PORTLIBS_KEY }}
+      - name: Install the portlibs (cache miss)
+        if: steps.portlibs.outputs.cache-hit != 'true'
+        # Four attempts at a refused sync, then fail: a miss never falls back to building without portlibs.
+        run: |
+          echo "::warning::portlibs cache miss: syncing from pkg.devkitpro.org"
           for attempt in 1 2 3 4; do
-            dkp-pacman -Sy --noconfirm 3ds-curl 3ds-mbedtls 3ds-zlib && exit 0
-            echo "dkp-pacman failed (attempt $attempt); retrying in 30 s"
-            sleep 30
+            # shellcheck disable=SC2086
+            dkp-pacman -Sy --noconfirm $PORTLIBS && exit 0
+            echo "dkp-pacman failed (attempt $attempt of 4)"
+            if [ "$attempt" -lt 4 ]; then sleep 30; fi
           done
+          echo "::error::could not install the portlibs from pkg.devkitpro.org and there is no cache (see docs/3ds.md, devkitPro down)"
           exit 1
+      # Before the save, so an install that exits 0 with files missing is never cached.
+      - name: Check the portlibs are there
+        run: |
+          for f in lib/libcurl.a lib/libmbedtls.a lib/libz.a bin/arm-none-eabi-pkg-config; do
+            test -e "/opt/devkitpro/portlibs/3ds/$f" || { echo "::error::missing /opt/devkitpro/portlibs/3ds/$f"; exit 1; }
+          done
+      - name: Save the portlibs
+        if: steps.portlibs.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: /opt/devkitpro/portlibs
+          key: ${{ env.PORTLIBS_KEY }}
       - name: Install Rust
         run: |
           set -euo pipefail
@@ -483,7 +523,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # the version is package.json's packageManager
-      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22

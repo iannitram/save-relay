@@ -93,6 +93,21 @@ export interface StatusData {
   mark_waiting?: boolean;
 }
 
+/** One game's verdict in `mirror status` (X9): the game id and the two clouds' compare verdict. */
+export interface MirrorGame {
+  game: string;
+  verdict: string;
+}
+
+/** `data` of `mirror-status` (X9): the two clouds' service keys, each game's verdict, and the
+ * games whose second cloud is behind. */
+export interface MirrorStatus {
+  primary: string;
+  secondary: string;
+  games: MirrorGame[];
+  pending: string[];
+}
+
 export interface HistoryEntry {
   entry: string;
   device: string;

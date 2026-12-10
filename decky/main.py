@@ -38,6 +38,13 @@ API_COMMANDS = {
     "steam-games": ((), ("refresh",)),
     "install-wrap": (("app-ids",), ("remove",)),
     "launch-option": (("appid",), ("remove", "current")),
+    "mirror-status": ((), ()),
+    "mirror-sync": ((), ()),
+}
+# The panel's mirror commands (X9) run a two-word `save-relay mirror ...` command.
+MIRROR_COMMANDS = {
+    "mirror-status": ["mirror", "status"],
+    "mirror-sync": ["mirror", "sync"],
 }
 # Not a panel command: only Plugin.picture runs it, with an output path the plugin owns.
 PICTURE_FIELDS = (("game", "entry"), ())
@@ -131,7 +138,7 @@ def api_args(command, args, picture_out=None):
         raise ValueError(
             "setup from the panel needs service gdrive or dropbox and no-browser or finish, not both"
         )
-    result = [command]
+    result = list(MIRROR_COMMANDS.get(command, [command]))
     for key in positionals:
         value = args.get(key)
         if key == "app-ids":
@@ -259,7 +266,7 @@ class Plugin:
             if (
                 not isinstance(envelope, dict)
                 or type(envelope.get("ok")) is not bool
-                or envelope.get("command") != command
+                or envelope.get("command") != argv[0]
                 or (envelope["ok"] and "data" not in envelope)
                 or (
                     not envelope["ok"]

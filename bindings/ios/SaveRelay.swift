@@ -522,6 +522,31 @@ public final class SaveRelay {
         takeString(save_relay_account_status())
     }
 
+    /// The two-cloud status (`mirror status`, X10): for each game this machine knows, what the
+    /// two clouds hold and the verdict (`data.games[].verdict` is `empty`, `in_sync`, `seed`,
+    /// `fast_forward` or `diverged`), plus `data.primary`, `data.secondary` and the games whose
+    /// second cloud is behind (`data.pending`). Read-only. Answers error code `usage` when no
+    /// second cloud is set up. Blocks on two clouds: call it off the main thread.
+    public func mirrorStatus() -> String {
+        takeString(save_relay_mirror_status())
+    }
+
+    /// Catch up a second cloud that is behind (`mirror sync`, X10): `data.synced` names the games
+    /// left level, `data.pending` the ones still behind. Call it after the app returns to the
+    /// foreground. Answers error code `usage` when no second cloud is set up. Blocks on two
+    /// clouds: call it off the main thread.
+    public func mirrorSync() -> String {
+        takeString(save_relay_mirror_sync())
+    }
+
+    /// Turn the second cloud off (`sign-out --mirror`, X10): its refresh token goes through the
+    /// credential store's `deleteSecret` and `mirror.json` is forgotten; the primary and the
+    /// saves stay. Blocks on the network (best-effort token revocation): call it off the main
+    /// thread.
+    public func mirrorOff() -> String {
+        takeString(save_relay_mirror_off())
+    }
+
     public func setup(
         server: String?,
         user: String?,
@@ -577,6 +602,46 @@ public final class SaveRelay {
     public func signInFinish(redirectUrl: String?) -> String {
         withOptionalCString(redirectUrl) { redirectPointer in
             takeString(save_relay_sign_in_finish(redirectPointer))
+        }
+    }
+
+    /// Start the second cloud's sign-in (`setup --service <gdrive|dropbox> --mirror`, X10): sign
+    /// in to the primary first, then call this, then complete it with `mirrorSignInFinish`. The
+    /// service must be a different one from the primary's (otherwise error code `usage`).
+    /// `device` and `root` may be nil; the primary's root and device are used. Blocks while it
+    /// starts the sign-in: call it off the main thread. See `docs/android.md`, "Two clouds" (the
+    /// same rules apply on iOS).
+    public func mirrorSignInStart(
+        service: String?,
+        redirectUri: String?,
+        device: String? = nil,
+        root: String? = nil
+    ) -> String {
+        withOptionalCString(service) { servicePointer in
+            withOptionalCString(redirectUri) { redirectPointer in
+                withOptionalCString(device) { devicePointer in
+                    withOptionalCString(root) { rootPointer in
+                        takeString(
+                            save_relay_mirror_sign_in_start(
+                                servicePointer,
+                                redirectPointer,
+                                devicePointer,
+                                rootPointer
+                            )
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    /// Complete the second cloud's browser sign-in with the redirect URL returned to the app
+    /// (X10). Writes `mirror.json`, not `config.json`: the primary is not touched. On a
+    /// `server_unreachable` or `server_error` the pending sign-in is kept for a retry. Blocks:
+    /// call it off the main thread.
+    public func mirrorSignInFinish(redirectUrl: String?) -> String {
+        withOptionalCString(redirectUrl) { redirectPointer in
+            takeString(save_relay_mirror_sign_in_finish(redirectPointer))
         }
     }
 

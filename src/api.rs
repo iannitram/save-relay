@@ -133,6 +133,25 @@ pub struct StatusData {
     pub mark_waiting: bool,
 }
 
+/// One game's verdict in `mirror status` (X9): the game id and what `mirror::compare` gives
+/// (`empty`, `in_sync`, `seed`, `fast_forward`, `diverged`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MirrorGameVerdict {
+    pub game: String,
+    pub verdict: String,
+}
+
+/// `data` of `mirror status` (X9, `src/cli/mirror.rs`): the two clouds' service keys
+/// (`primary`, `secondary`), each game this machine knows and the verdict `mirror::compare`
+/// gives, and the games whose second cloud is behind (`pending`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MirrorStatus {
+    pub primary: String,
+    pub secondary: String,
+    pub games: Vec<MirrorGameVerdict>,
+    pub pending: Vec<String>,
+}
+
 /// What `remark` did with this machine's open-elsewhere mark (#504).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

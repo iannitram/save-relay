@@ -30,6 +30,7 @@ use crate::platform::{AppDirs, PathVars, Platform};
 use crate::remote::{MemoryRemote, Remote};
 use crate::service::{self, Service};
 use crate::stamp;
+use std::cell::RefCell;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
@@ -114,6 +115,9 @@ struct PendingSignIn {
     sign_in: PlatformSignIn,
     device: Option<String>,
     root: String,
+    /// True for `save_relay_mirror_sign_in_start`: the finish writes `mirror.json`, not
+    /// `config.json` (X10, #719).
+    mirror: bool,
 }
 
 /// The transport the core talks through: a test's, or the app's `http` callback.
@@ -129,7 +133,19 @@ fn transport_for(host: &Arc<Host>) -> Arc<dyn Transport> {
 
 static HOST: Mutex<Option<Arc<Host>>> = Mutex::new(None);
 
+thread_local! {
+    /// The host installed on this thread by the most recent `save_relay_init` (or its test-only
+    /// variants). `host()` prefers it over the process-wide `HOST`, so two threads that each
+    /// install their own host (the tests that run at once) never see each other's callbacks,
+    /// folders or credential store. A thread that never installed one, such as a worker the app
+    /// starts after `save_relay_init`, falls back to `HOST`.
+    static THREAD_HOST: RefCell<Option<Arc<Host>>> = const { RefCell::new(None) };
+}
+
 fn host() -> Result<Arc<Host>> {
+    if let Some(host) = THREAD_HOST.with(|slot| slot.borrow().clone()) {
+        return Ok(host);
+    }
     HOST.lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone()
@@ -427,7 +443,11 @@ fn install(host: Host) -> Result<String> {
                 .into(),
         ));
     }
-    *lock(&HOST) = Some(Arc::new(host));
+    let installed = Arc::new(host);
+    *lock(&HOST) = Some(installed.clone());
+    // This thread now uses the new host itself, whatever the process-wide one holds (tests each
+    // install their own on their own thread).
+    THREAD_HOST.with(|slot| *slot.borrow_mut() = Some(installed));
     drop(slot);
     Ok(api::success("init", &serde_json::json!({})))
 }
@@ -963,6 +983,60 @@ pub extern "C" fn save_relay_account_status() -> *mut c_char {
     })
 }
 
+/// The two-cloud status (X8, X10): the `--json` envelope of `mirror status` (`mirror`), for each
+/// game this machine knows what the two clouds hold and the verdict, plus the games whose second
+/// cloud is behind. Read-only. Answers error code `usage` when no second cloud is set up.
+#[no_mangle]
+pub extern "C" fn save_relay_mirror_status() -> *mut c_char {
+    guard("mirror", || {
+        run_json(
+            "mirror",
+            vec!["mirror".into(), "status".into(), "--json".into()],
+            None,
+        )
+    })
+}
+
+/// Catch up a second cloud that is behind, for every game this machine knows: the `--json`
+/// envelope of `mirror sync` (`mirror`; `data.synced` names the games left level). Call it after
+/// the app returns to the foreground. Answers error code `usage` when no second cloud is set up.
+#[no_mangle]
+pub extern "C" fn save_relay_mirror_sync() -> *mut c_char {
+    guard("mirror", || {
+        run_json(
+            "mirror",
+            vec!["mirror".into(), "sync".into(), "--json".into()],
+            None,
+        )
+    })
+}
+
+/// Turn the second cloud off (`sign-out --mirror`): its refresh token goes through
+/// `cred_delete`, then `mirror.json` is forgotten; the primary's setup, token and pending sign-in
+/// stay, and saves and remembered games stay. The `--json` envelope of `sign-out`
+/// (`sign-out`; data.revocation is `revoked`, `failed` or `not_applicable`). Nothing to turn off
+/// is not an error (a stray `mirror.json` is still removed).
+#[no_mangle]
+pub extern "C" fn save_relay_mirror_off() -> *mut c_char {
+    guard("sign-out", || {
+        // A waiting mirror sign-in belongs to the second cloud that is going: drop it. A
+        // waiting primary sign-in is left for its own finish.
+        {
+            let mut slot = SIGN_IN
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if slot.as_ref().is_some_and(|pending| pending.mirror) {
+                *slot = None;
+            }
+        }
+        run_json(
+            "sign-out",
+            vec!["sign-out".into(), "--mirror".into(), "--json".into()],
+            None,
+        )
+    })
+}
+
 /// The app registration and Google client kind a platform sign-in uses (the same public
 /// registrations as the desktop browser sign-in).
 fn platform_client(host: &Host, service: Service) -> Result<(Client, &'static str)> {
@@ -996,6 +1070,36 @@ pub unsafe extern "C" fn save_relay_sign_in_start(
     device: *const c_char,
     root: *const c_char,
 ) -> *mut c_char {
+    start_sign_in(service, redirect_uri, device, root, false)
+}
+
+/// Start the second cloud's sign-in (`save_relay_setup --service <gdrive|dropbox> --mirror`):
+/// as `save_relay_sign_in_start`, but refused when no primary is set up or the service is the
+/// primary's, and the redirect is finished with `save_relay_mirror_sign_in_finish`, which writes
+/// `mirror.json`, not `config.json` (X10, #719).
+///
+/// # Safety
+/// As `save_relay_sign_in_start`.
+#[no_mangle]
+pub unsafe extern "C" fn save_relay_mirror_sign_in_start(
+    service: *const c_char,
+    redirect_uri: *const c_char,
+    device: *const c_char,
+    root: *const c_char,
+) -> *mut c_char {
+    start_sign_in(service, redirect_uri, device, root, true)
+}
+
+/// The body of both `save_relay_sign_in_start` and `save_relay_mirror_sign_in_start`. `mirror`
+/// picks which one this is: the second cloud is refused when the primary is missing or the same
+/// service, and the pending sign-in remembers which finish it belongs to.
+unsafe fn start_sign_in(
+    service: *const c_char,
+    redirect_uri: *const c_char,
+    device: *const c_char,
+    root: *const c_char,
+    mirror: bool,
+) -> *mut c_char {
     guard("setup", || {
         let host = host()?;
         let service = Service::parse(text(service, "service")?)?;
@@ -1004,17 +1108,36 @@ pub unsafe extern "C" fn save_relay_sign_in_start(
         let root = optional_text(root, "root")?
             .unwrap_or(cli::DEFAULT_ROOT)
             .to_string();
+        if mirror {
+            let store = LocalStore::new(AppDirs::from_vars(&host.vars));
+            let primary = store.load_config()?.ok_or_else(|| {
+                Error::Usage(
+                    "set up the primary cloud first: save-relay setup --service gdrive|dropbox"
+                        .into(),
+                )
+            })?;
+            if Service::from_server(&primary.server)? == service {
+                return Err(Error::Usage(
+                    "the second cloud must be a different service".into(),
+                ));
+            }
+        }
         let provider = oauth::provider(service)
             .ok_or_else(|| Error::Usage("this service does not use a browser sign-in".into()))?;
         let (client, _) = platform_client(&host, service)?;
         let sign_in = oauth::start_platform_sign_in(provider, client, redirect_uri, stamp::now())?;
+        let finish = if mirror {
+            "save_relay_mirror_sign_in_finish"
+        } else {
+            "save_relay_sign_in_finish"
+        };
         let data = api::SignInPrompt {
             service: service.key().to_string(),
             url: sign_in.url.clone(),
             code: None,
             expires_at: stamp::rfc3339(sign_in.expires_at),
             message: format!(
-                "Open this page in the app's browser session, sign in to {}, then hand the redirect back to save_relay_sign_in_finish.",
+                "Open this page in the app's browser session, sign in to {}, then hand the redirect back to {finish}.",
                 service.label()
             ),
         };
@@ -1024,6 +1147,7 @@ pub unsafe extern "C" fn save_relay_sign_in_start(
             sign_in,
             device,
             root,
+            mirror,
         });
         Ok(api::success("setup", &data))
     })
@@ -1040,6 +1164,26 @@ pub unsafe extern "C" fn save_relay_sign_in_start(
 /// `redirect_url` is a NUL-terminated string.
 #[no_mangle]
 pub unsafe extern "C" fn save_relay_sign_in_finish(redirect_url: *const c_char) -> *mut c_char {
+    finish_sign_in(redirect_url, false)
+}
+
+/// Finish the second cloud's sign-in `save_relay_mirror_sign_in_start` began: as
+/// `save_relay_sign_in_finish`, but the refresh token is written under the second cloud and
+/// `mirror.json` is written, not `config.json` (X10, #719).
+///
+/// # Safety
+/// `redirect_url` is a NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn save_relay_mirror_sign_in_finish(
+    redirect_url: *const c_char,
+) -> *mut c_char {
+    finish_sign_in(redirect_url, true)
+}
+
+/// The body of both `save_relay_sign_in_finish` and `save_relay_mirror_sign_in_finish`. `mirror`
+/// picks which one this is: the waiting sign-in must be the matching one, a mirror finish writes
+/// `mirror.json` through `cli::finish_platform_mirror_setup`, and a primary one `config.json`.
+unsafe fn finish_sign_in(redirect_url: *const c_char, mirror: bool) -> *mut c_char {
     guard("setup", || {
         let host = host()?;
         let redirect = text(redirect_url, "redirect_url")?;
@@ -1052,6 +1196,20 @@ pub unsafe extern "C" fn save_relay_sign_in_finish(redirect_url: *const c_char) 
                     "no sign-in is waiting: call save_relay_sign_in_start first".into(),
                 )
             })?;
+        if pending.mirror != mirror {
+            // The waiting sign-in belongs to the other finish: keep it for its own call.
+            let expected = if mirror {
+                "save_relay_mirror_sign_in_start"
+            } else {
+                "save_relay_sign_in_start"
+            };
+            *SIGN_IN
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(pending);
+            return Err(Error::SignInFailed(format!(
+                "the waiting sign-in was not started by {expected}"
+            )));
+        }
         let service = pending.sign_in.service;
         let provider = oauth::provider(service)
             .ok_or_else(|| Error::Usage("this service does not use a browser sign-in".into()))?;
@@ -1078,18 +1236,31 @@ pub unsafe extern "C" fn save_relay_sign_in_finish(redirect_url: *const c_char) 
         };
         let creds = HostCreds(host.clone());
         let store = LocalStore::new(AppDirs::from_vars(&host.vars));
-        cli::finish_platform_setup(
-            service,
-            tokens,
-            client,
-            kind,
-            pending.device.as_deref(),
-            &pending.root,
-            &creds,
-            &store,
-            transport,
-            stamp::now,
-        )
+        if mirror {
+            cli::finish_platform_mirror_setup(
+                service,
+                tokens,
+                client,
+                kind,
+                &creds,
+                &store,
+                transport,
+                stamp::now,
+            )
+        } else {
+            cli::finish_platform_setup(
+                service,
+                tokens,
+                client,
+                kind,
+                pending.device.as_deref(),
+                &pending.root,
+                &creds,
+                &store,
+                transport,
+                stamp::now,
+            )
+        }
     })
 }
 
