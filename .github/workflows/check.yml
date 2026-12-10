@@ -424,10 +424,9 @@ jobs:
       # `PORTLIBS_KEY`) names the image tag and the package list; the next step fails if the key
       # and those two values disagree, so changing either one rebuilds the cache.
       - name: Check the portlibs cache key matches the image and package list
-        env:
-          CONTAINER_IMAGE: ${{ job.container.image }}
         run: |
-          test "$CONTAINER_IMAGE" = "devkitpro/devkitarm:${DEVKITARM_IMAGE}" || { echo "::error::container image is $CONTAINER_IMAGE but DEVKITARM_IMAGE is $DEVKITARM_IMAGE"; exit 1; }
+          # The `container.image` line cannot read `env`, so read it back from this file.
+          grep -q "^      image: devkitpro/devkitarm:${DEVKITARM_IMAGE}\$" .github/workflows/check.yml || { echo "::error::container.image is not devkitpro/devkitarm:${DEVKITARM_IMAGE} (DEVKITARM_IMAGE)"; exit 1; }
           prefix="dkp-portlibs-${DEVKITARM_IMAGE}-$(echo "$PORTLIBS" | tr ' ' '-')-v"
           case "$PORTLIBS_KEY" in
             "$prefix"[0-9]*) ;;
