@@ -461,3 +461,153 @@ fn is_build_name_is_sixteen_lowercase_hex_only() {
     assert!(!is_build_name("g123456789abcdef"));
     assert!(!is_build_name(""));
 }
+
+/// #600: a publish that fails while copying leaves the empty `<app-id>/<os>` and `<app-id>`
+/// folders its `create_dir_all` made behind; it must remove the ones it created, and only those.
+#[test]
+fn a_failed_publish_removes_the_empty_folders_it_created() {
+    let folders = Folders::new();
+    let hub = folders.path("hub");
+    // The hub root exists before the publish: only `<app-id>` and `<app-id>/<os>` are the
+    // publish's own.
+    fs::create_dir_all(&hub).unwrap();
+    let source = folders.path("source");
+    // Both files are plain and present, so the pre-flight passes and the copy itself fails on
+    // the second file's hash: the failure happens after the folders above were made.
+    write_file(&source, "a", b"aaa");
+    write_file(&source, "b", b"bbb");
+    let good_a = manifest::sha256_file(&source.join("a")).unwrap();
+    write_manifest(&source, &[("a", 3, good_a), ("b", 3, "0".repeat(64))]);
+
+    let error = publish(&hub, APP, OS, &source, None).unwrap_err();
+    assert!(error.to_string().contains("sha256"), "{error}");
+    assert!(
+        !app_os(&hub).exists(),
+        "a failed publish removes the empty <app-id>/<os> folder it created"
+    );
+    assert!(
+        !hub.join(APP).exists(),
+        "a failed publish removes the empty <app-id> folder it created"
+    );
+    assert!(hub.is_dir(), "the hub folder was there before and stays");
+
+    // When `<app-id>` was already there (another OS's builds), only the `<os>` folder this
+    // publish made goes; `<app-id>` and what it held stay.
+    let other_os = hub.join(APP).join("windows");
+    fs::create_dir_all(&other_os).unwrap();
+    let error = publish(&hub, APP, OS, &source, None).unwrap_err();
+    assert!(error.to_string().contains("sha256"), "{error}");
+    assert!(
+        !app_os(&hub).exists(),
+        "the <os> folder this publish made stays"
+    );
+    assert!(
+        other_os.is_dir(),
+        "a folder the publish did not make was removed"
+    );
+}
+
+/// #600: the staging name was deterministic (`.publishing-<build_name>`), so a second publish
+/// of one build removed the first one's staging folder and copied into it. A staging folder
+/// that is already there belongs to another publish: this one uses its own, unique per call,
+/// and leaves the other alone.
+#[test]
+fn a_publish_leaves_another_publishs_staging_folder_alone() {
+    let folders = Folders::new();
+    let install = install_folder(&folders, "install", 10, 4);
+    let hub = folders.path("hub");
+    // Learn the build name, then clear the hub so the next publish copies again.
+    let build_name = publish(&hub, APP, OS, &install, None).unwrap().build_name;
+    fs::remove_dir_all(&hub).unwrap();
+
+    // Another publish of the same build, mid-copy under the old shared name.
+    let other = app_os(&hub).join(format!(".publishing-{build_name}"));
+    fs::create_dir_all(&other).unwrap();
+    fs::write(other.join("player"), b"half a file").unwrap();
+
+    let published = publish(&hub, APP, OS, &install, None).unwrap();
+    assert_eq!(published.build_name, build_name);
+    assert_eq!(
+        fs::read(other.join("player")).unwrap(),
+        b"half a file",
+        "the other publish's staging folder was touched"
+    );
+    assert_eq!(
+        fs::read(published.build_dir.join("player")).unwrap(),
+        vec![4u8; 1000]
+    );
+    assert!(!published.build_dir.join("player").starts_with(&other));
+    // Only this publish's own staging folder is gone: the build folder and the other one stay.
+    let mut names: Vec<String> = fs::read_dir(app_os(&hub))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec![format!(".publishing-{build_name}"), build_name.clone()],
+        "{names:?}"
+    );
+}
+
+/// #600: publishes of one build that start together each finish, with one build folder and no
+/// staging folder left. With a shared staging name they removed or overwrote each other's files.
+#[test]
+fn publishes_of_one_build_started_together_all_finish() {
+    const THREADS: usize = 4;
+    let folders = Folders::new();
+    // Big enough that the copies overlap.
+    let install = install_folder(&folders, "install", 8 * 1024 * 1024, 9);
+    for round in 0..3 {
+        let hub = folders.path(&format!("hub-{round}"));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+        let handles: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let (hub, install, barrier) = (
+                    hub.clone(),
+                    install.clone(),
+                    std::sync::Arc::clone(&barrier),
+                );
+                thread::spawn(move || {
+                    barrier.wait();
+                    publish(&hub, APP, OS, &install, None)
+                })
+            })
+            .collect();
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("a publish panicked"))
+            .collect();
+        let names: Vec<String> = results
+            .into_iter()
+            .map(|result| result.expect("a publish failed").build_name)
+            .collect();
+        assert!(names.windows(2).all(|pair| pair[0] == pair[1]), "{names:?}");
+        let left: Vec<String> = fs::read_dir(app_os(&hub))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, vec![names[0].clone()], "round {round}: {left:?}");
+        let build = app_os(&hub).join(&names[0]);
+        assert_eq!(
+            fs::read(build.join("lib/big.bin")).unwrap().len(),
+            8 * 1024 * 1024
+        );
+        assert!(build.join("manifest.json").is_file());
+    }
+}
+
+/// #600: the code map says what a folder-supplied manifest does: files it does not list are not
+/// copied, and `--build-id` is ignored.
+#[test]
+fn the_code_map_says_what_a_supplied_manifest_does() {
+    let map = include_str!("../docs/code-map.md");
+    let row = map
+        .lines()
+        .find(|line| line.starts_with("| `src/hub/publish.rs` |"))
+        .expect("the code map has the hub publish row")
+        .to_lowercase();
+    assert!(row.contains("not copied"), "{row}");
+    assert!(row.contains("--build-id"), "{row}");
+    assert!(row.contains("ignored"), "{row}");
+}
