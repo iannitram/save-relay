@@ -3265,6 +3265,55 @@ pub fn finish_platform_setup(
     .map(|outcome| outcome.json)
 }
 
+/// Finish a Google Drive or Dropbox sign-in for the second cloud that the app's own browser
+/// session completed (`src/ffi.rs`, X10, #719): as `finish_platform_setup`, but the primary must
+/// already be set up and of a different service, its root is used, and `mirror.json` is written
+/// where `config.json` is not touched. The refresh token goes to `creds` only.
+#[allow(clippy::too_many_arguments)]
+pub fn finish_platform_mirror_setup(
+    service: Service,
+    tokens: Tokens,
+    client: Client,
+    kind: &str,
+    creds: &dyn CredentialStore,
+    store: &LocalStore,
+    transport: Arc<dyn Transport>,
+    clock: Clock,
+) -> Result<String> {
+    let primary = store.load_config()?.ok_or_else(|| {
+        Error::Usage(
+            "set up the primary cloud first: save-relay setup --service gdrive|dropbox".into(),
+        )
+    })?;
+    if Service::from_server(&primary.server)? == service {
+        return Err(Error::Usage(
+            "the second cloud must be a different service".into(),
+        ));
+    }
+    let layout = Layout::new(&primary.root)?;
+    let net = Net {
+        transport,
+        open_browser: &|_| Ok(()),
+        clients: ClientSet::shipped(),
+        game_mode: false,
+        clock,
+    };
+    finish_setup(FinishSetup {
+        service,
+        tokens,
+        client,
+        kind,
+        device: &primary.device,
+        layout: &layout,
+        creds,
+        store,
+        net: &net,
+        target: SetupTarget::Mirror,
+        primary: Some(&primary),
+    })
+    .map(|outcome| outcome.json)
+}
+
 /// `setup` with no `--service`: asks on standard input which service, as `1`, `2`, `3` or the key.
 /// Nextcloud needs its address and user name, so choosing it here is a usage error that says so.
 fn choose_service(stdin: &mut dyn Read, stdout: &mut dyn Write) -> Result<Service> {

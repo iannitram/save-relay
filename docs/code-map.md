@@ -328,6 +328,11 @@ The JSON records `LocalStore` writes, and `steam/cloud.json` through the same wr
 | `save_relay_account_status()` | `status` | global `status` (no game); same |
 | `save_relay_sign_in_start(service, redirect_uri, device, root)` | `setup` | same; Android foreground retry (#306) not released |
 | `save_relay_sign_in_finish(redirect_url)` | `setup` | same |
+| `save_relay_mirror_status()` | `mirror` | `mirror status`; the second cloud's display: `data.primary`, `data.secondary`, `data.games[]` (game, verdict) and `data.pending`; `usage` when no second cloud; implemented, tested (`tests/ffi_mirror.rs`), not released; #719 |
+| `save_relay_mirror_sync()` | `mirror` | `mirror sync`; catches up a second cloud that is behind, `data.synced` and `data.pending`; implemented, tested (`tests/ffi_mirror.rs`), not released; #719 |
+| `save_relay_mirror_off()` | `sign-out` | `sign-out --mirror`; the second cloud's token goes through `cred_delete` and `mirror.json` is forgotten, the primary and the saves stay; implemented, tested (`tests/ffi_mirror.rs`), not released; #719 |
+| `save_relay_mirror_sign_in_start(service, redirect_uri, device, root)` | `setup` | the second cloud's browser sign-in (X10, #719); refused (`usage`) when no primary or the same service; the primary's root and device are used; Kotlin and Swift `mirrorSignInStart`; not released |
+| `save_relay_mirror_sign_in_finish(redirect_url)` | `setup` | completes the second cloud's sign-in; writes `mirror.json`, not `config.json`; Kotlin and Swift `mirrorSignInFinish`; not released; #719 |
 | `save_relay_http_respond(sink, status, headers, body, body_len)` | returns `int` | same |
 | `save_relay_free(pointer)` | - | same |
 | `save_relay_download_game_files(manifest_json, dest_dir)` | `game-files` | deprecated compatibility wrapper over the new engine (the #324 signature is kept); implemented, tested (`tests/gamefiles_layouts.rs`), not released |

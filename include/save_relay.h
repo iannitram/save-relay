@@ -202,6 +202,24 @@ char *save_relay_sync_off(void);
  * from the saved setup, without asking the credential store or the network. */
 char *save_relay_account_status(void);
 
+/* The two-cloud status (command "mirror", X8, X10): for each game this machine knows, what the
+ * two clouds hold and the verdict (data.games[].verdict: "empty", "in_sync", "seed",
+ * "fast_forward" or "diverged"), plus data.primary, data.secondary and the games whose second
+ * cloud is behind (data.pending). Read-only. Answers error code "usage" when no second cloud is
+ * set up. */
+char *save_relay_mirror_status(void);
+
+/* Catch up a second cloud that is behind (command "mirror"): data.synced names the games left
+ * level, data.pending the ones still behind. Call it after the app returns to the foreground.
+ * Answers error code "usage" when no second cloud is set up. */
+char *save_relay_mirror_sync(void);
+
+/* Turn the second cloud off (`sign-out --mirror`, command "sign-out"): its refresh token goes
+ * through `cred_delete`, then `mirror.json` is forgotten; the primary's setup, token and pending
+ * sign-in stay, and saves and remembered games stay. A stray `mirror.json` with nothing to turn
+ * off is still removed, not an error. */
+char *save_relay_mirror_off(void);
+
 /* Nextcloud setup, once per machine. The password goes to `cred_set` only. `device` and `root`
  * may be NULL. */
 char *save_relay_setup(const char *server, const char *user, const char *password,
@@ -218,6 +236,16 @@ char *save_relay_setup(const char *server, const char *user, const char *passwor
 char *save_relay_sign_in_start(const char *service, const char *redirect_uri, const char *device,
                                const char *root);
 char *save_relay_sign_in_finish(const char *redirect_url);
+
+/* Start and finish the second cloud's sign-in (X10, #719): as save_relay_sign_in_start and
+ * save_relay_sign_in_finish, but the primary must already be set up and be a different service
+ * (otherwise error code "usage"), the primary's root and device are used, and finishing writes
+ * `mirror.json`, not `config.json` (the primary's setup is not touched). Sign in to the primary
+ * first, then start the second cloud. On Android 15+, the same foreground rule applies (return
+ * to the app before finishing). The refresh token goes to `cred_set` only. */
+char *save_relay_mirror_sign_in_start(const char *service, const char *redirect_uri,
+                                      const char *device, const char *root);
+char *save_relay_mirror_sign_in_finish(const char *redirect_url);
 
 /* ---------------------------------------------------------------------------------------------
  * Game files (docs/assets.md, #305, #309, #310): resumable download of an app's files.
