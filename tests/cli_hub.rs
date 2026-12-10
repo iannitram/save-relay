@@ -279,3 +279,184 @@ fn a_bad_app_id_is_a_hub_publish_usage_error() {
     assert_eq!(envelope["command"], "hub-publish");
     assert_eq!(envelope["error"]["code"], "usage");
 }
+
+
+// #509: `hub find` lists the home-network hubs for one app.
+
+#[test]
+fn find_with_zero_wait_prints_an_empty_hub_find_envelope() {
+    let machine = Machine::new();
+    let (code, envelope) = machine.json(&["hub", "find", "--app", "demo-game", "--wait-ms", "0"]);
+
+    assert_eq!(code, 0, "{envelope}");
+    assert_eq!(
+        envelope,
+        serde_json::json!({"ok": true, "command": "hub-find", "data": {"hubs": []}}),
+        "{envelope}"
+    );
+}
+
+#[test]
+fn a_bad_app_id_is_a_hub_find_usage_error() {
+    let machine = Machine::new();
+    let (code, envelope) = machine.json(&["hub", "find", "--app", "Bad_ID"]);
+
+    assert_eq!(code, 2, "{envelope}");
+    assert_eq!(envelope["command"], "hub-find");
+    assert_eq!(envelope["error"]["code"], "usage");
+    assert!(
+        envelope["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("--app: an app id"),
+        "{envelope}"
+    );
+}
+
+#[test]
+fn a_bad_os_is_a_hub_find_usage_error() {
+    let machine = Machine::new();
+    let (code, envelope) = machine.json(&["hub", "find", "--app", "demo-game", "--os", "beos"]);
+
+    assert_eq!(code, 2, "{envelope}");
+    assert_eq!(envelope["command"], "hub-find");
+    assert_eq!(envelope["error"]["code"], "usage");
+    assert!(
+        envelope["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("--os must be android, ios, linux, macos, windows or 3ds (got 'beos')"),
+        "{envelope}"
+    );
+}
+
+// Only Linux CI may send multicast: macOS must never prompt for Local Network access.
+#[cfg(target_os = "linux")]
+#[test]
+fn find_lists_a_loopback_hub_with_its_name_address_port_and_targets() {
+    use save_relay::gamefiles::HostOs;
+    use save_relay::hub::announce;
+    use std::net::TcpListener;
+
+    let machine = Machine::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let instance = format!("hub-find-{}", addr.port());
+    let _announcement = announce(
+        "game-find",
+        &instance,
+        &format!("{instance}.local."),
+        "strix-halo",
+        &[HostOs::Linux, HostOs::Android],
+        &[addr.ip()],
+        addr.port(),
+        None,
+    )
+    .unwrap();
+
+    let (code, envelope) =
+        machine.json(&["hub", "find", "--app", "game-find", "--wait-ms", "5000"]);
+    assert_eq!(code, 0, "{envelope}");
+    assert_eq!(envelope["command"], "hub-find");
+    let hubs = envelope["data"]["hubs"].as_array().unwrap();
+    assert_eq!(hubs.len(), 1, "{envelope}");
+    let hub = &hubs[0];
+    assert_eq!(hub["hub"], "strix-halo");
+    assert_eq!(hub["addr"], "127.0.0.1");
+    assert_eq!(hub["port"], serde_json::json!(u64::from(addr.port())));
+    assert_eq!(hub["targets"], serde_json::json!(["linux", "android"]));
+}
+
+// Only Linux CI may send multicast: macOS must never prompt for Local Network access.
+#[cfg(target_os = "linux")]
+#[test]
+fn find_os_keeps_only_the_hubs_that_serve_it() {
+    use save_relay::gamefiles::HostOs;
+    use save_relay::hub::announce;
+    use std::net::TcpListener;
+
+    let machine = Machine::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let instance = format!("hub-find-os-{}", addr.port());
+    let _announcement = announce(
+        "game-find-os",
+        &instance,
+        &format!("{instance}.local."),
+        "desk",
+        &[HostOs::Linux, HostOs::Android],
+        &[addr.ip()],
+        addr.port(),
+        None,
+    )
+    .unwrap();
+
+    let (code, envelope) = machine.json(&[
+        "hub",
+        "find",
+        "--app",
+        "game-find-os",
+        "--wait-ms",
+        "5000",
+        "--os",
+        "linux",
+    ]);
+    assert_eq!(code, 0, "{envelope}");
+    let hubs = envelope["data"]["hubs"].as_array().unwrap();
+    assert_eq!(hubs.len(), 1, "{envelope}");
+    assert_eq!(hubs[0]["hub"], "desk");
+
+    let (code, envelope) = machine.json(&[
+        "hub",
+        "find",
+        "--app",
+        "game-find-os",
+        "--wait-ms",
+        "5000",
+        "--os",
+        "windows",
+    ]);
+    assert_eq!(code, 0, "{envelope}");
+    let hubs = envelope["data"]["hubs"].as_array().unwrap();
+    assert!(hubs.is_empty(), "{envelope}");
+}
+
+#[test]
+fn find_with_zero_wait_accepts_a_valid_os() {
+    let machine = Machine::new();
+    let (code, envelope) = machine.json(&[
+        "hub",
+        "find",
+        "--app",
+        "demo-game",
+        "--wait-ms",
+        "0",
+        "--os",
+        "linux",
+    ]);
+
+    assert_eq!(code, 0, "{envelope}");
+    assert_eq!(
+        envelope,
+        serde_json::json!({"ok": true, "command": "hub-find", "data": {"hubs": []}}),
+        "{envelope}"
+    );
+}
+
+#[test]
+fn bare_and_unknown_hub_commands_name_find_and_publish() {
+    let machine = Machine::new();
+    for words in [&["hub"][..], &["hub", "frobnicate"][..]] {
+        let (code, envelope) = machine.json(words);
+        assert_eq!(code, 2, "{envelope}");
+        assert_eq!(envelope["error"]["code"], "usage");
+        let message = envelope["error"]["message"].as_str().unwrap();
+        assert!(message.contains("find"), "{envelope}");
+        assert!(message.contains("publish"), "{envelope}");
+    }
+}
+
+#[test]
+fn help_lists_hub_find() {
+    assert!(save_relay::cli::usage().contains("hub find --app <id> [--wait-ms <n>] [--os <os>]"));
+}
