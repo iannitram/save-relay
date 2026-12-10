@@ -223,6 +223,63 @@ fn extdata_waits_without_its_folder_and_lands_once_the_game_makes_it() {
 }
 
 #[test]
+fn a_later_pull_clears_the_stale_waiting_extdata_copy() {
+    let dir = scratch("stale-pending");
+    let save = TitleSave::generate_with(15, Extdata::Default);
+    let id = save.extdata_ids()[0];
+    // A device where the game has run (save metadata) but never made its extdata folder.
+    let user = dir.join("azahar-emu");
+    let save_only = TitleSave {
+        files: save
+            .files
+            .clone()
+            .into_iter()
+            .filter(|(f, _)| f.archive == Archive::SaveData)
+            .collect(),
+        ..save.clone()
+    };
+    save_only.write_emulator(&user);
+    // The first sync: the save is written, the extdata waits in the title's data folder.
+    let staged1 = dir.join("staged-1");
+    save.write_set(&staged1);
+    assert_eq!(
+        azahar_pull(&staged1, &user, save.title, &[id]).unwrap(),
+        [id]
+    );
+    let waiting = title_data_dir(&user, save.title)
+        .join(PENDING_EXTDATA)
+        .join(id.to_string());
+    assert!(waiting.is_dir(), "the extdata waits in {waiting:?}");
+
+    // The game makes its extdata folder, so the next sync no longer waits.
+    write(&extdata_dir(&user, id).join("metadata"), &[0x11; 16]);
+
+    // A later, changed copy of the same title. Its extdata differs from the first set's, so a
+    // stale waiting copy could not stand in for it.
+    let mut later = save.played(15);
+    for (file, bytes) in &mut later.files {
+        if file.archive == Archive::ExtData(id) {
+            bytes.extend_from_slice(b" (played again)");
+        }
+    }
+    assert_ne!(
+        save.archive(Archive::ExtData(id)),
+        later.archive(Archive::ExtData(id)),
+        "the later set's extdata differs from the first set's"
+    );
+    let staged2 = dir.join("staged-2");
+    later.write_set(&staged2);
+    let pending = azahar_pull(&staged2, &user, save.title, &[id]).unwrap();
+
+    assert!(pending.is_empty(), "nothing is left waiting: {pending:?}");
+    assert!(!waiting.exists(), "the stale waiting copy is gone");
+    let (now, _) = TitleSave::read_emulator(&user, save.title, &save.name, &save.extdata_ids());
+    assert_eq!(now, later, "the emulator holds the later set");
+    assert_ne!(now, save, "the emulator does not hold the first set");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn an_extdata_folder_without_metadata_another_titles_extdata_and_stray_paths_are_refused() {
     let dir = scratch("refusals");
     let save = TitleSave::generate_with(16, Extdata::Default);

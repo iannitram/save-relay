@@ -4,7 +4,40 @@
 
 The save-set contract both sides use (game id, `savedata/` and `extdata/<id>/`, metadata, first sync) is `docs/3ds-layouts.md` (#393).
 
-This is a design for [#300](https://github.com/iannitram/save-relay/issues/300), not a shipped feature. Implementation is tracked by [#319](https://github.com/iannitram/save-relay/issues/319). No real 3DS, emulator, TLS, or account validation has been performed for this proposal.
+This is a design for [#300](https://github.com/iannitram/save-relay/issues/300), not a shipped feature. Implementation is tracked by [#319](https://github.com/iannitram/save-relay/issues/319). No real 3DS, emulator, TLS, or account validation has been performed for this proposal. The Android route is the Azahar-Universal link guide below; the rest of this page is the bridge fallback.
+
+## Linking save-relay into Azahar-Universal
+
+The Android app in [Azahar-Universal](https://github.com/iannitram/Azahar-Universal) links save-relay from its release asset; no source copy of save-relay is made in the fork. [ADR 0006](adr/0006-fork-azahar-for-3ds-sync.md) is the decision, and [The 3DS save set and layouts](3ds-layouts.md) is the contract both sides follow.
+
+**The release asset.** Pin the first release tag that carries the `.aar`, **`v1.0.0-rc.4`**, and take **`save-relay-1.0.0-rc.4-aarch64-linux-android.aar`** (the asset name is `save-relay-<version>-aarch64-linux-android.aar` for later tags too). `v1.0.0-rc.3` and earlier have no `.aar`. Check the file against the release's `SHA256SUMS` before use. The asset is arm64-v8a only, and its manifest sets **minimum API level 29 (Android 10)**, so the fork keeps `minSdk = 29` or higher and includes `arm64-v8a` in its ABI filter. In the fork, `src/android/app/save-relay.properties` holds `version`, `url` and `sha256`; release mode downloads the `.aar`, verifies the SHA-256, and uses its `classes.jar` and `jni/arm64-v8a/libsave_relay.so` as they are. The `-PsaveRelayDir=...` path is the fork's local-source development mode, not this release link.
+
+**Calls, in the order the fork uses them.** The `.aar` carries every call the fork needs; the build check found none missing, so no code in this repo changed for the fork. The calls are:
+
+| Call | When the fork uses it |
+|---|---|
+| `SaveRelay.setup(server, user, password, device, root)` | One-time password setup for the chosen service (Nextcloud's WebDAV, or an app password). |
+| `SaveRelay.signInStart(service, redirectUri, device, root)` / `SaveRelay.signInFinish(redirectUrl)` | Dropbox or Google Drive browser sign-in: start it, then finish with the redirect the app received. On Android 15+, return the app to the foreground before `signInFinish`. |
+| `SaveRelay.pull(manifestJson, savesDir, resolve)` | Before a title starts. Start the game only on `ok` (or when save sync is not set up). `conflict`: ask and pull again with `keep-server` or `keep-local`. `held`: show the other device and offer `pullAnyway`. Offline: retry rather than start on old saves. |
+| `SaveRelay.push(manifestJson, savesDir, resolve)` | After the title stops. A successful push clears this device's open-elsewhere mark. Use `pushBounded` when an activity is being destroyed. |
+| `SaveRelay.checkpoint(manifestJson, savesDir, resolve)` | When the app goes to the background while the game keeps running: the saves go up, but this device keeps its mark and play session. |
+| `SaveRelay.remark(game)` | On resume, before a pull, when `status` reports `data.mark_waiting`: retry the open-elsewhere mark a checkpoint could not write. |
+| `SaveRelay.status(manifestJson, savesDir)` | Next start, before a pull: read `data.push_waiting` (a pull then uploads local saves first) and `data.mark_waiting`. |
+| `SaveRelay.history(game)` | List the server's history of the relay game, newest first. |
+| `SaveRelay.restore(manifestJson, savesDir, entry)` | Bring a history entry back as the newest revision; unsynced local changes are kept first as an entry. |
+
+**Game id and folders.** Every synced title is one relay game, `3ds-<title id>`, with the title id as 16 lowercase hex digits (`3ds-00040000e00abc00`); only application titles (high half `00040000`) get one. Save data is `savedata/<path>` and extdata is `extdata/<extdata id, 8 lowercase hex>/<path>` in the set. On Azahar under the Storage Access Framework user folder:
+
+- save data: `sdmc/Nintendo 3DS/<32 zeros>/<32 zeros>/title/00040000/<title id low>/data/00000001/<path>`;
+- extdata: `sdmc/Nintendo 3DS/<32 zeros>/<32 zeros>/extdata/00000000/<ID, 8 hex>/user/<path>` (match the folder without regard to case, write upper case).
+
+Archive metadata (`data/00000001.metadata`, and the extdata folder's `metadata`, `icon` and `boss/`) never goes in the set. A pull into a title that lacks the save's metadata is refused with "start the game once". The extdata id rule, the pending extdata retry and the full mapping are in [The 3DS save set and layouts](3ds-layouts.md).
+
+**Conflicts: newest wins, the older copy is kept.** The 3DS route has one rule, `threeds::tie`: the newest copy wins, the older copy remains a restorable backup, and a tie goes to the service's copy. On a first sync with no last-synced record the service's copy is preferred and the local copy goes to the backups. When `pull` or `push` reports `conflict`, the fork resolves it with this rule and passes `keep-server` or `keep-local` back as `resolve`; it must not invent its own policy. The losing copy stays in history and can be brought back with `restore`. See [ADR 0006](adr/0006-fork-azahar-for-3ds-sync.md) and [The 3DS save set and layouts](3ds-layouts.md).
+
+**No game data.** No game files, saves from real games, `boot9.bin`, `movable.sed`, `seeddb.bin`, `aes_keys.txt`, seeds or other keys or dumps go into the fork, this repo, a PR, CI, a release, a log or an issue. Tests and build checks use invented title ids (unique ids `0xE00000` to `0xEFFFFF`) and synthetic bytes only. The owner's own dumps stay on the owner's storage for the device gate.
+
+**Fork state and open issues.** The fork's open issues carry the remaining work: the sync hooks and save map ([#25](https://github.com/iannitram/Azahar-Universal/issues/25), [#23](https://github.com/iannitram/Azahar-Universal/issues/23)), the sign-in screens ([#27 Dropbox](https://github.com/iannitram/Azahar-Universal/issues/27), [#28 Drive](https://github.com/iannitram/Azahar-Universal/issues/28), [#29 Nextcloud](https://github.com/iannitram/Azahar-Universal/issues/29)), the Nextcloud WebDAV host ([#30](https://github.com/iannitram/Azahar-Universal/issues/30)), the conflict rule ([#6](https://github.com/iannitram/Azahar-Universal/issues/6)), the background checkpoint ([#12](https://github.com/iannitram/Azahar-Universal/issues/12)), the per-game switch ([#17](https://github.com/iannitram/Azahar-Universal/issues/17)), the follow-ups ([#26](https://github.com/iannitram/Azahar-Universal/issues/26), [#31](https://github.com/iannitram/Azahar-Universal/issues/31), [#32](https://github.com/iannitram/Azahar-Universal/issues/32)) and the device gate ([#9](https://github.com/iannitram/Azahar-Universal/issues/9)). The fork's hooks, sign-in screens and device gate stay in the fork; this repo ships only the `.aar` and this guide.
 
 ## Route and trust boundary
 

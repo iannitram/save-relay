@@ -9,6 +9,7 @@
 //! ```text
 //! rustc --edition 2021 -O scripts/no_game_data.rs -o no-game-data
 //! ./no-game-data              # the files git tracks, from the repo root
+//! ./no-game-data --all        # tracked and untracked files, not ignored ones
 //! ./no-game-data --dir PATH   # every file under PATH (the fixture generator's output)
 //! ```
 //!
@@ -260,10 +261,21 @@ pub fn title_allowed(low: u32) -> bool {
 
 /// The files git tracks under `root` (the index, so a staged file counts), `/`-separated.
 pub fn tracked_files(root: &Path) -> Result<Vec<String>, String> {
+    git_files(root, &["--cached"])
+}
+
+/// The files git tracks plus the untracked ones no ignore rule hides (`--all`), so a dump is
+/// caught before it is staged.
+pub fn all_files(root: &Path) -> Result<Vec<String>, String> {
+    git_files(root, &["--cached", "--others", "--exclude-standard"])
+}
+
+fn git_files(root: &Path, flags: &[&str]) -> Result<Vec<String>, String> {
     let out = Command::new("git")
         .arg("-C")
         .arg(root)
-        .args(["ls-files", "-z", "--cached"])
+        .args(["ls-files", "-z"])
+        .args(flags)
         .output()
         .map_err(|e| format!("git ls-files: {e}"))?;
     if !out.status.success() {
@@ -324,6 +336,16 @@ fn main() -> ExitCode {
                 }
             }
         }
+        [flag] if flag == "--all" => {
+            let root = PathBuf::from(".");
+            match all_files(&root) {
+                Ok(files) => (root, files),
+                Err(e) => {
+                    eprintln!("no-game-data: {e}");
+                    return ExitCode::from(2);
+                }
+            }
+        }
         [flag, dir] if flag == "--dir" => {
             let root = PathBuf::from(dir);
             match walk(&root) {
@@ -335,7 +357,7 @@ fn main() -> ExitCode {
             }
         }
         _ => {
-            eprintln!("usage: no-game-data [--dir PATH]");
+            eprintln!("usage: no-game-data [--all | --dir PATH]");
             return ExitCode::from(2);
         }
     };
