@@ -1,6 +1,10 @@
 //! The pure decision of the two-cloud mirror (X4, ADR 0012): given what each cloud holds for one
 //! game, say what to do. No I/O.
 
+pub mod copy;
+pub mod reconcile;
+pub mod tree;
+
 use crate::stamp;
 use crate::state::ServerState;
 use std::collections::BTreeSet;

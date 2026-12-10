@@ -3,6 +3,8 @@
 //! ```text
 //! <config>/save-relay/config.json        Config: service (in `server`), user, root, device;
 //!                                        never a password or token
+//! <config>/save-relay/mirror.json        MirrorConfig: the second cloud's service and user;
+//!                                        never a password or token
 //! <data>/save-relay/last/<game>.json     state::LastSynced: what this machine last synced
 //! <data>/save-relay/games/<game>.json    GameRecord: the manifest and saves folder last used
 //! <data>/save-relay/session/<game>.json  Session: when this machine's last `pull` ran (M14 playtime)
@@ -54,6 +56,17 @@ pub struct Config {
     pub root: String,
     /// This machine's name in history entries (`layout::device_slug` form).
     pub device: String,
+}
+
+/// `<config>/mirror.json`: the second cloud. No secret in it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MirrorConfig {
+    pub format: u32,
+    /// The service key `gdrive` or `dropbox` (`service::Service::from_server`).
+    pub server: String,
+    /// The account's e-mail address as the service reports it (the refresh token is filed under
+    /// `service::token_account`).
+    pub user: String,
 }
 
 /// A game seen on this machine, so later commands can name it by id alone.
@@ -213,6 +226,33 @@ impl LocalStore {
     /// Remove configuration after credentials have been deleted. Missing configuration is fine.
     pub fn clear_config(&self) -> Result<()> {
         match fs::remove_file(self.dirs.config.join("config.json")) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// `None` when there is no second cloud recorded yet. Unreadable JSON, or a format this
+    /// build does not read, is `Error::StateInvalid`.
+    pub fn load_mirror(&self) -> Result<Option<MirrorConfig>> {
+        let mirror: Option<MirrorConfig> = read_json(&self.dirs.config.join("mirror.json"))?;
+        match mirror {
+            Some(mirror) if mirror.format != FORMAT => Err(Error::StateInvalid(format!(
+                "mirror format {} is not {FORMAT}",
+                mirror.format
+            ))),
+            other => Ok(other),
+        }
+    }
+
+    /// Creates the folder as needed. Writes only `mirror.json`; `config.json` is not touched.
+    pub fn save_mirror(&self, mirror: &MirrorConfig) -> Result<()> {
+        write_json(&self.dirs.config.join("mirror.json"), mirror)
+    }
+
+    /// Remove the second cloud's record after its credentials have been deleted. Missing is fine.
+    pub fn clear_mirror(&self) -> Result<()> {
+        match fs::remove_file(self.dirs.config.join("mirror.json")) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error.into()),

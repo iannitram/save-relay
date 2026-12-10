@@ -251,7 +251,7 @@ char *save_relay_sign_in_finish(const char *redirect_url);
  *
  * LAYOUT. The standard layout is `game-files/<app_id>/<os>/manifest.json` with the payload under
  * `game-files/<app_id>/<os>/files/...`. `<os>` is the system this library was built for, exactly
- * "android", "ios", "linux", "macos" or "windows": the host decides it, never a manifest, and no
+ * "android", "ios", "linux", "macos", "windows" or "3ds": the host decides it, never a manifest, and no
  * argument or manifest field can name another. When `game-files/<app_id>/<os>/manifest.json` is
  * not there, the flat layout of version 1 is read in place instead (`game-files/<app_id>/
  * manifest.json`, payload under `game-files/<app_id>/files/...`): files staged for 1.0.0-rc.3

@@ -428,6 +428,7 @@ fn push_pull_status_history_restore_envelopes() {
             "pending",
             "push_waiting",
             "mark_waiting",
+            "mirror",
         ])
     );
     assert_eq!(data["service"], "nextcloud");

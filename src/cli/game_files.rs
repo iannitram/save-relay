@@ -76,7 +76,7 @@ pub enum GameFilesCommand {
         legacy_root: Option<String>,
     },
     /// `game-files publish <app-id> <os> --folder <dir> [--build-id <label>] [--abi <label>]
-    /// [--legacy-root <root>]`
+    /// [--legacy-root <root>] [--mirror]`
     Publish {
         app_id: String,
         os: HostOs,
@@ -84,6 +84,7 @@ pub enum GameFilesCommand {
         build_id: Option<String>,
         abi: Option<String>,
         legacy_root: Option<String>,
+        mirror: bool,
     },
 }
 
@@ -235,7 +236,7 @@ pub(super) fn parse(args: &[&str]) -> Result<GameFilesCommand> {
             let flags = super::split(
                 rest,
                 &["--folder", "--build-id", "--abi", "--legacy-root"],
-                &[],
+                &["--mirror"],
             )?;
             super::require(&flags.positionals, 2, &["<app-id>", "<os>"])?;
             Ok(GameFilesCommand::Publish {
@@ -245,6 +246,7 @@ pub(super) fn parse(args: &[&str]) -> Result<GameFilesCommand> {
                 build_id: optional_label(&flags, "--build-id")?,
                 abi: optional_label(&flags, "--abi")?,
                 legacy_root: legacy_root(&flags)?,
+                mirror: flags.has("--mirror"),
             })
         }
         other => Err(Error::Usage(format!(
@@ -257,7 +259,7 @@ pub(super) fn parse(args: &[&str]) -> Result<GameFilesCommand> {
 fn host_os(text: &str) -> Result<HostOs> {
     HostOs::from_token(text).ok_or_else(|| {
         Error::Usage(format!(
-            "<os> must be android, ios, linux, macos or windows (got '{text}')"
+            "<os> must be android, ios, linux, macos, windows or 3ds (got '{text}')"
         ))
     })
 }
@@ -717,6 +719,30 @@ struct PublishData {
     bytes_total: u64,
     bytes_uploaded: u64,
     manifest_path: String,
+    /// The second cloud's result, only with `--mirror` (absent otherwise, so the single-cloud
+    /// envelope is unchanged).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    secondary: Option<Box<PublishData>>,
+}
+
+/// The envelope's `data` for one cloud's publish. `secondary` is filled only by the mirror path.
+fn publish_data(
+    app_id: &str,
+    os: HostOs,
+    published: &gamefiles::publish::Published,
+) -> PublishData {
+    PublishData {
+        app_id: app_id.to_string(),
+        os: os.token().to_string(),
+        remote_root: published.remote_root.clone(),
+        files_total: published.files_total,
+        files_uploaded: published.files_uploaded,
+        files_skipped: published.files_skipped,
+        bytes_total: published.bytes_total,
+        bytes_uploaded: published.bytes_uploaded,
+        manifest_path: published.manifest_path.clone(),
+        secondary: None,
+    }
 }
 
 fn options(
@@ -808,6 +834,61 @@ fn with_publish_remote<T>(cx: &Context, work: impl FnOnce(&dyn Remote) -> Result
             })?;
     }
     result
+}
+
+/// Run `work` with a `Remote` for the configured service and the second cloud's, for
+/// `publish --mirror`: the primary is opened as `with_publish_remote` opens it and the second
+/// through `service::open_mirror`, both with their rotated refresh token stored. No second cloud
+/// recorded (or no primary config) is `Error::Usage` naming `--mirror`.
+fn with_publish_mirrors<T>(
+    cx: &Context,
+    work: impl FnOnce(&dyn Remote, &dyn Remote) -> Result<T>,
+) -> Result<T> {
+    let Some(config) = cx.store.load_config()? else {
+        return Err(mirror_needs_second_cloud());
+    };
+    let mirror = cx
+        .store
+        .load_mirror()?
+        .ok_or_else(mirror_needs_second_cloud)?;
+    let primary = service::open_with(
+        &config,
+        cx.creds,
+        cx.net.transport.clone(),
+        cx.net.clock,
+        &cx.net.clients,
+    )?;
+    let secondary = service::open_mirror(
+        &config,
+        &mirror,
+        cx.creds,
+        cx.net.transport.clone(),
+        cx.net.clock,
+        &cx.net.clients,
+    )?;
+    let secondary_config = crate::local::Config {
+        format: crate::local::FORMAT,
+        server: mirror.server.clone(),
+        user: mirror.user.clone(),
+        root: config.root.clone(),
+        device: config.device.clone(),
+    };
+    service::storing_rotation(primary.tokens.as_ref(), &config, cx.creds, || {
+        service::storing_rotation(
+            secondary.tokens.as_ref(),
+            &secondary_config,
+            cx.creds,
+            || work(&*primary.remote, &*secondary.remote),
+        )
+    })
+}
+
+/// `--mirror` needs a second cloud; the flag is named so the message is a useful hint.
+fn mirror_needs_second_cloud() -> Error {
+    Error::Usage(
+        "--mirror needs a second cloud: set one up with 'setup --service <gdrive|dropbox> --mirror'"
+            .into(),
+    )
 }
 
 /// Run one `game-files` command. Text mode prints progress lines to `stdout` while a download
@@ -1022,6 +1103,7 @@ pub(super) fn execute(
             build_id,
             abi,
             legacy_root,
+            mirror,
         } => {
             let mode = match legacy_root.as_deref() {
                 Some(root) => manifest::Mode::Legacy { root },
@@ -1044,6 +1126,37 @@ pub(super) fn execute(
                 },
                 None => Layout::Standard,
             };
+            if *mirror {
+                let done = with_publish_mirrors(cx, |primary, secondary| {
+                    gamefiles::publish::publish_mirrored(
+                        primary,
+                        secondary,
+                        folder,
+                        &manifest,
+                        &layout,
+                        *os,
+                        &mut |line| {
+                            if !json {
+                                let _ = writeln!(stdout, "{line}");
+                            }
+                        },
+                    )
+                })?;
+                let mut data = publish_data(&manifest.app_id, *os, &done.primary);
+                let second = publish_data(&manifest.app_id, *os, &done.secondary);
+                let text = format!(
+                    "{}: published {} files ({}) to {} and {} ({} uploaded, {} unchanged).",
+                    data.app_id,
+                    data.files_total,
+                    bytes(data.bytes_total),
+                    data.remote_root,
+                    second.remote_root,
+                    data.files_uploaded,
+                    data.files_skipped,
+                );
+                data.secondary = Some(Box::new(second));
+                return Ok(outcome("game-files-publish", &data, text, 0));
+            }
             let published = with_publish_remote(cx, |remote| {
                 gamefiles::publish::publish(remote, folder, &manifest, &layout, *os, &mut |line| {
                     if !json {
@@ -1051,17 +1164,7 @@ pub(super) fn execute(
                     }
                 })
             })?;
-            let data = PublishData {
-                app_id: manifest.app_id.clone(),
-                os: os.token().to_string(),
-                remote_root: published.remote_root,
-                files_total: published.files_total,
-                files_uploaded: published.files_uploaded,
-                files_skipped: published.files_skipped,
-                bytes_total: published.bytes_total,
-                bytes_uploaded: published.bytes_uploaded,
-                manifest_path: published.manifest_path,
-            };
+            let data = publish_data(&manifest.app_id, *os, &published);
             let text = format!(
                 "{}: published {} files ({}) to {} ({} uploaded, {} unchanged).",
                 data.app_id,

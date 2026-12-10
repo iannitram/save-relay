@@ -4,6 +4,8 @@
 //! chunk. Three services implement `GameSource`: Dropbox (`dropbox::Dropbox`), Nextcloud over
 //! WebDAV (`webdav::WebDav`) and Google Drive (`gdrive::Drive`); the engine knows nothing
 //! provider-specific, and `tests/gamefiles_providers.rs` runs one contract against all three.
+//! `mirror::MirrorSource` wraps two of them and falls back per request, so a download survives
+//! one cloud going down (docs/assets.md, docs/services.md).
 //!
 //! - `manifest`: the strict v1 manifest (relative path, size, SHA-256) and its path rules.
 //! - `engine`: plan, run (checkpointed `.part` files, resume, verify, no-replace publish),
@@ -19,6 +21,7 @@
 pub mod engine;
 pub(crate) mod fsx;
 pub mod manifest;
+pub mod mirror;
 pub mod publish;
 pub mod readonly;
 pub mod swap;
@@ -102,6 +105,7 @@ pub enum HostOs {
     Linux,
     Macos,
     Windows,
+    Threeds,
 }
 
 impl HostOs {
@@ -117,12 +121,14 @@ impl HostOs {
             Some(HostOs::Macos)
         } else if cfg!(target_os = "windows") {
             Some(HostOs::Windows)
+        } else if cfg!(target_os = "horizon") {
+            Some(HostOs::Threeds)
         } else {
             None
         }
     }
 
-    /// The folder token: exactly `android`, `ios`, `linux`, `macos` or `windows`.
+    /// The folder token: exactly `android`, `ios`, `linux`, `macos`, `windows` or `3ds`.
     pub fn token(self) -> &'static str {
         match self {
             HostOs::Android => "android",
@@ -130,6 +136,7 @@ impl HostOs {
             HostOs::Linux => "linux",
             HostOs::Macos => "macos",
             HostOs::Windows => "windows",
+            HostOs::Threeds => "3ds",
         }
     }
 
@@ -141,6 +148,7 @@ impl HostOs {
             HostOs::Linux,
             HostOs::Macos,
             HostOs::Windows,
+            HostOs::Threeds,
         ]
         .into_iter()
         .find(|os| os.token() == token)

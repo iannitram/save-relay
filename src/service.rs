@@ -9,10 +9,11 @@ use crate::clients::{Client, ClientSet};
 use crate::creds::{self, CredentialStore, Secret};
 use crate::dropbox::Dropbox;
 use crate::error::{Error, Result};
+use crate::gamefiles::mirror::MirrorSources;
 use crate::gamefiles::GameSource;
 use crate::gdrive::Drive;
 use crate::http::Transport;
-use crate::local::Config;
+use crate::local::{Config, MirrorConfig};
 use crate::oauth::{self, TokenSource};
 use crate::remote::Remote;
 use crate::stamp::Clock;
@@ -233,6 +234,26 @@ pub fn open_with(
     })
 }
 
+/// The second cloud opened like `open_with` opens the first: the mirror's service and user, the
+/// primary's root and device. No credential stored is `Error::NotSetUp`.
+pub fn open_mirror(
+    primary: &Config,
+    mirror: &MirrorConfig,
+    store: &dyn CredentialStore,
+    transport: Arc<dyn Transport>,
+    clock: Clock,
+    clients: &ClientSet,
+) -> Result<Opened> {
+    let config = Config {
+        format: crate::local::FORMAT,
+        server: mirror.server.clone(),
+        user: mirror.user.clone(),
+        root: primary.root.clone(),
+        device: primary.device.clone(),
+    };
+    open_with(&config, store, transport, clock, clients)
+}
+
 /// A game-file source opened for the configured service, with the token source (when the
 /// service uses OAuth) for `storing_rotation`.
 pub struct OpenedGameSource {
@@ -328,8 +349,120 @@ pub fn open_game_source_from_setup(
     })
 }
 
+/// The second cloud's game-file source, opened like the primary's (`open_game_source`): the
+/// mirror's service and user, its own stored sign-in (the sync token account). The mirror's
+/// `root` and `device` are the primary's and unused for a game-file source. No secret stored is
+/// `Error::NotSetUp`.
+fn open_mirror_game_source(
+    mirror: &MirrorConfig,
+    store: &dyn CredentialStore,
+    transport: Arc<dyn Transport>,
+    clock: Clock,
+    clients: &ClientSet,
+) -> Result<OpenedGameSource> {
+    let config = Config {
+        format: crate::local::FORMAT,
+        server: mirror.server.clone(),
+        user: mirror.user.clone(),
+        root: String::new(),
+        device: String::new(),
+    };
+    open_game_source(&config, store, transport, clock, clients)
+}
+
+/// An opened source, or `None` when that side has no stored sign-in. A missing sign-in is never
+/// an error: the other cloud is used alone.
+fn signed_in(opened: Result<OpenedGameSource>) -> Result<Option<OpenedGameSource>> {
+    match opened {
+        Ok(opened) => Ok(Some(opened)),
+        Err(Error::NotSetUp) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// The one source when only one cloud is signed in, else a `MirrorSource` over both. A rotated
+/// refresh token is kept for whichever cloud's sign-in was opened first, so the primary's while
+/// it is set up.
+fn combine(
+    primary: Option<OpenedGameSource>,
+    secondary: Option<OpenedGameSource>,
+) -> Result<OpenedGameSource> {
+    match (primary, secondary) {
+        (Some(primary), Some(secondary)) => {
+            let tokens = primary.tokens.clone().or_else(|| secondary.tokens.clone());
+            let account = primary
+                .account
+                .clone()
+                .or_else(|| secondary.account.clone());
+            Ok(OpenedGameSource {
+                source: Box::new(MirrorSources::new(primary.source, secondary.source)),
+                tokens,
+                account,
+            })
+        }
+        (Some(primary), None) => Ok(primary),
+        (None, Some(secondary)) => Ok(secondary),
+        (None, None) => Err(Error::NotSetUp),
+    }
+}
+
+/// `open_game_source` combined with the second cloud when one is recorded (docs/assets.md,
+/// docs/services.md): a `MirrorSource` over the two when both are signed in, else whichever one
+/// is. A cloud that is not signed in is skipped, never an error.
+pub fn open_game_source_with_mirror(
+    config: &Config,
+    mirror: Option<&MirrorConfig>,
+    store: &dyn CredentialStore,
+    transport: Arc<dyn Transport>,
+    clock: Clock,
+    clients: &ClientSet,
+) -> Result<OpenedGameSource> {
+    let primary = signed_in(open_game_source(
+        config,
+        store,
+        transport.clone(),
+        clock,
+        clients,
+    ))?;
+    let secondary = match mirror {
+        Some(mirror) => signed_in(open_mirror_game_source(
+            mirror, store, transport, clock, clients,
+        ))?,
+        None => None,
+    };
+    combine(primary, secondary)
+}
+
+/// `open_game_source_from_setup` combined with the second cloud, as `open_game_source_with_mirror`
+/// is for the save-sync config.
+pub fn open_game_source_from_setup_with_mirror(
+    setup: &crate::local::GameFilesSetup,
+    mirror: Option<&MirrorConfig>,
+    store: &dyn CredentialStore,
+    transport: Arc<dyn Transport>,
+    clock: Clock,
+    clients: &ClientSet,
+) -> Result<OpenedGameSource> {
+    let primary = signed_in(open_game_source_from_setup(
+        setup,
+        store,
+        transport.clone(),
+        clock,
+        clients,
+    ))?;
+    let secondary = match mirror {
+        Some(mirror) => signed_in(open_mirror_game_source(
+            mirror, store, transport, clock, clients,
+        ))?,
+        None => None,
+    };
+    combine(primary, secondary)
+}
+
 /// `open_game_source` for game-file work: the save-sync config's service when it is set up,
-/// else the record "turn off save sync" kept. `Error::NotSetUp` when neither exists.
+/// else the record "turn off save sync" kept. When a second cloud is recorded, the two are
+/// combined into a `MirrorSource` (docs/assets.md, docs/services.md); a side that is not signed
+/// in is skipped. `Error::NotSetUp` when neither cloud exists.
 pub fn open_game_files_source(
     store: &crate::local::LocalStore,
     creds: &dyn CredentialStore,
@@ -338,10 +471,26 @@ pub fn open_game_files_source(
     clients: &ClientSet,
 ) -> Result<OpenedGameSource> {
     if let Some(config) = store.load_config()? {
-        return open_game_source(&config, creds, transport, clock, clients);
+        let mirror = store.load_mirror()?;
+        return open_game_source_with_mirror(
+            &config,
+            mirror.as_ref(),
+            creds,
+            transport,
+            clock,
+            clients,
+        );
     }
     let setup = store.load_game_files_setup()?.ok_or(Error::NotSetUp)?;
-    open_game_source_from_setup(&setup, creds, transport, clock, clients)
+    let mirror = store.load_mirror()?;
+    open_game_source_from_setup_with_mirror(
+        &setup,
+        mirror.as_ref(),
+        creds,
+        transport,
+        clock,
+        clients,
+    )
 }
 
 /// Like `storing_rotation`, for a game-file source: a rotated refresh token goes to the account
