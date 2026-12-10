@@ -124,6 +124,5 @@ The allowlists, each with why (in the script):
 |---|---|
 | `docs/design/`, `panel/src/fonts/`: binaries over 64 KiB | design mock-ups (PNG) and the panel's bundled fonts. The name, extension and magic rules still apply |
 | any title id in `3ds/src/skip.rs` | the console app's list of titles never synced, from Cloudpoint (MIT, #405): ids and reasons, no game data |
-| any title id in `3ds/tests/sync_core.rs` | #677's locked tests: a skip-listed title and an update title, to check the skip and the refusal; the ids are numbers, no game data |
 
 Both allowlists stay by PM ruling on #428. Add to one only with a reason, and never for a file taken from a console, a dump or a title database. Planted samples in `tests/no_game_data.rs` are built at run time, so the test's own text passes.
