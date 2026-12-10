@@ -190,6 +190,35 @@ The return link needs an activity with a `BROWSABLE` filter. Give that filter to
 </activity>
 ```
 
+## Two clouds (`mirrorStatus` / `mirrorSync` / `mirrorOff` / `mirrorSignInStart` / `mirrorSignInFinish`)
+
+A device can hold saves on two services at once (ADR 0012, X10): a primary (`config.json`, the
+sign-in above) and a second cloud (`mirror.json`). Once the second cloud is set up, `push`,
+`pull` and `checkpoint` run through both and their envelope carries a `data.mirror` object.
+Sign in to the **primary first** with `signInStart` / `signInFinish`; `mirrorSignInStart`
+refuses (error code `usage`) when there is no primary or the chosen service is the primary's.
+
+- **Set up the second cloud.** Start its sign-in with `mirrorSignInStart(service, redirectUri,
+  device, root)` (the browser rules of "Browser OAuth" above apply unchanged: on Android 15+
+  return to the app before finishing), then complete it with `mirrorSignInFinish(redirectUrl)`.
+  The finish writes `mirror.json` and the second cloud's refresh token; `config.json` is not
+  touched. The primary's root and device are used. Run both off the main thread.
+- **`data.mirror` in a push or pull.** When a second cloud is set up, `data.mirror` is
+  `{"served_by": "primary"|"secondary", "verdict": "empty"|"in_sync"|"seed"|"fast_forward"|
+  "diverged", "pending": bool}`. `served_by` is the cloud the command ran on, `verdict` the
+  reconcile outcome, and `pending` true when a cloud is behind and `mirrorSync` should catch it
+  up. Without a second cloud the key is absent, so single-cloud output is unchanged.
+- **`mirrorStatus`.** The second-cloud display: `data.primary`, `data.secondary`,
+  `data.games[]` (`game`, `verdict`) and `data.pending` (the games a cloud is behind on).
+  Read-only. Answers error code `usage` when no second cloud is set up.
+- **`mirrorSync` after the app returns to the foreground.** Run it on resume (a worker thread):
+  it retries the games that were pending and reconciles the rest; `data.synced` names the games
+  left level and `data.pending` the ones still behind. Android 15+ blocks a backgrounded app's
+  outbound network, so call it once the Activity is back in front, as with `signInFinish`.
+- **`mirrorOff`.** Turns the second cloud off (`sign-out --mirror`): its refresh token goes
+  through `SaveRelayHost.credentialDelete` and `mirror.json` is forgotten; the primary, its
+  token and its pending sign-in stay, and the saves stay.
+
 ## `SaveRelayHost.http` with `HttpURLConnection`
 
 - **Dropbox bodyless `POST` requests:** Android's `HttpURLConnection` sets `Content-Type: application/x-www-form-urlencoded` on a `POST` that has no `Content-Type` header, which Dropbox's download and list RPCs reject with HTTP 400 (their arguments travel in `Dropbox-API-Arg`). When `method` is `POST` and the caller did not supply `Content-Type`, set `Content-Type: application/octet-stream`.

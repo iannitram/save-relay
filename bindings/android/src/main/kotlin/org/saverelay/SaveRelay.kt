@@ -136,6 +136,31 @@ class SaveRelay(
      */
     fun accountStatus(): String = take(nativeAccountStatus())
 
+    /**
+     * The two-cloud status (`mirror status`, X10): for each game this machine knows, what the two
+     * clouds hold and the verdict (`data.games[].verdict` is `empty`, `in_sync`, `seed`,
+     * `fast_forward` or `diverged`), plus `data.primary`, `data.secondary` and the games whose
+     * second cloud is behind (`data.pending`). Read-only. Answers error code `usage` when no
+     * second cloud is set up. Blocks on two clouds: call it off the main thread.
+     */
+    fun mirrorStatus(): String = take(nativeMirrorStatus())
+
+    /**
+     * Catches up a second cloud that is behind (`mirror sync`, X10): `data.synced` names the
+     * games left level, `data.pending` the ones still behind. Call it after the app returns to
+     * the foreground. Answers error code `usage` when no second cloud is set up. Blocks on two
+     * clouds: call it off the main thread.
+     */
+    fun mirrorSync(): String = take(nativeMirrorSync())
+
+    /**
+     * Turns the second cloud off (`sign-out --mirror`, X10): its refresh token goes through
+     * [SaveRelayHost.credentialDelete] and `mirror.json` is forgotten; the primary and the
+     * saves stay. Blocks on the network (best-effort token revocation): call it off the main
+     * thread.
+     */
+    fun mirrorOff(): String = take(nativeMirrorOff())
+
     fun setup(
         server: String?,
         user: String?,
@@ -162,6 +187,29 @@ class SaveRelay(
      */
     fun signInFinish(redirectUrl: String?): String =
         take(nativeSignInFinish(redirectUrl))
+
+    /**
+     * Starts the second cloud's sign-in (`setup --service <gdrive|dropbox> --mirror`, X10): sign
+     * in to the primary first, then call this, then complete it with [mirrorSignInFinish]. The
+     * service must be a different one from the primary's (otherwise error code `usage`). `device`
+     * and `root` may be null; the primary's root and device are used. Blocks while it starts the
+     * sign-in: call it off the main thread. See `docs/android.md`, "Two clouds".
+     */
+    fun mirrorSignInStart(
+        service: String?,
+        redirectUri: String?,
+        device: String? = null,
+        root: String? = null,
+    ): String = take(nativeMirrorSignInStart(service, redirectUri, device, root))
+
+    /**
+     * Completes the second cloud's browser sign-in with the redirect URL returned to the app
+     * (X10). Writes `mirror.json`, not `config.json`: the primary is not touched. On Android 15+,
+     * return to the app before calling this, as [signInFinish]; a `server_unreachable` or
+     * `server_error` keeps the pending sign-in for a retry. Blocks: call it off the main thread.
+     */
+    fun mirrorSignInFinish(redirectUrl: String?): String =
+        take(nativeMirrorSignInFinish(redirectUrl))
 
     // Game files: resumable downloads (docs/assets.md, #305, #309, #310). They come from whichever
     // service this device is signed in to or set up for: the Dropbox App folder, the Nextcloud
@@ -494,6 +542,12 @@ class SaveRelay(
 
     private external fun nativeAccountStatus(): Long
 
+    private external fun nativeMirrorStatus(): Long
+
+    private external fun nativeMirrorSync(): Long
+
+    private external fun nativeMirrorOff(): Long
+
     private external fun nativeSetup(
         server: String?,
         user: String?,
@@ -510,6 +564,15 @@ class SaveRelay(
     ): Long
 
     private external fun nativeSignInFinish(redirectUrl: String?): Long
+
+    private external fun nativeMirrorSignInStart(
+        service: String?,
+        redirectUri: String?,
+        device: String?,
+        root: String?,
+    ): Long
+
+    private external fun nativeMirrorSignInFinish(redirectUrl: String?): Long
 
     private external fun nativeGameFilesPlan(
         appId: String?,
