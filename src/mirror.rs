@@ -3,6 +3,7 @@
 
 pub mod copy;
 pub mod reconcile;
+pub mod run;
 pub mod tree;
 
 use crate::stamp;

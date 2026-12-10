@@ -18,7 +18,8 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// How many published builds of one app and OS stay on the hub: the newest and the one before it.
 const KEEP_BUILDS: usize = 2;
@@ -33,6 +34,10 @@ const BUILD_RECORD: &str = "hub-build.json";
 
 /// The copy buffer: a file is streamed, never read into memory whole.
 const BUFFER: usize = 64 * 1024;
+
+/// How old a `.publishing-*` folder must be before a publish treats it as a leftover of a
+/// killed publish and removes it: younger, it may belong to a publish running now.
+const LEFTOVER: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// What one publish did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,8 +73,11 @@ pub fn is_build_name(name: &str) -> bool {
 /// `<hub_dir>/<app_id>/<os>/<build>/`: every payload is copied, the hub's own logs are left out,
 /// and `manifest.json` is written last. When `from` brings its own `manifest.json`, every listed
 /// file's size and SHA-256 is checked while copying; without one, the manifest writer scans the
-/// folder. A failure leaves no build folder behind. The newest two builds of this app and OS are
-/// kept.
+/// folder. A failure leaves no build folder behind: the staging folder and the `<app-id>` and
+/// `<app-id>/<os>` folders this publish made are removed again. A killed publish cannot clean up
+/// after itself, so at the start of a publish the `.publishing-*` folders of this app and OS
+/// whose last change is older than 24 hours are removed; a younger one may belong to a publish
+/// running now and is kept. The newest two builds of this app and OS are kept.
 pub fn publish(
     hub_dir: &Path,
     app_id: &str,
@@ -96,8 +104,14 @@ pub fn publish(
         check_source(from, &entry.path)?;
     }
 
-    let app_os = hub_dir.join(app_id).join(os.token());
+    let app_dir = hub_dir.join(app_id);
+    let app_os = app_dir.join(os.token());
     let dest = app_os.join(&build_name);
+
+    // A killed publish cannot clean up after itself, and staging names are unique per call, so
+    // no running publish will ever remove its leftover: `.publishing-*` folders whose last
+    // change is older than 24 hours go; younger ones may belong to a publish running now.
+    clear_old_staging(&app_os);
 
     // Publishing the same files again changes nothing: the build folder is already there.
     if is_same_build(&dest, &manifest.digest) {
@@ -111,14 +125,38 @@ pub fn publish(
         });
     }
 
-    fs::create_dir_all(&app_os)?;
-    let staging = app_os.join(format!(".publishing-{build_name}"));
-    if staging.exists() {
-        fs::remove_dir_all(&staging)?;
-    }
-    make_dir(&staging)?;
+    // The staging folder is unique per call (the process id plus a counter): a folder already
+    // under `.publishing-<build_name>` belongs to another publish and is left alone.
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let staging = app_os.join(format!(
+        ".publishing-{build_name}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
 
+    // The hub root, `<app-id>` and `<app-id>/<os>` are made one at a time and remembered: a
+    // failed publish removes the folders it made, innermost first, and only those.
+    let mut created: Vec<PathBuf> = Vec::new();
     let made = (|| -> Result<()> {
+        for dir in [hub_dir.to_path_buf(), app_dir.clone(), app_os.clone()] {
+            match fs::create_dir(&dir) {
+                Ok(()) => created.push(dir),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let meta = fs::symlink_metadata(&dir)?;
+                    if !meta.is_dir() || is_link(&meta) {
+                        return Err(Error::Hub("a build folder is not a plain directory".into()));
+                    }
+                }
+                // The hub root may sit under missing folders: `create_dir_all` makes the whole
+                // chain. The two folders below it were just made above, so they never hit this.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    fs::create_dir_all(&dir)?;
+                    created.push(dir);
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        make_dir(&staging)?;
         for entry in &manifest.files {
             copy_verified(from, &staging, entry)?;
         }
@@ -128,14 +166,27 @@ pub fn publish(
         write_json(&staging.join(BUILD_RECORD), &record)?;
         // Last, after every file is copied and verified.
         write_new(&staging.join(MANIFEST), &manifest_bytes)?;
-        if dest.exists() {
-            fs::remove_dir_all(&dest)?;
+        // The name may be taken: a concurrent publish of this exact build finished while we
+        // copied and put the build folder in place. Then our staging is redundant and the
+        // build folder stays; only a different build in the way is replaced.
+        match fs::rename(&staging, &dest) {
+            Ok(()) => Ok(()),
+            Err(_) if is_same_build(&dest, &manifest.digest) => {
+                let _ = fs::remove_dir_all(&staging);
+                Ok(())
+            }
+            Err(_) => {
+                fs::remove_dir_all(&dest)?;
+                fs::rename(&staging, &dest)?;
+                Ok(())
+            }
         }
-        fs::rename(&staging, &dest)?;
-        Ok(())
     })();
     if let Err(error) = made {
         let _ = fs::remove_dir_all(&staging);
+        for dir in created.iter().rev() {
+            let _ = fs::remove_dir(dir);
+        }
         return Err(error);
     }
 
@@ -148,6 +199,45 @@ pub fn publish(
         manifest_digest: manifest.digest,
         pruned,
     })
+}
+
+/// Remove the `.publishing-*` folders in `app_os` whose last change (the folder's modified time)
+/// is older than [`LEFTOVER`]: leftovers of publishes that were killed, which no running publish
+/// will ever remove. A folder younger than that may belong to a publish running now and is kept;
+/// a link is never followed and never removed; any other name is never touched. Best effort: a
+/// folder that cannot be removed is left alone and the publish goes on. Each removal prints one
+/// line to stderr naming the folder, without a path.
+fn clear_old_staging(app_os: &Path) {
+    let Ok(entries) = fs::read_dir(app_os) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(".publishing-") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        // Only plain folders: a link is never followed, and a `.publishing-*` file is not a
+        // staging folder of this hub.
+        if !meta.is_dir() || is_link(&meta) {
+            continue;
+        }
+        let Some(modified) = meta.modified().ok() else {
+            continue;
+        };
+        // When in doubt it is kept: only a folder certainly older than the limit goes, so a
+        // staging folder of a publish running now (or one whose time cannot be read) stays.
+        if !now.duration_since(modified).is_ok_and(|age| age > LEFTOVER) {
+            continue;
+        }
+        if fs::remove_dir_all(&path).is_ok() {
+            eprintln!("removed the leftover staging folder {name}");
+        }
+    }
 }
 
 /// The newest valid build of `app_id` and `os` on the hub, or `None` when there is none. Newest
@@ -250,6 +340,12 @@ fn names_hub_log(path: &str) -> bool {
 /// Copy one listed file into the staging folder, streaming it and checking its size and SHA-256
 /// as it goes, so a file that changed after the scan (or a folder-supplied manifest that lies)
 /// fails the publish before the manifest is written.
+///
+/// The pre-flight `check_source` and the `File::open` below are separate steps, so a local
+/// source folder mutated in between is a TOCTOU window (the one `gamefiles::manifest::collect_files`
+/// has too). A file that changed after its check still fails the size or SHA-256 comparison
+/// below; closing the window entirely would mean handle-relative opens (`gamefiles::fsx::Dir`)
+/// or rechecking type and size on the opened handle.
 fn copy_verified(from: &Path, staging: &Path, entry: &Entry) -> Result<()> {
     let mut target = staging.to_path_buf();
     let parts: Vec<&str> = entry.path.split('/').collect();

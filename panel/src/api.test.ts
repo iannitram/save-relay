@@ -2,8 +2,8 @@ import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import type {
   Action, AnswerData, Card, Counts, Decision, Envelope, ErrorBody, Held, HistoryData,
-  HistoryEntry, PendingChoice, PictureData, RestoreData, Side, SignInPrompt, StatusData,
-  SyncReport, WhereData, WhereGame, WhichData, SteamGame, SteamGamesData,
+  HistoryEntry, MirrorGame, MirrorStatus, PendingChoice, PictureData, RestoreData, Side,
+  SignInPrompt, StatusData, SyncReport, WhereData, WhereGame, WhichData, SteamGame, SteamGamesData,
   InstallWrapApp, InstallWrapData, LaunchOptionData,
   InstallWrapSkipped,
 } from "./api.ts";
@@ -35,6 +35,8 @@ const launchOption = { app_id: true, before: true, after: true } satisfies Keys<
 const answer = { game: true, kind: true, answer: true, message: true } satisfies Keys<AnswerData>;
 const picture = { path: true, bytes: true } satisfies Keys<PictureData>;
 const prompt = { service: true, url: true, code: true, expires_at: true, message: true } satisfies Keys<SignInPrompt>;
+const mirrorGame = { game: true, verdict: true } satisfies Keys<MirrorGame>;
+const mirrorStatus = { primary: true, secondary: true, games: true, pending: true } satisfies Keys<MirrorStatus>;
 const errorBody = { code: true, message: true } satisfies Keys<ErrorBody>;
 
 const ACTIONS: Action[] = ["noop", "adopted", "pulled", "pushed", "offline", "deferred", "conflict", "held"];
@@ -115,6 +117,10 @@ function checkData(name: string, command: string, d: any) {
     case "answer": exact(name, d, answer); break;
     case "picture": exact(name, d, picture); break;
     case "setup": exact(name, d, prompt); break;
+    case "mirror-status":
+      exact(name, d, mirrorStatus);
+      for (const game of d.games) exact(name, game, mirrorGame);
+      break;
     default: throw new Error(`${name}: no type for ${command}`);
   }
 }

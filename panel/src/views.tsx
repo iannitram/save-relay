@@ -9,6 +9,7 @@ import type {
   Card,
   Held,
   HistoryData,
+  MirrorStatus,
   PendingChoice,
   SetupData,
   Side,
@@ -18,6 +19,7 @@ import type {
 import { Control } from "./control.tsx";
 import { useFocusScope } from "./focus.ts";
 import { playtime, when } from "./format.ts";
+import { MirrorRow } from "./MirrorRow.tsx";
 
 /** A view's root: the heading, the focus scope (arrows, Escape) and the focus ring's home. */
 export function Screen(props: {
@@ -101,11 +103,16 @@ export function GamesView(props: {
   onPending: () => void;
   onSignIn: () => void;
   onAddGames?: () => void;
+  /** The `mirror-status` row (X9); `null` or absent hides it. */
+  mirror?: MirrorStatus | null;
+  mirrorBusy?: boolean;
+  onSync?: () => void;
 }) {
   const waiting = props.games.filter((g) => g.pending).length;
   return (
     <Screen title="Games" onBack={null} initial={props.initial}>
       <ErrorBanner message={props.error} />
+      <MirrorRow status={props.mirror ?? null} busy={props.mirrorBusy ?? false} onSync={props.onSync ?? (() => undefined)} />
       <ul className="list">
         {props.games.map((g) => (
           <li key={g.game}>

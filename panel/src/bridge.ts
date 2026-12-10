@@ -16,6 +16,8 @@ export const API_COMMANDS = [
   "steam-games",
   "install-wrap",
   "launch-option",
+  "mirror-status",
+  "mirror-sync",
 ] as const;
 
 export type ApiCommand = (typeof API_COMMANDS)[number];

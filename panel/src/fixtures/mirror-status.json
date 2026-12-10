@@ -1,0 +1,1 @@
+{"ok":true,"command":"mirror-status","data":{"primary":"dropbox","secondary":"gdrive","games":[{"game":"celeste","verdict":"in_sync"},{"game":"hades","verdict":"in_sync"},{"game":"hollow-knight","verdict":"in_sync"}],"pending":[]}}

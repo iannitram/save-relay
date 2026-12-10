@@ -547,6 +547,27 @@ JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeAccountStatus(
   return (jlong)(intptr_t)save_relay_account_status();
 }
 
+JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeMirrorStatus(
+    JNIEnv *env, jobject thiz) {
+  (void)env;
+  (void)thiz;
+  return (jlong)(intptr_t)save_relay_mirror_status();
+}
+
+JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeMirrorSync(
+    JNIEnv *env, jobject thiz) {
+  (void)env;
+  (void)thiz;
+  return (jlong)(intptr_t)save_relay_mirror_sync();
+}
+
+JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeMirrorOff(
+    JNIEnv *env, jobject thiz) {
+  (void)env;
+  (void)thiz;
+  return (jlong)(intptr_t)save_relay_mirror_off();
+}
+
 JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeSetup(
     JNIEnv *env, jobject thiz, jstring server, jstring user, jstring password,
     jstring device, jstring root) {
@@ -588,6 +609,32 @@ JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeSignInFinish(
   (void)thiz;
   const char *redirect_text = ENTER_STRING(redirect);
   char *line = save_relay_sign_in_finish(redirect_text);
+  LEAVE_STRING(redirect, redirect_text);
+  return (jlong)(intptr_t)line;
+}
+
+JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeMirrorSignInStart(
+    JNIEnv *env, jobject thiz, jstring service, jstring redirect,
+    jstring device, jstring root) {
+  (void)thiz;
+  const char *service_text = ENTER_STRING(service);
+  const char *redirect_text = ENTER_STRING(redirect);
+  const char *device_text = ENTER_STRING(device);
+  const char *root_text = ENTER_STRING(root);
+  char *line = save_relay_mirror_sign_in_start(service_text, redirect_text,
+                                               device_text, root_text);
+  LEAVE_STRING(service, service_text);
+  LEAVE_STRING(redirect, redirect_text);
+  LEAVE_STRING(device, device_text);
+  LEAVE_STRING(root, root_text);
+  return (jlong)(intptr_t)line;
+}
+
+JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeMirrorSignInFinish(
+    JNIEnv *env, jobject thiz, jstring redirect) {
+  (void)thiz;
+  const char *redirect_text = ENTER_STRING(redirect);
+  char *line = save_relay_mirror_sign_in_finish(redirect_text);
   LEAVE_STRING(redirect, redirect_text);
   return (jlong)(intptr_t)line;
 }

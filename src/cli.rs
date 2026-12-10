@@ -19,6 +19,8 @@
 //! save-relay where   [--json]
 //! save-relay picture <game> <entry> --out <file> [--slot <n>] [--slot <n>] [--json]
 //! save-relay panel   [--port <n>] [--no-open] [--json]
+//! save-relay mirror  status [--json]
+//! save-relay mirror  sync [<game>] [--json]
 //! save-relay setup   [--service nextcloud] --server <url> --user <name> [--device <name>] [--root <folder>] [--json]
 //!                    (reads the app password from the first line of standard input)
 //! save-relay setup   --service gdrive|dropbox [--no-browser | --finish] [--device <name>] [--root <folder>] [--json]
@@ -51,6 +53,7 @@ use crate::layout::{self, Layout};
 use crate::local::{self, Config, GameFilesSetup, GameRecord, LocalStore, MirrorConfig};
 use crate::ludusavi::{self, Facts};
 use crate::manifest::Manifest;
+use crate::mirror::run;
 use crate::oauth::{self, Pending, TokenSource, Tokens};
 use crate::pending::{self, Answer};
 use crate::platform::{AppDirs, PathVars, Platform};
@@ -71,6 +74,7 @@ use std::sync::Arc;
 mod game_files;
 #[cfg(feature = "hub")]
 mod hub;
+mod mirror;
 mod threeds;
 
 pub use game_files::{install_interrupt, request_interrupt, GameFilesCommand, EXIT_CANCELLED};
@@ -201,6 +205,11 @@ pub enum Command {
         game: GameArg,
     },
     GlobalStatus,
+    /// X8: `mirror status` (the second cloud's display) and `mirror sync` (catch it up).
+    MirrorStatus,
+    MirrorSync {
+        game: Option<String>,
+    },
     SignOut,
     /// `sign-out --mirror`: ends only the second cloud, leaving the primary set up.
     SignOutMirror,
@@ -478,6 +487,43 @@ pub fn parse(args: &[String]) -> Result<Args> {
                 require(&flags.positionals, 1, &["<game>"])?;
                 Command::Status {
                     game: game_arg(flags.positionals[0], &flags)?,
+                }
+            }
+        }
+        "mirror" => {
+            let sub = match args.get(1) {
+                Some(sub) => *sub,
+                None => {
+                    return Err(Error::Usage(
+                        "mirror needs a subcommand: status or sync".into(),
+                    ));
+                }
+            };
+            match sub {
+                "status" => {
+                    let flags = split(&args[2..], &[], &[])?;
+                    require(&flags.positionals, 0, &[])?;
+                    Command::MirrorStatus
+                }
+                "sync" => {
+                    let flags = split(&args[2..], &[], &[])?;
+                    if flags.positionals.len() > 1 {
+                        return Err(Error::Usage(format!(
+                            "unexpected argument '{}'",
+                            flags.positionals[1]
+                        )));
+                    }
+                    let game = match flags.positionals.first() {
+                        Some(id) if is_game_id(id) => Some((*id).to_string()),
+                        Some(_) => return Err(Error::Usage("invalid <game> id".into())),
+                        None => None,
+                    };
+                    Command::MirrorSync { game }
+                }
+                other => {
+                    return Err(Error::Usage(format!(
+                        "unknown mirror subcommand '{other}': use status or sync"
+                    )));
                 }
             }
         }
@@ -1094,14 +1140,16 @@ pub fn connect_before_via(
 }
 
 /// The command's name as it appears in the envelope: "pull" (`Pull` and `PullAnyway`), "push",
-/// "status", "history", "restore", "setup" (both setup forms), "wrap", "which",
-/// "steam-games", "install-wrap", "uninstall", "answer", "where", "picture", "panel", "help", "version".
+/// "status", "mirror" (both mirror forms), "history", "restore", "setup" (both setup forms),
+/// "wrap", "which", "steam-games", "install-wrap", "uninstall", "answer", "where", "picture",
+/// "panel", "help", "version".
 pub fn command_name(command: &Command) -> &'static str {
     match command {
         Command::Pull { .. } | Command::PullAnyway { .. } => "pull",
         Command::Push { .. } | Command::Checkpoint { .. } => "push",
         Command::Remark { .. } => "remark",
         Command::Status { .. } | Command::GlobalStatus => "status",
+        Command::MirrorStatus | Command::MirrorSync { .. } => "mirror",
         Command::SignOut | Command::SignOutMirror => "sign-out",
         Command::SyncOff => "sync-off",
         Command::History { .. } => "history",
@@ -1162,6 +1210,8 @@ Commands:
   where
   picture <game> <entry> --out <file> [--slot <n>]
   panel   [--port <n>] [--no-open]
+  mirror  status
+  mirror  sync [<game>]
   game-files plan     <app-id> --dest <dir> --state <dir> [--legacy-root <root>]
   game-files download <app-id> --dest <dir> --state <dir> [--chunk <bytes>] [--retries <n>] [--legacy-root <root>]
   game-files installed <app-id> --dest <dir> --state <dir>
@@ -1635,10 +1685,11 @@ fn guess_command(args: &[String]) -> String {
     {
         return hub::guess_name(args);
     }
-    const NAMES: [&str; 22] = [
+    const NAMES: [&str; 23] = [
         "pull",
         "push",
         "status",
+        "mirror",
         "remark",
         "history",
         "repair",
@@ -1731,6 +1782,8 @@ fn execute(command: Command, stdin: &mut dyn Read, cx: &Context) -> Result<Outco
         Command::Remark { game } => remark_command(&game, cx),
         Command::Status { game } => status(&game, cx),
         Command::GlobalStatus => global_status(cx),
+        Command::MirrorStatus => mirror::status(cx),
+        Command::MirrorSync { game } => mirror::sync(game, cx),
         Command::SignOut => sign_out(cx),
         Command::SignOutMirror => sign_out_mirror(cx),
         Command::SyncOff => sync_off(cx),
@@ -2071,23 +2124,62 @@ fn sync_command(
 ) -> Result<Outcome> {
     let config = load_config(cx)?;
     let game = load_game(arg, cx)?;
-    let report = with_remote(&config, cx, |remote| {
-        let s = session(&config, remote, cx)?;
-        match command {
-            "pull" => sync::pull(&s, &game, cx.store, resolve, anyway),
-            "checkpoint" => sync::checkpoint(&s, &game, cx.store, resolve),
-            _ => sync::push(&s, &game, cx.store, resolve),
+    let mirror_config = cx.store.load_mirror()?;
+    let (report, mirror_summary) = match &mirror_config {
+        // X8: with a second cloud, the command runs through the mirror (X7) and its envelope
+        // says what the mirror did.
+        Some(mirror_config) => {
+            let layout = Layout::new(&config.root)?;
+            let scratch = mirror::scratch_dir(cx);
+            std::fs::create_dir_all(&scratch)?;
+            let mirrored =
+                mirror::with_mirror(cx, &config, mirror_config, |primary, secondary| {
+                    let pair = run::Pair { primary, secondary };
+                    let ctx = run::Ctx {
+                        layout: &layout,
+                        device: &config.device,
+                        now: cx.now,
+                        game: &game,
+                        store: cx.store,
+                        scratch: &scratch,
+                    };
+                    match command {
+                        "pull" => run::pull_mirrored(&pair, &ctx, resolve, anyway),
+                        "checkpoint" => run::checkpoint_mirrored(&pair, &ctx, resolve),
+                        _ => run::push_mirrored(&pair, &ctx, resolve),
+                    }
+                })?;
+            let summary = mirror::MirrorSummary::new(&mirrored);
+            (mirrored.report, Some(summary))
         }
-    })?;
+        None => {
+            let report = with_remote(&config, cx, |remote| {
+                let s = session(&config, remote, cx)?;
+                match command {
+                    "pull" => sync::pull(&s, &game, cx.store, resolve, anyway),
+                    "checkpoint" => sync::checkpoint(&s, &game, cx.store, resolve),
+                    _ => sync::push(&s, &game, cx.store, resolve),
+                }
+            })?;
+            (report, None)
+        }
+    };
     // A checkpoint is `push --checkpoint`: its text and envelope are the push's.
     let command = if command == "checkpoint" {
         "push"
     } else {
         command
     };
-    let text = sync_text(command, &arg.id, &report);
+    let mut text = sync_text(command, &arg.id, &report);
+    if let (Some(summary), Some(mirror_config)) = (&mirror_summary, &mirror_config) {
+        let primary = Service::from_server(&config.server)?.label();
+        let secondary = Service::from_server(&mirror_config.server)?.label();
+        text.push('\n');
+        text.push_str(&summary.line(primary, secondary));
+    }
     let code = api::exit_code_for(report.sync.action);
-    Ok(outcome(command, &report, text, code))
+    let data = mirror::MirroredSync::new(&report, mirror_summary);
+    Ok(outcome(command, &data, text, code))
 }
 
 /// `remark <game>` (#504): retry the open-elsewhere mark a checkpoint could not write back. The
@@ -3169,6 +3261,55 @@ pub fn finish_platform_setup(
         net: &net,
         target: SetupTarget::Primary,
         primary: None,
+    })
+    .map(|outcome| outcome.json)
+}
+
+/// Finish a Google Drive or Dropbox sign-in for the second cloud that the app's own browser
+/// session completed (`src/ffi.rs`, X10, #719): as `finish_platform_setup`, but the primary must
+/// already be set up and of a different service, its root is used, and `mirror.json` is written
+/// where `config.json` is not touched. The refresh token goes to `creds` only.
+#[allow(clippy::too_many_arguments)]
+pub fn finish_platform_mirror_setup(
+    service: Service,
+    tokens: Tokens,
+    client: Client,
+    kind: &str,
+    creds: &dyn CredentialStore,
+    store: &LocalStore,
+    transport: Arc<dyn Transport>,
+    clock: Clock,
+) -> Result<String> {
+    let primary = store.load_config()?.ok_or_else(|| {
+        Error::Usage(
+            "set up the primary cloud first: save-relay setup --service gdrive|dropbox".into(),
+        )
+    })?;
+    if Service::from_server(&primary.server)? == service {
+        return Err(Error::Usage(
+            "the second cloud must be a different service".into(),
+        ));
+    }
+    let layout = Layout::new(&primary.root)?;
+    let net = Net {
+        transport,
+        open_browser: &|_| Ok(()),
+        clients: ClientSet::shipped(),
+        game_mode: false,
+        clock,
+    };
+    finish_setup(FinishSetup {
+        service,
+        tokens,
+        client,
+        kind,
+        device: &primary.device,
+        layout: &layout,
+        creds,
+        store,
+        net: &net,
+        target: SetupTarget::Mirror,
+        primary: Some(&primary),
     })
     .map(|outcome| outcome.json)
 }
