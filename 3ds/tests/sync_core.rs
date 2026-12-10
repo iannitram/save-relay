@@ -1,6 +1,4 @@
-use save_relay_3ds::sync::{
-    collect_title_set, ArchiveKind, MemConsole, SetFile, SyncError,
-};
+use save_relay_3ds::sync::{collect_title_set, ArchiveKind, MemConsole, SetFile, SyncError};
 
 // Invented ids: unique id 0xE00001, variation 00; default extdata id is low >> 8.
 const TITLE: u64 = 0x0004_0000_E000_0100;
