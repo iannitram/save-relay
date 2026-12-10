@@ -676,6 +676,37 @@ impl LocalStore {
             Err(error) => Err(error.into()),
         }
     }
+
+    fn mirror_pending_path(&self) -> std::path::PathBuf {
+        self.dirs.data.join("mirror-pending.json")
+    }
+
+    /// `<data>/mirror-pending.json`: the game ids whose second cloud is behind, in the order they
+    /// were marked. No file yet is an empty list; unreadable JSON is `Error::StateInvalid`.
+    pub fn mirror_pending(&self) -> Result<Vec<String>> {
+        Ok(read_json::<Vec<String>>(&self.mirror_pending_path())?.unwrap_or_default())
+    }
+
+    /// Add `game` to the pending list, at most once.
+    pub fn mark_mirror_pending(&self, game: &str) -> Result<()> {
+        let mut pending = self.mirror_pending()?;
+        if pending.iter().any(|id| id == game) {
+            return Ok(());
+        }
+        pending.push(game.to_string());
+        write_json(&self.mirror_pending_path(), &pending)
+    }
+
+    /// Remove `game` from the pending list; one not there is fine.
+    pub fn clear_mirror_pending(&self, game: &str) -> Result<()> {
+        let mut pending = self.mirror_pending()?;
+        let before = pending.len();
+        pending.retain(|id| id != game);
+        if pending.len() == before {
+            return Ok(());
+        }
+        write_json(&self.mirror_pending_path(), &pending)
+    }
 }
 
 fn read_json<T: for<'de> Deserialize<'de>>(path: &std::path::Path) -> Result<Option<T>> {
