@@ -69,6 +69,9 @@ impl CtrTarget {
         let Some(handle) = self.handle else {
             return Err(Error::other("no install is in progress"));
         };
+        if bytes.is_empty() {
+            return Ok(());
+        }
         let len = u32::try_from(bytes.len())
             .map_err(|_| Error::new(ErrorKind::InvalidInput, "write chunk exceeds u32::MAX"))?;
         let mut written: u32 = 0;
@@ -93,7 +96,10 @@ impl CtrTarget {
                 "the install service took fewer bytes than were sent",
             ));
         }
-        self.offset += u64::from(written);
+        self.offset = self
+            .offset
+            .checked_add(u64::from(written))
+            .ok_or_else(|| invalid("the install is too long"))?;
         Ok(())
     }
 }
@@ -184,10 +190,11 @@ impl InstallTarget for CtrTarget {
             return self.write_raw(bytes);
         }
         self.held.extend_from_slice(bytes);
-        if self.held.len() > MAX_PREFIX {
-            return Err(invalid("the CIA's start is not readable"));
-        }
+        // Read first, then cap: a chunk that completes the start may itself be large.
         match ctr_cia::title_id(&self.held) {
+            Prefix::Need(more) if more > MAX_PREFIX => {
+                Err(invalid("the CIA's start is not readable"))
+            }
             Prefix::Need(_) => Ok(()),
             Prefix::Unreadable => Err(invalid("the CIA's start is not readable")),
             Prefix::TitleId(id) if id != self.title_id => {
@@ -203,6 +210,9 @@ impl InstallTarget for CtrTarget {
 
     /// Finish the install (`AM_FinishCiaInstall`), then confirm the named title is installed.
     fn finish(&mut self) -> Result<()> {
+        if self.handle.is_none() {
+            return Err(Error::other("no install is in progress"));
+        }
         if !self.checked {
             return Err(invalid("the CIA ended before its title id could be read"));
         }

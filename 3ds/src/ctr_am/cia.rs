@@ -48,6 +48,10 @@ pub(crate) fn title_id(prefix: &[u8]) -> Prefix {
     else {
         return Prefix::Need(0x10);
     };
+    // The header is at least its own fixed fields long.
+    if header < 0x20 {
+        return Prefix::Unreadable;
+    }
     let tmd_start = (|| {
         align64(header)?
             .checked_add(align64(certs)?)?
@@ -139,6 +143,9 @@ mod tests {
         let tmd = tmd_start(0xA00, 0x350);
         bytes[tmd..tmd + 4].copy_from_slice(&0xDEAD_BEEFu32.to_be_bytes());
         assert_eq!(title_id(&bytes), Prefix::Unreadable);
+        let mut small = vec![0u8; 0x20];
+        small[0..4].copy_from_slice(&0x10u32.to_le_bytes());
+        assert_eq!(title_id(&small), Prefix::Unreadable);
         let mut huge = vec![0u8; 0x20];
         huge[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
         huge[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
