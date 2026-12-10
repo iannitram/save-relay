@@ -245,9 +245,13 @@ impl Session<'_> {
             }
             let final_path = self.staging.join(&piece.name);
             if final_path.is_file() {
-                // Verified on an earlier run: never fetched again.
-                self.bytes_in = self.bytes_in.saturating_add(piece.size);
-                continue;
+                // Kept from an earlier run: trust it only if it still has the piece's size and
+                // SHA-256; anything else is removed and fetched again.
+                if staged_piece_is_intact(&final_path, piece) {
+                    self.bytes_in = self.bytes_in.saturating_add(piece.size);
+                    continue;
+                }
+                fs::remove_file(&final_path).map_err(target_error)?;
             }
             self.download_piece(piece, index)?;
         }
@@ -268,7 +272,7 @@ impl Session<'_> {
         };
         if have > piece.size {
             // A stale or oversized partial cannot be resumed from: start it over.
-            let _ = fs::remove_file(&part_path);
+            fs::remove_file(&part_path).map_err(target_error)?;
             have = 0;
         }
         if have > 0 {
@@ -303,7 +307,8 @@ impl Session<'_> {
                     "the service sent no bytes for {path}"
                 )));
             }
-            let take = body.len().min(remaining as usize);
+            let take = usize::try_from(remaining)
+                .map_or(body.len(), |remaining| body.len().min(remaining));
             file.write_all(&body[..take]).map_err(target_error)?;
             hash.update(&body[..take]);
             have += take as u64;
@@ -422,7 +427,11 @@ fn prepare(
         check_piece_name(&piece.name)?;
     }
 
-    let download_bytes: u64 = doc.pieces.iter().map(|piece| piece.size).sum();
+    // Saturating: a sum that overflows is far past any card, so it answers NoSpace below.
+    let download_bytes: u64 = doc
+        .pieces
+        .iter()
+        .fold(0u64, |total, piece| total.saturating_add(piece.size));
     let need_bytes = download_bytes
         .saturating_add(doc.install_bytes)
         .saturating_add(FREE_MARGIN);
@@ -477,4 +486,65 @@ fn check_piece_name(name: &str) -> Result<(), InstallError> {
 /// An install-service I/O failure as [`InstallError::Target`], naming no game bytes.
 fn target_error(err: io::Error) -> InstallError {
     InstallError::Target(err.to_string())
+}
+
+/// Whether a piece kept in staging from an earlier run still has the size and SHA-256 the
+/// install document gives for it.
+fn staged_piece_is_intact(path: &Path, piece: &InstallPiece) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if meta.len() != piece.size {
+        return false;
+    }
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut hash = Sha256::new();
+    let mut buf = vec![0u8; COPY_BUFFER];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hash.update(&buf[..n]),
+            Err(_) => return false,
+        }
+    }
+    format!("{:x}", hash.finalize()).eq_ignore_ascii_case(&piece.sha256)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn piece(bytes: &[u8]) -> InstallPiece {
+        InstallPiece {
+            name: "a.part1".into(),
+            size: bytes.len() as u64,
+            sha256: format!("{:x}", Sha256::digest(bytes)),
+        }
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("sr3ds-install-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_kept_piece_is_trusted_only_with_its_size_and_hash() {
+        let dir = scratch("staged");
+        let path = dir.join("a.part1");
+        let good = b"piece bytes";
+        fs::write(&path, good).unwrap();
+        assert!(staged_piece_is_intact(&path, &piece(good)));
+        // Same size, different bytes: not the piece.
+        fs::write(&path, b"PIECE bytes").unwrap();
+        assert!(!staged_piece_is_intact(&path, &piece(good)));
+        // Wrong size.
+        fs::write(&path, b"piece").unwrap();
+        assert!(!staged_piece_is_intact(&path, &piece(good)));
+        assert!(!staged_piece_is_intact(&dir.join("missing"), &piece(good)));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
