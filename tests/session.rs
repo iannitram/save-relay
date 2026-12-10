@@ -1,0 +1,1193 @@
+//! Before-Play session controller tests (#491) over save-relay's `MemoryRemote` and a scripted
+//! `Prompt`.
+
+use save_relay::api::{self, Held, Side, SyncData, SyncReport};
+use save_relay::card::Card;
+use save_relay::creds::{self, CredentialStore, MemoryStore, Secret};
+use save_relay::layout::Layout;
+use save_relay::local::{Config, LocalStore, SessionSettings, FORMAT};
+use save_relay::lock;
+use save_relay::manifest::Manifest;
+use save_relay::platform::AppDirs;
+use save_relay::remote::{MemoryRemote, Precondition, Remote, RemoteEntry};
+use save_relay::service::{self, Service};
+use save_relay::session::{
+    decide, ready_without_prompt, sign_in_again_message, Action, Blocked, BlockedAnswer, Conflict,
+    Connector, Controller, HeldAnswer, Prompt, SignInAnswer, SignInForm, Start,
+};
+use save_relay::sync::{self, Game, Resolve};
+use save_relay::transfer::Counts;
+use save_relay::{Error, Result};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard};
+use std::thread;
+use std::time::Duration;
+
+const GAME_ID: &str = "demo-game";
+const SERVER: &str = "https://cloud.example.test";
+const USER: &str = "player";
+const DEVICE: &str = "handheld";
+const PASSWORD: &str = "app-pass-one-secret";
+const SECOND_PASSWORD: &str = "app-pass-two-secret";
+const WRONG_PASSWORD: &str = "app-pass-wrong-secret";
+const NOW: u64 = 1_793_476_260;
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+static WAIT_LOCK: Mutex<()> = Mutex::new(());
+
+struct WaitOverride {
+    _guard: MutexGuard<'static, ()>,
+}
+
+impl WaitOverride {
+    fn set(wait: Duration) -> Self {
+        let guard = WAIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        lock::set_wait_for_tests(Some(wait));
+        Self { _guard: guard }
+    }
+}
+
+impl Drop for WaitOverride {
+    fn drop(&mut self) {
+        lock::set_wait_for_tests(None);
+    }
+}
+
+fn manifest() -> Manifest {
+    Manifest::from_json(
+        r#"{"format":1,"id":"demo-game","name":"Demo Game","saves":{},"saves_from":"launcher","include":["**/*.sav"],"exclude":[]}"#,
+    )
+    .unwrap()
+}
+
+fn account_key() -> String {
+    creds::account(SERVER, USER).unwrap()
+}
+
+fn write_save(dir: &Path, content: &str) {
+    fs::create_dir_all(dir).unwrap();
+    fs::write(dir.join("slot1.sav"), content).unwrap();
+}
+
+fn read_save(dir: &Path) -> String {
+    fs::read_to_string(dir.join("slot1.sav")).unwrap()
+}
+
+/// Remote wrapper around `MemoryRemote` that enforces a password/token check and injects
+/// transient server failures, panics, or a barrier for simulating a running checkpoint.
+struct TestRemote {
+    inner: Arc<MemoryRemote>,
+    auth_error: Option<Error>,
+    broken: Arc<AtomicBool>,
+    put_gate: Option<Arc<PutGate>>,
+}
+
+struct PutGate {
+    entered: Mutex<Option<mpsc::Sender<()>>>,
+    release: Mutex<Option<mpsc::Receiver<()>>>,
+}
+
+impl PutGate {
+    fn new() -> (Arc<Self>, mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let gate = Arc::new(PutGate {
+            entered: Mutex::new(Some(entered_tx)),
+            release: Mutex::new(Some(release_rx)),
+        });
+        (gate, entered_rx, release_tx)
+    }
+
+    fn pause_once(&self) {
+        let entered = self.entered.lock().unwrap().take();
+        let release = self.release.lock().unwrap().take();
+        if let (Some(tx), Some(rx)) = (entered, release) {
+            let _ = tx.send(());
+            let _ = rx.recv();
+        }
+    }
+}
+
+impl TestRemote {
+    fn check(&self) -> Result<()> {
+        if let Some(error) = &self.auth_error {
+            return Err(error.clone());
+        }
+        if self.broken.load(Ordering::SeqCst) {
+            return Err(Error::Server("the server fell over".into()));
+        }
+        Ok(())
+    }
+}
+
+impl Remote for TestRemote {
+    fn list(&self, dir: &str) -> Result<Vec<RemoteEntry>> {
+        self.check()?;
+        self.inner.list(dir)
+    }
+
+    fn get(&self, path: &str) -> Result<(Vec<u8>, String)> {
+        self.check()?;
+        self.inner.get(path)
+    }
+
+    fn put(&self, path: &str, bytes: &[u8], pre: &Precondition) -> Result<String> {
+        self.check()?;
+        if let Some(gate) = &self.put_gate {
+            gate.pause_once();
+        }
+        self.inner.put(path, bytes, pre)
+    }
+
+    fn mkcol(&self, dir: &str) -> Result<()> {
+        self.check()?;
+        self.inner.mkcol(dir)
+    }
+
+    fn copy(&self, from: &str, to: &str) -> Result<()> {
+        self.check()?;
+        self.inner.copy(from, to)
+    }
+
+    fn move_to(&self, from: &str, to: &str) -> Result<()> {
+        self.check()?;
+        self.inner.move_to(from, to)
+    }
+
+    fn delete(&self, path: &str) -> Result<()> {
+        self.check()?;
+        self.inner.delete(path)
+    }
+}
+
+struct TestConnector {
+    remote: Arc<MemoryRemote>,
+    accepted: Mutex<String>,
+    broken: Arc<AtomicBool>,
+    panic_once: AtomicBool,
+    open_calls: AtomicUsize,
+}
+
+impl TestConnector {
+    fn new(remote: Arc<MemoryRemote>) -> Self {
+        TestConnector {
+            remote,
+            accepted: Mutex::new(PASSWORD.into()),
+            broken: Arc::new(AtomicBool::new(false)),
+            panic_once: AtomicBool::new(false),
+            open_calls: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl Connector for TestConnector {
+    fn open(&self, config: &Config, creds: &dyn CredentialStore) -> Result<service::Opened> {
+        self.open_calls.fetch_add(1, Ordering::SeqCst);
+        if self.panic_once.swap(false, Ordering::SeqCst) {
+            panic!("simulated controller panic");
+        }
+        let service = Service::from_server(&config.server)?;
+        let account = match service {
+            Service::Nextcloud => creds::account(&config.server, &config.user)?,
+            _ => service::token_account(service, &config.user)?,
+        };
+        let stored = creds.get(&account)?.ok_or(Error::NotSetUp)?;
+        let expected = self.accepted.lock().unwrap().clone();
+        let auth_error = if stored.expose() == expected {
+            None
+        } else if service.uses_oauth() {
+            Some(Error::ReauthNeeded(service.label().into()))
+        } else {
+            Some(Error::AuthFailed)
+        };
+        Ok(service::Opened {
+            remote: Box::new(TestRemote {
+                inner: self.remote.clone(),
+                auth_error,
+                broken: self.broken.clone(),
+                put_gate: None,
+            }),
+            tokens: None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Shown {
+    SignIn(SignInForm),
+    Conflict(Box<Conflict>),
+    Held(String, String),
+    Blocked(Blocked),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reply {
+    SignIn(SignInAnswer),
+    Keep(Resolve),
+    Held(HeldAnswer),
+    Blocked(BlockedAnswer),
+}
+
+/// Scripted prompt that hands each screen to the test thread and blocks until the test replies.
+struct ScriptPrompt {
+    shown_tx: mpsc::Sender<Shown>,
+    reply_rx: Mutex<mpsc::Receiver<Reply>>,
+}
+
+impl Prompt for ScriptPrompt {
+    fn sign_in(&self, form: &SignInForm) -> SignInAnswer {
+        self.shown_tx.send(Shown::SignIn(form.clone())).unwrap();
+        match self.reply_rx.lock().unwrap().recv().unwrap() {
+            Reply::SignIn(answer) => answer,
+            other => panic!("expected SignIn reply, got {other:?}"),
+        }
+    }
+
+    fn conflict(&self, conflict: &Conflict) -> Resolve {
+        self.shown_tx
+            .send(Shown::Conflict(Box::new(conflict.clone())))
+            .unwrap();
+        match self.reply_rx.lock().unwrap().recv().unwrap() {
+            Reply::Keep(answer) => answer,
+            other => panic!("expected Keep reply, got {other:?}"),
+        }
+    }
+
+    fn held(&self, device: &str, since: &str) -> HeldAnswer {
+        self.shown_tx
+            .send(Shown::Held(device.into(), since.into()))
+            .unwrap();
+        match self.reply_rx.lock().unwrap().recv().unwrap() {
+            Reply::Held(answer) => answer,
+            other => panic!("expected Held reply, got {other:?}"),
+        }
+    }
+
+    fn blocked(&self, why: &Blocked) -> BlockedAnswer {
+        self.shown_tx.send(Shown::Blocked(why.clone())).unwrap();
+        match self.reply_rx.lock().unwrap().recv().unwrap() {
+            Reply::Blocked(answer) => answer,
+            other => panic!("expected Blocked reply, got {other:?}"),
+        }
+    }
+}
+
+struct Fx {
+    root: PathBuf,
+    game: Game,
+    store: LocalStore,
+    creds: MemoryStore,
+    remote: Arc<MemoryRemote>,
+    connector: TestConnector,
+    logs: Mutex<Vec<String>>,
+}
+
+impl Fx {
+    fn new(label: &str) -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "save-relay-session-{label}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let store = LocalStore::new(AppDirs {
+            config: root.join("config"),
+            data: root.join("data"),
+        });
+        let game = Game {
+            manifest: manifest(),
+            saves_dir: root.join("saves"),
+        };
+        let remote = Arc::new(MemoryRemote::new());
+        let connector = TestConnector::new(remote.clone());
+        Fx {
+            root,
+            game,
+            store,
+            creds: MemoryStore::new(),
+            remote,
+            connector,
+            logs: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn set_up(&self) {
+        self.set_up_with(SERVER, USER, PASSWORD);
+    }
+
+    fn set_up_with(&self, server: &str, user: &str, secret: &str) {
+        self.store
+            .save_config(&Config {
+                format: FORMAT,
+                server: server.into(),
+                user: user.into(),
+                root: "save-relay".into(),
+                device: DEVICE.into(),
+            })
+            .unwrap();
+        let service = Service::from_server(server).unwrap();
+        let account = match service {
+            Service::Nextcloud => creds::account(server, user).unwrap(),
+            _ => service::token_account(service, user).unwrap(),
+        };
+        self.creds.set(&account, &Secret::new(secret)).unwrap();
+    }
+
+    fn session<'a>(&'a self, device: &str, now: u64) -> sync::Session<'a> {
+        sync::Session {
+            remote: self.remote.as_ref(),
+            layout: Layout::new("save-relay").unwrap(),
+            device: device.into(),
+            now,
+        }
+    }
+
+    fn push_self(&self, now: u64) -> Result<SyncReport> {
+        sync::push(&self.session(DEVICE, now), &self.game, &self.store, None)
+    }
+
+    fn other(&self, device: &str) -> (Game, LocalStore) {
+        let base = self.root.join(format!("other-{device}"));
+        let game = Game {
+            manifest: manifest(),
+            saves_dir: base.join("saves"),
+        };
+        let store = LocalStore::new(AppDirs {
+            config: base.join("config"),
+            data: base.join("data"),
+        });
+        (game, store)
+    }
+
+    fn history(&self) -> Vec<(String, bool)> {
+        sync::history(&self.session(DEVICE, NOW + 500), GAME_ID)
+            .unwrap()
+            .entries
+            .into_iter()
+            .map(|entry| (entry.device, entry.current))
+            .collect()
+    }
+
+    fn log_text(&self) -> String {
+        self.logs.lock().unwrap().join("\n")
+    }
+}
+
+impl Drop for Fx {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+struct Driver {
+    shown_rx: mpsc::Receiver<Shown>,
+    reply_tx: mpsc::Sender<Reply>,
+    done_rx: mpsc::Receiver<Start>,
+    finished: Option<Start>,
+}
+
+impl Driver {
+    fn shown(&self) -> Shown {
+        self.shown_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("controller should show a screen")
+    }
+
+    fn reply(&self, reply: Reply) {
+        self.reply_tx.send(reply).unwrap();
+    }
+
+    fn returned(&mut self) -> bool {
+        if self.finished.is_some() {
+            return true;
+        }
+        match self.done_rx.try_recv() {
+            Ok(start) => {
+                self.finished = Some(start);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn finish(self) -> Start {
+        if let Some(start) = self.finished {
+            return start;
+        }
+        let start = self
+            .done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("controller should finish and allow the game to start");
+        assert!(
+            self.shown_rx.try_recv().is_err(),
+            "controller showed an unexpected extra screen"
+        );
+        start
+    }
+}
+
+fn run_controller(fx: &Fx, drive: impl FnOnce(&mut Driver)) -> Start {
+    let (shown_tx, shown_rx) = mpsc::channel();
+    let (reply_tx, reply_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let prompt = ScriptPrompt {
+        shown_tx,
+        reply_rx: Mutex::new(reply_rx),
+    };
+    let mut result = None;
+    thread::scope(|scope| {
+        let handle = scope.spawn(|| {
+            let controller = Controller {
+                game: &fx.game,
+                store: &fx.store,
+                creds: &fx.creds,
+                connector: &fx.connector,
+                prompt: &prompt,
+                clock: || NOW,
+                log: Box::new(|line| fx.logs.lock().unwrap().push(line.to_string())),
+            };
+            let start = controller.before_play();
+            let _ = done_tx.send(start);
+            start
+        });
+        let mut driver = Driver {
+            shown_rx,
+            reply_tx,
+            done_rx,
+            finished: None,
+        };
+        drive(&mut driver);
+        let start = driver.finish();
+        assert_eq!(handle.join().unwrap(), start);
+        result = Some(start);
+    });
+    result.unwrap()
+}
+
+fn turned_off(fx: &Fx) {
+    assert!(fx.creds.get(&account_key()).unwrap().is_none());
+    assert!(fx.store.load_config().unwrap().is_none());
+    assert!(fx.store.ask_off());
+    // Next start asks nothing and starts with sync off without pulling.
+    let before_opens = fx.connector.open_calls.load(Ordering::SeqCst);
+    let start = run_controller(fx, |_| {});
+    assert_eq!(start, Start::SyncOff);
+    assert_eq!(fx.connector.open_calls.load(Ordering::SeqCst), before_opens);
+}
+
+// ---- pure decision and helpers ---------------------------------------------------------------
+
+fn report(action: api::Action) -> SyncReport {
+    SyncReport {
+        sync: SyncData {
+            game: GAME_ID.into(),
+            action,
+            revision: Some(1),
+            server: None,
+            local: None,
+            backup: None,
+            counts: Counts::default(),
+            message: "msg".into(),
+        },
+        held: None,
+        server_card: None,
+        local_card: None,
+        safety_copy: None,
+    }
+}
+
+#[test]
+fn each_answer_gives_its_action() {
+    for action in [
+        api::Action::Noop,
+        api::Action::Adopted,
+        api::Action::Pulled,
+        api::Action::Pushed,
+    ] {
+        assert_eq!(decide(&Ok(report(action))), Action::Play);
+    }
+    assert_eq!(
+        decide(&Ok(report(api::Action::Offline))),
+        Action::RefuseOffline
+    );
+    assert_eq!(
+        decide(&Ok(report(api::Action::Deferred))),
+        Action::RefuseOffline
+    );
+
+    let server_side = Side {
+        device: "desktop".into(),
+        time: "2026-12-09T07:15:00Z".into(),
+        revision: Some(2),
+    };
+    let local_side = Side {
+        device: DEVICE.into(),
+        time: "2026-12-09T08:00:00Z".into(),
+        revision: Some(1),
+    };
+    let server_card = Card {
+        format: 1,
+        device: "desktop".into(),
+        time: "2026-12-09T07:15:00Z".into(),
+        playtime_secs: Some(60),
+        place: Some("Level 2".into()),
+        picture: None,
+    };
+    let mut conflict = report(api::Action::Conflict);
+    conflict.sync.server = Some(server_side.clone());
+    conflict.sync.local = Some(local_side.clone());
+    conflict.server_card = Some(server_card.clone());
+    assert_eq!(
+        decide(&Ok(conflict)),
+        Action::PickConflict(Box::new(Conflict {
+            server: Some(server_side),
+            local: Some(local_side),
+            server_card: Some(server_card),
+            local_card: None,
+        }))
+    );
+
+    let mut held = report(api::Action::Held);
+    held.held = Some(Held {
+        device: "desktop".into(),
+        since: "2026-12-09T07:15:00Z".into(),
+    });
+    assert_eq!(
+        decide(&Ok(held)),
+        Action::AskHeld {
+            device: "desktop".into(),
+            since: "2026-12-09T07:15:00Z".into(),
+        }
+    );
+
+    assert_eq!(decide(&Err(Error::NotSetUp)), Action::PlaySyncOff);
+    assert_eq!(decide(&Err(Error::AuthFailed)), Action::SignInAgain);
+    assert_eq!(
+        decide(&Err(Error::ReauthNeeded("Dropbox".into()))),
+        Action::SignInAgain
+    );
+    assert_eq!(
+        decide(&Err(Error::Unreachable("timed out".into()))),
+        Action::RefuseOffline
+    );
+    // Busy (#438) is always an error with Retry, never offline.
+    assert_eq!(
+        decide(&Err(Error::Busy(
+            "another sync is already running for game 'demo-game'".into()
+        ))),
+        Action::ShowError("another sync is already running for game 'demo-game'".into())
+    );
+    assert_eq!(
+        decide(&Err(Error::Server("the server fell over".into()))),
+        Action::ShowError("server error: the server fell over".into())
+    );
+}
+
+#[test]
+fn helpers_cover_restored_readiness_and_sign_in_messages() {
+    assert!(ready_without_prompt(true, true, false));
+    assert!(ready_without_prompt(false, false, true));
+    assert!(!ready_without_prompt(false, false, false));
+    assert!(!ready_without_prompt(false, true, true));
+
+    assert!(sign_in_again_message("dropbox").contains("Dropbox"));
+    assert!(sign_in_again_message("gdrive").contains("Google Drive"));
+    assert!(sign_in_again_message(SERVER).contains("app password"));
+}
+
+// ---- ported flows ----------------------------------------------------------------------------
+
+#[test]
+fn a_successful_pull_starts_without_a_screen() {
+    let fx = Fx::new("pull-ok");
+    fx.set_up();
+    write_save(&fx.game.saves_dir, "v1");
+    let start = run_controller(&fx, |_| {});
+    assert_eq!(start, Start::Synced);
+    assert!(fx.log_text().contains("the game may start"));
+}
+
+#[test]
+fn not_set_up_asks_once_and_not_now_is_remembered() {
+    let fx = Fx::new("not-now");
+    write_save(&fx.game.saves_dir, "v1");
+    let start = run_controller(&fx, |game| {
+        let Shown::SignIn(form) = game.shown() else {
+            panic!("expected the sign-in form");
+        };
+        assert!(form.allow_not_now);
+        assert!(form.message.is_none());
+        assert!(form.service.is_none());
+        assert!(!game.returned());
+        game.reply(Reply::SignIn(SignInAnswer::NotNow));
+    });
+    assert_eq!(start, Start::SyncOff);
+    assert!(fx.store.ask_off());
+    assert!(fx.store.load_config().unwrap().is_none());
+    assert_eq!(
+        fx.store.load_session_settings().unwrap(),
+        SessionSettings {
+            format: FORMAT,
+            ask_off: true,
+        }
+    );
+
+    // Next start plays with sync off, asks nothing, and makes no pull.
+    let start = run_controller(&fx, |_| {});
+    assert_eq!(start, Start::SyncOff);
+    assert_eq!(fx.connector.open_calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn sync_off_plays_without_a_pull_and_additive_settings_load_with_defaults() {
+    let fx = Fx::new("sync-off-defaults");
+    write_save(&fx.game.saves_dir, "v1");
+    // Minimal JSON missing newer fields still loads with defaults.
+    let settings_path = fx.store.dirs().config.join("settings.json");
+    fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+    fs::write(&settings_path, "{}\n").unwrap();
+    assert!(!fx.store.ask_off());
+
+    // Cancelling first start leaves ask_off false (sync off this start, asks again next start).
+    let start = run_controller(&fx, |game| {
+        let Shown::SignIn(form) = game.shown() else {
+            panic!("expected first-start sign-in form");
+        };
+        assert!(form.allow_not_now);
+        game.reply(Reply::SignIn(SignInAnswer::Cancel));
+    });
+    assert_eq!(start, Start::SyncOff);
+    assert!(!fx.store.ask_off());
+
+    // Choosing Not now on the next start remembers it.
+    let start = run_controller(&fx, |game| {
+        let Shown::SignIn(_) = game.shown() else {
+            panic!("expected first-start sign-in form again");
+        };
+        game.reply(Reply::SignIn(SignInAnswer::NotNow));
+    });
+    assert_eq!(start, Start::SyncOff);
+    assert!(fx.store.ask_off());
+    assert_eq!(fx.connector.open_calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn not_now_leaves_corrupt_settings_file_untouched() {
+    let fx = Fx::new("bad-settings");
+    write_save(&fx.game.saves_dir, "v1");
+    let settings_path = fx.store.dirs().config.join("settings.json");
+    fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+    fs::write(&settings_path, "not valid json\n").unwrap();
+
+    let start = run_controller(&fx, |game| {
+        let Shown::SignIn(_) = game.shown() else {
+            panic!("expected first-start sign-in form");
+        };
+        game.reply(Reply::SignIn(SignInAnswer::NotNow));
+    });
+    assert_eq!(start, Start::SyncOff);
+    assert_eq!(
+        fs::read_to_string(&settings_path).unwrap(),
+        "not valid json\n"
+    );
+}
+
+#[test]
+fn a_conflict_shows_both_sides_and_nothing_plays_until_one_is_picked() {
+    for keep in [Resolve::KeepLocal, Resolve::KeepServer] {
+        let fx = Fx::new("conflict");
+        fx.set_up();
+        write_save(&fx.game.saves_dir, "handheld-1");
+        assert_eq!(run_controller(&fx, |_| {}), Start::Synced);
+        fx.push_self(NOW + 10).unwrap();
+
+        let (desktop_game, desktop_store) = fx.other("desktop");
+        let pulled = sync::pull(
+            &fx.session("desktop", NOW + 20),
+            &desktop_game,
+            &desktop_store,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(pulled.sync.action, api::Action::Pulled);
+        write_save(&desktop_game.saves_dir, "desktop-2");
+        sync::push(
+            &fx.session("desktop", NOW + 30),
+            &desktop_game,
+            &desktop_store,
+            None,
+        )
+        .unwrap();
+
+        // This device changed its saves locally too.
+        write_save(&fx.game.saves_dir, "handheld-2");
+
+        let start = run_controller(&fx, |game| {
+            let Shown::Conflict(conflict) = game.shown() else {
+                panic!("expected the conflict screen");
+            };
+            assert_eq!(
+                conflict.server.as_ref().map(|s| s.device.as_str()),
+                Some("desktop")
+            );
+            assert_eq!(
+                conflict.local.as_ref().map(|s| s.device.as_str()),
+                Some(DEVICE)
+            );
+            assert!(!game.returned(), "nothing plays until one is picked");
+            game.reply(Reply::Keep(keep));
+        });
+        assert_eq!(start, Start::Synced);
+
+        let expected = match keep {
+            Resolve::KeepServer => "desktop-2",
+            Resolve::KeepLocal => "handheld-2",
+        };
+        assert_eq!(read_save(&fx.game.saves_dir), expected);
+
+        // The side not kept is preserved in history.
+        let history = fx.history();
+        match keep {
+            Resolve::KeepLocal => {
+                assert!(history.contains(&(DEVICE.to_string(), true)), "{history:?}");
+                assert!(
+                    history.contains(&("desktop".to_string(), false)),
+                    "{history:?}"
+                );
+            }
+            Resolve::KeepServer => {
+                assert!(
+                    history.contains(&("desktop".to_string(), true)),
+                    "{history:?}"
+                );
+                let handheld_backups = history.iter().filter(|(d, c)| d == DEVICE && !c).count();
+                assert!(handheld_backups >= 2, "{history:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_held_game_plays_only_after_play_anyway() {
+    let fx = Fx::new("held");
+    fx.set_up();
+    write_save(&fx.game.saves_dir, "handheld-1");
+    assert_eq!(run_controller(&fx, |_| {}), Start::Synced);
+    fx.push_self(NOW + 10).unwrap();
+
+    // Another device starts the game: its pull marks the game open there.
+    let (desktop_game, desktop_store) = fx.other("desktop");
+    let pulled = sync::pull(
+        &fx.session("desktop", NOW + 20),
+        &desktop_game,
+        &desktop_store,
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(pulled.sync.action, api::Action::Pulled);
+
+    let start = run_controller(&fx, |game| {
+        let Shown::Held(device, _since) = game.shown() else {
+            panic!("expected the held screen");
+        };
+        assert_eq!(device, "desktop");
+        assert!(!game.returned());
+        game.reply(Reply::Held(HeldAnswer::CheckAgain));
+
+        let Shown::Held(device, _) = game.shown() else {
+            panic!("expected the held screen again");
+        };
+        assert_eq!(device, "desktop");
+        assert!(!game.returned());
+        game.reply(Reply::Held(HeldAnswer::PlayAnyway));
+    });
+    assert_eq!(start, Start::Synced);
+}
+
+#[test]
+fn an_offline_start_refuses_until_retry_sends_the_waiting_push_and_pulls() {
+    let fx = Fx::new("offline");
+    fx.set_up();
+    write_save(&fx.game.saves_dir, "v1");
+    assert_eq!(run_controller(&fx, |_| {}), Start::Synced);
+
+    // The game ran and quit with the server unreachable: push is deferred and push_waiting is set.
+    write_save(&fx.game.saves_dir, "played-offline");
+    fx.remote.set_reachable(false);
+    let deferred = fx.push_self(NOW + 10).unwrap();
+    assert_eq!(deferred.sync.action, api::Action::Deferred);
+    assert!(fx.store.push_waiting(GAME_ID));
+
+    let start = run_controller(&fx, |game| {
+        // Still unreachable: refuses to start and shows Offline.
+        let Shown::Blocked(Blocked::Offline) = game.shown() else {
+            panic!("expected the offline screen");
+        };
+        assert!(!game.returned());
+        game.reply(Reply::Blocked(BlockedAnswer::Retry));
+
+        // Still down: offline screen comes back, still not started.
+        let Shown::Blocked(Blocked::Offline) = game.shown() else {
+            panic!("expected the offline screen again");
+        };
+        assert!(!game.returned());
+
+        // Server is back: Retry reads push_waiting, pulls (uploading local changes), and starts.
+        fx.remote.set_reachable(true);
+        game.reply(Reply::Blocked(BlockedAnswer::Retry));
+    });
+    assert_eq!(start, Start::Synced);
+    assert!(!fx.store.push_waiting(GAME_ID));
+    assert!(fx.log_text().contains("a previous push is waiting"));
+
+    // Another device pulling from the server receives the offline saves.
+    fx.push_self(NOW + 20).unwrap();
+    let (desktop_game, desktop_store) = fx.other("desktop");
+    sync::pull(
+        &fx.session("desktop", NOW + 30),
+        &desktop_game,
+        &desktop_store,
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(read_save(&desktop_game.saves_dir), "played-offline");
+}
+
+#[test]
+fn any_other_pull_error_shows_its_message_with_retry_and_does_not_start() {
+    let fx = Fx::new("error");
+    fx.set_up();
+    write_save(&fx.game.saves_dir, "v1");
+    fx.connector.broken.store(true, Ordering::SeqCst);
+
+    let start = run_controller(&fx, |game| {
+        let Shown::Blocked(Blocked::Error(message)) = game.shown() else {
+            panic!("expected the error screen");
+        };
+        assert!(message.contains("fell over"), "{message}");
+        assert!(!message.contains(PASSWORD));
+        assert!(!game.returned());
+        fx.connector.broken.store(false, Ordering::SeqCst);
+        game.reply(Reply::Blocked(BlockedAnswer::Retry));
+    });
+    assert_eq!(start, Start::Synced);
+}
+
+#[test]
+fn a_refused_sign_in_asks_again_and_starts_only_after_new_sign_in_pulls() {
+    let fx = Fx::new("sign-in");
+    fx.set_up();
+    write_save(&fx.game.saves_dir, "v1");
+    // The stored credential is revoked and replaced on the server.
+    *fx.connector.accepted.lock().unwrap() = SECOND_PASSWORD.into();
+
+    let start = run_controller(&fx, |game| {
+        let Shown::SignIn(form) = game.shown() else {
+            panic!("expected the sign-in form");
+        };
+        assert_eq!(form.service, Some(Service::Nextcloud));
+        assert_eq!((form.server.as_str(), form.user.as_str()), (SERVER, USER));
+        assert!(!form.allow_not_now, "no Not now when save sync is set up");
+        assert!(form.message.is_some());
+        assert!(!game.returned());
+
+        // App stores a still-wrong credential: the pull fails auth again and asks again.
+        fx.set_up_with(SERVER, USER, WRONG_PASSWORD);
+        game.reply(Reply::SignIn(SignInAnswer::SignedIn));
+
+        let Shown::SignIn(form) = game.shown() else {
+            panic!("expected the sign-in form again");
+        };
+        assert!(!form.allow_not_now);
+        assert!(!form.message.unwrap_or_default().contains(WRONG_PASSWORD));
+        assert!(!game.returned());
+
+        // App completes sign-in with the valid credential: pull succeeds.
+        fx.set_up_with(SERVER, USER, SECOND_PASSWORD);
+        game.reply(Reply::SignIn(SignInAnswer::SignedIn));
+    });
+    assert_eq!(start, Start::Synced);
+    assert_eq!(
+        fx.creds.get(&account_key()).unwrap().unwrap().expose(),
+        SECOND_PASSWORD
+    );
+    for secret in [PASSWORD, SECOND_PASSWORD, WRONG_PASSWORD] {
+        assert!(
+            !fx.log_text().contains(secret),
+            "secret leaked into session log"
+        );
+    }
+}
+
+#[test]
+fn cancelling_sign_in_offers_retry_and_sign_in_again() {
+    let fx = Fx::new("sign-in-cancel");
+    fx.set_up_with("dropbox", "player@example.test", PASSWORD);
+    write_save(&fx.game.saves_dir, "v1");
+    *fx.connector.accepted.lock().unwrap() = SECOND_PASSWORD.into();
+
+    let start = run_controller(&fx, |game| {
+        let Shown::SignIn(form) = game.shown() else {
+            panic!("expected the sign-in form");
+        };
+        assert_eq!(form.service, Some(Service::Dropbox));
+        assert!(form.message.unwrap_or_default().contains("Dropbox"));
+        game.reply(Reply::SignIn(SignInAnswer::Cancel));
+
+        let Shown::Blocked(Blocked::SignInCancelled) = game.shown() else {
+            panic!("expected the cancelled screen");
+        };
+        assert!(!game.returned());
+        // Retry: pull still fails reauth, so sign-in comes back.
+        game.reply(Reply::Blocked(BlockedAnswer::Retry));
+
+        let Shown::SignIn(form) = game.shown() else {
+            panic!("expected the sign-in form again");
+        };
+        assert!(!form.allow_not_now);
+        game.reply(Reply::SignIn(SignInAnswer::Cancel));
+
+        let Shown::Blocked(Blocked::SignInCancelled) = game.shown() else {
+            panic!("expected the cancelled screen");
+        };
+        game.reply(Reply::Blocked(BlockedAnswer::SignInAgain));
+
+        let Shown::SignIn(_) = game.shown() else {
+            panic!("expected the sign-in form");
+        };
+        assert!(!game.returned());
+        fx.set_up_with("dropbox", "player@example.test", SECOND_PASSWORD);
+        game.reply(Reply::SignIn(SignInAnswer::SignedIn));
+    });
+    assert_eq!(start, Start::Synced);
+}
+
+#[test]
+fn turn_off_on_an_error_screen_starts_with_sync_off_and_asks_nothing_again() {
+    let fx = Fx::new("turn-off-error");
+    fx.set_up();
+    write_save(&fx.game.saves_dir, "v1");
+    fx.connector.broken.store(true, Ordering::SeqCst);
+
+    let start = run_controller(&fx, |game| {
+        let Shown::Blocked(Blocked::Error(_)) = game.shown() else {
+            panic!("expected the error screen");
+        };
+        assert!(!game.returned());
+        game.reply(Reply::Blocked(BlockedAnswer::TurnOff));
+    });
+    assert_eq!(start, Start::SyncOff);
+    turned_off(&fx);
+    assert_eq!(read_save(&fx.game.saves_dir), "v1");
+}
+
+#[test]
+fn turn_off_after_a_cancelled_sign_in_starts_with_sync_off() {
+    let fx = Fx::new("turn-off-cancel");
+    fx.set_up();
+    write_save(&fx.game.saves_dir, "v1");
+    *fx.connector.accepted.lock().unwrap() = SECOND_PASSWORD.into();
+
+    let start = run_controller(&fx, |game| {
+        let Shown::SignIn(_) = game.shown() else {
+            panic!("expected the sign-in form");
+        };
+        game.reply(Reply::SignIn(SignInAnswer::Cancel));
+
+        let Shown::Blocked(Blocked::SignInCancelled) = game.shown() else {
+            panic!("expected the cancelled screen");
+        };
+        game.reply(Reply::Blocked(BlockedAnswer::TurnOff));
+    });
+    assert_eq!(start, Start::SyncOff);
+    turned_off(&fx);
+}
+
+#[test]
+fn a_conflict_after_play_anyway_goes_through_the_conflict_screen_and_resolves() {
+    let fx = Fx::new("anyway-conflict");
+    fx.set_up();
+    write_save(&fx.game.saves_dir, "handheld-1");
+    assert_eq!(run_controller(&fx, |_| {}), Start::Synced);
+    fx.push_self(NOW + 10).unwrap();
+
+    // Desktop plays, pushes a new revision, then starts again so it holds the game open.
+    let (desktop_game, desktop_store) = fx.other("desktop");
+    sync::pull(
+        &fx.session("desktop", NOW + 20),
+        &desktop_game,
+        &desktop_store,
+        None,
+        false,
+    )
+    .unwrap();
+    write_save(&desktop_game.saves_dir, "desktop-2");
+    sync::push(
+        &fx.session("desktop", NOW + 30),
+        &desktop_game,
+        &desktop_store,
+        None,
+    )
+    .unwrap();
+    sync::pull(
+        &fx.session("desktop", NOW + 40),
+        &desktop_game,
+        &desktop_store,
+        None,
+        false,
+    )
+    .unwrap();
+
+    // Meanwhile this device changed its local saves.
+    write_save(&fx.game.saves_dir, "handheld-2");
+
+    let start = run_controller(&fx, |game| {
+        let Shown::Held(device, _) = game.shown() else {
+            panic!("expected the held screen");
+        };
+        assert_eq!(device, "desktop");
+        game.reply(Reply::Held(HeldAnswer::PlayAnyway));
+
+        // Play anyway does not skip the conflict: it is asked and settled.
+        let Shown::Conflict(_) = game.shown() else {
+            panic!("expected the conflict screen");
+        };
+        assert!(!game.returned());
+        game.reply(Reply::Keep(Resolve::KeepServer));
+    });
+    assert_eq!(start, Start::Synced);
+    assert_eq!(read_save(&fx.game.saves_dir), "desktop-2");
+}
+
+#[test]
+fn a_panic_shows_the_error_screen_and_never_starts_without_syncing() {
+    let fx = Fx::new("panic");
+    fx.set_up();
+    write_save(&fx.game.saves_dir, "v1");
+    fx.connector.panic_once.store(true, Ordering::SeqCst);
+
+    let start = run_controller(&fx, |game| {
+        let Shown::Blocked(Blocked::Error(_)) = game.shown() else {
+            panic!("expected the error screen");
+        };
+        assert!(!game.returned());
+        game.reply(Reply::Blocked(BlockedAnswer::Retry));
+    });
+    assert_eq!(start, Start::Synced);
+}
+
+#[test]
+fn turn_off_on_the_panic_screen_forgets_setup_and_starts_with_sync_off() {
+    let fx = Fx::new("panic-turn-off");
+    fx.set_up();
+    write_save(&fx.game.saves_dir, "v1");
+    fx.connector.panic_once.store(true, Ordering::SeqCst);
+
+    let start = run_controller(&fx, |game| {
+        let Shown::Blocked(Blocked::Error(_)) = game.shown() else {
+            panic!("expected the error screen");
+        };
+        assert!(!game.returned());
+        game.reply(Reply::Blocked(BlockedAnswer::TurnOff));
+    });
+    assert_eq!(start, Start::SyncOff);
+    turned_off(&fx);
+}
+
+#[test]
+fn turning_sync_off_with_a_failed_setup_write_changes_nothing() {
+    // The game-files record cannot be written (a folder stands where the file goes): turn-off
+    // returns the error before deleting the sync credential or the config, and the copied
+    // game-file credential is not left behind without its record.
+    let fx = Fx::new("turn-off-write-fails");
+    fx.set_up_with("dropbox", USER, "dropbox-refresh-token");
+    let service = Service::Dropbox;
+    let sync_account = service::token_account(service, USER).unwrap();
+    let game_account = service::game_files_account(service, USER).unwrap();
+    fs::create_dir_all(fx.root.join("data").join("game-files.json")).unwrap();
+
+    let result = save_relay::session::turn_off_sync(&fx.store, &fx.creds);
+
+    assert!(result.is_err(), "{result:?}");
+    assert!(fx.store.load_config().unwrap().is_some());
+    assert!(fx.creds.get(&sync_account).unwrap().is_some());
+    assert!(fx.creds.get(&game_account).unwrap().is_none());
+}
+
+#[test]
+fn the_sign_in_answer_never_prints_a_password() {
+    // Sign-in itself runs through save-relay's setup / sign-in start and finish calls, so
+    // SignInAnswer carries no password or token field at all.
+    let answers = [
+        SignInAnswer::SignedIn,
+        SignInAnswer::NotNow,
+        SignInAnswer::Cancel,
+    ];
+    let shown = format!("{answers:?}");
+    assert!(!shown.contains(PASSWORD), "{shown}");
+    assert!(!shown.contains("password"), "{shown}");
+}
+
+#[test]
+fn a_pull_meeting_busy_behind_a_running_checkpoint_is_shown_as_error_never_offline() {
+    let _wait = WaitOverride::set(Duration::from_millis(40));
+    let fx = Fx::new("busy-checkpoint");
+    fx.set_up();
+    write_save(&fx.game.saves_dir, "v1");
+    assert_eq!(run_controller(&fx, |_| {}), Start::Synced);
+
+    // Modify saves and start a real checkpoint on another thread, paused mid-upload while
+    // holding the game's OS lock (#438).
+    write_save(&fx.game.saves_dir, "v2-checkpoint");
+    let (gate, entered_rx, release_tx) = PutGate::new();
+    let checkpoint_remote = TestRemote {
+        inner: fx.remote.clone(),
+        auth_error: None,
+        broken: Arc::new(AtomicBool::new(false)),
+        put_gate: Some(gate),
+    };
+    let checkpoint_game = fx.game.clone();
+    let checkpoint_store = fx.store.clone();
+    let checkpoint_thread = thread::spawn(move || {
+        let session = sync::Session {
+            remote: &checkpoint_remote,
+            layout: Layout::new("save-relay").unwrap(),
+            device: DEVICE.into(),
+            now: NOW + 10,
+        };
+        sync::checkpoint(&session, &checkpoint_game, &checkpoint_store, None).unwrap()
+    });
+    // Wait until the checkpoint is holding the per-game lock inside its upload.
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("checkpoint should enter remote put while holding the game lock");
+
+    let start = run_controller(&fx, |game| {
+        match game.shown() {
+            Shown::Blocked(Blocked::Error(message)) => {
+                assert!(
+                    message.contains("already running") && message.contains(GAME_ID),
+                    "expected busy error message, got: {message}"
+                );
+            }
+            Shown::Blocked(Blocked::Offline) => {
+                panic!("busy behind a running checkpoint must never be shown as Offline");
+            }
+            other => panic!("expected Blocked::Error for busy lock, got {other:?}"),
+        }
+        assert!(!game.returned());
+
+        // Let the checkpoint finish and release the per-game lock, then Retry succeeds.
+        release_tx.send(()).unwrap();
+        let report = checkpoint_thread.join().unwrap();
+        assert_eq!(report.sync.action, api::Action::Pushed);
+        game.reply(Reply::Blocked(BlockedAnswer::Retry));
+    });
+    assert_eq!(start, Start::Synced);
+}

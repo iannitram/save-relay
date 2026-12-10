@@ -92,6 +92,50 @@ To revoke: remove save-relay's access at [myaccount.google.com](https://myaccoun
 - Not connected to a console QR rendering screen or on-screen keyboard UI (those are separate issues).
 - The Google Drive device-code flow (`3ds/src/drive_signin.rs`, X19) has only been host unit tested (`cargo test --manifest-path 3ds/Cargo.toml drive_signin`), against `save_relay::fake::FakeDrive` with invented tokens: not built for the console, not exercised over `CurlTransport` with a real TLS handshake to `oauth2.googleapis.com`, nor run against a live Google account or the live device flow.
 
+## Publishing a game for the console
+
+The console app installs games from the cloud (roadmap X16; the installer itself is X20). A 3DS card is FAT32, which holds no single file over 4 GiB, and the console's installer wants resumable, individually verified pieces, so a game's CIA is cut into pieces before it is published. `save-relay 3ds pack` splits one CIA into `title.cia.000`, `title.cia.001`, ... of `--piece-mib` each (default 256; a piece is at most 2 GiB, so it always fits), hashes each piece with SHA-256 and writes `install.json` beside them. The tool does no cryptography and reads no keys: it does not build a CIA from a cartridge dump — that conversion needs keys and is made outside this repo.
+
+The steps, on the owner's computer:
+
+1. Cut the CIA into pieces and write `install.json` into a fresh (or empty) folder:
+
+   ```sh
+   save-relay 3ds pack game.cia --title-id 00040000e00abc00 --version 0 --out prepared
+   ```
+
+   `--title-id` is the title's 16 hex digits, `--version` the title version to record, and `--install-bytes` may name the size the console checks its free space against (the CIA's own size when left out, the conservative figure).
+
+2. Publish the folder to both clouds (the `3ds` folder token is #723; `--mirror` is X13):
+
+   ```sh
+   save-relay game-files publish the-game 3ds --folder prepared --mirror
+   ```
+
+The published layout is the game-files one under the `3ds` folder:
+
+```text
+game-files/<app>/3ds/manifest.json
+game-files/<app>/3ds/files/install.json
+game-files/<app>/3ds/files/title.cia.NNN
+```
+
+`manifest.json` lists every piece with its size and SHA-256, so the console's installer fetches each piece in a resumable way and verifies it before installing.
+
+## Installing a game
+
+Under the same direct-to-service route (ADR 0005), the console app installs a published game from the owner's own service with a small installer of its own, `3ds/src/install.rs` (X20, X21, #728). The 3DS cannot use `gamefiles::engine` (it needs Unix file calls the console does not have), so this core sits over the same `GameSource` the three clouds already implement — including the `MirrorSource` that reads "either cloud" (X14) — and over an `InstallTarget`, the console's install service behind a trait (X21). It does not touch the console's real title install here; that is a separate issue.
+
+1. **Plan (`install::plan`).** The game must be published: `game-files/<app-id>/3ds/manifest.json` must exist (X16 writes it last, so it is the "complete" marker), and the document is `game-files/<app-id>/3ds/files/install.json` (the format X16 writes: title id, version, installed size and a piece list of name, size and SHA-256). Pieces are `game-files/<app-id>/3ds/files/<name>`. From the documents alone it computes `need_bytes = sum(piece sizes) + install_bytes + FREE_MARGIN` (8 MiB), then refuses, before a byte is fetched: an installed version `>=` the document's version (`AlreadyInstalled`; an older installed version proceeds as an update), then a card without `need_bytes` free (`NoSpace`).
+2. **Resumable, verified download.** Each piece is fetched in small ranges from the length already on the card into `staging/<name>.part` (a dropped connection resumes inside the piece), hashed as it arrives, and renamed to `staging/<name>` only when its SHA-256 matches the document. A mismatch removes the `.part` (`Corrupt`), a source error keeps it (`Source`), a piece already named `staging/<name>` is not fetched again, and `stop` ends the run `Cancelled` at the next piece boundary with the pieces kept.
+3. **One install, then cleanup.** Only once every piece is verified on the card is the install begun (`begin`), and the pieces are read in order in small buffers and streamed into `write`. A `write` or `finish` error calls `cancel` exactly once, returns `Target`, and keeps the verified pieces for the next try. On success the pieces are deleted.
+
+### What was not run on a real console
+
+- Only host unit tests have been run (`cargo test --manifest-path 3ds/Cargo.toml install`), with an in-memory `GameSource` and `InstallTarget` over invented bytes.
+- The console's real install service (`InstallTarget` over libctru: free space on `sdmc:`, the installed title version, and a CIA streamed into the title install service) is not written here, and no game has been installed on a console.
+- Not built for `armv6k-nintendo-3ds` and not run on a real Nintendo 3DS or New 3DS XL.
+
 ## When devkitPro is down
 
 The `threeds-console` job takes the 3ds-curl, 3ds-mbedtls and 3ds-zlib portlibs from the Actions cache (key `dkp-portlibs-<image tag>-3ds-curl-3ds-mbedtls-3ds-zlib-v1`) and only syncs from `pkg.devkitpro.org` on a cache miss (#764; the server has answered 403 to GitHub's runners). A miss logs a warning, makes four attempts at the sync and then fails the job with an error naming this section: a missing cache never skips the build or builds without the portlibs. A successful sync saves the cache for the next run. Caches made on `main` are readable from pull requests, so the first run of the job on `main` after a key change seeds it. If a miss meets an outage: wait and re-run the job (the PM's train re-runs it), or, to bypass the server for good, copy `/opt/devkitpro/portlibs` from a good run into a release asset and restore from it. The image tag (`container.image` and `DEVKITARM_IMAGE`), the package list (`PORTLIBS`) and the cache key (`PORTLIBS_KEY`) are in `check.yml`; a step fails the job if the container image, `DEVKITARM_IMAGE` and the key's image part or package part disagree, so change them together. Bump the number in the key's `-v<n>` suffix to force a rebuild of the cache. The cache is saved only after the presence check, so an install that left files missing is never cached.

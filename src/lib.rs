@@ -38,6 +38,7 @@ pub mod retention;
 pub mod safety;
 pub mod scan;
 pub mod service;
+pub mod session;
 pub mod stamp;
 pub mod state;
 pub mod steam;

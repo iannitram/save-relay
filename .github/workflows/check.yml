@@ -614,6 +614,10 @@ jobs:
         # Linux only: rclone, the Windows and macOS server, ignores If-Match.
         if: runner.os == 'Linux'
         run: cargo test --locked --test gamefiles_nextcloud_live -- --ignored --test-threads=1 --nocapture
+      - name: Game files CLI against Nextcloud (Linux)
+        # The installer's game-files command line against the real server (SR-GF-CI-1).
+        if: runner.os == 'Linux'
+        run: cargo test --locked --test cli_game_files_webdav -- --ignored --test-threads=1
       - name: Chunked upload against Nextcloud (Linux)
         # The publisher's Nextcloud upload (#385): chunked upload v2, multi-chunk and resumed.
         if: runner.os == 'Linux'
@@ -652,6 +656,9 @@ jobs:
             $code = $LASTEXITCODE
             # The publisher's upload falls back to one PUT on rclone, which has no chunked upload (#385).
             cargo test --locked --test webdav_chunked_live -- --ignored --test-threads=1 --nocapture
+            if ($code -eq 0) { $code = $LASTEXITCODE }
+            # The installer's game-files command line against the real server (SR-GF-CI-1).
+            cargo test --locked --test cli_game_files_webdav -- --ignored --test-threads=1
             if ($code -eq 0) { $code = $LASTEXITCODE }
           } finally {
             Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
@@ -695,6 +702,8 @@ jobs:
           cargo test --locked --test cli_webdav -- --ignored --test-threads=1
           # The publisher's upload falls back to one PUT on rclone, which has no chunked upload (#385).
           cargo test --locked --test webdav_chunked_live -- --ignored --test-threads=1 --nocapture
+          # The installer's game-files command line against the real server (SR-GF-CI-1).
+          cargo test --locked --test cli_game_files_webdav -- --ignored --test-threads=1
 
   keyring:
     # Exercise `KeyringStore` against each OS's real credential store (#617): Windows Credential
