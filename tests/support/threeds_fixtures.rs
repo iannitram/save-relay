@@ -22,7 +22,7 @@
 
 use save_relay::threeds::layout::{
     self, from_emulator_path, from_set_path, Archive, ArchiveFile, ExtdataId, Refused, TitleId,
-    EMULATOR_SDMC, EXTDATA_USER, SAVE_ARCHIVE, SAVE_METADATA,
+    EXTDATA_USER, SAVE_ARCHIVE, SAVE_METADATA,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -369,18 +369,12 @@ pub fn checkpoint_folder(title: TitleId, name: &str) -> String {
 
 /// `<user>/sdmc/.../title/00040000/<low>/data`.
 pub fn title_data_dir(user: &Path, title: TitleId) -> PathBuf {
-    user.join(EMULATOR_SDMC)
-        .join("title")
-        .join(format!("{:08x}", title.high()))
-        .join(format!("{:08x}", title.low()))
-        .join("data")
+    user.join(layout::emulator_title_data_dir(title))
 }
 
 /// `<user>/sdmc/.../extdata/00000000/<ID, upper case>`, as Azahar's extdata archive names it.
 pub fn extdata_dir(user: &Path, id: ExtdataId) -> PathBuf {
-    user.join(EMULATOR_SDMC)
-        .join("extdata/00000000")
-        .join(format!("{:08X}", id.value()))
+    user.join(layout::emulator_extdata_dir(id))
 }
 
 /// A synthetic archive format info (16 bytes, little endian): total size, folder count, file

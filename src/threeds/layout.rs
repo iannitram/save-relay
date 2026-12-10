@@ -236,18 +236,31 @@ impl ArchiveFile {
     pub fn emulator_path(&self, title: TitleId) -> String {
         match self.archive {
             Archive::SaveData => format!(
-                "{EMULATOR_SDMC}/title/{:08x}/{:08x}/data/{SAVE_ARCHIVE}/{}",
-                title.high(),
-                title.low(),
+                "{}/{SAVE_ARCHIVE}/{}",
+                emulator_title_data_dir(title),
                 self.path
             ),
-            Archive::ExtData(id) => format!(
-                "{EMULATOR_SDMC}/extdata/00000000/{:08X}/{EXTDATA_USER}/{}",
-                id.value(),
-                self.path
-            ),
+            Archive::ExtData(id) => {
+                format!("{}/{EXTDATA_USER}/{}", emulator_extdata_dir(id), self.path)
+            }
         }
     }
+}
+
+/// A title's `data/` folder inside an emulator's user folder (no trailing slash): the save
+/// archive is `<this>/00000001`, its metadata `<this>/00000001.metadata`.
+pub fn emulator_title_data_dir(title: TitleId) -> String {
+    format!(
+        "{EMULATOR_SDMC}/title/{:08x}/{:08x}/data",
+        title.high(),
+        title.low()
+    )
+}
+
+/// An extdata folder inside an emulator's user folder, named in upper case as Azahar names it
+/// (no trailing slash): the game's archive is `<this>/user`.
+pub fn emulator_extdata_dir(id: ExtdataId) -> String {
+    format!("{EMULATOR_SDMC}/extdata/00000000/{:08X}", id.value())
 }
 
 /// A path inside an archive: relative, `/`-separated, printable ASCII only (spaces and

@@ -4,6 +4,7 @@ Newest first. One line per change of stage, release or decision that the next se
 
 ## Unreleased
 
+- 2026-12-09 3DS layout (#430): threeds::layout gains emulator_title_data_dir and emulator_extdata_dir, which emulator_path and the test fixture generator both use, so the emulator folder names have one source.
 - 2026-12-09 Roadmap, code map and PIPELINE notes audited a second time on 2026-12-09, against `main` `b31389d`, where the second train (PR #643) has landed (main `6b454b8` plus #626, #628, #629, #630, #644, #645, #646, #647, #648): both trains shown as landed, the hub CI and release rows, the `threeds-host`, `keyring` and `memcheck` jobs, the closed advisories (#538), the 3DS console steps T10-T16 (#614, #619, #620, #622, #623, #624, #430's parts #649-#652), R3 (#615), N14, H8 and the new after-1.0 issues (#631-#640) added; the minimum Android, iOS and macOS versions and the Android reference credential store corrected; the CHANGELOG lines for #596, #597, #598, #599 and #604 that were missing added (refs #392).
 - 2026-12-09 Game files: `gamefiles::swap` (#599, part of #508): `is_sync_clutter`, `remove_tree_retrying` (and a version taking a remover closure) and `swap_into_place`, the retrying folder removal and the `<os>.new` to `<os>` swap for publishing into a synced folder; nothing calls it yet.
 - 2026-12-09 Game files: `gamefiles::readonly` (#598, part of #497): `lock_file`, `unlock_file`, `lock_files`, `unlock_tree` and `remove_tree_writable`, read-only installed files with links refused; nothing calls it yet.
