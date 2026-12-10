@@ -280,7 +280,6 @@ fn a_bad_app_id_is_a_hub_publish_usage_error() {
     assert_eq!(envelope["error"]["code"], "usage");
 }
 
-
 // #509: `hub find` lists the home-network hubs for one app.
 
 #[test]
