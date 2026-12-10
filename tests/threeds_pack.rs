@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::PathBuf;
 
-const TITLE: u64 = 0x0004_0000_0012_3400;
+const TITLE: u64 = 0x0004_0000_e012_3400;
 
 fn sha(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
@@ -83,7 +83,7 @@ fn install_json_has_exactly_what_the_console_reads() {
     assert_eq!(
         json,
         json!({
-            "format": 1, "title_id": "0004000000123400", "version": 3, "install_bytes": 1900,
+            "format": 1, "title_id": "00040000e0123400", "version": 3, "install_bytes": 1900,
             "pieces": [
                 {"name": "title.cia.000", "size": 1000, "sha256": sha(&bytes[..1000])},
                 {"name": "title.cia.001", "size": 1000, "sha256": sha(&bytes[1000..])},
