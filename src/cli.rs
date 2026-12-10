@@ -46,7 +46,7 @@ use crate::creds::{self, CredentialStore, Secret};
 use crate::error::{Error, Result};
 use crate::http::{Request, Response, Transport};
 use crate::layout::{self, Layout};
-use crate::local::{self, Config, GameFilesSetup, GameRecord, LocalStore};
+use crate::local::{self, Config, GameFilesSetup, GameRecord, LocalStore, MirrorConfig};
 use crate::ludusavi::{self, Facts};
 use crate::manifest::Manifest;
 use crate::oauth::{self, Pending, TokenSource, Tokens};
@@ -198,6 +198,8 @@ pub enum Command {
     },
     GlobalStatus,
     SignOut,
+    /// `sign-out --mirror`: ends only the second cloud, leaving the primary set up.
+    SignOutMirror,
     /// `sync-off`: "Turn off save sync" (M19): the syncing stops and the sync setup is forgotten,
     /// but the game-file sign-in is kept so installs still work. `sign-out` ends both.
     SyncOff,
@@ -223,6 +225,15 @@ pub enum Command {
     /// none of `--service`, `--server`, `--user`: `run` then asks which service on standard input.
     SetupService {
         service: Option<Service>,
+        device: Option<String>,
+        root: String,
+        step: SignInStep,
+    },
+    /// `setup --service gdrive|dropbox --mirror`: add or replace the second cloud, leaving the
+    /// primary (`config.json`) as it is. Refused when no primary is set up, when the service is
+    /// the primary's, or for Nextcloud.
+    SetupMirror {
+        service: Service,
         device: Option<String>,
         root: String,
         step: SignInStep,
@@ -493,9 +504,13 @@ pub fn parse(args: &[String]) -> Result<Args> {
             }
         }
         "sign-out" => {
-            let flags = split(&args[1..], &[], &[])?;
+            let flags = split(&args[1..], &[], &["--mirror"])?;
             require(&flags.positionals, 0, &[])?;
-            Command::SignOut
+            if flags.has("--mirror") {
+                Command::SignOutMirror
+            } else {
+                Command::SignOut
+            }
         }
         "sync-off" => {
             let flags = split(&args[1..], &[], &[])?;
@@ -513,7 +528,7 @@ pub fn parse(args: &[String]) -> Result<Args> {
                     "--device",
                     "--root",
                 ],
-                &["--no-browser", "--finish", "--password-stdin"],
+                &["--no-browser", "--finish", "--password-stdin", "--mirror"],
             )?;
             if flags.positionals.len() > 1 {
                 return Err(Error::Usage("setup takes at most one service".into()));
@@ -564,6 +579,12 @@ pub fn parse(args: &[String]) -> Result<Args> {
             };
             if flags.has("--password-stdin") && service != Some(Service::Nextcloud) {
                 return Err(Error::Usage("--password-stdin requires nextcloud".into()));
+            }
+            if flags.has("--mirror") && !matches!(service, Some(Service::Gdrive | Service::Dropbox))
+            {
+                return Err(Error::Usage(
+                    "--mirror requires --service gdrive or dropbox".into(),
+                ));
             }
             match service {
                 Some(Service::Nextcloud) => {
@@ -629,11 +650,20 @@ pub fn parse(args: &[String]) -> Result<Args> {
                             "--user cannot be used with this service".to_string(),
                         ));
                     }
-                    Command::SetupService {
-                        service: Some(service),
-                        device,
-                        root,
-                        step,
+                    if flags.has("--mirror") {
+                        Command::SetupMirror {
+                            service,
+                            device,
+                            root,
+                            step,
+                        }
+                    } else {
+                        Command::SetupService {
+                            service: Some(service),
+                            device,
+                            root,
+                            step,
+                        }
                     }
                 }
                 None => {
@@ -1064,12 +1094,14 @@ pub fn command_name(command: &Command) -> &'static str {
         Command::Push { .. } | Command::Checkpoint { .. } => "push",
         Command::Remark { .. } => "remark",
         Command::Status { .. } | Command::GlobalStatus => "status",
-        Command::SignOut => "sign-out",
+        Command::SignOut | Command::SignOutMirror => "sign-out",
         Command::SyncOff => "sync-off",
         Command::History { .. } => "history",
         Command::Repair { .. } => "repair",
         Command::Restore { .. } => "restore",
-        Command::Setup { .. } | Command::SetupService { .. } => "setup",
+        Command::Setup { .. } | Command::SetupService { .. } | Command::SetupMirror { .. } => {
+            "setup"
+        }
         Command::Wrap { .. } => "wrap",
         Command::Which { .. } => "which",
         Command::SteamGames { .. } => "steam-games",
@@ -1485,7 +1517,7 @@ pub fn run_with_net(
                             "--device",
                             "--root",
                         ],
-                        &["--no-browser", "--finish", "--password-stdin"],
+                        &["--no-browser", "--finish", "--password-stdin", "--mirror"],
                     )
                     .ok()
                     .and_then(|flags| flags.positionals.first().copied())
@@ -1645,11 +1677,33 @@ fn execute(command: Command, stdin: &mut dyn Read, cx: &Context) -> Result<Outco
             root,
             step,
         } => match service {
-            Some(service) => setup_service(service, device.as_deref(), &root, step, stdin, cx),
+            Some(service) => setup_service(
+                service,
+                device.as_deref(),
+                &root,
+                step,
+                stdin,
+                cx,
+                SetupTarget::Primary,
+            ),
             None => Err(Error::Usage(
                 "choose a service: nextcloud, gdrive or dropbox".into(),
             )),
         },
+        Command::SetupMirror {
+            service,
+            device,
+            root,
+            step,
+        } => setup_service(
+            service,
+            device.as_deref(),
+            &root,
+            step,
+            stdin,
+            cx,
+            SetupTarget::Mirror,
+        ),
         Command::Pull { game, resolve } => sync_command("pull", &game, resolve, false, cx),
         Command::PullAnyway { game, resolve } => sync_command("pull", &game, resolve, true, cx),
         Command::Push { game, resolve } => sync_command("push", &game, resolve, false, cx),
@@ -1660,6 +1714,7 @@ fn execute(command: Command, stdin: &mut dyn Read, cx: &Context) -> Result<Outco
         Command::Status { game } => status(&game, cx),
         Command::GlobalStatus => global_status(cx),
         Command::SignOut => sign_out(cx),
+        Command::SignOutMirror => sign_out_mirror(cx),
         Command::SyncOff => sync_off(cx),
         Command::History { game } => history(&game, cx),
         Command::Repair { .. } => unreachable!("repair runs with confirmation in run_with_net"),
@@ -2045,6 +2100,45 @@ fn remark_command(game: &str, cx: &Context) -> Result<Outcome> {
     Ok(outcome("remark", &data, text, 0))
 }
 
+/// `status`'s `mirror`: the second cloud's service, its user and whether its token is in the
+/// credential store. Never a token or secret.
+#[derive(Debug, Clone, Serialize)]
+struct MirrorStatus {
+    /// The service key, `gdrive` or `dropbox`.
+    service: String,
+    user: String,
+    signed_in: bool,
+}
+
+/// The per-game `status` data: `StatusData`'s fields plus `mirror` (`null` when there is none).
+#[derive(Serialize)]
+struct StatusReport<'a> {
+    #[serde(flatten)]
+    status: &'a api::StatusData,
+    mirror: Option<MirrorStatus>,
+}
+
+/// The second cloud named by `status`, or `None` when no `mirror.json` is recorded. Its token is
+/// looked up in the credential store only to answer `signed_in`; no secret ever leaves it.
+fn mirror_status(cx: &Context) -> Result<Option<MirrorStatus>> {
+    let Some(mirror) = cx.store.load_mirror()? else {
+        return Ok(None);
+    };
+    let service = Service::from_server(&mirror.server)?;
+    let signed_in = match service {
+        Service::Nextcloud => false,
+        _ => cx
+            .creds
+            .get(&service::token_account(service, &mirror.user)?)?
+            .is_some(),
+    };
+    Ok(Some(MirrorStatus {
+        service: service.key().to_string(),
+        user: mirror.user,
+        signed_in,
+    }))
+}
+
 fn status(arg: &GameArg, cx: &Context) -> Result<Outcome> {
     let config = load_config(cx)?;
     let game = load_game(arg, cx)?;
@@ -2054,14 +2148,27 @@ fn status(arg: &GameArg, cx: &Context) -> Result<Outcome> {
         sync::status(&s, &game, cx.store)
     })?;
     data.service = service.key().to_string();
-    let mut text = format!("Service: {}\n{}", service.label(), data.message);
+    let mirror = mirror_status(cx)?;
+    let mut text = format!("Service: {}", service.label());
+    if let Some(mirror) = &mirror {
+        text.push_str(&format!(
+            "\nMirror: {} ({})",
+            Service::parse(&mirror.service)?.label(),
+            mirror.user
+        ));
+    }
+    text.push_str(&format!("\n{}", data.message));
     if let Some(server) = &data.server {
         text.push_str(&format!("\nServer: {}", side_text(server)));
     }
     if let Some(local) = &data.local {
         text.push_str(&format!("\nThis machine: {}", side_text(local)));
     }
-    Ok(outcome("status", &data, text, 0))
+    let report = StatusReport {
+        status: &data,
+        mirror,
+    };
+    Ok(outcome("status", &report, text, 0))
 }
 
 fn history(game: &str, cx: &Context) -> Result<Outcome> {
@@ -2275,25 +2382,32 @@ fn answer_text(game: &str, answer: Answer) -> String {
     format!("Recorded {} for {game}: {effect}.", answer.key())
 }
 
-/// Report saved configuration without opening credentials or contacting a service.
+/// Report saved configuration without contacting a service. It reads the credential store only to
+/// answer the second cloud's `signed_in`.
 fn global_status(cx: &Context) -> Result<Outcome> {
     let config = cx.store.load_config()?;
+    let mirror = mirror_status(cx)?;
     let data = match config {
         Some(config) => {
-            serde_json::json!({"configured": true, "service": Service::from_server(&config.server)?.key(), "account": config.user})
+            serde_json::json!({"configured": true, "service": Service::from_server(&config.server)?.key(), "account": config.user, "mirror": mirror})
         }
-        None => serde_json::json!({"configured": false, "service": null, "account": null}),
+        None => {
+            serde_json::json!({"configured": false, "service": null, "account": null, "mirror": mirror})
+        }
     };
     Ok(outcome("status", &data, data.to_string(), 0))
 }
 
 /// Remove saved credentials before removing configuration, allowing a failed deletion to be retried.
 /// The credential-store accounts this machine's sign-in may be filed under: the saved config's,
-/// and the pending sign-ins of Google Drive and Dropbox.
+/// the second cloud's, and the pending sign-ins of Google Drive and Dropbox.
 fn sign_in_accounts(cx: &Context) -> Result<BTreeSet<String>> {
     let mut accounts = BTreeSet::new();
     if let Some(config) = cx.store.load_config()? {
         accounts.extend(service::credential_accounts(&config)?);
+    }
+    if let Some(mirror) = cx.store.load_mirror()? {
+        accounts.extend(mirror_accounts(&mirror)?);
     }
     for service in [Service::Gdrive, Service::Dropbox] {
         accounts.insert(service::pending_account(service));
@@ -2315,6 +2429,19 @@ fn revoke_on_sign_out(cx: &Context) -> &'static str {
         if let Ok(service) = Service::from_server(&config.server) {
             if service.uses_oauth() {
                 if let Ok(account) = service::token_account(service, &config.user) {
+                    if let Ok(Some(token)) = cx.creds.get(&account) {
+                        remember_token(&mut tokens, service, token);
+                    }
+                }
+            }
+        }
+    }
+
+    // The second cloud's sign-in, when it is an OAuth service that still has its token stored.
+    if let Some(mirror) = cx.store.load_mirror().ok().flatten() {
+        if let Ok(service) = Service::from_server(&mirror.server) {
+            if service.uses_oauth() {
+                if let Ok(account) = service::token_account(service, &mirror.user) {
                     if let Ok(Some(token)) = cx.creds.get(&account) {
                         remember_token(&mut tokens, service, token);
                     }
@@ -2386,6 +2513,7 @@ fn sign_out(cx: &Context) -> Result<Outcome> {
         )));
     }
     cx.store.clear_config()?;
+    cx.store.clear_mirror()?;
     cx.store.clear_all_mark_waiting()?;
     Ok(outcome(
         "sign-out",
@@ -2393,6 +2521,62 @@ fn sign_out(cx: &Context) -> Result<Outcome> {
         "Signed out.".into(),
         0,
     ))
+}
+
+/// `sign-out --mirror`: end only the second cloud. The primary's config, token and pending
+/// sign-in stay. The mirror's token, Google client kind and pending sign-in go, then
+/// `mirror.json`. Nothing there is fine: the command still removes a stray `mirror.json`.
+fn sign_out_mirror(cx: &Context) -> Result<Outcome> {
+    let Some(mirror) = cx.store.load_mirror()? else {
+        return Ok(outcome(
+            "sign-out",
+            &serde_json::json!({ "revocation": "not_applicable" }),
+            "No second cloud is set up.".into(),
+            0,
+        ));
+    };
+    let revocation = revoke_mirror(cx, &mirror);
+    let mut leftover: Vec<String> = Vec::new();
+    for account in mirror_accounts(&mirror)? {
+        if cx.creds.delete(&account).is_err() {
+            leftover.push(account);
+        }
+    }
+    if !leftover.is_empty() {
+        return Err(Error::Credentials(format!(
+            "the second cloud is signed out, but the {} credential store still holds: {}",
+            cx.creds.kind(),
+            leftover.join(", ")
+        )));
+    }
+    cx.store.clear_mirror()?;
+    Ok(outcome(
+        "sign-out",
+        &serde_json::json!({ "revocation": revocation }),
+        "Signed out of the second cloud.".into(),
+        0,
+    ))
+}
+
+/// Revoke the second cloud's token at the provider, best effort (K20): `"revoked"`, `"failed"` or
+/// `"not_applicable"`, the same words the plain sign-out uses.
+fn revoke_mirror(cx: &Context, mirror: &MirrorConfig) -> &'static str {
+    let Ok(service) = Service::from_server(&mirror.server) else {
+        return "not_applicable";
+    };
+    if !service.uses_oauth() {
+        return "not_applicable";
+    }
+    let Ok(account) = service::token_account(service, &mirror.user) else {
+        return "not_applicable";
+    };
+    let Ok(Some(token)) = cx.creds.get(&account) else {
+        return "not_applicable";
+    };
+    match oauth::revoke(service, &token, cx.net.transport.as_ref()) {
+        Ok(()) => "revoked",
+        Err(_) => "failed",
+    }
 }
 
 /// "Turn off save sync": stop syncing and forget the sync setup, but first keep a small
@@ -2522,6 +2706,42 @@ fn forget_other_sign_in(
     Ok(())
 }
 
+/// Every credential-store account a mirror's sign-in lives under: the refresh token, the Google
+/// client kind (Drive only) and any pending sign-in.
+fn mirror_accounts(mirror: &MirrorConfig) -> Result<Vec<String>> {
+    let service = Service::from_server(&mirror.server)?;
+    Ok(match service {
+        Service::Gdrive => vec![
+            service::token_account(service, &mirror.user)?,
+            service::google_client_account(&mirror.user),
+            service::pending_account(service),
+        ],
+        Service::Dropbox => vec![
+            service::token_account(service, &mirror.user)?,
+            service::pending_account(service),
+        ],
+        Service::Nextcloud => Vec::new(),
+    })
+}
+
+/// The mirror's equivalent of `forget_other_sign_in`: replacing the second cloud with a different
+/// service or account deletes the old sign-in's credentials, nothing is moved.
+fn forget_other_mirror_sign_in(
+    store: &LocalStore,
+    creds: &dyn CredentialStore,
+    server: &str,
+    user: &str,
+) -> Result<()> {
+    if let Some(old) = store.load_mirror()? {
+        if old.server != server || old.user != user {
+            for account in mirror_accounts(&old)? {
+                creds.delete(&account)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `setup` for Nextcloud: the app password is the first line of `stdin`. The login is checked
 /// before anything is stored, so a wrong password leaves the machine as it was.
 fn setup(
@@ -2573,11 +2793,20 @@ fn setup(
     Ok(outcome("setup", &data, text, 0))
 }
 
+/// Whether a `setup` sign-in sets up the primary cloud (`config.json`) or the second cloud
+/// (`mirror.json`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SetupTarget {
+    Primary,
+    Mirror,
+}
+
 /// `setup --service gdrive|dropbox`, in the three shapes of `SignInStep`: the browser (the
 /// loopback redirect), `--no-browser` (a `SignInPrompt`; the sign-in waits in the credential store)
 /// and `--finish` (completes it; Dropbox's code is the first line of `stdin`). In Game Mode the
 /// browser step becomes the code step. Nothing is set up until the sign-in and the account's
-/// folder both succeed.
+/// folder both succeed. With `SetupTarget::Mirror` the primary must already be set up and be a
+/// different service; the primary's root and device are used and `config.json` is not touched.
 fn setup_service(
     service: Service,
     device: Option<&str>,
@@ -2585,8 +2814,30 @@ fn setup_service(
     step: SignInStep,
     stdin: &mut dyn Read,
     cx: &Context,
+    target: SetupTarget,
 ) -> Result<Outcome> {
-    let layout = Layout::new(root)?;
+    let primary = match target {
+        SetupTarget::Primary => None,
+        SetupTarget::Mirror => {
+            let primary = cx.store.load_config()?.ok_or_else(|| {
+                Error::Usage(
+                    "set up the primary cloud first: save-relay setup --service gdrive|dropbox"
+                        .into(),
+                )
+            })?;
+            if Service::from_server(&primary.server)? == service {
+                return Err(Error::Usage(
+                    "the second cloud must be a different service".into(),
+                ));
+            }
+            Some(primary)
+        }
+    };
+    let root = match &primary {
+        Some(primary) => primary.root.clone(),
+        None => root.to_string(),
+    };
+    let layout = Layout::new(&root)?;
     let device = layout::device_slug(&match device {
         Some(name) => name.to_string(),
         None => default_device_name(),
@@ -2631,6 +2882,8 @@ fn setup_service(
                 creds: cx.creds,
                 store: cx.store,
                 net: cx.net,
+                target,
+                primary: primary.as_ref(),
             })
         }
         SignInStep::Finish => {
@@ -2679,6 +2932,8 @@ fn setup_service(
                 creds: cx.creds,
                 store: cx.store,
                 net: cx.net,
+                target,
+                primary: primary.as_ref(),
             })
         }
     }
@@ -2743,12 +2998,16 @@ struct FinishSetup<'a> {
     creds: &'a dyn CredentialStore,
     store: &'a LocalStore,
     net: &'a Net<'a>,
+    target: SetupTarget,
+    /// The primary's config when `target` is `SetupTarget::Mirror`.
+    primary: Option<&'a Config>,
 }
 
 /// The last step of a sign-in: the account's e-mail address and its folder, then the refresh
-/// token under `service::token_account` (the newest one, if the service rotated it), the Google
-/// client kind, and the config whose `server` is the service key. Only then is the old sign-in
-/// forgotten, so a failure above leaves the machine as it was.
+/// token under `service::token_account` (the newest one, if the service rotated it). For the
+/// primary, the Google client kind and the config whose `server` is the service key are written,
+/// and the old sign-in is forgotten first so a failure above leaves the machine as it was. For
+/// the mirror, `mirror.json` is written and `config.json` is not touched.
 fn finish_setup(finish: FinishSetup<'_>) -> Result<Outcome> {
     let FinishSetup {
         service,
@@ -2760,6 +3019,8 @@ fn finish_setup(finish: FinishSetup<'_>) -> Result<Outcome> {
         creds,
         store,
         net,
+        target,
+        primary,
     } = finish;
     let provider = oauth::provider(service)
         .ok_or_else(|| Error::Usage("this service does not sign in with OAuth".into()))?;
@@ -2781,38 +3042,71 @@ fn finish_setup(finish: FinishSetup<'_>) -> Result<Outcome> {
     remote::ensure_dir(&*remote, layout.root())?;
     let refresh = source.rotated().unwrap_or(refresh);
 
-    forget_other_sign_in(store, creds, service.key(), &email)?;
-    clear_game_files_sign_in(store, creds)?;
-    creds.set(&service::token_account(service, &email)?, &refresh)?;
-    if service == Service::Gdrive {
-        creds.set(&service::google_client_account(&email), &Secret::new(kind))?;
+    match target {
+        SetupTarget::Primary => {
+            forget_other_sign_in(store, creds, service.key(), &email)?;
+            clear_game_files_sign_in(store, creds)?;
+            creds.set(&service::token_account(service, &email)?, &refresh)?;
+            if service == Service::Gdrive {
+                creds.set(&service::google_client_account(&email), &Secret::new(kind))?;
+            }
+            let config = Config {
+                format: local::FORMAT,
+                server: service.key().to_string(),
+                user: email,
+                root: layout.root().to_string(),
+                device: device.to_string(),
+            };
+            store.save_config(&config)?;
+            let data = SetupData {
+                service: service.key().to_string(),
+                server: config.server.clone(),
+                user: config.user.clone(),
+                device: config.device.clone(),
+                root: config.root.clone(),
+                credential_store: creds.kind().to_string(),
+            };
+            let text = format!(
+                "Set up: this machine ({}) syncs through {} as {}, in the folder '{}'.\nThe sign-in is kept in the {} credential store.",
+                data.device,
+                service.label(),
+                data.user,
+                data.root,
+                data.credential_store
+            );
+            Ok(outcome("setup", &data, text, 0))
+        }
+        SetupTarget::Mirror => {
+            let primary = primary.expect("a mirror setup loads the primary first");
+            forget_other_mirror_sign_in(store, creds, service.key(), &email)?;
+            creds.set(&service::token_account(service, &email)?, &refresh)?;
+            if service == Service::Gdrive {
+                creds.set(&service::google_client_account(&email), &Secret::new(kind))?;
+            }
+            let mirror = MirrorConfig {
+                format: local::FORMAT,
+                server: service.key().to_string(),
+                user: email,
+            };
+            store.save_mirror(&mirror)?;
+            let data = SetupData {
+                service: service.key().to_string(),
+                server: mirror.server.clone(),
+                user: mirror.user.clone(),
+                device: primary.device.clone(),
+                root: primary.root.clone(),
+                credential_store: creds.kind().to_string(),
+            };
+            let text = format!(
+                "Set up the second cloud: this machine ({}) also syncs through {} as {}.\nThe sign-in is kept in the {} credential store.",
+                data.device,
+                service.label(),
+                data.user,
+                data.credential_store
+            );
+            Ok(outcome("setup", &data, text, 0))
+        }
     }
-    let config = Config {
-        format: local::FORMAT,
-        server: service.key().to_string(),
-        user: email,
-        root: layout.root().to_string(),
-        device: device.to_string(),
-    };
-    store.save_config(&config)?;
-
-    let data = SetupData {
-        service: service.key().to_string(),
-        server: config.server.clone(),
-        user: config.user.clone(),
-        device: config.device.clone(),
-        root: config.root.clone(),
-        credential_store: creds.kind().to_string(),
-    };
-    let text = format!(
-        "Set up: this machine ({}) syncs through {} as {}, in the folder '{}'.\nThe sign-in is kept in the {} credential store.",
-        data.device,
-        service.label(),
-        data.user,
-        data.root,
-        data.credential_store
-    );
-    Ok(outcome("setup", &data, text, 0))
 }
 
 /// Finish a Google Drive or Dropbox sign-in that the app's own browser session completed
@@ -2854,6 +3148,8 @@ pub fn finish_platform_setup(
         creds,
         store,
         net: &net,
+        target: SetupTarget::Primary,
+        primary: None,
     })
     .map(|outcome| outcome.json)
 }

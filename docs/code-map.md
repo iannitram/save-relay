@@ -375,9 +375,9 @@ Exactly one line on stdout with `--json`, and the return value of every C functi
 | Command | Shape | Fields |
 |---|---|---|
 | `pull`, `push` | `SyncReport` | `game`, `action`, `revision`, `server`, `local` (`Side`: device, time, revision), `backup`, `counts` (uploaded, downloaded, deleted), `message`, `held`, `server_card`, `local_card`, `safety_copy` (K6: the folder of the replaced local files) |
-| `status <game>` | `StatusData` | `game`, `service`, `reachable`, `would`, `server`, `local`, `last_synced_revision`, `local_changed`, `message`, `held`, `pending`, `push_waiting` (#365), `mark_waiting` (#490) |
+| `status <game>` | `StatusData` | `game`, `service`, `reachable`, `would`, `server`, `local`, `last_synced_revision`, `local_changed`, `message`, `held`, `pending`, `push_waiting` (#365), `mark_waiting` (#490), `mirror` (X3: `null`, or the second cloud's `service`, `user`, `signed_in`) |
 | `remark` | `RemarkData` | `outcome` (#504) |
-| `status` (no game) | built in `cli.rs` | `configured`, `service`, `account`; no network |
+| `status` (no game) | built in `cli.rs` | `configured`, `service`, `account`, `mirror` (X3: `null`, or the second cloud's `service`, `user`, `signed_in`); no network |
 | `sign-out` | built in `cli.rs` | `{}` |
 | `sync-off` | built in `cli.rs` | `{}` |
 | `history` | `HistoryData` | `game`, `current`, `entries[]` (entry, device, time, current, card) |
@@ -418,7 +418,7 @@ Values:
 | `answer.kind`, `PendingChoice.kind` | `conflict` · `held` |
 | `answer.answer`, `PendingChoice.answer` | `keep_server` · `keep_local` · `play_anyway` · `wait`: underscores in JSON, hyphens on the command line (`keep-server`) |
 
-Nullable: in `pull` and `push`, `revision`, `server`, `local`, `backup`, `held`, `server_card`, `local_card`, `safety_copy` (`held` is set only with `action: held`); in `status`, `server`, `local`, `last_synced_revision`, `held`, `pending`; `Side.revision`; `Card.playtime_secs`, `place`, `picture`; `history.entries[].card`; `repair.markers[].entry` and `set_aside`, `repair.claim_recovery`; `restore.backup`, `restore.safety_copy`; `SignInPrompt.code` (Dropbox shows its code on the sign-in page); `where.games[].held` and `server`; `install-wrap.changed[].before` and `after`; `launch-option.before` and `after`; `PendingChoice.server`, `local`, both cards, `held`, `answer`.
+Nullable: in `pull` and `push`, `revision`, `server`, `local`, `backup`, `held`, `server_card`, `local_card`, `safety_copy` (`held` is set only with `action: held`); in `status`, `server`, `local`, `last_synced_revision`, `held`, `pending`, `mirror` (the per-game and global forms); `Side.revision`; `Card.playtime_secs`, `place`, `picture`; `history.entries[].card`; `repair.markers[].entry` and `set_aside`, `repair.claim_recovery`; `restore.backup`, `restore.safety_copy`; `SignInPrompt.code` (Dropbox shows its code on the sign-in page); `where.games[].held` and `server`; `install-wrap.changed[].before` and `after`; `launch-option.before` and `after`; `PendingChoice.server`, `local`, both cards, `held`, `answer`.
 
 A `pull` answer:
 
