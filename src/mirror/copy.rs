@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// What `copy_entry` did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,7 +130,7 @@ fn copy_file(
 ) -> Result<()> {
     // One file per call, so two copies into the same scratch folder (one process, many threads)
     // never write the same name; the guard removes it whatever the outcome.
-    static NEXT: AtomicU64 = AtomicU64::new(0);
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
     let scratch_path = ScratchFile(scratch.join(format!(
         "{}-{}",
         hash_bytes(relative.as_bytes()),
