@@ -26,6 +26,7 @@ pub mod local;
 pub mod lock;
 pub mod ludusavi;
 pub mod manifest;
+pub mod mirror;
 pub mod oauth;
 pub mod panel;
 pub mod pending;

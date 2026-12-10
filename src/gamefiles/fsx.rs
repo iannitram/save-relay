@@ -85,7 +85,7 @@ fn check_name(name: &str) -> io::Result<()> {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "horizon")))]
 mod imp {
     use super::*;
     use rustix::fd::OwnedFd;
@@ -647,6 +647,81 @@ mod imp {
             return Err(io::Error::last_os_error());
         }
         Ok(free)
+    }
+
+    pub(crate) fn sync_folder(_path: &Path) {}
+}
+
+/// The 3DS (`horizon`): rustix has no support for it, and the console app never installs game
+/// files (it syncs saves through `ctr_fs`), so every operation says `Unsupported`.
+#[cfg(not(any(all(unix, not(target_os = "horizon")), windows)))]
+mod imp {
+    use super::*;
+
+    fn unsupported<T>() -> io::Result<T> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "game-file installs are not supported on this platform",
+        ))
+    }
+
+    pub(crate) struct Dir;
+
+    #[allow(clippy::unused_self)]
+    impl Dir {
+        pub(crate) fn open(_path: &Path) -> io::Result<Dir> {
+            unsupported()
+        }
+        pub(crate) fn try_clone(&self) -> io::Result<Dir> {
+            unsupported()
+        }
+        pub(crate) fn sub(&self, _name: &str, _create: bool) -> io::Result<Dir> {
+            unsupported()
+        }
+        pub(crate) fn stat(&self, _name: &str) -> io::Result<Option<Meta>> {
+            unsupported()
+        }
+        pub(crate) fn file_id(&self, _name: &str) -> io::Result<Option<FileId>> {
+            unsupported()
+        }
+        pub(crate) fn create_new(&self, _name: &str) -> io::Result<File> {
+            unsupported()
+        }
+        pub(crate) fn open_rw(&self, _name: &str, _create: bool) -> io::Result<File> {
+            unsupported()
+        }
+        pub(crate) fn open_read(&self, _name: &str) -> io::Result<File> {
+            unsupported()
+        }
+        pub(crate) fn unlink(&self, _name: &str) -> io::Result<()> {
+            unsupported()
+        }
+        pub(crate) fn remove_dir(&self, _name: &str) -> io::Result<()> {
+            unsupported()
+        }
+        pub(crate) fn names(&self) -> io::Result<Vec<String>> {
+            unsupported()
+        }
+        pub(crate) fn sync(&self) -> io::Result<()> {
+            unsupported()
+        }
+        pub(crate) fn device(&self) -> io::Result<u64> {
+            unsupported()
+        }
+        pub(crate) fn replace(&self, _from: &str, _to: &str) -> io::Result<()> {
+            unsupported()
+        }
+        pub(crate) fn publish(&self, _from: &str, _to_dir: &Dir, _to: &str) -> io::Result<()> {
+            unsupported()
+        }
+    }
+
+    pub(crate) fn nlink(_file: &File) -> io::Result<u64> {
+        unsupported()
+    }
+
+    pub(crate) fn free_bytes(_path: &Path) -> io::Result<u64> {
+        unsupported()
     }
 
     pub(crate) fn sync_folder(_path: &Path) {}
