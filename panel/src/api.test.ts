@@ -2,8 +2,8 @@ import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import type {
   Action, AnswerData, Card, Counts, Decision, Envelope, ErrorBody, Held, HistoryData,
-  HistoryEntry, PendingChoice, PictureData, RestoreData, Side, SignInPrompt, StatusData,
-  SyncReport, WhereData, WhereGame, WhichData, SteamGame, SteamGamesData,
+  HistoryEntry, MirrorGame, MirrorStatus, PendingChoice, PictureData, RestoreData, Side,
+  SignInPrompt, StatusData, SyncReport, WhereData, WhereGame, WhichData, SteamGame, SteamGamesData,
   InstallWrapApp, InstallWrapData, LaunchOptionData,
   InstallWrapSkipped,
 } from "./api.ts";
@@ -19,11 +19,11 @@ const card = { format: true, device: true, time: true, playtime_secs: true, plac
 const counts = { uploaded: true, downloaded: true, deleted: true } satisfies Keys<Counts>;
 const pending = { format: true, game: true, kind: true, server: true, local: true, server_card: true, local_card: true, held: true, time: true, answer: true } satisfies Keys<PendingChoice>;
 const entry = { entry: true, device: true, time: true, current: true, card: true } satisfies Keys<HistoryEntry>;
-const whereGame = { game: true, held: true, server: true } satisfies Keys<WhereGame>;
-const report = { game: true, action: true, revision: true, server: true, local: true, backup: true, counts: true, message: true, held: true, server_card: true, local_card: true } satisfies Keys<SyncReport>;
-const status = { game: true, service: true, reachable: true, would: true, server: true, local: true, last_synced_revision: true, local_changed: true, message: true, held: true, pending: true } satisfies Keys<StatusData>;
+const whereGame = { game: true, held: true, server: true, safety_copies: true } satisfies Keys<WhereGame>;
+const report = { game: true, action: true, revision: true, server: true, local: true, backup: true, counts: true, message: true, held: true, server_card: true, local_card: true, safety_copy: true } satisfies Keys<SyncReport>;
+const status = { game: true, service: true, reachable: true, would: true, server: true, local: true, last_synced_revision: true, local_changed: true, message: true, held: true, pending: true, push_waiting: true, mark_waiting: true } satisfies Keys<StatusData>;
 const history = { game: true, current: true, entries: true } satisfies Keys<HistoryData>;
-const restore = { game: true, entry: true, revision: true, new_entry: true, backup: true, counts: true, message: true } satisfies Keys<RestoreData>;
+const restore = { game: true, entry: true, revision: true, new_entry: true, backup: true, counts: true, message: true, safety_copy: true } satisfies Keys<RestoreData>;
 const where = { games: true } satisfies Keys<WhereData>;
 const which = { app_id: true, game: true, name: true, saves_dir: true, include: true, source: true, message: true } satisfies Keys<WhichData>;
 const steamGame = { app_id: true, name: true, steam_cloud: true, saves: true, wrapped: true } satisfies Keys<SteamGame>;
@@ -35,6 +35,8 @@ const launchOption = { app_id: true, before: true, after: true } satisfies Keys<
 const answer = { game: true, kind: true, answer: true, message: true } satisfies Keys<AnswerData>;
 const picture = { path: true, bytes: true } satisfies Keys<PictureData>;
 const prompt = { service: true, url: true, code: true, expires_at: true, message: true } satisfies Keys<SignInPrompt>;
+const mirrorGame = { game: true, verdict: true } satisfies Keys<MirrorGame>;
+const mirrorStatus = { primary: true, secondary: true, games: true, pending: true } satisfies Keys<MirrorStatus>;
 const errorBody = { code: true, message: true } satisfies Keys<ErrorBody>;
 
 const ACTIONS: Action[] = ["noop", "adopted", "pulled", "pushed", "offline", "deferred", "conflict", "held"];
@@ -115,6 +117,10 @@ function checkData(name: string, command: string, d: any) {
     case "answer": exact(name, d, answer); break;
     case "picture": exact(name, d, picture); break;
     case "setup": exact(name, d, prompt); break;
+    case "mirror-status":
+      exact(name, d, mirrorStatus);
+      for (const game of d.games) exact(name, game, mirrorGame);
+      break;
     default: throw new Error(`${name}: no type for ${command}`);
   }
 }

@@ -692,3 +692,34 @@ fn usage_covers_all_commands() {
         assert!(text.contains(word), "usage text missing {word}");
     }
 }
+
+/// Owner ruling 2026-12-05 (#364): `push --checkpoint` is the background push that keeps the mark.
+#[test]
+fn push_checkpoint_parses_as_its_own_command() {
+    let want = Command::Checkpoint {
+        game: game("witcher-3", Some("m.json"), None),
+        resolve: None,
+    };
+    assert_eq!(
+        p("push witcher-3 --checkpoint --manifest m.json"),
+        ok(want, false)
+    );
+    let want = Command::Checkpoint {
+        game: game("witcher-3", None, Some("saves")),
+        resolve: None,
+    };
+    assert_eq!(
+        p("push --json witcher-3 --saves-dir saves --checkpoint"),
+        ok(want, true)
+    );
+    assert_eq!(
+        p("push witcher-3"),
+        ok(
+            Command::Push {
+                game: game("witcher-3", None, None),
+                resolve: None,
+            },
+            false
+        )
+    );
+}

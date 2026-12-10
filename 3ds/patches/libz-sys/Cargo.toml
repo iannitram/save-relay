@@ -1,0 +1,14 @@
+# From dwalker109/cloudpoint (MIT), patches/libz-sys at commit 51a71d61b107fa92ed014f0b05f8a7c006f7f851.
+# Console builds only: see 3ds/README.md.
+[package]
+name = "libz-sys"
+version = "1.1.25"
+edition = "2021"
+links = "z"
+
+[features]
+libc = []
+default = []
+
+[lib]
+name = "libz_sys"

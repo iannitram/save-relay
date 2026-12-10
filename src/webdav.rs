@@ -6,9 +6,16 @@
 
 use crate::error::{Error, Result};
 use crate::remote::RemoteEntry;
+use quick_xml::escape::resolve_predefined_entity;
 use quick_xml::events::Event;
 use quick_xml::name::ResolveResult;
 use quick_xml::reader::NsReader;
+use zeroize::Zeroizing;
+
+mod upload;
+pub use upload::{
+    upload_folder, Uploaded, MAX_CHUNK, MAX_CHUNKS, MIN_CHUNK, PLAIN_PUT_MAX, UPLOAD_CHUNK,
+};
 
 /// The WebDAV files URL for `user` on the Nextcloud at `server`, ending in `/`:
 /// `files_url("https://cloud.example.org/", "me")` ->
@@ -94,14 +101,14 @@ pub fn parse_propfind(xml: &str, dir_href: &str) -> Result<Vec<RemoteEntry>> {
                     continue;
                 }
                 match start.local_name().as_ref() {
-                    b"response" => {
+                    "response" => {
                         current = Some(Response::default());
                         field = None;
                     }
-                    b"href" => field = Some((Field::Href, String::new())),
-                    b"getcontentlength" => field = Some((Field::Length, String::new())),
-                    b"getetag" => field = Some((Field::Etag, String::new())),
-                    b"collection" => {
+                    "href" => field = Some((Field::Href, String::new())),
+                    "getcontentlength" => field = Some((Field::Length, String::new())),
+                    "getetag" => field = Some((Field::Etag, String::new())),
+                    "collection" => {
                         if let Some(response) = current.as_mut() {
                             response.is_dir = true;
                         }
@@ -114,12 +121,12 @@ pub fn parse_propfind(xml: &str, dir_href: &str) -> Result<Vec<RemoteEntry>> {
                     continue;
                 }
                 match start.local_name().as_ref() {
-                    b"href" => {
+                    "href" => {
                         if let Some(response) = current.as_mut() {
                             response.href = Some(String::new());
                         }
                     }
-                    b"collection" => {
+                    "collection" => {
                         if let Some(response) = current.as_mut() {
                             response.is_dir = true;
                         }
@@ -129,12 +136,28 @@ pub fn parse_propfind(xml: &str, dir_href: &str) -> Result<Vec<RemoteEntry>> {
             }
             Event::Text(text) => {
                 if let Some((_, buffer)) = field.as_mut() {
-                    buffer.push_str(&text.unescape().map_err(xml_error)?);
+                    buffer.push_str(&text.xml10_content());
+                }
+            }
+            // Since quick-xml 0.38 an entity or character reference in text is its own event.
+            Event::GeneralRef(reference) => {
+                if let Some((_, buffer)) = field.as_mut() {
+                    match reference.resolve_char_ref().map_err(xml_error)? {
+                        Some(ch) => buffer.push(ch),
+                        None => buffer.push_str(resolve_predefined_entity(&reference).ok_or_else(
+                            || {
+                                Error::Server(format!(
+                                    "the PROPFIND body has an unknown entity '&{};'",
+                                    &*reference
+                                ))
+                            },
+                        )?),
+                    }
                 }
             }
             Event::CData(text) => {
                 if let Some((_, buffer)) = field.as_mut() {
-                    buffer.push_str(&String::from_utf8_lossy(&text.into_inner()));
+                    buffer.push_str(&text.into_inner());
                 }
             }
             Event::End(end) => {
@@ -143,14 +166,14 @@ pub fn parse_propfind(xml: &str, dir_href: &str) -> Result<Vec<RemoteEntry>> {
                     continue;
                 }
                 match end.local_name().as_ref() {
-                    b"href" | b"getcontentlength" | b"getetag" => {
+                    "href" | "getcontentlength" | "getetag" => {
                         if let Some((kind, text)) = field.take() {
                             if let Some(response) = current.as_mut() {
                                 response.set(kind, &text)?;
                             }
                         }
                     }
-                    b"response" => {
+                    "response" => {
                         field = None;
                         if let Some(response) = current.take() {
                             if let Some(entry) = response.into_entry(own) {
@@ -233,7 +256,7 @@ enum Field {
 }
 
 fn is_dav(ns: &ResolveResult<'_>) -> bool {
-    matches!(ns, ResolveResult::Bound(namespace) if namespace.0 == b"DAV:")
+    matches!(ns, ResolveResult::Bound(namespace) if namespace.0 == "DAV:")
 }
 
 fn xml_error(error: impl std::fmt::Display) -> Error {
@@ -284,8 +307,13 @@ fn parent_path(path: &str) -> String {
 /// The password is never logged or put in an error message.
 pub struct WebDav {
     files_url: String,
-    auth: String,
+    auth: Zeroizing<String>,
     transport: std::sync::Arc<dyn crate::http::Transport>,
+    /// `Remote::put_file` streams a file larger than this (`Transport::send_streaming`).
+    stream_threshold: u64,
+    /// `upload_large` sends at most this many bytes in one `PUT` to a server without chunked
+    /// upload (`PLAIN_PUT_MAX`).
+    plain_put_max: u64,
 }
 
 impl WebDav {
@@ -297,24 +325,52 @@ impl WebDav {
         password: crate::creds::Secret,
         transport: std::sync::Arc<dyn crate::http::Transport>,
     ) -> WebDav {
+        // Pre-size both the `user:password` bytes and the `"Basic <b64>"` header value inside
+        // `Zeroizing` so neither reallocates an unwiped copy and both are wiped on drop (K8).
+        let mut credentials =
+            Zeroizing::new(Vec::with_capacity(user.len() + 1 + password.expose().len()));
+        credentials.extend_from_slice(user.as_bytes());
+        credentials.push(b':');
+        credentials.extend_from_slice(password.expose().as_bytes());
+        let auth = Self::basic_auth(&credentials);
+        drop(credentials);
+        drop(password);
         WebDav {
             files_url: files_url.to_string(),
-            auth: "Basic ".to_string()
-                + &Self::b64(format!("{}:{}", user, password.expose()).as_bytes()),
+            auth,
             transport,
+            stream_threshold: crate::remote::STREAM_THRESHOLD,
+            plain_put_max: PLAIN_PUT_MAX,
         }
     }
 
-    fn b64(bytes: &[u8]) -> String {
+    /// `Remote::put_file` streams a file over `threshold` bytes in one PUT instead of holding
+    /// it in memory; tests pass a few bytes.
+    pub fn with_stream_threshold(mut self, threshold: u64) -> WebDav {
+        self.stream_threshold = threshold;
+        self
+    }
+
+    /// `upload_large` refuses a file over `max` bytes on a server without chunked upload
+    /// instead of `PLAIN_PUT_MAX`; tests pass a few bytes.
+    pub fn with_plain_put_max(mut self, max: u64) -> WebDav {
+        self.plain_put_max = max;
+        self
+    }
+
+    fn basic_auth(bytes: &[u8]) -> Zeroizing<String> {
+        const PREFIX: &str = "Basic ";
         const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut result = String::new();
+        let encoded_len = bytes.len().div_ceil(3) * 4;
+        let mut result = Zeroizing::new(String::with_capacity(PREFIX.len() + encoded_len));
+        result.push_str(PREFIX);
         let mut i = 0;
 
         while i < bytes.len() {
             let mut bits = 0u32;
             let mut bit_count = 0;
 
-            // Take up to 3 bytes (224 bits) and shift them into the bits variable
+            // Take up to 3 bytes (24 bits) and shift them into the bits variable
             for j in 0..3 {
                 if i + j < bytes.len() {
                     bits |= (bytes[i + j] as u32) << (16 - j * 8);
@@ -335,12 +391,46 @@ impl WebDav {
             i += 3;
         }
 
+        debug_assert_eq!(result.len(), PREFIX.len() + encoded_len);
         result
     }
 
     fn url(&self, path: &str) -> String {
         let encoded = encode_path(path);
         format!("{}{}", self.files_url, encoded)
+    }
+
+    /// The request for `method` on `path`: Basic auth, then `headers`.
+    fn build(&self, method: &str, path: &str, headers: &[(&str, String)]) -> crate::http::Request {
+        let url = self.url(path);
+        let mut request = crate::http::Request::new(method, &url);
+        request = request.header("Authorization", &self.auth);
+        for (name, value) in headers {
+            request = request.header(name, value);
+        }
+        request
+    }
+
+    /// Send with `max` as the answer's bound (`http::MAX_ANSWER_BYTES` when `None`); an answer
+    /// past it is `Error::TooLarge` (K5).
+    fn request_bounded(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, String)],
+        body: Vec<u8>,
+        max: Option<usize>,
+    ) -> Result<crate::http::Response> {
+        let mut request = self.build(method, path, headers);
+        if !body.is_empty() {
+            request = request.body(body);
+        }
+        let max = max.unwrap_or(crate::http::MAX_ANSWER_BYTES);
+        self.transport
+            .send(&request.max_response_bytes(max))
+            .map_err(|error| {
+                crate::http::too_large(error, &format!("the answer to {method} {path}"), max as u64)
+            })
     }
 
     fn request(
@@ -350,16 +440,7 @@ impl WebDav {
         headers: &[(&str, String)],
         body: Vec<u8>,
     ) -> Result<crate::http::Response> {
-        let url = self.url(path);
-        let mut request = crate::http::Request::new(method, &url);
-        request = request.header("Authorization", &self.auth);
-        for (name, value) in headers {
-            request = request.header(name, value);
-        }
-        if !body.is_empty() {
-            request = request.body(body);
-        }
-        self.transport.send(&request)
+        self.request_bounded(method, path, headers, body, None)
     }
 
     /// COPY or MOVE `from` to `to` with `Overwrite: F`. Only the answers that differ from the
@@ -393,6 +474,16 @@ impl WebDav {
         ok: &[u16],
     ) -> Result<crate::http::Response> {
         let response = self.request(method, path, headers, body)?;
+        Self::judge(method, path, response, ok)
+    }
+
+    /// `response` when its status is in `ok`, else the error `send` documents.
+    fn judge(
+        method: &str,
+        path: &str,
+        response: crate::http::Response,
+        ok: &[u16],
+    ) -> Result<crate::http::Response> {
         if ok.contains(&response.status) {
             Ok(response)
         } else {
@@ -430,7 +521,9 @@ impl crate::remote::Remote for WebDav {
     }
 
     fn get(&self, path: &str) -> Result<(Vec<u8>, String)> {
-        let response = self.send("GET", path, &[], vec![], &[200])?;
+        let response =
+            self.request_bounded("GET", path, &[], vec![], Some(crate::remote::MAX_GET_BYTES))?;
+        let response = Self::judge("GET", path, response, &[200])?;
         let etag = response
             .header_value("ETag")
             .ok_or_else(|| Error::Server(format!("GET {}: no ETag", path)))?
@@ -438,25 +531,62 @@ impl crate::remote::Remote for WebDav {
         Ok((response.body, etag))
     }
 
+    fn get_to(&self, path: &str, out: &mut dyn std::io::Write, max: u64) -> Result<String> {
+        let request = self
+            .build("GET", path, &[])
+            .max_response_bytes(crate::http::ERROR_BODY_BYTES);
+        let response = self
+            .transport
+            .send_to(&request, out, max)
+            .map_err(|error| crate::http::too_large(error, path, max))?;
+        let response = Self::judge("GET", path, response, &[200])?;
+        Ok(response
+            .header_value("ETag")
+            .ok_or_else(|| Error::Server(format!("GET {}: no ETag", path)))?
+            .to_string())
+    }
+
     fn put(&self, path: &str, bytes: &[u8], pre: &crate::remote::Precondition) -> Result<String> {
-        let headers: Vec<(&str, String)> = match pre {
-            crate::remote::Precondition::Any => vec![],
-            crate::remote::Precondition::Match(etag) => vec![("If-Match", etag.clone())],
-            crate::remote::Precondition::Absent => vec![("If-None-Match", "*".to_string())],
-        };
-        let response = self.send("PUT", path, &headers, bytes.to_vec(), &[200, 201, 204])?;
-        if let Some(etag) = response.header_value("ETag") {
-            return Ok(etag.to_string());
+        let response = self.send(
+            "PUT",
+            path,
+            &Self::put_headers(pre),
+            bytes.to_vec(),
+            &[200, 201, 204],
+        )?;
+        self.put_etag(path, response)
+    }
+
+    fn put_file(
+        &self,
+        path: &str,
+        source: &mut dyn crate::remote::ReadSeek,
+        len: u64,
+        pre: &crate::remote::Precondition,
+    ) -> Result<String> {
+        if len <= self.stream_threshold {
+            let bytes = crate::remote::read_whole(source, len)?;
+            return self.put(path, &bytes, pre);
         }
-        // Some WebDAV servers omit ETag from a successful PUT response. Read the properties
-        // back from the containing collection to obtain the canonical ETag.
-        let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
-        let name = path.rsplit('/').next().unwrap_or(path);
-        self.list(parent)?
-            .into_iter()
-            .find(|entry| !entry.is_dir && entry.name == name)
-            .and_then(|entry| entry.etag)
-            .ok_or_else(|| Error::Server(format!("PUT {path}: no ETag after PROPFIND")))
+        source.seek(std::io::SeekFrom::Start(0))?;
+        let request = self
+            .build("PUT", path, &Self::put_headers(pre))
+            .max_response_bytes(crate::http::MAX_ANSWER_BYTES);
+        let response = self
+            .transport
+            .send_streaming(&request, source, len)
+            .map_err(|error| match error {
+                // Preserve a request-body refusal (e.g. a non-streaming transport past 256 MiB)
+                // instead of rewriting it as an oversized response.
+                Error::TooLarge(_) => error,
+                other => crate::http::too_large(
+                    other,
+                    &format!("the answer to PUT {path}"),
+                    crate::http::MAX_ANSWER_BYTES as u64,
+                ),
+            })?;
+        let response = Self::judge("PUT", path, response, &[200, 201, 204])?;
+        self.put_etag(path, response)
     }
     fn mkcol(&self, dir: &str) -> Result<()> {
         self.send("MKCOL", dir, &[], vec![], &[201, 405])?;
@@ -477,5 +607,177 @@ impl crate::remote::Remote for WebDav {
     /// there `If-Match` alone already refuses a stale push; the claim is an extra guard.
     fn needs_rev_marker(&self) -> bool {
         true
+    }
+}
+
+impl WebDav {
+    fn put_headers(pre: &crate::remote::Precondition) -> Vec<(&'static str, String)> {
+        match pre {
+            crate::remote::Precondition::Any => vec![],
+            crate::remote::Precondition::Match(etag) => vec![("If-Match", etag.clone())],
+            crate::remote::Precondition::Absent => vec![("If-None-Match", "*".to_string())],
+        }
+    }
+
+    /// The etag of a PUT that succeeded: its `ETag` header, else read back from the folder.
+    fn put_etag(&self, path: &str, response: crate::http::Response) -> Result<String> {
+        if let Some(etag) = response.header_value("ETag") {
+            return Ok(etag.to_string());
+        }
+        // Some WebDAV servers omit ETag from a successful PUT response. Read the properties
+        // back from the containing collection to obtain the canonical ETag.
+        let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+        let name = path.rsplit('/').next().unwrap_or(path);
+        crate::remote::Remote::list(self, parent)?
+            .into_iter()
+            .find(|entry| !entry.is_dir && entry.name == name)
+            .and_then(|entry| entry.etag)
+            .ok_or_else(|| Error::Server(format!("PUT {path}: no ETag after PROPFIND")))
+    }
+}
+
+/// A strong entity tag as the server sent it (`"abc"`), or `None` for a missing, empty or weak
+/// (`W/"abc"`) one. A weak tag may stay the same across byte-different versions, so it is never
+/// an identity: no `If-Match`, and the download leans on the manifest's size (the
+/// `Content-Range` total) and the final SHA-256 alone.
+pub fn strong_etag(value: Option<&str>) -> Option<String> {
+    let value = value?.trim();
+    (value.len() >= 2 && value.starts_with('"') && value.ends_with('"')).then(|| value.to_string())
+}
+
+impl WebDav {
+    /// A game-file GET: `Accept-Encoding: identity`, the answer bounded to `max` bytes, with
+    /// `extra` headers. 401/403 is `AuthFailed`, 404 is `NotFound(path)`, 412 is
+    /// `RemoteRevised`, 429 and 5xx are `Server("webdav <status>")` (retryable), and a body
+    /// past `max` is `over_bound`'s `RangeUnsupported`. Any other status is returned for the
+    /// caller to judge. No response text reaches an error.
+    fn game_get(
+        &self,
+        path: &str,
+        extra: &[(&str, String)],
+        max: usize,
+    ) -> Result<crate::http::Response> {
+        let mut request = crate::http::Request::new("GET", &self.url(path))
+            .header("Authorization", &self.auth)
+            .header("Accept-Encoding", "identity")
+            .max_response_bytes(max);
+        for (name, value) in extra {
+            request = request.header(name, value);
+        }
+        let response = self
+            .transport
+            .send(&request)
+            .map_err(|error| crate::gamefiles::over_bound(error, path))?;
+        match response.status {
+            401 | 403 => Err(Error::AuthFailed),
+            404 => Err(Error::NotFound(path.to_string())),
+            412 => Err(Error::RemoteRevised(format!(
+                "{path} has another ETag on the server now"
+            ))),
+            status @ (429 | 500..=599) => Err(Error::Server(format!("webdav {status}"))),
+            _ => Ok(response),
+        }
+    }
+}
+
+/// Game files from the account's WebDAV files root (docs/assets.md): a plain GET for the
+/// manifest and `GET` with `Range: bytes=start-end` for payload chunks. The identity of a file
+/// is its strong `ETag`; a resumed or later chunk sends it as `If-Match`, so the server answers
+/// 412 (`remote_changed`, retryable from the start of that file) rather than another version's
+/// bytes. A 200 to a range, a 416, a multipart or encoded answer, or a body longer than asked
+/// is judged by `engine::validate` (or refused by the response bound) as `range_unsupported`;
+/// an unbounded body is never read.
+impl crate::gamefiles::GameSource for WebDav {
+    fn service(&self) -> &'static str {
+        "nextcloud"
+    }
+
+    fn read_bounded(&self, path: &str, max: usize) -> Result<Vec<u8>> {
+        crate::gamefiles::check_file_path(path)?;
+        let max = max.min(crate::gamefiles::MANIFEST_MAX_BYTES);
+        let response = self
+            .game_get(path, &[], max)
+            .map_err(|error| crate::gamefiles::over_manifest_bound(error, path, max))?;
+        match response.status {
+            200 => Ok(response.body),
+            status => Err(Error::Server(format!("webdav {status} for {path}"))),
+        }
+    }
+
+    fn fetch(&self, path: &str, start: u64, len: u64) -> Result<crate::gamefiles::RangeAnswer> {
+        self.fetch_matching(path, start, len, None)
+    }
+
+    fn fetch_matching(
+        &self,
+        path: &str,
+        start: u64,
+        len: u64,
+        expected: Option<&str>,
+    ) -> Result<crate::gamefiles::RangeAnswer> {
+        crate::gamefiles::check_file_path(path)?;
+        let end = crate::gamefiles::range_end(start, len)?;
+        let mut extra = vec![("Range", format!("bytes={start}-{end}"))];
+        // Only a strong tag binds the bytes; a weak one is never sent or kept.
+        if let Some(tag) = strong_etag(expected) {
+            extra.push(("If-Match", tag));
+        }
+        let response = self.game_get(path, &extra, crate::gamefiles::range_response_bound(len))?;
+        match response.status {
+            200 | 206 | 416 => {}
+            status => return Err(Error::Server(format!("webdav {status} for {path}"))),
+        }
+        let header = |name: &str| response.header_value(name).map(str::to_string);
+        Ok(crate::gamefiles::RangeAnswer {
+            status: response.status,
+            content_range: header("Content-Range"),
+            content_encoding: header("Content-Encoding"),
+            content_type: header("Content-Type"),
+            identity: strong_etag(response.header_value("ETag")),
+            body: response.body,
+        })
+    }
+}
+
+#[cfg(test)]
+mod wipe_tests {
+    use super::*;
+
+    struct NoopTransport;
+    impl crate::http::Transport for NoopTransport {
+        fn send(&self, _: &crate::http::Request) -> Result<crate::http::Response> {
+            unreachable!("wipe test does not send requests")
+        }
+    }
+
+    fn assert_wipes_on_drop<T: zeroize::ZeroizeOnDrop>(_: &T) {}
+
+    #[test]
+    fn webdav_auth_is_zeroizing_and_pre_sized() {
+        let transport: std::sync::Arc<dyn crate::http::Transport> =
+            std::sync::Arc::new(NoopTransport);
+        for (user, password, want) in [
+            ("alex", "s3cret", "Basic YWxleDpzM2NyZXQ="),
+            ("u", "p", "Basic dTpw"),
+            (
+                "alice",
+                "long-app-password-for-nextcloud-12345",
+                "Basic YWxpY2U6bG9uZy1hcHAtcGFzc3dvcmQtZm9yLW5leHRjbG91ZC0xMjM0NQ==",
+            ),
+        ] {
+            let dav = WebDav::new(
+                "https://cloud.test/remote.php/dav/files/alex/",
+                user,
+                crate::creds::Secret::new(password),
+                transport.clone(),
+            );
+            assert_wipes_on_drop(&dav.auth);
+            assert_eq!(dav.auth.as_str(), want);
+            assert_eq!(
+                dav.auth.capacity(),
+                dav.auth.len(),
+                "Basic auth header must be pre-sized without reallocation"
+            );
+        }
     }
 }

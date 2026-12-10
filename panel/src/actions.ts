@@ -1,7 +1,7 @@
 // What the views ask the Bridge to do. Plain async functions, so tests drive them with a fake
 // Bridge. Each returns the envelope's data, or throws `PanelError` with the error's message.
 
-import type { Answer, AnswerData, Envelope, RestoreData, SignInPrompt, SyncReport } from "./api.ts";
+import type { Answer, AnswerData, Envelope, RestoreData, SetupData, SignInPrompt, SyncReport } from "./api.ts";
 import type { ApiArgs, ApiCommand, Bridge } from "./bridge.ts";
 
 export class PanelError extends Error {
@@ -53,4 +53,15 @@ export function restore(bridge: Bridge, game: string, entry: string): Promise<Re
 /** Google Drive or Dropbox sign-in, as the prompt to show (`setup --no-browser`). */
 export function signIn(bridge: Bridge, service: "gdrive" | "dropbox"): Promise<SignInPrompt> {
   return call<SignInPrompt>(bridge, "setup", { service, "no-browser": true });
+}
+
+/** Complete the sign-in `signIn` started (`setup --finish`): Google waits until the person has
+ * entered the code on their phone; Dropbox needs the `code` its page showed, which the bridge
+ * sends to standard input. */
+export function finishSignIn(
+  bridge: Bridge,
+  service: "gdrive" | "dropbox",
+  code?: string,
+): Promise<SetupData> {
+  return call<SetupData>(bridge, "setup", { service, finish: true, ...(code === undefined ? {} : { code }) });
 }

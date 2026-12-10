@@ -1,0 +1,14 @@
+Executable=/work/dist/save-relay
+Identifier=save-relay
+Format=Mach-O thin (arm64)
+CodeDirectory v=20500 size=38750 flags=0x10000(runtime) hashes=1206+2 location=embedded
+Signature size=9045
+Authority=Developer ID Application: Example Developer (EXAMPLE123)
+Authority=Developer ID Certification Authority
+Authority=Apple Root CA
+Timestamp=5 Dec 2026 at 12:00:00
+Info.plist=not bound
+TeamIdentifier=EXAMPLE123
+Runtime Version=27.2.0
+Sealed Resources=none
+Internal requirements count=1 size=172

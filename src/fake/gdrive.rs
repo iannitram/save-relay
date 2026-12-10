@@ -4,7 +4,9 @@ use crate::error::{Error, Result};
 use crate::fake::{DEVICE_CODE, REFRESH_TOKEN};
 use crate::gdrive::FOLDER_MIME;
 use crate::http::{Request, Response, Transport};
+use md5::{Digest, Md5};
 use serde_json::{json, Value};
+use sha2::Sha256;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard};
 
@@ -18,6 +20,9 @@ const CLOCK_START: u64 = 1793476260;
 const ACCOUNT_EMAIL: &str = "fake@example.com";
 /// Drive's token endpoint (`oauth::GOOGLE.token_url`).
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+
+/// Google's revocation endpoint (`oauth::GOOGLE.revoke_url`).
+const REVOKE_URL: &str = "https://oauth2.googleapis.com/revoke";
 
 /// Google's device-code endpoint (`oauth::GOOGLE.device_url`).
 const DEVICE_URL: &str = "https://oauth2.googleapis.com/device/code";
@@ -79,6 +84,19 @@ struct IssuedToken {
     expired: bool,
 }
 
+/// A resumable upload begun by `files.create` or `files.update` with `uploadType=resumable`:
+/// what to do with the bytes once all `total` of them are in.
+#[derive(Debug, Clone)]
+struct Resumable {
+    /// `None` for a create, the file id for an update.
+    target: Option<String>,
+    /// The update's query (`addParents`, ...), kept for the final step.
+    query: BTreeMap<String, String>,
+    metadata: Value,
+    total: u64,
+    received: Vec<u8>,
+}
+
 /// Where the next page of one `files.list` q starts.
 #[derive(Debug, Clone)]
 struct Cursor {
@@ -94,6 +112,18 @@ struct Inner {
     requests: Vec<String>,
     tokens: BTreeMap<String, IssuedToken>,
     cursors: BTreeMap<String, Cursor>,
+    /// Open resumable uploads by `upload_id`.
+    uploads: BTreeMap<String, Resumable>,
+    /// A lost session answers 410 Gone instead of 404 Not Found.
+    gone_uploads: bool,
+    /// The next resumable PUT accepts only this many bytes of its body, as when Drive takes
+    /// part of a chunk.
+    partial_chunk: Option<usize>,
+    /// Flip the first stored byte of the next completed upload, for the checksum test.
+    corrupt_next_upload: bool,
+    /// The next file metadata answer leaves out `sha256Checksum`, so a reader must fall back.
+    omit_sha256: bool,
+    next_upload: u64,
     next_file: u64,
     next_generated: u64,
     next_token: u64,
@@ -119,6 +149,12 @@ impl Default for Inner {
             requests: Vec::new(),
             tokens: BTreeMap::new(),
             cursors: BTreeMap::new(),
+            uploads: BTreeMap::new(),
+            gone_uploads: false,
+            partial_chunk: None,
+            corrupt_next_upload: false,
+            omit_sha256: false,
+            next_upload: 1,
             next_file: 1,
             next_generated: 1,
             next_token: 1,
@@ -466,6 +502,29 @@ fn node_json(node: &Node) -> Value {
     object
 }
 
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// `node_json`, with the checksums a `fields` query named. Drive sends `md5Checksum` and
+/// `sha256Checksum` only when asked for them.
+fn node_json_fields(node: &Node, fields: Option<&str>, omit_sha256: bool) -> Value {
+    let mut object = node_json(node);
+    if node.is_dir {
+        return object;
+    }
+    let wanted = |name: &str| {
+        fields.is_some_and(|fields| fields.split(',').any(|field| field.trim() == name))
+    };
+    if wanted("md5Checksum") {
+        object["md5Checksum"] = json!(hex(&Md5::digest(&node.bytes)));
+    }
+    if wanted("sha256Checksum") && !omit_sha256 {
+        object["sha256Checksum"] = json!(hex(&Sha256::digest(&node.bytes)));
+    }
+    object
+}
+
 fn error_response(status: u16, reason: &str, message: &str) -> Response {
     Response::new(
         status,
@@ -490,6 +549,10 @@ fn bad_request(message: &str) -> Response {
 
 fn not_found(id: &str) -> Response {
     error_response(404, "notFound", &format!("File not found: {id}."))
+}
+
+fn gone(id: &str) -> Response {
+    error_response(410, "gone", &format!("Upload session gone: {id}."))
 }
 
 fn conflict_id(id: &str) -> Response {
@@ -625,6 +688,16 @@ impl Inner {
             .collect();
         children.sort_by_key(|node| node.seq);
         children.into_iter().map(|node| node.id.clone()).collect()
+    }
+
+    fn handle_revoke(&mut self, request: &Request) -> Response {
+        let body = String::from_utf8_lossy(&request.body);
+        let fields = form_fields(&body);
+        if fields.get("token").map(String::as_str) == Some(REFRESH_TOKEN) {
+            self.revoked = true;
+            return Response::new(200, "{}");
+        }
+        Response::new(400, json!({"error": "invalid_token"}).to_string())
     }
 
     fn handle_token(&mut self, request: &Request) -> Response {
@@ -791,6 +864,12 @@ impl Inner {
             .map(str::to_string);
         let multipart =
             content_type.starts_with("multipart/") || upload_type.as_deref() == Some("multipart");
+        if upload_type.as_deref() == Some("resumable") {
+            return match parse_json_body(request) {
+                Ok(metadata) => self.begin_resumable(None, BTreeMap::new(), metadata, request),
+                Err(response) => response,
+            };
+        }
         let (metadata, content) = if multipart {
             match parse_multipart(request) {
                 Ok(parts) => parts,
@@ -802,6 +881,10 @@ impl Inner {
                 Err(response) => return response,
             }
         };
+        self.create_node(metadata, content)
+    }
+
+    fn create_node(&mut self, metadata: Value, content: Vec<u8>) -> Response {
         let id = match metadata.get("id") {
             Some(value) => match value.as_str() {
                 Some(id) if !id.is_empty() => id.to_string(),
@@ -881,11 +964,15 @@ impl Inner {
             }
             return Response::new(200, node.bytes.clone()).header("Content-Type", &node.mime_type);
         }
-        Response::new(200, node_json(node).to_string())
+        let fields = query.get("fields").map(String::as_str);
+        Response::new(
+            200,
+            node_json_fields(node, fields, self.omit_sha256).to_string(),
+        )
     }
 
     fn update(&mut self, id: &str, request: &Request) -> Response {
-        let mut node = match self.nodes.get(id) {
+        let node = match self.nodes.get(id) {
             Some(node) => node.clone(),
             None => return not_found(id),
         };
@@ -896,6 +983,14 @@ impl Inner {
         let query = query_fields(&request.url);
         let upload_type = query.get("uploadType").map(String::as_str);
         let multipart = content_type.starts_with("multipart/") || upload_type == Some("multipart");
+        if upload_type == Some("resumable") {
+            return match parse_json_body(request) {
+                Ok(metadata) => {
+                    self.begin_resumable(Some(id.to_string()), query.clone(), metadata, request)
+                }
+                Err(response) => response,
+            };
+        }
         let (metadata, content) = if multipart {
             match parse_multipart(request) {
                 Ok((metadata, content)) => (metadata, Some(content)),
@@ -909,6 +1004,18 @@ impl Inner {
                 Err(response) => return response,
             }
         };
+        self.update_node(node, &query, metadata, content)
+    }
+
+    fn update_node(
+        &mut self,
+        mut node: Node,
+        query: &BTreeMap<String, String>,
+        metadata: Value,
+        content: Option<Vec<u8>>,
+    ) -> Response {
+        let id = node.id.clone();
+        let id = id.as_str();
         if let Some(value) = metadata.get("name") {
             match value.as_str() {
                 Some(name) => node.name = name.to_string(),
@@ -970,6 +1077,113 @@ impl Inner {
             200,
             node_json(self.nodes.get(id).expect("just updated")).to_string(),
         )
+    }
+
+    /// Open a resumable upload: 200 with its session URL in `Location`, as Drive answers.
+    fn begin_resumable(
+        &mut self,
+        target: Option<String>,
+        query: BTreeMap<String, String>,
+        metadata: Value,
+        request: &Request,
+    ) -> Response {
+        let total = match request
+            .header_value("X-Upload-Content-Length")
+            .and_then(|value| value.trim().parse::<u64>().ok())
+        {
+            Some(total) => total,
+            None => return bad_request("fake drive: a resumable upload needs its length"),
+        };
+        let upload_id = format!("upload-{}", self.next_upload);
+        self.next_upload += 1;
+        let base = request.url.split('?').next().unwrap_or("");
+        let location = format!("{base}?uploadType=resumable&upload_id={upload_id}");
+        self.uploads.insert(
+            upload_id,
+            Resumable {
+                target,
+                query,
+                metadata,
+                total,
+                received: Vec::new(),
+            },
+        );
+        Response::new(200, "").header("Location", &location)
+    }
+
+    /// One `PUT` to a resumable session: `Content-Range: bytes a-b/total` with the bytes from
+    /// what the session holds on, or `bytes */total` to ask. Not done yet: 308 with
+    /// `Range: bytes=0-<last>` (none while empty). Done: the create's or update's answer.
+    fn resumable_put(&mut self, upload_id: &str, request: &Request) -> Response {
+        let Some(mut upload) = self.uploads.remove(upload_id) else {
+            return if self.gone_uploads {
+                gone(upload_id)
+            } else {
+                not_found(upload_id)
+            };
+        };
+        let range = request.header_value("Content-Range").unwrap_or("").trim();
+        let Some(spec) = range.strip_prefix("bytes ") else {
+            self.uploads.insert(upload_id.to_string(), upload);
+            return bad_request("fake drive: a resumable PUT needs Content-Range");
+        };
+        let (span, total) = spec.split_once('/').unwrap_or((spec, ""));
+        if total.parse::<u64>().ok() != Some(upload.total) {
+            self.uploads.insert(upload_id.to_string(), upload);
+            return bad_request("fake drive: the total does not match the upload");
+        }
+        if span != "*" {
+            let start = span
+                .split_once('-')
+                .and_then(|(start, _)| start.parse::<u64>().ok());
+            match start {
+                Some(start) if start as usize == upload.received.len() => {
+                    if upload.received.len() as u64 + request.body.len() as u64 > upload.total {
+                        self.uploads.insert(upload_id.to_string(), upload);
+                        return bad_request("fake drive: a chunk out of place");
+                    }
+                    // A test may ask Drive to confirm only part of this chunk.
+                    let body = match self.partial_chunk.take() {
+                        Some(limit) if limit < request.body.len() => &request.body[..limit],
+                        _ => &request.body,
+                    };
+                    upload.received.extend_from_slice(body);
+                }
+                // A retried chunk whose bytes already landed: Drive says what it holds.
+                Some(start)
+                    if (start as usize) < upload.received.len()
+                        && upload.received[start as usize..].starts_with(&request.body) => {}
+                _ => {
+                    self.uploads.insert(upload_id.to_string(), upload);
+                    return bad_request("fake drive: a chunk out of place");
+                }
+            }
+        }
+        if (upload.received.len() as u64) < upload.total {
+            let mut response = Response::new(308, "");
+            if !upload.received.is_empty() {
+                response =
+                    response.header("Range", &format!("bytes=0-{}", upload.received.len() - 1));
+            }
+            self.uploads.insert(upload_id.to_string(), upload);
+            return response;
+        }
+        if self.corrupt_next_upload {
+            self.corrupt_next_upload = false;
+            if let Some(byte) = upload.received.first_mut() {
+                *byte ^= 0xff;
+            }
+        }
+        match upload.target {
+            None => self.create_node(upload.metadata, upload.received),
+            Some(id) => match self.nodes.get(&id) {
+                Some(node) => {
+                    let node = node.clone();
+                    self.update_node(node, &upload.query, upload.metadata, Some(upload.received))
+                }
+                None => not_found(&id),
+            },
+        }
     }
 
     fn copy(&mut self, source_id: &str, request: &Request) -> Response {
@@ -1122,6 +1336,9 @@ impl Inner {
         if base == TOKEN_URL {
             return self.handle_token(request);
         }
+        if base == REVOKE_URL {
+            return self.handle_revoke(request);
+        }
         if base == DEVICE_URL {
             return self.handle_device(request);
         }
@@ -1133,6 +1350,13 @@ impl Inner {
             None => return not_found("the request"),
         };
         let method = request.method.as_str();
+        if let Some(upload_id) = query_fields(&request.url).get("upload_id") {
+            if method == "PUT" {
+                let upload_id = upload_id.clone();
+                return self.resumable_put(&upload_id, request);
+            }
+            return method_not_allowed();
+        }
         if route == "/files/generateIds" {
             if method == "GET" || method == "POST" {
                 return self.generate_ids(request);
@@ -1177,7 +1401,9 @@ impl Inner {
 /// `files.get` (metadata and `alt=media`), `files.create` (with a client id from
 /// `files.generateIds`: 409 when that id is in use, as Drive does), `files.update` (content,
 /// name, `addParents`/`removeParents`, `appProperties`), `files.copy`, `files.delete`,
-/// `files.generateIds`, `about`, and the Google token endpoint (refresh). Files have ids,
+/// `files.generateIds`, `about`, resumable uploads (`uploadType=resumable` on create or update,
+/// then `PUT`s with `Content-Range` to the session URL; 308 until the last byte), and the
+/// Google token endpoint (refresh). Files have ids,
 /// parents, `version` (grows on every change), `createdTime` from its own clock, and may share
 /// a name, as on Drive. Every answer carries a `Date` header from that clock.
 /// Interior mutability (a `Mutex`).
@@ -1205,6 +1431,34 @@ impl FakeDrive {
     pub fn advance(&self, secs: u64) {
         let mut inner = self.lock();
         inner.clock = inner.clock.saturating_add(secs);
+    }
+
+    /// Drop every open resumable upload, as when sessions expire; their URLs answer 404.
+    pub fn forget_upload_sessions(&self) {
+        self.lock().uploads.clear();
+    }
+
+    /// Drop every open resumable upload and answer 410 Gone for their URLs.
+    pub fn forget_upload_sessions_gone(&self) {
+        let mut inner = self.lock();
+        inner.uploads.clear();
+        inner.gone_uploads = true;
+    }
+
+    /// The next resumable PUT confirms only `bytes` of its body, so Drive's 308 `Range` names
+    /// fewer bytes than were sent.
+    pub fn confirm_part_of_next_chunk(&self, bytes: usize) {
+        self.lock().partial_chunk = Some(bytes);
+    }
+
+    /// Flip the first stored byte of the next completed upload, so its checksum is wrong.
+    pub fn corrupt_next_upload(&self) {
+        self.lock().corrupt_next_upload = true;
+    }
+
+    /// Leave `sha256Checksum` out of every file metadata answer, as a service may.
+    pub fn omit_sha256_checksum(&self) {
+        self.lock().omit_sha256 = true;
     }
 
     /// From now on the token endpoint answers `invalid_grant` and every access token is refused.

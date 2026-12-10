@@ -474,6 +474,12 @@ fn m12_a_held_game_waits_for_an_answer_and_play_anyway_pulls_past_the_mark() {
             let store = LocalStore::new(AppDirs::from_vars(&vars));
             for _ in 0..3000 {
                 if store.load_pending(GAME).unwrap().is_some() {
+                    // The wrap says it waits before the choice shows; otherwise this answer
+                    // would apply itself as a late one and the wrap would miss it (#334).
+                    assert!(
+                        store.is_waiting(GAME).unwrap(),
+                        "the choice showed before the wait"
+                    );
                     let mut stdout = Vec::new();
                     let code = run_with(
                         &["answer", GAME, "play-anyway", "--json"].map(String::from),

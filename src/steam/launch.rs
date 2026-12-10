@@ -131,6 +131,29 @@ pub fn installed_among(
     wanted.intersection(&installed).copied().collect()
 }
 
+/// The variable the integration tests set (issue #329): in a debug build, `1` makes
+/// `steam_running` answer true and `0` false without looking at the host, so a test with a
+/// fixture Steam folder does not depend on a real Steam being open (on Windows the check is
+/// `tasklist`, which sees the host). Any other value, or unset, runs the real check. A release
+/// build never reads it.
+pub const TEST_STEAM_RUNNING_VAR: &str = "SAVE_RELAY_TEST_STEAM_RUNNING";
+
+/// The answer `TEST_STEAM_RUNNING_VAR` forces, in a debug build only; `None` otherwise.
+#[cfg(debug_assertions)]
+pub fn test_steam_running_from_env(var: &dyn Fn(&str) -> Option<String>) -> Option<bool> {
+    match var(TEST_STEAM_RUNNING_VAR)?.trim() {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// A release build has no test override.
+#[cfg(not(debug_assertions))]
+pub fn test_steam_running_from_env(_: &dyn Fn(&str) -> Option<String>) -> Option<bool> {
+    None
+}
+
 /// True when Steam is running. Linux (`steam_running_linux` with `/proc`): a pid in one of
 /// `LINUX_PID_FILES` under `home` names a Steam process, meaning its `comm` is `steam`; failing
 /// that, some numeric folder of `/proc` has a `steam` comm, which finds Flatpak Steam (its pid
@@ -138,8 +161,11 @@ pub fn installed_among(
 /// `MAC_PID_FILE` answers `kill -0` (unverified on a real Mac: the pid file's place is from
 /// Steam's usual layout). Windows: `tasklist` lists `steam.exe`. Android and iOS have no Steam:
 /// false. A check that cannot run, a pid file that is not a number, or a `/proc` that cannot be
-/// listed, is `Error::Io`.
+/// listed, is `Error::Io`. A debug build first honours `TEST_STEAM_RUNNING_VAR` (issue #329).
 pub fn steam_running(platform: Platform, home: &Path) -> Result<bool> {
+    if let Some(running) = test_steam_running_from_env(&|name| std::env::var(name).ok()) {
+        return Ok(running);
+    }
     match platform {
         Platform::Linux => steam_running_linux(home, Path::new("/proc")),
         Platform::Mac => match read_pid(&home.join(MAC_PID_FILE))? {
@@ -179,9 +205,9 @@ pub fn steam_running(platform: Platform, home: &Path) -> Result<bool> {
 /// `localconfig.vdf` and every app in `app_ids`, apply `wrapped` (or `unwrapped` with
 /// `remove`); unless `dry_run`, write a backup (once per file per run) and then the file via a
 /// temp file and rename. Returns what changed, apps already in the wanted state left out.
-/// `binary` must be named `save-relay` or `save-relay.exe` (`Error::Usage` otherwise). A wrap
-/// refuses (`Error::Io`) when there is no Steam user; a user without `localconfig.vdf` is reported
-/// in `skipped`. A real run with a Steam user holds
+/// When wrapping (`!remove`), `binary` must be named `save-relay` or `save-relay.exe`
+/// (`Error::Usage` otherwise). A wrap refuses (`Error::Io`) when there is no Steam user; a user
+/// without `localconfig.vdf` is reported in `skipped`. A real run with a Steam user holds
 /// `<root>/userdata/.save-relay-install-wrap.lock` until it ends (`Error::Io` when it is already
 /// there).
 pub fn install(
@@ -194,7 +220,7 @@ pub fn install(
     now: u64,
 ) -> Result<InstallWrapData> {
     let program_path = binary.display().to_string();
-    if !is_program_name(&program_path) {
+    if !remove && !is_program_name(&program_path) {
         return Err(Error::Usage(format!(
             "install-wrap needs the program named save-relay or save-relay.exe, not {program_path}: rename it, then run install-wrap again"
         )));
@@ -215,7 +241,7 @@ pub fn install(
     let mut changed = Vec::new();
     let mut skipped = Vec::new();
     let mut backups = Vec::new();
-    let mut pending: Vec<(PathBuf, Vec<u8>, Vdf)> = Vec::new();
+    let mut pending: Vec<(PathBuf, Vec<u8>, fs::Permissions, Vdf)> = Vec::new();
     for user_id in &users {
         let path = root
             .join("userdata")
@@ -236,6 +262,9 @@ pub fn install(
             }
             Err(error) => return Err(error.into()),
         };
+        // The rewritten file and its backup keep the original's permission bits on Unix and its
+        // read-only attribute on Windows.
+        let permissions = fs::metadata(&path)?.permissions();
         let text = String::from_utf8(bytes.clone())
             .map_err(|_| Error::Io(format!("{}: not UTF-8", path.display())))?;
         let mut config =
@@ -258,16 +287,20 @@ pub fn install(
             file_changed = true;
         }
         if file_changed {
-            pending.push((path, bytes, config));
+            pending.push((path, bytes, permissions, config));
         }
     }
     // Every file is read and parsed before the first write, so a file that cannot be read or
     // parsed leaves the others as they were. A write that fails part way can still leave the
     // files before it rewritten; their backups are listed in the result.
     if !dry_run {
-        for (path, bytes, config) in &pending {
-            backups.push(write_backup(path, bytes, now)?.display().to_string());
-            write_config(path, config)?;
+        for (path, bytes, permissions, config) in &pending {
+            backups.push(
+                write_backup(path, bytes, permissions, now)?
+                    .display()
+                    .to_string(),
+            );
+            write_config(path, config, permissions)?;
         }
     }
     let count = changed.len();
@@ -293,6 +326,156 @@ pub fn install(
         message,
     })
 }
+
+/// How many of save-relay's own `localconfig.vdf` backups `uninstall` keeps in each Steam user's
+/// folder: the newest ones.
+pub const KEEP_BACKUPS: usize = 3;
+
+/// The result of `uninstall` on Steam's side: the launch options taken out (the same answer
+/// `install-wrap --remove` gives), and the save-relay backups deleted and kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Uninstalled {
+    pub removed: InstallWrapData,
+    pub backups_deleted: Vec<String>,
+    pub backups_kept: Vec<String>,
+}
+
+/// `save-relay uninstall`, Steam's part (the caller refused with `Error::SteamRunning` when
+/// `steam_running`): take save-relay out of every launch option that has it, for every game and
+/// every Steam user (`install` with `remove`, so each option goes back to what it was before and
+/// a backup is written first), then `prune_backups` down to `KEEP_BACKUPS` per user. With
+/// `dry_run` nothing is written or deleted. Never touches anything but `localconfig.vdf` and
+/// save-relay's own backups of it.
+pub fn uninstall(
+    root: &Path,
+    binary: &Path,
+    dry_run: bool,
+    platform: Platform,
+    now: u64,
+) -> Result<Uninstalled> {
+    let app_ids = wrapped_app_ids(root)?;
+    let removed = install(root, &app_ids, binary, true, dry_run, platform, now)?;
+    let (backups_deleted, backups_kept) = prune_backups(root, KEEP_BACKUPS, dry_run)?;
+    Ok(Uninstalled {
+        removed,
+        backups_deleted,
+        backups_kept,
+    })
+}
+
+/// The app ids whose launch option, in any Steam user's `localconfig.vdf` under `root`, has
+/// save-relay's part (`is_wrapped`), sorted, without repeats. A user without the file adds
+/// nothing; a file that cannot be read or parsed is `Error::Io`.
+pub fn wrapped_app_ids(root: &Path) -> Result<Vec<u32>> {
+    let mut ids = BTreeSet::new();
+    for user_id in steam::user_ids(root)? {
+        let path = localconfig_path(root, &user_id);
+        let text = match fs::read(&path) {
+            Ok(bytes) => String::from_utf8(bytes)
+                .map_err(|_| Error::Io(format!("{}: not UTF-8", path.display())))?,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let config =
+            vdf::parse(&text).map_err(|error| Error::Io(format!("{}: {error}", path.display())))?;
+        let Some(Vdf::Map(apps)) = config.get_path(&APPS_PATH) else {
+            continue;
+        };
+        for (key, app) in apps {
+            let wrapped = app
+                .get("LaunchOptions")
+                .and_then(Vdf::as_str)
+                .is_some_and(is_wrapped);
+            if let (Ok(id), true) = (key.parse::<u32>(), wrapped) {
+                ids.insert(id);
+            }
+        }
+    }
+    Ok(ids.into_iter().collect())
+}
+
+/// Delete save-relay's own `localconfig.vdf` backups (`backup_name`: exactly
+/// `localconfig.vdf.save-relay-<stamp>.bak`) in every Steam user's config folder under `root`,
+/// except the newest `keep` of each folder (the stamps sort as text, so by time). Any other file
+/// there, Steam's own included, is left alone. Returns the paths deleted and the paths kept; with
+/// `dry_run` nothing is deleted and the first list says what would be.
+pub fn prune_backups(
+    root: &Path,
+    keep: usize,
+    dry_run: bool,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let mut deleted = Vec::new();
+    let mut kept = Vec::new();
+    for user_id in steam::user_ids(root)? {
+        let path = localconfig_path(root, &user_id);
+        let Some(folder) = path.parent() else {
+            continue;
+        };
+        let entries = match fs::read_dir(folder) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let mut names = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if is_backup_name(&name, &file_name_of(&path)) {
+                names.push(name);
+            }
+        }
+        // Newest first: the stamp is fixed-width, so the text order is the time order.
+        names.sort_unstable_by(|a, b| b.cmp(a));
+        for (index, name) in names.into_iter().enumerate() {
+            let file = folder.join(&name);
+            if index < keep {
+                kept.push(file.display().to_string());
+                continue;
+            }
+            if !dry_run {
+                match fs::remove_file(&file) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            deleted.push(file.display().to_string());
+        }
+    }
+    Ok((deleted, kept))
+}
+
+/// True for exactly what `backup_name` writes for `file_name`:
+/// `<file name>.save-relay-<YYYYMMDD>T<HHMMSS>Z.bak`.
+fn is_backup_name(name: &str, file_name: &str) -> bool {
+    let Some(stamp) = name
+        .strip_prefix(file_name)
+        .and_then(|rest| rest.strip_prefix(".save-relay-"))
+        .and_then(|rest| rest.strip_suffix(".bak"))
+    else {
+        return false;
+    };
+    let bytes = stamp.as_bytes();
+    bytes.len() == 16
+        && bytes.iter().enumerate().all(|(index, byte)| match index {
+            8 => *byte == b'T',
+            15 => *byte == b'Z',
+            _ => byte.is_ascii_digit(),
+        })
+}
+
+fn localconfig_path(root: &Path, user_id: &str) -> PathBuf {
+    root.join("userdata")
+        .join(user_id)
+        .join("config")
+        .join("localconfig.vdf")
+}
+
+/// The `apps` block of a `localconfig.vdf`: one block per app id.
+const APPS_PATH: [&str; 5] = ["UserLocalConfigStore", "Software", "Valve", "Steam", "apps"];
 
 /// The refusal for a wrap when `<root>/userdata` has no Steam user.
 fn no_user(root: &Path) -> Error {
@@ -455,8 +638,15 @@ fn read_pid(path: &Path) -> Result<Option<u32>> {
 }
 
 /// Write the original bytes to a new backup file beside `path`, named with `now`; a name
-/// already taken (two runs in one second) moves on to the next second. Refuses to overwrite.
-fn write_backup(path: &Path, bytes: &[u8], now: u64) -> Result<PathBuf> {
+/// already taken (two runs in one second) moves on to the next second. The backup keeps
+/// `permissions`, the original file's (permission bits on Unix, read-only attribute on
+/// Windows). Refuses to overwrite.
+fn write_backup(
+    path: &Path,
+    bytes: &[u8],
+    permissions: &fs::Permissions,
+    now: u64,
+) -> Result<PathBuf> {
     let file_name = file_name_of(path);
     for step in 0..100 {
         let backup = path.with_file_name(backup_name(&file_name, now + step));
@@ -469,6 +659,8 @@ fn write_backup(path: &Path, bytes: &[u8], now: u64) -> Result<PathBuf> {
                 file.write_all(bytes)?;
                 // On disk before the rewrite of the file it backs up.
                 file.sync_all()?;
+                drop(file);
+                fs::set_permissions(&backup, permissions.clone())?;
                 return Ok(backup);
             }
             Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
@@ -481,16 +673,40 @@ fn write_backup(path: &Path, bytes: &[u8], now: u64) -> Result<PathBuf> {
     )))
 }
 
-/// Write `config` to `path` through a temp file beside it and a rename. The temp file is flushed
-/// to disk and closed before the rename, so a power cut cannot leave `path` empty.
-fn write_config(path: &Path, config: &Vdf) -> Result<()> {
+/// Write `config` to `path` through a temp file beside it and a rename, keeping the original's
+/// `permissions` (permission bits on Unix, read-only attribute on Windows). The temp file is
+/// flushed to disk and closed before the rename, so a power cut cannot leave `path` empty.
+fn write_config(path: &Path, config: &Vdf, permissions: &fs::Permissions) -> Result<()> {
     let temp = path.with_file_name(format!("{}.save-relay-tmp", file_name_of(path)));
     {
         let mut file = fs::File::create(&temp)?;
         file.write_all(vdf::to_text(config).as_bytes())?;
         file.sync_all()?;
     }
-    fs::rename(&temp, path)?;
+    fs::set_permissions(&temp, permissions.clone())?;
+    // A read-only file cannot be replaced by a rename on Windows: make the destination
+    // writable first. The temp file above already carries the wanted read-only attribute, so
+    // the rewritten file gets it from the rename.
+    #[cfg(windows)]
+    #[allow(clippy::permissions_set_readonly_false)]
+    if permissions.readonly() {
+        if let Ok(metadata) = fs::metadata(path) {
+            let mut writable = metadata.permissions();
+            writable.set_readonly(false);
+            let _ = fs::set_permissions(path, writable);
+        }
+    }
+    let renamed = crate::transfer::rename_retrying(&temp, path);
+    // A failed rename must not leave the destination writable: put its read-only attribute back.
+    #[cfg(windows)]
+    if renamed.is_err() && permissions.readonly() {
+        if let Ok(metadata) = fs::metadata(path) {
+            let mut readonly = metadata.permissions();
+            readonly.set_readonly(true);
+            let _ = fs::set_permissions(path, readonly);
+        }
+    }
+    renamed?;
     Ok(())
 }
 

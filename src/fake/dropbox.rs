@@ -18,8 +18,11 @@ const ACCOUNT_EMAIL: &str = "fake@example.com";
 const SERVER_MODIFIED: &str = "2026-10-31T19:51:00Z";
 
 /// One file or folder in the App folder. A folder has no bytes and no rev, as on Dropbox.
+/// `path` keeps the spelling it was first written with, for `path_display` and `name`; the
+/// map that holds the node is keyed by its lowercased form, as Dropbox folds case.
 #[derive(Debug, Clone)]
 struct Node {
+    path: String,
     is_dir: bool,
     bytes: Vec<u8>,
     rev: String,
@@ -27,8 +30,9 @@ struct Node {
 }
 
 impl Node {
-    fn dir(id: String) -> Node {
+    fn dir(path: String, id: String) -> Node {
         Node {
+            path,
             is_dir: true,
             bytes: Vec::new(),
             rev: String::new(),
@@ -36,14 +40,20 @@ impl Node {
         }
     }
 
-    fn file(id: String, rev: String, bytes: Vec<u8>) -> Node {
+    fn file(path: String, id: String, rev: String, bytes: Vec<u8>) -> Node {
         Node {
+            path,
             is_dir: false,
             bytes,
             rev,
             id,
         }
     }
+}
+
+/// The key a path is stored under: Dropbox treats paths as case-insensitive.
+fn fold(path: &str) -> String {
+    path.to_lowercase()
 }
 
 /// An access token and whether `expire_access_tokens` has retired it.
@@ -72,6 +82,12 @@ struct Inner {
     next_cursor: u64,
     revoked: bool,
     reachable: bool,
+    /// Open upload sessions: id -> the bytes appended so far.
+    sessions: BTreeMap<String, Vec<u8>>,
+    next_session: u64,
+    /// Routes (`"/2/files/upload_session/append_v2"`, ...) whose next request is carried out
+    /// and then answered 503, as when the answer is lost on the way back.
+    lose_answer: Vec<String>,
 }
 
 impl Default for Inner {
@@ -87,6 +103,9 @@ impl Default for Inner {
             next_cursor: 1,
             revoked: false,
             reachable: true,
+            sessions: BTreeMap::new(),
+            next_session: 1,
+            lose_answer: Vec::new(),
         }
     }
 }
@@ -319,11 +338,11 @@ impl Inner {
     }
 
     fn is_dir(&self, path: &str) -> bool {
-        path.is_empty() || matches!(self.nodes.get(path), Some(node) if node.is_dir)
+        path.is_empty() || matches!(self.nodes.get(&fold(path)), Some(node) if node.is_dir)
     }
 
     fn is_file(&self, path: &str) -> bool {
-        matches!(self.nodes.get(path), Some(node) if !node.is_dir)
+        matches!(self.nodes.get(&fold(path)), Some(node) if !node.is_dir)
     }
 
     fn metadata(&self, path: &str) -> Option<Value> {
@@ -336,9 +355,9 @@ impl Inner {
                 "id": "id:root",
             }));
         }
-        let node = self.nodes.get(path)?;
-        let name = name_of(path);
-        let display = format!("/{path}");
+        let node = self.nodes.get(&fold(path))?;
+        let name = name_of(&node.path);
+        let display = format!("/{}", node.path);
         let lower = display.to_lowercase();
         if node.is_dir {
             Some(json!({
@@ -359,25 +378,30 @@ impl Inner {
                 "server_modified": SERVER_MODIFIED,
                 "rev": node.rev,
                 "size": node.bytes.len(),
+                "content_hash": crate::dropbox::content_hash(&mut node.bytes.as_slice())
+                    .map(|(_, hash)| hash)
+                    .unwrap_or_default(),
                 "is_downloadable": true,
             }))
         }
     }
 
     fn write_file(&mut self, path: &str, bytes: &[u8]) -> String {
-        let id = match self.nodes.get(path) {
-            Some(node) if !node.is_dir => node.id.clone(),
-            _ => self.next_id(),
+        let key = fold(path);
+        // A file already there keeps the name it was first written with, whatever case the
+        // overwrite used, as Dropbox keeps a path's display spelling.
+        let (id, display) = match self.nodes.get(&key) {
+            Some(node) if !node.is_dir => (node.id.clone(), node.path.clone()),
+            _ => (self.next_id(), path.to_string()),
         };
         let rev = self.next_rev();
-        self.nodes.insert(
-            path.to_string(),
-            Node::file(id, rev.clone(), bytes.to_vec()),
-        );
+        self.nodes
+            .insert(key, Node::file(display, id, rev.clone(), bytes.to_vec()));
         rev
     }
 
     fn children(&self, dir: &str) -> Vec<String> {
+        let dir = fold(dir);
         self.nodes
             .keys()
             .filter(|path| parent_of(path) == dir)
@@ -386,18 +410,20 @@ impl Inner {
     }
 
     fn tree_paths(&self, from: &str) -> Vec<String> {
+        let from = fold(from);
         let prefix = format!("{from}/");
         self.nodes
             .keys()
-            .filter(|path| *path == from || path.starts_with(&prefix))
+            .filter(|path| **path == from || path.starts_with(&prefix))
             .cloned()
             .collect()
     }
 
     fn remove_tree(&mut self, path: &str) {
+        let path = fold(path);
         let prefix = format!("{path}/");
         self.nodes
-            .retain(|key, _| key != path && !key.starts_with(&prefix));
+            .retain(|key, _| *key != path && !key.starts_with(&prefix));
     }
 
     /// Make every folder above `path`; an upload creates what it needs, as Dropbox does.
@@ -409,13 +435,14 @@ impl Inner {
                 current.push('/');
             }
             current.push_str(part);
-            let existing = self.nodes.get(&current).map(|node| node.is_dir);
+            let existing = self.nodes.get(&fold(&current)).map(|node| node.is_dir);
             match existing {
                 Some(true) => {}
                 Some(false) => return Err(path_conflict_file()),
                 None => {
                     let id = self.next_id();
-                    self.nodes.insert(current.clone(), Node::dir(id));
+                    self.nodes
+                        .insert(fold(&current), Node::dir(current.clone(), id));
                 }
             }
         }
@@ -423,17 +450,22 @@ impl Inner {
     }
 
     fn clone_tree(&mut self, from: &str, to: &str, fresh: bool) {
-        let tree: Vec<(String, Node)> = self
+        let from_key = fold(from);
+        let depth = from_key.split('/').count();
+        let tree: Vec<Node> = self
             .tree_paths(from)
             .into_iter()
-            .map(|path| {
-                let node = self.nodes.get(&path).cloned().expect("tree path exists");
-                (path, node)
-            })
+            .map(|path| self.nodes.get(&path).cloned().expect("tree path exists"))
             .collect();
         let mut inserts = Vec::new();
-        for (path, mut node) in tree {
-            let rest = &path[from.len()..];
+        for mut node in tree {
+            // Keep each node's own spelling, only replacing the part above `from` with `to`.
+            let below: Vec<&str> = node.path.split('/').skip(depth).collect();
+            let rest = if below.is_empty() {
+                String::new()
+            } else {
+                format!("/{}", below.join("/"))
+            };
             let new_path = format!("{to}{rest}");
             if fresh {
                 node.id = self.next_id();
@@ -441,7 +473,8 @@ impl Inner {
                     node.rev = self.next_rev();
                 }
             }
-            inserts.push((new_path, node));
+            node.path = new_path.clone();
+            inserts.push((fold(&new_path), node));
         }
         for (path, node) in inserts {
             self.nodes.insert(path, node);
@@ -599,6 +632,12 @@ impl Inner {
             Ok(arg) => arg,
             Err(response) => return response,
         };
+        let body = request.body.clone();
+        self.commit(&arg, &body)
+    }
+
+    /// Write `bytes` where an upload's `arg` (or a session's `commit`) says, by its mode.
+    fn commit(&mut self, arg: &Value, bytes: &[u8]) -> Response {
         let path = normalize(arg.get("path").and_then(Value::as_str).unwrap_or(""));
         if path.is_empty() {
             return path_conflict_file();
@@ -612,29 +651,106 @@ impl Inner {
         }
         // The backend always sends `autorename: false` and `strict_conflict: true`; the fake
         // treats every existing or mismatched target as a conflict rather than reproducing
-        // Dropbox's autorename.
+        // Dropbox's autorename. Paths are found in any case, as Dropbox does.
+        let key = fold(&path);
         match &mode {
-            UploadMode::Add => match self.nodes.get(&path) {
+            UploadMode::Add => match self.nodes.get(&key) {
                 Some(node) if node.is_dir => return path_conflict_folder(),
                 Some(_) => return path_conflict_file(),
                 None => {}
             },
-            UploadMode::Update(rev) => match self.nodes.get(&path) {
+            UploadMode::Update(rev) => match self.nodes.get(&key) {
                 Some(node) if node.is_dir => return path_conflict_folder(),
                 Some(node) if node.rev != rev.as_str() => return path_conflict_file(),
                 Some(_) => {}
                 None => return path_not_found(),
             },
-            UploadMode::Overwrite => match self.nodes.get(&path) {
+            UploadMode::Overwrite => match self.nodes.get(&key) {
                 Some(node) if node.is_dir => return path_conflict_folder(),
                 _ => {}
             },
         }
-        self.write_file(&path, &request.body);
+        self.write_file(&path, bytes);
         match self.metadata(&path) {
             Some(metadata) => Response::new(200, metadata.to_string()),
             None => path_not_found(),
         }
+    }
+
+    fn session_start(&mut self, request: &Request) -> Response {
+        if let Err(response) = Self::header_arg(request) {
+            return response;
+        }
+        let id = format!("fake-session-{}", self.next_session);
+        self.next_session += 1;
+        self.sessions.insert(id.clone(), request.body.clone());
+        Response::new(200, json!({"session_id": id}).to_string())
+    }
+
+    /// The session a cursor names, checked against its offset: the session's id, or the 409 a
+    /// lookup gives (`not_found`, `incorrect_offset`), nested under `lookup_failed` for `finish`.
+    fn session_lookup(
+        &self,
+        cursor: &Value,
+        nested: bool,
+    ) -> std::result::Result<String, Response> {
+        let wrap = |summary: &str, error: Value| {
+            if nested {
+                error_response(
+                    409,
+                    &format!("lookup_failed/{summary}"),
+                    json!({".tag": "lookup_failed", "lookup_failed": error}),
+                )
+            } else {
+                error_response(409, summary, error)
+            }
+        };
+        let id = cursor["session_id"].as_str().unwrap_or_default();
+        let offset = cursor["offset"].as_u64().ok_or_else(bad_request)?;
+        let Some(bytes) = self.sessions.get(id) else {
+            return Err(wrap("not_found/..", json!({".tag": "not_found"})));
+        };
+        if bytes.len() as u64 != offset {
+            return Err(wrap(
+                "incorrect_offset/..",
+                json!({".tag": "incorrect_offset", "correct_offset": bytes.len()}),
+            ));
+        }
+        Ok(id.to_string())
+    }
+
+    fn session_append(&mut self, request: &Request) -> Response {
+        let arg = match Self::header_arg(request) {
+            Ok(arg) => arg,
+            Err(response) => return response,
+        };
+        match self.session_lookup(&arg["cursor"], false) {
+            Ok(id) => {
+                if let Some(bytes) = self.sessions.get_mut(&id) {
+                    bytes.extend_from_slice(&request.body);
+                }
+                Response::new(200, "null")
+            }
+            Err(response) => response,
+        }
+    }
+
+    fn session_finish(&mut self, request: &Request) -> Response {
+        let arg = match Self::header_arg(request) {
+            Ok(arg) => arg,
+            Err(response) => return response,
+        };
+        let id = match self.session_lookup(&arg["cursor"], true) {
+            Ok(id) => id,
+            Err(response) => return response,
+        };
+        let mut bytes = self.sessions.get(&id).cloned().unwrap_or_default();
+        bytes.extend_from_slice(&request.body);
+        let response = self.commit(&arg["commit"], &bytes);
+        if response.status == 200 {
+            self.sessions.remove(&id);
+        }
+        response
     }
 
     fn download(&mut self, request: &Request) -> Response {
@@ -643,7 +759,7 @@ impl Inner {
             Err(response) => return response,
         };
         let path = normalize(arg.get("path").and_then(Value::as_str).unwrap_or(""));
-        let node = match self.nodes.get(&path) {
+        let node = match self.nodes.get(&fold(&path)) {
             Some(node) => node.clone(),
             None => return path_not_found(),
         };
@@ -668,7 +784,7 @@ impl Inner {
         if path.is_empty() {
             return path_conflict_folder();
         }
-        match self.nodes.get(&path) {
+        match self.nodes.get(&fold(&path)) {
             Some(node) if node.is_dir => return path_conflict_folder(),
             Some(_) => return path_conflict_file(),
             None => {}
@@ -681,7 +797,7 @@ impl Inner {
             return path_not_found();
         }
         let id = self.next_id();
-        self.nodes.insert(path.clone(), Node::dir(id));
+        self.nodes.insert(fold(&path), Node::dir(path.clone(), id));
         match self.metadata(&path) {
             Some(metadata) => Response::new(200, json!({"metadata": metadata}).to_string()),
             None => path_not_found(),
@@ -695,13 +811,15 @@ impl Inner {
         };
         let from = normalize(body.get("from_path").and_then(Value::as_str).unwrap_or(""));
         let to = normalize(body.get("to_path").and_then(Value::as_str).unwrap_or(""));
-        if !self.nodes.contains_key(&from) {
+        let from_key = fold(&from);
+        let to_key = fold(&to);
+        if !self.nodes.contains_key(&from_key) {
             return from_lookup_not_found();
         }
         if to.is_empty() {
             return to_conflict(true);
         }
-        if let Some(target) = self.nodes.get(&to) {
+        if let Some(target) = self.nodes.get(&to_key) {
             return to_conflict(target.is_dir);
         }
         let parent = parent_of(&to);
@@ -711,7 +829,7 @@ impl Inner {
         if !self.is_dir(parent) {
             return path_not_found();
         }
-        if from != to && to.starts_with(&format!("{from}/")) {
+        if from_key != to_key && to_key.starts_with(&format!("{from_key}/")) {
             return path_conflict_folder();
         }
         self.clone_tree(&from, &to, !moving);
@@ -730,7 +848,7 @@ impl Inner {
             Err(response) => return response,
         };
         let path = normalize(body.get("path").and_then(Value::as_str).unwrap_or(""));
-        if path.is_empty() || !self.nodes.contains_key(&path) {
+        if path.is_empty() || !self.nodes.contains_key(&fold(&path)) {
             return path_lookup_not_found();
         }
         let metadata = match self.metadata(&path) {
@@ -766,10 +884,30 @@ impl Inner {
         )
     }
 
+    fn revoke_token(&mut self, request: &Request) -> Response {
+        let token = request
+            .header_value("Authorization")
+            .and_then(|value| value.strip_prefix("Bearer "));
+        match token {
+            Some(REFRESH_TOKEN) => {
+                self.revoked = true;
+                Response::new(200, "{}")
+            }
+            Some(token) if self.tokens.contains_key(token) => {
+                self.revoked = true;
+                Response::new(200, "{}")
+            }
+            _ => invalid_access_token(),
+        }
+    }
+
     fn handle(&mut self, request: &Request) -> Response {
         let route = url_path(&request.url);
         if route == "/oauth2/token" {
             return self.handle_token(request);
+        }
+        if route == "/2/auth/token/revoke" {
+            return self.revoke_token(request);
         }
         if let Some(response) = self.auth_error(request) {
             return response;
@@ -779,6 +917,9 @@ impl Inner {
             "/2/files/list_folder/continue" => self.list_continue(request),
             "/2/files/get_metadata" => self.get_metadata(request),
             "/2/files/upload" => self.upload(request),
+            "/2/files/upload_session/start" => self.session_start(request),
+            "/2/files/upload_session/append_v2" => self.session_append(request),
+            "/2/files/upload_session/finish" => self.session_finish(request),
             "/2/files/download" => self.download(request),
             "/2/files/create_folder_v2" => self.create_folder(request),
             "/2/files/copy_v2" => self.copy_or_move(request, false),
@@ -791,8 +932,9 @@ impl Inner {
 }
 
 /// Answers `files/list_folder` (+ `/continue`, pages of 2 so paging is exercised),
-/// `files/get_metadata`, `files/upload` (modes `add`, `overwrite`, `update` with
-/// `strict_conflict`), `files/download` (`Dropbox-API-Result` header), `files/create_folder_v2`,
+/// `files/get_metadata` (with `content_hash`), `files/upload` (modes `add`, `overwrite`,
+/// `update` with `strict_conflict`), `files/upload_session/start`, `append_v2` and `finish`
+/// (offset checks, the same modes on the commit), `files/download` (`Dropbox-API-Result` header), `files/create_folder_v2`,
 /// `files/copy_v2`, `files/move_v2`, `files/delete_v2`, `users/get_current_account`, and
 /// `oauth2/token` (refresh). Like real Dropbox it creates missing parent folders on upload;
 /// every write gives a new `rev`. Interior mutability (a `Mutex`).
@@ -829,17 +971,26 @@ impl FakeDropbox {
 
     /// Every file path in the App folder, `Remote` form, sorted. Works while unreachable.
     pub fn file_paths(&self) -> Vec<String> {
-        self.lock()
+        let mut paths: Vec<String> = self
+            .lock()
             .nodes
-            .iter()
-            .filter_map(|(path, node)| {
-                if node.is_dir {
-                    None
-                } else {
-                    Some(path.clone())
-                }
-            })
-            .collect()
+            .values()
+            .filter(|node| !node.is_dir)
+            .map(|node| node.path.clone())
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    /// Carry out the next request to `route` (`"/2/files/upload_session/append_v2"`, say),
+    /// then answer it 503, as when the answer is lost on the way back.
+    pub fn lose_next_answer(&self, route: &str) {
+        self.lock().lose_answer.push(route.to_string());
+    }
+
+    /// Drop every open upload session, as when they expire.
+    pub fn forget_upload_sessions(&self) {
+        self.lock().sessions.clear();
     }
 
     /// `"<METHOD> <url>"` of every request so far, in order (no headers, no tokens).
@@ -857,6 +1008,12 @@ impl Transport for FakeDropbox {
         if !inner.reachable {
             return Err(Error::Unreachable("fake dropbox is offline".to_string()));
         }
-        Ok(inner.handle(request))
+        let response = inner.handle(request);
+        let route = url_path(&request.url).to_string();
+        if let Some(index) = inner.lose_answer.iter().position(|lost| *lost == route) {
+            inner.lose_answer.remove(index);
+            return Ok(Response::new(503, "lost"));
+        }
+        Ok(response)
     }
 }

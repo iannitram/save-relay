@@ -4,7 +4,9 @@
 //! ```text
 //! save-relay pull    <game> [--manifest <file>] [--saves-dir <dir>] [--slot <n>] [--resolve keep-server|keep-local] [--json]
 //! save-relay push    <game> [--manifest <file>] [--saves-dir <dir>] [--slot <n>] [--resolve keep-server|keep-local] [--json]
+//! save-relay push    <game> --checkpoint [...]   (the game goes on: keep the open-elsewhere mark)
 //! save-relay status  <game> [--manifest <file>] [--saves-dir <dir>] [--slot <n>] [--slot <n>] [--json]
+//! save-relay remark  <game> [--slot <n>] [--json]   (retry a mark a checkpoint could not write)
 //! save-relay history <game> [--slot <n>] [--json]
 //! save-relay restore <game> <entry> [--manifest <file>] [--saves-dir <dir>] [--slot <n>] [--slot <n>] [--json]
 //! save-relay pull    <game> --anyway [...]       (play past another machine's open-elsewhere mark)
@@ -17,12 +19,23 @@
 //! save-relay where   [--json]
 //! save-relay picture <game> <entry> --out <file> [--slot <n>] [--slot <n>] [--json]
 //! save-relay panel   [--port <n>] [--no-open] [--json]
+//! save-relay mirror  status [--json]
+//! save-relay mirror  sync [<game>] [--json]
 //! save-relay setup   [--service nextcloud] --server <url> --user <name> [--device <name>] [--root <folder>] [--json]
 //!                    (reads the app password from the first line of standard input)
 //! save-relay setup   --service gdrive|dropbox [--no-browser | --finish] [--device <name>] [--root <folder>] [--json]
 //!                    (signs in through the browser; --finish reads Dropbox's code from standard input)
 //! save-relay setup   [--device <name>] [--root <folder>]
 //!                    (no --service, --server or --user: asks which service on standard input)
+//! save-relay game-files plan     <app-id> --dest <dir> --state <dir> [--legacy-root <root>] [--json]
+//! save-relay game-files download <app-id> --dest <dir> --state <dir> [--chunk <bytes>] [--retries <n>] [--legacy-root <root>] [--json]
+//! save-relay game-files installed <app-id> --dest <dir> --state <dir> [--json]
+//! save-relay game-files cleanup  --state <dir> [--json]
+//! save-relay game-files manifest <app-id> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>] [--json]
+//! save-relay game-files publish  <app-id> <os> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>] [--json]
+//! save-relay 3ds pack <file.cia> --title-id <16 hex> --version <n> --out <dir> [--piece-mib <n>] [--install-bytes <n>] [--json]
+//!                    (cut a CIA into pieces for the console and write install.json; no sign-in, no setup)
+//! save-relay hub publish --app <id> --os <os> --from <dir> [--build-id <id>] [--json]
 //! save-relay help | --help | -h
 //! save-relay version | --version | -V
 //! ```
@@ -30,16 +43,17 @@
 use crate::api::{
     self, Action, AnswerData, HistoryData, InstallWrapData, InstallWrapSkipReason,
     InstallWrapSkipped, LaunchOptionData, SetupData, Side, SignInPrompt, SteamCloud, SteamGame,
-    SteamGamesData, SteamSaves, SyncReport, WhereData, WhichData, WhichSource,
+    SteamGamesData, SteamSaves, SyncReport, UninstallData, WhereData, WhichData, WhichSource,
 };
 use crate::clients::{self, Client, ClientSet};
 use crate::creds::{self, CredentialStore, Secret};
 use crate::error::{Error, Result};
 use crate::http::{Request, Response, Transport};
 use crate::layout::{self, Layout};
-use crate::local::{self, Config, GameRecord, LocalStore};
+use crate::local::{self, Config, GameFilesSetup, GameRecord, LocalStore, MirrorConfig};
 use crate::ludusavi::{self, Facts};
 use crate::manifest::Manifest;
+use crate::mirror::run;
 use crate::oauth::{self, Pending, TokenSource, Tokens};
 use crate::pending::{self, Answer};
 use crate::platform::{AppDirs, PathVars, Platform};
@@ -57,6 +71,17 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+mod game_files;
+#[cfg(feature = "hub")]
+mod hub;
+mod mirror;
+mod threeds;
+
+pub use game_files::{install_interrupt, request_interrupt, GameFilesCommand, EXIT_CANCELLED};
+#[cfg(feature = "hub")]
+pub use hub::HubCommand;
+pub use threeds::ThreeDsCommand;
+
 /// The default server folder that holds every game.
 pub const DEFAULT_ROOT: &str = "save-relay";
 
@@ -72,7 +97,7 @@ pub struct GameArg {
 impl GameArg {
     /// The manifest and saves folder this command works on, read without writing anything, so
     /// a refusal comes before any server call or file write. The manifest is `--manifest` (its
-    /// id must equal `id`) or the one remembered here (`Error::GameUnknown` when neither). The
+    /// id must equal `id`, or `id` without a `-slot-<1..10>` suffix for desktop `--slot`) or the one remembered here (`Error::GameUnknown` when neither). The
     /// folder is `--saves-dir` verbatim; else, for a `saves_from` game, `Error::Usage` naming
     /// `--saves-dir` (never a remembered or guessed folder, #48); else the remembered
     /// `--saves-dir`, else the manifest's template for `platform`.
@@ -90,6 +115,11 @@ impl GameArg {
             .filter(|(_, slot)| (1..=10).any(|n| *slot == n.to_string()))
             .map(|(base, _)| base)
             .unwrap_or(&self.id);
+        if base_id != self.id && crate::threeds::layout::is_title_game(base_id) {
+            return Err(Error::Usage(format!(
+                "a 3DS game has no slots: '{base_id}' is one title and one relay game"
+            )));
+        }
         let record = store.load_game(&self.id)?;
         let mut manifest = match &self.manifest {
             Some(path) => {
@@ -97,7 +127,7 @@ impl GameArg {
                     Error::Io(format!("cannot read manifest {}: {error}", path.display()))
                 })?;
                 let manifest = Manifest::from_json(&text)?;
-                if manifest.id != base_id {
+                if manifest.id != self.id && manifest.id != base_id {
                     return Err(Error::Usage(format!(
                         "--manifest is for '{}', not '{}'",
                         manifest.id, self.id
@@ -111,6 +141,12 @@ impl GameArg {
             },
         };
         manifest.id = self.id.clone();
+        // A remembered manifest is not validated when it is read back, so a 3DS game's is
+        // checked against the contract here (a `--manifest` one was checked by `from_json`).
+        if crate::threeds::layout::is_title_game(&manifest.id) {
+            crate::threeds::layout::check_manifest(&manifest)
+                .map_err(|refused| Error::ManifestInvalid(refused.0))?;
+        }
         let saves_dir = match &self.saves_dir {
             Some(folder) => folder.clone(),
             None if manifest.saves_from.is_some() => {
@@ -154,11 +190,32 @@ pub enum Command {
         game: GameArg,
         resolve: Option<Resolve>,
     },
+    /// `push --checkpoint` (owner ruling 2026-12-05): a sibling of `Push`, so its struct literals
+    /// stay valid. The saves go up; the mark and the play session stay (`sync::checkpoint`).
+    Checkpoint {
+        game: GameArg,
+        resolve: Option<Resolve>,
+    },
+    /// `remark <game>` (#504): a delayed write of this machine's open-elsewhere mark that a
+    /// checkpoint could not write back. Only the game id is used (`sync::remark`).
+    Remark {
+        game: String,
+    },
     Status {
         game: GameArg,
     },
     GlobalStatus,
+    /// X8: `mirror status` (the second cloud's display) and `mirror sync` (catch it up).
+    MirrorStatus,
+    MirrorSync {
+        game: Option<String>,
+    },
     SignOut,
+    /// `sign-out --mirror`: ends only the second cloud, leaving the primary set up.
+    SignOutMirror,
+    /// `sync-off`: "Turn off save sync" (M19): the syncing stops and the sync setup is forgotten,
+    /// but the game-file sign-in is kept so installs still work. `sign-out` ends both.
+    SyncOff,
     History {
         game: String,
     },
@@ -181,6 +238,15 @@ pub enum Command {
     /// none of `--service`, `--server`, `--user`: `run` then asks which service on standard input.
     SetupService {
         service: Option<Service>,
+        device: Option<String>,
+        root: String,
+        step: SignInStep,
+    },
+    /// `setup --service gdrive|dropbox --mirror`: add or replace the second cloud, leaving the
+    /// primary (`config.json`) as it is. Refused when no primary is set up, when the service is
+    /// the primary's, or for Nextcloud.
+    SetupMirror {
+        service: Service,
         device: Option<String>,
         root: String,
         step: SignInStep,
@@ -218,6 +284,14 @@ pub enum Command {
         dry_run: bool,
         no_steam_cloud: bool,
     },
+    /// #383: `uninstall [--forget] [--yes] [--dry-run]`: take save-relay out of every Steam launch
+    /// option and prune its own `localconfig.vdf` backups; with `forget`, also remove this
+    /// machine's stored sign-in and state folders (asked first unless `yes`).
+    Uninstall {
+        forget: bool,
+        yes: bool,
+        dry_run: bool,
+    },
     /// M12: `answer <game> <answer>` (`pending::Answer::parse`).
     Answer {
         game: String,
@@ -237,6 +311,15 @@ pub enum Command {
         port: Option<u16>,
         open: bool,
     },
+    /// #310, #485, #328: `game-files plan|download|cleanup|manifest|publish`, the installer
+    /// engine from the command line.
+    GameFiles(GameFilesCommand),
+    /// #724: `3ds pack`, cut a CIA into pieces for the console and write `install.json`. A plain
+    /// file tool: no sign-in, no setup.
+    ThreeDs(ThreeDsCommand),
+    /// #500: `hub publish`, offer a prepared folder on this build computer's home-network hub.
+    #[cfg(feature = "hub")]
+    Hub(HubCommand),
     Help,
     Version,
 }
@@ -369,12 +452,25 @@ pub fn parse(args: &[String]) -> Result<Args> {
             let flags = split(
                 &args[1..],
                 &["--manifest", "--saves-dir", "--resolve", "--slot"],
-                &[],
+                &["--checkpoint"],
             )?;
             require(&flags.positionals, 1, &["<game>"])?;
-            Command::Push {
-                game: game_arg(flags.positionals[0], &flags)?,
-                resolve: resolve(&flags)?,
+            let game = game_arg(flags.positionals[0], &flags)?;
+            let resolve = resolve(&flags)?;
+            if flags.has("--checkpoint") {
+                Command::Checkpoint { game, resolve }
+            } else {
+                Command::Push { game, resolve }
+            }
+        }
+        "remark" => {
+            let flags = split(&args[1..], &["--slot"], &[])?;
+            require(&flags.positionals, 1, &["<game>"])?;
+            if !is_game_id(flags.positionals[0]) {
+                return Err(Error::Usage("invalid <game> id".into()));
+            }
+            Command::Remark {
+                game: selected_game(flags.positionals[0], &flags)?,
             }
         }
         "status" => {
@@ -391,6 +487,43 @@ pub fn parse(args: &[String]) -> Result<Args> {
                 require(&flags.positionals, 1, &["<game>"])?;
                 Command::Status {
                     game: game_arg(flags.positionals[0], &flags)?,
+                }
+            }
+        }
+        "mirror" => {
+            let sub = match args.get(1) {
+                Some(sub) => *sub,
+                None => {
+                    return Err(Error::Usage(
+                        "mirror needs a subcommand: status or sync".into(),
+                    ));
+                }
+            };
+            match sub {
+                "status" => {
+                    let flags = split(&args[2..], &[], &[])?;
+                    require(&flags.positionals, 0, &[])?;
+                    Command::MirrorStatus
+                }
+                "sync" => {
+                    let flags = split(&args[2..], &[], &[])?;
+                    if flags.positionals.len() > 1 {
+                        return Err(Error::Usage(format!(
+                            "unexpected argument '{}'",
+                            flags.positionals[1]
+                        )));
+                    }
+                    let game = match flags.positionals.first() {
+                        Some(id) if is_game_id(id) => Some((*id).to_string()),
+                        Some(_) => return Err(Error::Usage("invalid <game> id".into())),
+                        None => None,
+                    };
+                    Command::MirrorSync { game }
+                }
+                other => {
+                    return Err(Error::Usage(format!(
+                        "unknown mirror subcommand '{other}': use status or sync"
+                    )));
                 }
             }
         }
@@ -424,9 +557,18 @@ pub fn parse(args: &[String]) -> Result<Args> {
             }
         }
         "sign-out" => {
+            let flags = split(&args[1..], &[], &["--mirror"])?;
+            require(&flags.positionals, 0, &[])?;
+            if flags.has("--mirror") {
+                Command::SignOutMirror
+            } else {
+                Command::SignOut
+            }
+        }
+        "sync-off" => {
             let flags = split(&args[1..], &[], &[])?;
             require(&flags.positionals, 0, &[])?;
-            Command::SignOut
+            Command::SyncOff
         }
         "setup" => {
             let flags = split(
@@ -439,7 +581,7 @@ pub fn parse(args: &[String]) -> Result<Args> {
                     "--device",
                     "--root",
                 ],
-                &["--no-browser", "--finish", "--password-stdin"],
+                &["--no-browser", "--finish", "--password-stdin", "--mirror"],
             )?;
             if flags.positionals.len() > 1 {
                 return Err(Error::Usage("setup takes at most one service".into()));
@@ -490,6 +632,12 @@ pub fn parse(args: &[String]) -> Result<Args> {
             };
             if flags.has("--password-stdin") && service != Some(Service::Nextcloud) {
                 return Err(Error::Usage("--password-stdin requires nextcloud".into()));
+            }
+            if flags.has("--mirror") && !matches!(service, Some(Service::Gdrive | Service::Dropbox))
+            {
+                return Err(Error::Usage(
+                    "--mirror requires --service gdrive or dropbox".into(),
+                ));
             }
             match service {
                 Some(Service::Nextcloud) => {
@@ -555,11 +703,20 @@ pub fn parse(args: &[String]) -> Result<Args> {
                             "--user cannot be used with this service".to_string(),
                         ));
                     }
-                    Command::SetupService {
-                        service: Some(service),
-                        device,
-                        root,
-                        step,
+                    if flags.has("--mirror") {
+                        Command::SetupMirror {
+                            service,
+                            device,
+                            root,
+                            step,
+                        }
+                    } else {
+                        Command::SetupService {
+                            service: Some(service),
+                            device,
+                            root,
+                            step,
+                        }
                     }
                 }
                 None => {
@@ -647,6 +804,15 @@ pub fn parse(args: &[String]) -> Result<Args> {
                 }
             }
         }
+        "uninstall" => {
+            let flags = split(&args[1..], &[], &["--forget", "--yes", "--dry-run"])?;
+            require(&flags.positionals, 0, &[])?;
+            Command::Uninstall {
+                forget: flags.has("--forget"),
+                yes: flags.has("--yes"),
+                dry_run: flags.has("--dry-run"),
+            }
+        }
         "answer" => {
             let flags = split(&args[1..], &["--slot"], &[])?;
             require(&flags.positionals, 2, &["<game>", "<answer>"])?;
@@ -692,6 +858,10 @@ pub fn parse(args: &[String]) -> Result<Args> {
                 out,
             }
         }
+        "game-files" => Command::GameFiles(game_files::parse(&args[1..])?),
+        "3ds" => Command::ThreeDs(threeds::parse(&args[1..])?),
+        #[cfg(feature = "hub")]
+        "hub" => Command::Hub(hub::parse(&args[1..])?),
         "panel" => {
             let flags = split(&args[1..], &["--port"], &["--no-open"])?;
             require(&flags.positionals, 0, &[])?;
@@ -775,6 +945,14 @@ impl<'a> Flags<'a> {
         None
     }
 
+    fn all(&self, name: &str) -> Vec<&'a str> {
+        self.values
+            .iter()
+            .filter(|(flag, _)| *flag == name)
+            .map(|(_, value)| *value)
+            .collect()
+    }
+
     fn has(&self, name: &str) -> bool {
         self.switches.contains(&name)
     }
@@ -784,6 +962,17 @@ fn split<'a>(
     args: &[&'a str],
     allowed_values: &[&str],
     allowed_switches: &[&str],
+) -> Result<Flags<'a>> {
+    split_with(args, allowed_values, allowed_switches, &[])
+}
+
+/// `split`, with the flags in `repeatable` accepted more than once (their values are collected
+/// in order); every other flag still refuses a second use.
+fn split_with<'a>(
+    args: &[&'a str],
+    allowed_values: &[&str],
+    allowed_switches: &[&str],
+    repeatable: &[&str],
 ) -> Result<Flags<'a>> {
     let mut flags = Flags {
         positionals: Vec::new(),
@@ -803,7 +992,7 @@ fn split<'a>(
                 flags.switches.push(arg);
                 index += 1;
             } else if allowed_values.contains(&arg) {
-                if flags.values.iter().any(|(name, _)| *name == arg) {
+                if !repeatable.contains(&arg) && flags.values.iter().any(|(name, _)| *name == arg) {
                     return Err(Error::Usage(format!("flag '{arg}' given twice")));
                 }
                 let value = match args.get(index + 1) {
@@ -902,6 +1091,8 @@ pub fn needs_server(command: &Command) -> bool {
         Command::Pull { .. }
             | Command::PullAnyway { .. }
             | Command::Push { .. }
+            | Command::Checkpoint { .. }
+            | Command::Remark { .. }
             | Command::Status { .. }
             | Command::History { .. }
             | Command::Repair { .. }
@@ -949,27 +1140,38 @@ pub fn connect_before_via(
 }
 
 /// The command's name as it appears in the envelope: "pull" (`Pull` and `PullAnyway`), "push",
-/// "status", "history", "restore", "setup" (both setup forms), "wrap", "which",
-/// "steam-games", "install-wrap", "answer", "where", "picture", "panel", "help", "version".
+/// "status", "mirror" (both mirror forms), "history", "restore", "setup" (both setup forms),
+/// "wrap", "which", "steam-games", "install-wrap", "uninstall", "answer", "where", "picture",
+/// "panel", "help", "version".
 pub fn command_name(command: &Command) -> &'static str {
     match command {
         Command::Pull { .. } | Command::PullAnyway { .. } => "pull",
-        Command::Push { .. } => "push",
+        Command::Push { .. } | Command::Checkpoint { .. } => "push",
+        Command::Remark { .. } => "remark",
         Command::Status { .. } | Command::GlobalStatus => "status",
-        Command::SignOut => "sign-out",
+        Command::MirrorStatus | Command::MirrorSync { .. } => "mirror",
+        Command::SignOut | Command::SignOutMirror => "sign-out",
+        Command::SyncOff => "sync-off",
         Command::History { .. } => "history",
         Command::Repair { .. } => "repair",
         Command::Restore { .. } => "restore",
-        Command::Setup { .. } | Command::SetupService { .. } => "setup",
+        Command::Setup { .. } | Command::SetupService { .. } | Command::SetupMirror { .. } => {
+            "setup"
+        }
         Command::Wrap { .. } => "wrap",
         Command::Which { .. } => "which",
         Command::SteamGames { .. } => "steam-games",
         Command::LaunchOption { .. } => "launch-option",
         Command::InstallWrap { .. } => "install-wrap",
+        Command::Uninstall { .. } => "uninstall",
         Command::Answer { .. } => "answer",
         Command::Where => "where",
         Command::Picture { .. } => "picture",
         Command::Panel { .. } => "panel",
+        Command::GameFiles(command) => command.name(),
+        Command::ThreeDs(command) => command.name(),
+        #[cfg(feature = "hub")]
+        Command::Hub(command) => command.name(),
         Command::Help => "help",
         Command::Version => "version",
     }
@@ -977,13 +1179,22 @@ pub fn command_name(command: &Command) -> &'static str {
 
 /// The help text printed by `help`.
 pub fn usage() -> &'static str {
-    "save-relay <command> [--json]
+    #[cfg(feature = "hub")]
+    const HUB: &str = "  hub publish --app <id> --os <os> --from <dir> [--build-id <id>]\n";
+    #[cfg(not(feature = "hub"))]
+    const HUB: &str = "";
+    static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TEXT.get_or_init(|| {
+        format!(
+            "save-relay <command> [--json]
 
 Commands:
   pull    <game> [--manifest <file>] [--saves-dir <dir>] [--slot <n>] [--resolve keep-server|keep-local]
-  push    <game> [--manifest <file>] [--saves-dir <dir>] [--slot <n>] [--resolve keep-server|keep-local]
+  push    <game> [--manifest <file>] [--saves-dir <dir>] [--slot <n>] [--resolve keep-server|keep-local] [--checkpoint]
   status  [<game> [--manifest <file>] [--saves-dir <dir>] [--slot <n>]]
+  remark  <game> [--slot <n>]
   sign-out
+  sync-off
   history <game> [--slot <n>]
   repair  <game> [--slot <n>] [--yes]
   restore <game> <entry> [--manifest <file>] [--saves-dir <dir>] [--slot <n>]
@@ -993,12 +1204,23 @@ Commands:
   steam-games [--no-steam-cloud] [--refresh]
   install-wrap (<appid>... | --all-known) [--remove] [--dry-run]
   install-wrap --no-steam-cloud [--dry-run]
+  uninstall [--forget] [--yes] [--dry-run]
   launch-option <appid> [--remove] [--current=<text>]
   answer  <game> keep-server|keep-local|play-anyway|wait [--slot <n>]
   where
   picture <game> <entry> --out <file> [--slot <n>]
   panel   [--port <n>] [--no-open]
-  setup   [nextcloud] (--server|--url) <url> --user <name> [--password-stdin] [--device <name>] [--root <folder>]
+  mirror  status
+  mirror  sync [<game>]
+  game-files plan     <app-id> --dest <dir> --state <dir> [--legacy-root <root>]
+  game-files download <app-id> --dest <dir> --state <dir> [--chunk <bytes>] [--retries <n>] [--legacy-root <root>]
+  game-files installed <app-id> --dest <dir> --state <dir>
+  game-files cleanup  --state <dir>
+  game-files manifest <app-id> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>]
+  game-files publish  <app-id> <os> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>]
+  3ds pack <file.cia> --title-id <16 hex> --version <n> --out <dir> [--piece-mib <n>] [--install-bytes <n>]
+          (cut a CIA into pieces for the console and write install.json; no sign-in, no setup)
+{HUB}  setup   [nextcloud] (--server|--url) <url> --user <name> [--password-stdin] [--device <name>] [--root <folder>]
           (reads the app password from the first line of standard input)
   setup   (gdrive|dropbox | --service gdrive|dropbox) [--no-browser | --finish] [--device <name>] [--root <folder>]
           (positional service with --json returns a challenge; --finish reads Dropbox's code from standard input)
@@ -1007,6 +1229,8 @@ Commands:
 
 --json prints exactly one envelope line for launchers.
 "
+        )
+    })
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1151,12 +1375,22 @@ fn run_with_paths(
     // Only a command that talks to the server needs a connection; the others get a remote
     // that is never asked. Google Drive and Dropbox connect inside the command (`with_remote`).
     let parsed = parse(args);
-    let connected: Result<(Box<dyn Remote>, Option<String>)> = match &parsed {
+    // Ctrl-C stops a game-file download after its next durable chunk (`game_files`).
+    if matches!(
+        &parsed,
+        Ok(Args {
+            command: Command::GameFiles(GameFilesCommand::Download { .. }),
+            ..
+        })
+    ) {
+        install_interrupt();
+    }
+    let connected: Result<(Box<dyn Remote>, Option<Secret>)> = match &parsed {
         Ok(Args {
             command: Command::Setup { server, user, .. },
             ..
         }) => read_first_line(stdin).and_then(|line| {
-            let remote = connect(server, user, Secret::new(line.clone()))?;
+            let remote = connect(server, user, line.clone())?;
             Ok((remote, Some(line)))
         }),
         Ok(Args {
@@ -1181,7 +1415,9 @@ fn run_with_paths(
     match password_line {
         // `setup` read its password above; `run_with_net` reads it again from this one line.
         Some(line) => {
-            let mut again = std::io::Cursor::new(format!("{line}\n"));
+            // Both copies of the password are wiped when the command ends; the second is one
+            // exact allocation, where `format!` would grow it and free smaller copies (K8).
+            let mut again = std::io::Cursor::new(creds::line(line.expose()));
             run_with_net(
                 args, &mut again, stdout, &*remote, &*creds, &store, &vars, now, &net,
             )
@@ -1293,6 +1529,35 @@ pub fn run_with_net(
     if let Command::Repair { game, yes } = &command {
         return repair_command(game, *yes, json, stdin, stdout, &context);
     }
+    if let Command::Uninstall {
+        forget,
+        yes,
+        dry_run,
+    } = &command
+    {
+        return uninstall_command(*forget, *yes, *dry_run, json, stdin, stdout, &context);
+    }
+    if let Command::GameFiles(game_files) = &command {
+        return match game_files::execute(game_files, json, stdout, &context) {
+            Ok(done) => {
+                let shown = if json { &done.json } else { &done.text };
+                let _ = writeln!(stdout, "{}", shown.trim_end());
+                done.code
+            }
+            Err(error) => print_failure(stdout, json, name, &error),
+        };
+    }
+    #[cfg(feature = "hub")]
+    if let Command::Hub(hub_command) = &command {
+        return match hub::execute(hub_command, json, stdout, &context) {
+            Ok(done) => {
+                let shown = if json { &done.json } else { &done.text };
+                let _ = writeln!(stdout, "{}", shown.trim_end());
+                done.code
+            }
+            Err(error) => print_failure(stdout, json, name, &error),
+        };
+    }
     match execute(command, stdin, &context) {
         Ok(mut done) => {
             // The positional launcher form adds aliases without changing the existing panel contract.
@@ -1313,7 +1578,7 @@ pub fn run_with_net(
                             "--device",
                             "--root",
                         ],
-                        &["--no-browser", "--finish", "--password-stdin"],
+                        &["--no-browser", "--finish", "--password-stdin", "--mirror"],
                     )
                     .ok()
                     .and_then(|flags| flags.positionals.first().copied())
@@ -1343,7 +1608,13 @@ pub fn run_with_net(
 
 fn print_failure(stdout: &mut dyn Write, json: bool, command: &str, error: &Error) -> i32 {
     if json {
-        let _ = writeln!(stdout, "{}", api::failure(command, error));
+        // The game-files commands tell the caller what to do next (`error.class`).
+        let line = if command.starts_with("game-files") {
+            api::failure_with_class(command, error)
+        } else {
+            api::failure(command, error)
+        };
+        let _ = writeln!(stdout, "{line}");
     } else {
         let _ = writeln!(stdout, "save-relay: {error}");
         if matches!(error, Error::Usage(_)) {
@@ -1392,19 +1663,45 @@ fn wrap_child(args: &[String]) -> Option<&[String]> {
 /// The command word for an envelope when the arguments did not parse: the first argument that
 /// is a command, else "unknown".
 fn guess_command(args: &[String]) -> String {
-    const NAMES: [&str; 19] = [
+    if args
+        .iter()
+        .find(|arg| arg.as_str() != "--json")
+        .is_some_and(|arg| arg == "game-files")
+    {
+        return game_files::guess_name(args);
+    }
+    if args
+        .iter()
+        .find(|arg| arg.as_str() != "--json")
+        .is_some_and(|arg| arg == "3ds")
+    {
+        return threeds::guess_name(args);
+    }
+    #[cfg(feature = "hub")]
+    if args
+        .iter()
+        .find(|arg| arg.as_str() != "--json")
+        .is_some_and(|arg| arg == "hub")
+    {
+        return hub::guess_name(args);
+    }
+    const NAMES: [&str; 23] = [
         "pull",
         "push",
         "status",
+        "mirror",
+        "remark",
         "history",
         "repair",
         "restore",
         "setup",
         "sign-out",
+        "sync-off",
         "wrap",
         "which",
         "steam-games",
         "install-wrap",
+        "uninstall",
         "launch-option",
         "answer",
         "where",
@@ -1449,17 +1746,47 @@ fn execute(command: Command, stdin: &mut dyn Read, cx: &Context) -> Result<Outco
             root,
             step,
         } => match service {
-            Some(service) => setup_service(service, device.as_deref(), &root, step, stdin, cx),
+            Some(service) => setup_service(
+                service,
+                device.as_deref(),
+                &root,
+                step,
+                stdin,
+                cx,
+                SetupTarget::Primary,
+            ),
             None => Err(Error::Usage(
                 "choose a service: nextcloud, gdrive or dropbox".into(),
             )),
         },
+        Command::SetupMirror {
+            service,
+            device,
+            root,
+            step,
+        } => setup_service(
+            service,
+            device.as_deref(),
+            &root,
+            step,
+            stdin,
+            cx,
+            SetupTarget::Mirror,
+        ),
         Command::Pull { game, resolve } => sync_command("pull", &game, resolve, false, cx),
         Command::PullAnyway { game, resolve } => sync_command("pull", &game, resolve, true, cx),
         Command::Push { game, resolve } => sync_command("push", &game, resolve, false, cx),
+        Command::Checkpoint { game, resolve } => {
+            sync_command("checkpoint", &game, resolve, false, cx)
+        }
+        Command::Remark { game } => remark_command(&game, cx),
         Command::Status { game } => status(&game, cx),
         Command::GlobalStatus => global_status(cx),
+        Command::MirrorStatus => mirror::status(cx),
+        Command::MirrorSync { game } => mirror::sync(game, cx),
         Command::SignOut => sign_out(cx),
+        Command::SignOutMirror => sign_out_mirror(cx),
+        Command::SyncOff => sync_off(cx),
         Command::History { game } => history(&game, cx),
         Command::Repair { .. } => unreachable!("repair runs with confirmation in run_with_net"),
         Command::Restore { game, entry } => restore(&game, &entry, cx),
@@ -1482,9 +1809,16 @@ fn execute(command: Command, stdin: &mut dyn Read, cx: &Context) -> Result<Outco
             dry_run,
             no_steam_cloud,
         } => install_wrap(app_ids, all_known, remove, dry_run, no_steam_cloud, cx),
+        Command::Uninstall { .. } => {
+            unreachable!("uninstall runs with confirmation in run_with_net")
+        }
         Command::Answer { game, answer } => answer_command(&game, answer, cx),
         Command::Where => where_command(cx),
         Command::Picture { game, entry, out } => picture_command(&game, &entry, &out, cx),
+        Command::GameFiles(_) => unreachable!("run_with_net runs game-files itself"),
+        Command::ThreeDs(command) => threeds::execute(&command, cx),
+        #[cfg(feature = "hub")]
+        Command::Hub(_) => unreachable!("run_with_net runs hub itself"),
         // `run_with_net` serves the panel before it gets here.
         Command::Panel { .. } => Err(Error::Usage("panel runs as `save-relay panel`".into())),
     }
@@ -1507,9 +1841,9 @@ fn panel_command(port: Option<u16>, open: bool, json: bool, stdout: &mut dyn Wri
         let mut sink = out.borrow_mut();
         let _ = writeln!(sink, "{line}");
     };
-    let run_line = |args: &[String]| -> (i32, Vec<u8>) {
+    let run_line = |args: &[String], mut stdin: &[u8]| -> (i32, Vec<u8>) {
         let mut captured = Vec::new();
-        let code = run(args, &mut std::io::empty(), &mut captured);
+        let code = run(args, &mut stdin, &mut captured);
         (code, captured)
     };
     match crate::panel::serve(port, open, &announce, &run_line) {
@@ -1730,8 +2064,9 @@ fn uses_service_tokens(store: &LocalStore) -> Result<bool> {
 
 /// The server a command works on: the service the config names. Google Drive and Dropbox open
 /// their backend from the stored sign-in (`service::open_with`); any other service is `cx.remote`.
-/// A refresh token the service rotated during the command is stored, even when the command
-/// failed, so the next command still has a valid one.
+/// A refresh token the service rotates during the command is stored the moment it is issued
+/// (`service::storing_rotation`), and a store that refuses it fails the command with
+/// `token_not_stored`, so the next command still has a valid one.
 fn with_remote<T>(
     config: &Config,
     cx: &Context,
@@ -1747,22 +2082,9 @@ fn with_remote<T>(
         cx.net.clock,
         &cx.net.clients,
     )?;
-    let result = body(&*opened.remote);
-    let stored = store_rotated(&opened, config, cx);
-    let value = result?;
-    stored?;
-    Ok(value)
-}
-
-fn store_rotated(opened: &service::Opened, config: &Config, cx: &Context) -> Result<()> {
-    if let Some(tokens) = &opened.tokens {
-        if let Some(rotated) = tokens.rotated() {
-            let account =
-                service::token_account(Service::from_server(&config.server)?, &config.user)?;
-            cx.creds.set(&account, &rotated)?;
-        }
-    }
-    Ok(())
+    service::storing_rotation(opened.tokens.as_ref(), config, cx.creds, || {
+        body(&*opened.remote)
+    })
 }
 
 fn session<'a>(config: &Config, remote: &'a dyn Remote, cx: &Context) -> Result<Session<'a>> {
@@ -1802,17 +2124,130 @@ fn sync_command(
 ) -> Result<Outcome> {
     let config = load_config(cx)?;
     let game = load_game(arg, cx)?;
-    let report = with_remote(&config, cx, |remote| {
-        let s = session(&config, remote, cx)?;
-        if command == "pull" {
-            sync::pull(&s, &game, cx.store, resolve, anyway)
-        } else {
-            sync::push(&s, &game, cx.store, resolve)
+    let mirror_config = cx.store.load_mirror()?;
+    let (report, mirror_summary) = match &mirror_config {
+        // X8: with a second cloud, the command runs through the mirror (X7) and its envelope
+        // says what the mirror did.
+        Some(mirror_config) => {
+            let layout = Layout::new(&config.root)?;
+            let scratch = mirror::scratch_dir(cx);
+            std::fs::create_dir_all(&scratch)?;
+            let mirrored =
+                mirror::with_mirror(cx, &config, mirror_config, |primary, secondary| {
+                    let pair = run::Pair { primary, secondary };
+                    let ctx = run::Ctx {
+                        layout: &layout,
+                        device: &config.device,
+                        now: cx.now,
+                        game: &game,
+                        store: cx.store,
+                        scratch: &scratch,
+                    };
+                    match command {
+                        "pull" => run::pull_mirrored(&pair, &ctx, resolve, anyway),
+                        "checkpoint" => run::checkpoint_mirrored(&pair, &ctx, resolve),
+                        _ => run::push_mirrored(&pair, &ctx, resolve),
+                    }
+                })?;
+            let summary = mirror::MirrorSummary::new(&mirrored);
+            (mirrored.report, Some(summary))
         }
-    })?;
-    let text = sync_text(command, &arg.id, &report);
+        None => {
+            let report = with_remote(&config, cx, |remote| {
+                let s = session(&config, remote, cx)?;
+                match command {
+                    "pull" => sync::pull(&s, &game, cx.store, resolve, anyway),
+                    "checkpoint" => sync::checkpoint(&s, &game, cx.store, resolve),
+                    _ => sync::push(&s, &game, cx.store, resolve),
+                }
+            })?;
+            (report, None)
+        }
+    };
+    // A checkpoint is `push --checkpoint`: its text and envelope are the push's.
+    let command = if command == "checkpoint" {
+        "push"
+    } else {
+        command
+    };
+    let mut text = sync_text(command, &arg.id, &report);
+    if let (Some(summary), Some(mirror_config)) = (&mirror_summary, &mirror_config) {
+        let primary = Service::from_server(&config.server)?.label();
+        let secondary = Service::from_server(&mirror_config.server)?.label();
+        text.push('\n');
+        text.push_str(&summary.line(primary, secondary));
+    }
     let code = api::exit_code_for(report.sync.action);
-    Ok(outcome(command, &report, text, code))
+    let data = mirror::MirroredSync::new(&report, mirror_summary);
+    Ok(outcome(command, &data, text, code))
+}
+
+/// `remark <game>` (#504): retry the open-elsewhere mark a checkpoint could not write back. The
+/// game id alone is used; when the mark-waiting flag is not set `sync::remark` touches no server.
+fn remark_command(game: &str, cx: &Context) -> Result<Outcome> {
+    let config = load_config(cx)?;
+    let result = with_remote(&config, cx, |remote| {
+        let s = session(&config, remote, cx)?;
+        sync::remark(&s, game, cx.store)
+    })?;
+    let data = api::RemarkData {
+        outcome: match result {
+            sync::RemarkOutcome::NotWaiting => api::RemarkOutcome::NothingToDo,
+            sync::RemarkOutcome::Kept => api::RemarkOutcome::Kept,
+            sync::RemarkOutcome::Elsewhere => api::RemarkOutcome::Elsewhere,
+            sync::RemarkOutcome::MovedOn => api::RemarkOutcome::MovedOn,
+        },
+    };
+    let text = match data.outcome {
+        api::RemarkOutcome::NothingToDo => "No mark is waiting.".to_string(),
+        api::RemarkOutcome::Kept => "Wrote this device's open-elsewhere mark.".to_string(),
+        api::RemarkOutcome::Elsewhere => {
+            "Another device has the game open; its mark was left alone.".to_string()
+        }
+        api::RemarkOutcome::MovedOn => {
+            "Another device pushed a newer revision; no mark was written.".to_string()
+        }
+    };
+    Ok(outcome("remark", &data, text, 0))
+}
+
+/// `status`'s `mirror`: the second cloud's service, its user and whether its token is in the
+/// credential store. Never a token or secret.
+#[derive(Debug, Clone, Serialize)]
+struct MirrorStatus {
+    /// The service key, `gdrive` or `dropbox`.
+    service: String,
+    user: String,
+    signed_in: bool,
+}
+
+/// The per-game `status` data: `StatusData`'s fields plus `mirror` (`null` when there is none).
+#[derive(Serialize)]
+struct StatusReport<'a> {
+    #[serde(flatten)]
+    status: &'a api::StatusData,
+    mirror: Option<MirrorStatus>,
+}
+
+/// The second cloud named by `status`, or `None` when no `mirror.json` is recorded. Its token is
+/// looked up in the credential store only to answer `signed_in`; no secret ever leaves it.
+fn mirror_status(cx: &Context) -> Result<Option<MirrorStatus>> {
+    let Some(mirror) = cx.store.load_mirror()? else {
+        return Ok(None);
+    };
+    let service = Service::from_server(&mirror.server)?;
+    let signed_in = match service {
+        Service::Nextcloud => false,
+        _ => cx
+            .creds
+            .get(&service::token_account(service, &mirror.user)?)?
+            .is_some(),
+    };
+    Ok(Some(MirrorStatus {
+        service: service.key().to_string(),
+        user: mirror.user,
+        signed_in,
+    }))
 }
 
 fn status(arg: &GameArg, cx: &Context) -> Result<Outcome> {
@@ -1824,14 +2259,27 @@ fn status(arg: &GameArg, cx: &Context) -> Result<Outcome> {
         sync::status(&s, &game, cx.store)
     })?;
     data.service = service.key().to_string();
-    let mut text = format!("Service: {}\n{}", service.label(), data.message);
+    let mirror = mirror_status(cx)?;
+    let mut text = format!("Service: {}", service.label());
+    if let Some(mirror) = &mirror {
+        text.push_str(&format!(
+            "\nMirror: {} ({})",
+            Service::parse(&mirror.service)?.label(),
+            mirror.user
+        ));
+    }
+    text.push_str(&format!("\n{}", data.message));
     if let Some(server) = &data.server {
         text.push_str(&format!("\nServer: {}", side_text(server)));
     }
     if let Some(local) = &data.local {
         text.push_str(&format!("\nThis machine: {}", side_text(local)));
     }
-    Ok(outcome("status", &data, text, 0))
+    let report = StatusReport {
+        status: &data,
+        mirror,
+    };
+    Ok(outcome("status", &report, text, 0))
 }
 
 fn history(game: &str, cx: &Context) -> Result<Outcome> {
@@ -1942,10 +2390,21 @@ fn picture_command(
 fn where_command(cx: &Context) -> Result<Outcome> {
     let config = load_config(cx)?;
     let games = cx.store.list_games()?;
-    let data = with_remote(&config, cx, |remote| {
+    let mut data = with_remote(&config, cx, |remote| {
         let s = session(&config, remote, cx)?;
         sync::where_open(&s, &games)
     })?;
+    // K6: the safety copies are this machine's, so they are read here, not from the server;
+    // best effort: an unreadable safety folder lists none.
+    for row in &mut data.games {
+        row.safety_copies = cx
+            .store
+            .safety_copies(&row.game)
+            .unwrap_or_default()
+            .iter()
+            .map(|dir| dir.display().to_string())
+            .collect();
+    }
     let text = where_text(&data);
     Ok(outcome("where", &data, text, 0))
 }
@@ -2034,37 +2493,309 @@ fn answer_text(game: &str, answer: Answer) -> String {
     format!("Recorded {} for {game}: {effect}.", answer.key())
 }
 
-/// Report saved configuration without opening credentials or contacting a service.
+/// Report saved configuration without contacting a service. It reads the credential store only to
+/// answer the second cloud's `signed_in`.
 fn global_status(cx: &Context) -> Result<Outcome> {
     let config = cx.store.load_config()?;
+    let mirror = mirror_status(cx)?;
     let data = match config {
         Some(config) => {
-            serde_json::json!({"configured": true, "service": Service::from_server(&config.server)?.key(), "account": config.user})
+            serde_json::json!({"configured": true, "service": Service::from_server(&config.server)?.key(), "account": config.user, "mirror": mirror})
         }
-        None => serde_json::json!({"configured": false, "service": null, "account": null}),
+        None => {
+            serde_json::json!({"configured": false, "service": null, "account": null, "mirror": mirror})
+        }
     };
     Ok(outcome("status", &data, data.to_string(), 0))
 }
 
 /// Remove saved credentials before removing configuration, allowing a failed deletion to be retried.
-fn sign_out(cx: &Context) -> Result<Outcome> {
+/// The credential-store accounts this machine's sign-in may be filed under: the saved config's,
+/// the second cloud's, and the pending sign-ins of Google Drive and Dropbox.
+fn sign_in_accounts(cx: &Context) -> Result<BTreeSet<String>> {
     let mut accounts = BTreeSet::new();
     if let Some(config) = cx.store.load_config()? {
         accounts.extend(service::credential_accounts(&config)?);
     }
+    if let Some(mirror) = cx.store.load_mirror()? {
+        accounts.extend(mirror_accounts(&mirror)?);
+    }
     for service in [Service::Gdrive, Service::Dropbox] {
         accounts.insert(service::pending_account(service));
     }
-    for account in accounts {
-        cx.creds.delete(&account)?;
+    Ok(accounts)
+}
+
+/// Revoke every OAuth token this machine still holds for the sign-out (K20), both the configured
+/// service's and the game-files copy "turn off save sync" kept: `"revoked"` when the provider
+/// accepted at least one and none failed, `"failed"` when any did not, and `"not_applicable"`
+/// when there was nothing to revoke (Nextcloud, no records, no stored token, or a store that does
+/// not read). A token held under both records is revoked once. Best effort: the sign-out carries
+/// on whatever this answers.
+fn revoke_on_sign_out(cx: &Context) -> &'static str {
+    let mut tokens: Vec<(Service, Secret)> = Vec::new();
+
+    // The configured sign-in, when it is an OAuth service that still has its token stored.
+    if let Some(config) = cx.store.load_config().ok().flatten() {
+        if let Ok(service) = Service::from_server(&config.server) {
+            if service.uses_oauth() {
+                if let Ok(account) = service::token_account(service, &config.user) {
+                    if let Ok(Some(token)) = cx.creds.get(&account) {
+                        remember_token(&mut tokens, service, token);
+                    }
+                }
+            }
+        }
+    }
+
+    // The second cloud's sign-in, when it is an OAuth service that still has its token stored.
+    if let Some(mirror) = cx.store.load_mirror().ok().flatten() {
+        if let Ok(service) = Service::from_server(&mirror.server) {
+            if service.uses_oauth() {
+                if let Ok(account) = service::token_account(service, &mirror.user) {
+                    if let Ok(Some(token)) = cx.creds.get(&account) {
+                        remember_token(&mut tokens, service, token);
+                    }
+                }
+            }
+        }
+    }
+
+    // The game-files copy kept by "turn off save sync", when the service uses OAuth.
+    if let Some(setup) = cx.store.load_game_files_setup().ok().flatten() {
+        if let Ok(service) = Service::from_server(&setup.server) {
+            if service.uses_oauth() {
+                if let Ok(account) = service::game_files_account(service, &setup.user) {
+                    if let Ok(Some(token)) = cx.creds.get(&account) {
+                        remember_token(&mut tokens, service, token);
+                    }
+                }
+            }
+        }
+    }
+
+    if tokens.is_empty() {
+        return "not_applicable";
+    }
+    let mut revoked = false;
+    let mut failed = false;
+    for (service, token) in &tokens {
+        match oauth::revoke(*service, token, cx.net.transport.as_ref()) {
+            Ok(()) => revoked = true,
+            Err(_) => failed = true,
+        }
+    }
+    if failed {
+        "failed"
+    } else if revoked {
+        "revoked"
+    } else {
+        "not_applicable"
+    }
+}
+
+/// Add `token` for `service` to the sign-out's tokens unless the same service's token is already
+/// there, so a secret kept under both the sync and game-files records is revoked once.
+fn remember_token(tokens: &mut Vec<(Service, Secret)>, service: Service, token: Secret) {
+    let known = tokens
+        .iter()
+        .any(|(known_service, known_token)| *known_service == service && *known_token == token);
+    if !known {
+        tokens.push((service, token));
+    }
+}
+
+fn sign_out(cx: &Context) -> Result<Outcome> {
+    let revocation = revoke_on_sign_out(cx);
+    let mut leftover: Vec<String> = Vec::new();
+    for account in sign_in_accounts(cx)? {
+        if cx.creds.delete(&account).is_err() {
+            leftover.push(account);
+        }
+    }
+    if let Some(account) = clear_game_files_sign_in(cx.store, cx.creds)? {
+        leftover.push(account);
+    }
+    if !leftover.is_empty() {
+        return Err(Error::Credentials(format!(
+            "signed out, but the {} credential store still holds: {}",
+            cx.creds.kind(),
+            leftover.join(", ")
+        )));
     }
     cx.store.clear_config()?;
+    cx.store.clear_mirror()?;
+    cx.store.clear_all_mark_waiting()?;
     Ok(outcome(
         "sign-out",
-        &serde_json::json!({}),
+        &serde_json::json!({ "revocation": revocation }),
         "Signed out.".into(),
         0,
     ))
+}
+
+/// `sign-out --mirror`: end only the second cloud. The primary's config, token and pending
+/// sign-in stay. The mirror's token, Google client kind and pending sign-in go, then
+/// `mirror.json`. Nothing there is fine: the command still removes a stray `mirror.json`.
+fn sign_out_mirror(cx: &Context) -> Result<Outcome> {
+    let Some(mirror) = cx.store.load_mirror()? else {
+        return Ok(outcome(
+            "sign-out",
+            &serde_json::json!({ "revocation": "not_applicable" }),
+            "No second cloud is set up.".into(),
+            0,
+        ));
+    };
+    let revocation = revoke_mirror(cx, &mirror);
+    let mut leftover: Vec<String> = Vec::new();
+    for account in mirror_accounts(&mirror)? {
+        if cx.creds.delete(&account).is_err() {
+            leftover.push(account);
+        }
+    }
+    if !leftover.is_empty() {
+        return Err(Error::Credentials(format!(
+            "the second cloud is signed out, but the {} credential store still holds: {}",
+            cx.creds.kind(),
+            leftover.join(", ")
+        )));
+    }
+    cx.store.clear_mirror()?;
+    Ok(outcome(
+        "sign-out",
+        &serde_json::json!({ "revocation": revocation }),
+        "Signed out of the second cloud.".into(),
+        0,
+    ))
+}
+
+/// Revoke the second cloud's token at the provider, best effort (K20): `"revoked"`, `"failed"` or
+/// `"not_applicable"`, the same words the plain sign-out uses.
+fn revoke_mirror(cx: &Context, mirror: &MirrorConfig) -> &'static str {
+    let Ok(service) = Service::from_server(&mirror.server) else {
+        return "not_applicable";
+    };
+    if !service.uses_oauth() {
+        return "not_applicable";
+    }
+    let Ok(account) = service::token_account(service, &mirror.user) else {
+        return "not_applicable";
+    };
+    let Ok(Some(token)) = cx.creds.get(&account) else {
+        return "not_applicable";
+    };
+    match oauth::revoke(service, &token, cx.net.transport.as_ref()) {
+        Ok(()) => "revoked",
+        Err(_) => "failed",
+    }
+}
+
+/// "Turn off save sync": stop syncing and forget the sync setup, but first keep a small
+/// game-files setup record and a game-files account holding a copy of the secret, so game
+/// installs keep working. `sign-out` ends both. A store that cannot delete a secret does not
+/// leave a false success: a `FileStore` keeps only the game-files account (or, when the file
+/// does not read, the whole file goes), and any other store answers an error naming what is
+/// left, but only after everything else was done.
+fn sync_off(cx: &Context) -> Result<Outcome> {
+    let Some(config) = cx.store.load_config()? else {
+        return Ok(sync_off_outcome());
+    };
+    let service = Service::from_server(&config.server)?;
+
+    // Copy the sync secret, and for Drive the client kind, into the game-files account and
+    // record. Every read is best effort: a credential file that does not read still turns off.
+    let secret_account = match service {
+        Service::Nextcloud => creds::account(&config.server, &config.user).ok(),
+        _ => service::token_account(service, &config.user).ok(),
+    };
+    let secret = secret_account.and_then(|account| cx.creds.get(&account).ok().flatten());
+    let client_kind = if service == Service::Gdrive {
+        cx.creds
+            .get(&service::google_client_account(&config.user))
+            .ok()
+            .flatten()
+            .map(|kind| kind.expose().to_string())
+    } else {
+        None
+    };
+    let game_account = service::game_files_account(service, &config.user).ok();
+    let copied = match (&secret, &game_account) {
+        (Some(secret), Some(account)) => cx.creds.set(account, secret).is_ok(),
+        _ => false,
+    };
+    if copied {
+        cx.store.save_game_files_setup(&GameFilesSetup {
+            server: config.server.clone(),
+            user: config.user.clone(),
+            client_kind,
+        })?;
+    }
+
+    // Delete the sync accounts. A failure keeps the game-files account where the store can; a
+    // file that does not read is removed whole, so sync still turns off.
+    let accounts = service::credential_accounts(&config)?;
+    let mut failed: Vec<String> = Vec::new();
+    for account in &accounts {
+        if cx.creds.delete(account).is_err() {
+            failed.push(account.clone());
+        }
+    }
+    let mut leftover: Vec<String> = Vec::new();
+    if !failed.is_empty() {
+        let kept = match &game_account {
+            Some(account) => cx.creds.retain(&[account.as_str()]),
+            None => cx.creds.retain(&[]),
+        };
+        if kept.is_err() && cx.creds.remove_file().is_err() {
+            leftover = failed;
+        }
+    }
+
+    cx.store.clear_config()?;
+    cx.store.clear_all_push_waiting()?;
+    cx.store.clear_all_mark_waiting()?;
+    cx.store.clear_all_sessions()?;
+    cx.store.clear_all_pending()?;
+
+    if !leftover.is_empty() {
+        return Err(Error::Credentials(format!(
+            "save sync is off, but the {} credential store still holds: {}",
+            cx.creds.kind(),
+            leftover.join(", ")
+        )));
+    }
+    Ok(sync_off_outcome())
+}
+
+fn sync_off_outcome() -> Outcome {
+    outcome(
+        "sync-off",
+        &serde_json::json!({}),
+        "Sync is off. Game installs still work.".into(),
+        0,
+    )
+}
+
+/// A new sign-in, or a sign-out, replaces what "turn off save sync" kept for game installs: the
+/// record's game-files account and the record. The delete is best effort, like ACNH's
+/// `signedIn`; the record is cleared regardless, and the account whose delete failed is
+/// returned, if any.
+fn clear_game_files_sign_in(
+    store: &LocalStore,
+    creds: &dyn CredentialStore,
+) -> Result<Option<String>> {
+    let mut leftover = None;
+    if let Some(setup) = store.load_game_files_setup()? {
+        if let Ok(service) = Service::from_server(&setup.server) {
+            if let Ok(account) = service::game_files_account(service, &setup.user) {
+                if creds.delete(&account).is_err() {
+                    leftover = Some(account);
+                }
+            }
+        }
+    }
+    store.clear_game_files_setup()?;
+    Ok(leftover)
 }
 
 /// Switching service or account starts fresh (docs/adr/0002-storage-backends.md): the credentials
@@ -2079,6 +2810,42 @@ fn forget_other_sign_in(
     if let Some(old) = store.load_config()? {
         if old.server != server || old.user != user {
             for account in service::credential_accounts(&old)? {
+                creds.delete(&account)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Every credential-store account a mirror's sign-in lives under: the refresh token, the Google
+/// client kind (Drive only) and any pending sign-in.
+fn mirror_accounts(mirror: &MirrorConfig) -> Result<Vec<String>> {
+    let service = Service::from_server(&mirror.server)?;
+    Ok(match service {
+        Service::Gdrive => vec![
+            service::token_account(service, &mirror.user)?,
+            service::google_client_account(&mirror.user),
+            service::pending_account(service),
+        ],
+        Service::Dropbox => vec![
+            service::token_account(service, &mirror.user)?,
+            service::pending_account(service),
+        ],
+        Service::Nextcloud => Vec::new(),
+    })
+}
+
+/// The mirror's equivalent of `forget_other_sign_in`: replacing the second cloud with a different
+/// service or account deletes the old sign-in's credentials, nothing is moved.
+fn forget_other_mirror_sign_in(
+    store: &LocalStore,
+    creds: &dyn CredentialStore,
+    server: &str,
+    user: &str,
+) -> Result<()> {
+    if let Some(old) = store.load_mirror()? {
+        if old.server != server || old.user != user {
+            for account in mirror_accounts(&old)? {
                 creds.delete(&account)?;
             }
         }
@@ -2107,7 +2874,8 @@ fn setup(
     cx.remote.list("")?;
     remote::ensure_dir(cx.remote, layout.root())?;
     forget_other_sign_in(cx.store, cx.creds, server, user)?;
-    cx.creds.set(&account, &Secret::new(password))?;
+    clear_game_files_sign_in(cx.store, cx.creds)?;
+    cx.creds.set(&account, &password)?;
     let config = Config {
         format: local::FORMAT,
         server: server.to_string(),
@@ -2136,11 +2904,20 @@ fn setup(
     Ok(outcome("setup", &data, text, 0))
 }
 
+/// Whether a `setup` sign-in sets up the primary cloud (`config.json`) or the second cloud
+/// (`mirror.json`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SetupTarget {
+    Primary,
+    Mirror,
+}
+
 /// `setup --service gdrive|dropbox`, in the three shapes of `SignInStep`: the browser (the
 /// loopback redirect), `--no-browser` (a `SignInPrompt`; the sign-in waits in the credential store)
 /// and `--finish` (completes it; Dropbox's code is the first line of `stdin`). In Game Mode the
 /// browser step becomes the code step. Nothing is set up until the sign-in and the account's
-/// folder both succeed.
+/// folder both succeed. With `SetupTarget::Mirror` the primary must already be set up and be a
+/// different service; the primary's root and device are used and `config.json` is not touched.
 fn setup_service(
     service: Service,
     device: Option<&str>,
@@ -2148,8 +2925,30 @@ fn setup_service(
     step: SignInStep,
     stdin: &mut dyn Read,
     cx: &Context,
+    target: SetupTarget,
 ) -> Result<Outcome> {
-    let layout = Layout::new(root)?;
+    let primary = match target {
+        SetupTarget::Primary => None,
+        SetupTarget::Mirror => {
+            let primary = cx.store.load_config()?.ok_or_else(|| {
+                Error::Usage(
+                    "set up the primary cloud first: save-relay setup --service gdrive|dropbox"
+                        .into(),
+                )
+            })?;
+            if Service::from_server(&primary.server)? == service {
+                return Err(Error::Usage(
+                    "the second cloud must be a different service".into(),
+                ));
+            }
+            Some(primary)
+        }
+    };
+    let root = match &primary {
+        Some(primary) => primary.root.clone(),
+        None => root.to_string(),
+    };
+    let layout = Layout::new(&root)?;
     let device = layout::device_slug(&match device {
         Some(name) => name.to_string(),
         None => default_device_name(),
@@ -2194,6 +2993,8 @@ fn setup_service(
                 creds: cx.creds,
                 store: cx.store,
                 net: cx.net,
+                target,
+                primary: primary.as_ref(),
             })
         }
         SignInStep::Finish => {
@@ -2219,7 +3020,7 @@ fn setup_service(
                 provider,
                 client,
                 &pending,
-                typed.as_deref(),
+                typed.as_ref().map(Secret::expose),
                 transport,
                 clock,
             );
@@ -2242,6 +3043,8 @@ fn setup_service(
                 creds: cx.creds,
                 store: cx.store,
                 net: cx.net,
+                target,
+                primary: primary.as_ref(),
             })
         }
     }
@@ -2275,7 +3078,7 @@ fn sign_in_client(
 fn sign_in_message(service: Service, pending: &Pending) -> String {
     match (service, &pending.user_code) {
         (Service::Gdrive, Some(code)) => format!(
-            "On a phone or computer, open {} and enter {code}. Then run setup --service gdrive --finish.",
+            "On a phone or computer, open {} and enter {code}. Then the panel finishes sign-in by itself; on the command line, run save-relay setup --service gdrive --finish.",
             pending.url
         ),
         _ => format!(
@@ -2306,12 +3109,16 @@ struct FinishSetup<'a> {
     creds: &'a dyn CredentialStore,
     store: &'a LocalStore,
     net: &'a Net<'a>,
+    target: SetupTarget,
+    /// The primary's config when `target` is `SetupTarget::Mirror`.
+    primary: Option<&'a Config>,
 }
 
 /// The last step of a sign-in: the account's e-mail address and its folder, then the refresh
-/// token under `service::token_account` (the newest one, if the service rotated it), the Google
-/// client kind, and the config whose `server` is the service key. Only then is the old sign-in
-/// forgotten, so a failure above leaves the machine as it was.
+/// token under `service::token_account` (the newest one, if the service rotated it). For the
+/// primary, the Google client kind and the config whose `server` is the service key are written,
+/// and the old sign-in is forgotten first so a failure above leaves the machine as it was. For
+/// the mirror, `mirror.json` is written and `config.json` is not touched.
 fn finish_setup(finish: FinishSetup<'_>) -> Result<Outcome> {
     let FinishSetup {
         service,
@@ -2323,6 +3130,8 @@ fn finish_setup(finish: FinishSetup<'_>) -> Result<Outcome> {
         creds,
         store,
         net,
+        target,
+        primary,
     } = finish;
     let provider = oauth::provider(service)
         .ok_or_else(|| Error::Usage("this service does not sign in with OAuth".into()))?;
@@ -2344,37 +3153,71 @@ fn finish_setup(finish: FinishSetup<'_>) -> Result<Outcome> {
     remote::ensure_dir(&*remote, layout.root())?;
     let refresh = source.rotated().unwrap_or(refresh);
 
-    forget_other_sign_in(store, creds, service.key(), &email)?;
-    creds.set(&service::token_account(service, &email)?, &refresh)?;
-    if service == Service::Gdrive {
-        creds.set(&service::google_client_account(&email), &Secret::new(kind))?;
+    match target {
+        SetupTarget::Primary => {
+            forget_other_sign_in(store, creds, service.key(), &email)?;
+            clear_game_files_sign_in(store, creds)?;
+            creds.set(&service::token_account(service, &email)?, &refresh)?;
+            if service == Service::Gdrive {
+                creds.set(&service::google_client_account(&email), &Secret::new(kind))?;
+            }
+            let config = Config {
+                format: local::FORMAT,
+                server: service.key().to_string(),
+                user: email,
+                root: layout.root().to_string(),
+                device: device.to_string(),
+            };
+            store.save_config(&config)?;
+            let data = SetupData {
+                service: service.key().to_string(),
+                server: config.server.clone(),
+                user: config.user.clone(),
+                device: config.device.clone(),
+                root: config.root.clone(),
+                credential_store: creds.kind().to_string(),
+            };
+            let text = format!(
+                "Set up: this machine ({}) syncs through {} as {}, in the folder '{}'.\nThe sign-in is kept in the {} credential store.",
+                data.device,
+                service.label(),
+                data.user,
+                data.root,
+                data.credential_store
+            );
+            Ok(outcome("setup", &data, text, 0))
+        }
+        SetupTarget::Mirror => {
+            let primary = primary.expect("a mirror setup loads the primary first");
+            forget_other_mirror_sign_in(store, creds, service.key(), &email)?;
+            creds.set(&service::token_account(service, &email)?, &refresh)?;
+            if service == Service::Gdrive {
+                creds.set(&service::google_client_account(&email), &Secret::new(kind))?;
+            }
+            let mirror = MirrorConfig {
+                format: local::FORMAT,
+                server: service.key().to_string(),
+                user: email,
+            };
+            store.save_mirror(&mirror)?;
+            let data = SetupData {
+                service: service.key().to_string(),
+                server: mirror.server.clone(),
+                user: mirror.user.clone(),
+                device: primary.device.clone(),
+                root: primary.root.clone(),
+                credential_store: creds.kind().to_string(),
+            };
+            let text = format!(
+                "Set up the second cloud: this machine ({}) also syncs through {} as {}.\nThe sign-in is kept in the {} credential store.",
+                data.device,
+                service.label(),
+                data.user,
+                data.credential_store
+            );
+            Ok(outcome("setup", &data, text, 0))
+        }
     }
-    let config = Config {
-        format: local::FORMAT,
-        server: service.key().to_string(),
-        user: email,
-        root: layout.root().to_string(),
-        device: device.to_string(),
-    };
-    store.save_config(&config)?;
-
-    let data = SetupData {
-        service: service.key().to_string(),
-        server: config.server.clone(),
-        user: config.user.clone(),
-        device: config.device.clone(),
-        root: config.root.clone(),
-        credential_store: creds.kind().to_string(),
-    };
-    let text = format!(
-        "Set up: this machine ({}) syncs through {} as {}, in the folder '{}'.\nThe sign-in is kept in the {} credential store.",
-        data.device,
-        service.label(),
-        data.user,
-        data.root,
-        data.credential_store
-    );
-    Ok(outcome("setup", &data, text, 0))
 }
 
 /// Finish a Google Drive or Dropbox sign-in that the app's own browser session completed
@@ -2416,6 +3259,57 @@ pub fn finish_platform_setup(
         creds,
         store,
         net: &net,
+        target: SetupTarget::Primary,
+        primary: None,
+    })
+    .map(|outcome| outcome.json)
+}
+
+/// Finish a Google Drive or Dropbox sign-in for the second cloud that the app's own browser
+/// session completed (`src/ffi.rs`, X10, #719): as `finish_platform_setup`, but the primary must
+/// already be set up and of a different service, its root is used, and `mirror.json` is written
+/// where `config.json` is not touched. The refresh token goes to `creds` only.
+#[allow(clippy::too_many_arguments)]
+pub fn finish_platform_mirror_setup(
+    service: Service,
+    tokens: Tokens,
+    client: Client,
+    kind: &str,
+    creds: &dyn CredentialStore,
+    store: &LocalStore,
+    transport: Arc<dyn Transport>,
+    clock: Clock,
+) -> Result<String> {
+    let primary = store.load_config()?.ok_or_else(|| {
+        Error::Usage(
+            "set up the primary cloud first: save-relay setup --service gdrive|dropbox".into(),
+        )
+    })?;
+    if Service::from_server(&primary.server)? == service {
+        return Err(Error::Usage(
+            "the second cloud must be a different service".into(),
+        ));
+    }
+    let layout = Layout::new(&primary.root)?;
+    let net = Net {
+        transport,
+        open_browser: &|_| Ok(()),
+        clients: ClientSet::shipped(),
+        game_mode: false,
+        clock,
+    };
+    finish_setup(FinishSetup {
+        service,
+        tokens,
+        client,
+        kind,
+        device: &primary.device,
+        layout: &layout,
+        creds,
+        store,
+        net: &net,
+        target: SetupTarget::Mirror,
+        primary: Some(&primary),
     })
     .map(|outcome| outcome.json)
 }
@@ -2779,6 +3673,189 @@ fn install_wrap(
     Ok(install_wrap_outcome(&data))
 }
 
+/// How to remove the Decky plugin: Decky Loader's own plugin list does it, not this program.
+const DECKY_REMOVAL: &str = "To remove the Decky plugin in Game Mode: press the three-dots (quick access) button, open the Decky plug-in icon, open its settings (the gear), choose Plugins, and uninstall Save Relay there.";
+
+/// `uninstall [--forget] [--yes] [--dry-run]`: Steam must not be running (checked first; Steam
+/// is never closed). Takes save-relay out of every Steam launch option that has it, restoring
+/// the previous option, then prunes its own `localconfig.vdf` backups to the newest few. With
+/// `--forget` (asked first on a terminal; `--yes` skips the question; `--json` without `--yes`
+/// does not forget) it also deletes this machine's stored sign-in and its state folders. Saves
+/// on this machine and on the service are never touched.
+fn uninstall_command(
+    forget: bool,
+    yes: bool,
+    dry_run: bool,
+    json: bool,
+    stdin: &mut dyn Read,
+    stdout: &mut dyn Write,
+    cx: &Context,
+) -> i32 {
+    let result = (|| -> Result<Outcome> {
+        if steam::launch::steam_running(cx.platform, &cx.vars.home)? {
+            return Err(Error::SteamRunning);
+        }
+        let approved = if !forget {
+            false
+        } else if yes || dry_run {
+            true
+        } else if json {
+            false
+        } else {
+            eprint!(
+                "Remove this machine's stored sign-in and save-relay's state folders? Saves on this machine and on the service are not deleted. [y/N] "
+            );
+            let mut answer = String::new();
+            let mut byte = [0u8; 1];
+            while stdin.read(&mut byte)? == 1 && byte[0] != b'\n' {
+                if byte[0].is_ascii() {
+                    answer.push(byte[0] as char);
+                }
+            }
+            answer.trim().eq_ignore_ascii_case("y") || answer.trim().eq_ignore_ascii_case("yes")
+        };
+        let binary = std::env::current_exe()?;
+        let env = |name: &str| std::env::var(name).ok();
+        let steam_side = match steam::find_root(cx.platform, cx.vars, &env) {
+            Ok(root) => Some(steam::launch::uninstall(
+                &root,
+                &binary,
+                dry_run,
+                cx.platform,
+                cx.now,
+            )?),
+            Err(Error::SteamNotFound(_)) => None,
+            Err(error) => return Err(error),
+        };
+        let mut removed = Vec::new();
+        if approved {
+            let mut found = false;
+            for account in sign_in_accounts(cx)? {
+                if cx.creds.get(&account)?.is_some() {
+                    found = true;
+                    if !dry_run {
+                        cx.creds.delete(&account)?;
+                    }
+                }
+            }
+            if found {
+                removed.push(format!(
+                    "the stored sign-in (in the {} credential store)",
+                    cx.creds.kind()
+                ));
+            }
+            for dir in cx.store.forget_state(dry_run)? {
+                removed.push(format!("the state folder {}", dir.display()));
+            }
+        }
+        let mut kept = vec![
+            "your saves, on this machine and on the service (never deleted)".to_string(),
+            "the Save Relay folder on the service (never deleted)".to_string(),
+        ];
+        if !approved {
+            kept.push(
+                "the stored sign-in and this machine's state folders (run uninstall --forget to remove them)"
+                    .to_string(),
+            );
+        }
+        kept.push(format!(
+            "the save-relay program itself, {} (delete that file yourself)",
+            binary.display()
+        ));
+        let (changed, skipped, backups_written, deleted, kept_backups, steam_found, steam_message) =
+            match steam_side {
+                Some(done) => (
+                    done.removed.changed,
+                    done.removed.skipped,
+                    done.removed.backups,
+                    done.backups_deleted,
+                    done.backups_kept,
+                    true,
+                    done.removed.message,
+                ),
+                None => (
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    false,
+                    "no Steam folder found: no launch option to take out".to_string(),
+                ),
+            };
+        let data = UninstallData {
+            dry_run,
+            steam_found,
+            changed,
+            skipped,
+            backups_written,
+            backups_deleted: deleted,
+            backups_kept: kept_backups,
+            forgot: approved && !dry_run,
+            removed,
+            kept,
+            decky: DECKY_REMOVAL.to_string(),
+            message: steam_message,
+        };
+        let text = uninstall_text(&data, forget && !approved);
+        Ok(outcome("uninstall", &data, text, 0))
+    })();
+    match result {
+        Ok(done) => {
+            let _ = writeln!(stdout, "{}", if json { done.json } else { done.text });
+            done.code
+        }
+        Err(error) => print_failure(stdout, json, "uninstall", &error),
+    }
+}
+
+fn uninstall_text(data: &UninstallData, forget_declined: bool) -> String {
+    let (restored, deleted, removed) = if data.dry_run {
+        ("Would restore", "Would delete", "Would remove")
+    } else {
+        ("Restored", "Deleted", "Removed")
+    };
+    let mut text = data.message.clone();
+    for change in &data.changed {
+        text.push_str(&format!(
+            "\n  {restored} {} (Steam user {}): {}",
+            change.app_id,
+            change.user_id,
+            change.after.as_deref().unwrap_or("(no launch option)")
+        ));
+    }
+    for backup in &data.backups_written {
+        text.push_str(&format!("\nbackup: {backup}"));
+    }
+    for backup in &data.backups_deleted {
+        text.push_str(&format!("\n{deleted} old backup: {backup}"));
+    }
+    if !data.backups_kept.is_empty() {
+        text.push_str(&format!(
+            "\nKept the newest {} backup(s) per Steam user.",
+            steam::launch::KEEP_BACKUPS
+        ));
+    }
+    for skipped in &data.skipped {
+        text.push_str(&format!(
+            "\nskipped {}: no localconfig.vdf (sign in to Steam once)",
+            skipped.name
+        ));
+    }
+    if forget_declined {
+        text.push_str("\n--forget: not confirmed, nothing removed (add --yes to confirm).");
+    }
+    for item in &data.removed {
+        text.push_str(&format!("\n{removed}: {item}"));
+    }
+    for item in &data.kept {
+        text.push_str(&format!("\nLeft in place: {item}"));
+    }
+    text.push('\n');
+    text.push_str(&data.decky);
+    text
+}
+
 fn install_wrap_outcome(data: &InstallWrapData) -> Outcome {
     let mut text = data.message.clone();
     for change in &data.changed {
@@ -2852,20 +3929,18 @@ fn os_user_name() -> String {
         .unwrap_or_else(|| "user".to_string())
 }
 
+/// This machine's name for `setup` without `--device` (`platform::machine_name`, #356).
 fn default_device_name() -> String {
-    ["HOSTNAME", "COMPUTERNAME"]
-        .iter()
-        .find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()))
-        .unwrap_or_else(|| "device".to_string())
+    crate::platform::machine_name()
 }
 
 /// The first line of `stdin` without its line ending. Empty is `Error::Usage`.
-fn read_first_line(stdin: &mut dyn Read) -> Result<String> {
-    let line = read_line(stdin).map_err(|error| match error {
+fn read_first_line(stdin: &mut dyn Read) -> Result<Secret> {
+    let line = Secret::new(read_line(stdin).map_err(|error| match error {
         Error::Usage(_) => Error::Usage("the app password on standard input is not text".into()),
         other => other,
-    })?;
-    if line.is_empty() {
+    })?);
+    if line.expose().is_empty() {
         return Err(Error::Usage(
             "the app password must be the first line of standard input".into(),
         ));
@@ -2874,9 +3949,9 @@ fn read_first_line(stdin: &mut dyn Read) -> Result<String> {
 }
 
 /// The sign-in code of Dropbox's `setup --finish`: the first line of `stdin`. Empty is `Error::Usage`.
-fn read_code(stdin: &mut dyn Read) -> Result<String> {
-    let line = read_line(stdin)?;
-    if line.is_empty() {
+fn read_code(stdin: &mut dyn Read) -> Result<Secret> {
+    let line = Secret::new(read_line(stdin)?);
+    if line.expose().is_empty() {
         return Err(Error::Usage(
             "the code must be the first line of standard input".into(),
         ));
@@ -2884,9 +3959,11 @@ fn read_code(stdin: &mut dyn Read) -> Result<String> {
     Ok(line)
 }
 
-/// The first line of `stdin` without its line ending, possibly empty (at end of input too).
+/// The first line of `stdin` without its line ending, possibly empty (at end of input too). It
+/// may be an app password: the buffer is sized once (no copy left behind by growing) and wiped
+/// when read (K8).
 fn read_line(stdin: &mut dyn Read) -> Result<String> {
-    let mut line = Vec::new();
+    let mut line = zeroize::Zeroizing::new(Vec::with_capacity(4096));
     let mut byte = [0u8; 1];
     while line.len() < 4096 {
         match stdin.read(&mut byte) {
@@ -2897,8 +3974,9 @@ fn read_line(stdin: &mut dyn Read) -> Result<String> {
             Err(error) => return Err(Error::Io(format!("cannot read standard input: {error}"))),
         }
     }
-    let line =
-        String::from_utf8(line).map_err(|_| Error::Usage("standard input is not text".into()))?;
+    zeroize::Zeroize::zeroize(&mut byte);
+    let line = std::str::from_utf8(&line)
+        .map_err(|_| Error::Usage("standard input is not text".into()))?;
     Ok(line.trim_end_matches('\r').to_string())
 }
 
@@ -3120,7 +4198,15 @@ fn where_text(data: &WhereData) -> String {
                 },
                 None => "nothing pushed".to_string(),
             };
-            format!("{}: {open}; {server}", row.game)
+            let mut line = format!("{}: {open}; {server}", row.game);
+            if let Some(newest) = row.safety_copies.first() {
+                let n = row.safety_copies.len();
+                let copies = if n == 1 { "copy" } else { "copies" };
+                line.push_str(&format!(
+                    "\n  {n} safety {copies} of replaced saves; newest: {newest}"
+                ));
+            }
+            line
         })
         .collect::<Vec<_>>()
         .join("\n")

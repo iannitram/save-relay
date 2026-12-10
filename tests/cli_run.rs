@@ -379,6 +379,7 @@ fn push_pull_status_history_restore_envelopes() {
         "held",
         "server_card",
         "local_card",
+        "safety_copy",
     ]);
     let side_keys = set(&["device", "time", "revision"]);
     let count_keys = set(&["uploaded", "downloaded", "deleted"]);
@@ -425,6 +426,9 @@ fn push_pull_status_history_restore_envelopes() {
             "message",
             "held",
             "pending",
+            "push_waiting",
+            "mark_waiting",
+            "mirror",
         ])
     );
     assert_eq!(data["service"], "nextcloud");
@@ -432,6 +436,7 @@ fn push_pull_status_history_restore_envelopes() {
     assert_eq!(data["would"], "noop");
     assert_eq!(data["last_synced_revision"], 1);
     assert_eq!(data["local_changed"], false);
+    assert_eq!(data["mark_waiting"], false);
 
     machine.store.save_pending(&waiting_conflict()).unwrap();
     let (code, envelope) = machine.json(&format!("status {flags}"), T0 + 60);
@@ -473,12 +478,17 @@ fn push_pull_status_history_restore_envelopes() {
             "new_entry",
             "backup",
             "counts",
-            "message"
+            "message",
+            "safety_copy"
         ])
     );
     assert_eq!(data["entry"], "20261031T195100Z-tablet");
     assert_eq!(data["revision"], 2);
     assert!(data["backup"].is_string());
+    assert!(
+        data["safety_copy"].is_string(),
+        "a restore names the copy of the files it replaced"
+    );
     assert_eq!(
         fs::read_to_string(machine.root.join("saves/slot1.sav")).unwrap(),
         "chapter one"
@@ -820,6 +830,7 @@ fn pull_anyway_with_json_returns_the_pull_envelope() {
             "held",
             "server_card",
             "local_card",
+            "safety_copy",
         ])
     );
     assert_eq!(data["game"], GAME);
@@ -1311,4 +1322,34 @@ fn rc2_slot_contract_keeps_two_slots_and_an_empty_third_separate() {
             .len()
             >= 2
     );
+}
+
+#[test]
+fn literal_slot_suffix_id_and_explicit_desktop_slot_are_distinct() {
+    let remote = Arc::new(MemoryRemote::new());
+    let m = Machine::new(&remote);
+    m.setup("first");
+    fs::write(m.root.join("demo.json"), r#"{"format":1,"id":"demo-game-slot-2","name":"Demo","saves_from":"launcher","saves":{},"include":["**/*.sav"]}"#).unwrap();
+    m.write_save("progress.sav", "progress");
+    let flags = format!(
+        "demo-game-slot-2 --manifest {} --saves-dir {}",
+        m.root.join("demo.json").display(),
+        m.root.join("saves").display()
+    );
+    let (code, direct) = m.json(&format!("push {flags}"), T0 + 1);
+    assert_eq!(code, 0, "{direct}");
+    assert_eq!(direct["data"]["game"], "demo-game-slot-2");
+    let (code, slotted) = m.json(&format!("push {flags} --slot 3"), T0 + 2);
+    assert_eq!(code, 0, "{slotted}");
+    assert_eq!(slotted["data"]["game"], "demo-game-slot-2-slot-3");
+    let (code, mismatch) = m.json(
+        &format!(
+            "status another-game --manifest {} --saves-dir {}",
+            m.root.join("demo.json").display(),
+            m.root.join("saves").display()
+        ),
+        T0 + 3,
+    );
+    assert_eq!(code, 2, "{mismatch}");
+    assert_eq!(mismatch["error"]["code"], "usage");
 }

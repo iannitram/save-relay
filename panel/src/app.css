@@ -121,6 +121,25 @@ p {
 .btn-danger[data-focused] {
   background: var(--danger);
 }
+/* Disabled buttons stay muted in every variant and never show a focus ring or hover state. */
+.btn:disabled,
+.btn-primary:disabled,
+.btn-danger:disabled,
+.btn:disabled:hover,
+.btn-primary:disabled:hover,
+.btn-danger:disabled:hover,
+.btn:disabled:focus-visible,
+.btn:disabled[data-focused],
+.btn-primary:disabled:focus-visible,
+.btn-primary:disabled[data-focused],
+.btn-danger:disabled:focus-visible,
+.btn-danger:disabled[data-focused] {
+  color: var(--ink-muted);
+  background: var(--surface);
+  border-color: var(--border-subtle);
+  outline: none;
+  cursor: default;
+}
 .list {
   list-style: none;
   margin: 0;
@@ -190,6 +209,7 @@ footer {
 .cards {
   display: grid;
   grid-template-columns: 1fr 1fr;
+  align-items: stretch;
   gap: var(--space-5);
 }
 .choice-card,
@@ -242,7 +262,7 @@ footer {
 }
 .choice-action,
 .ds-choice-action {
-  margin-top: var(--space-4);
+  margin-top: auto;
   align-self: stretch;
 }
 .choice-action .btn,
@@ -254,6 +274,8 @@ footer {
   justify-content: center;
 }
 .card {
+  display: flex;
+  flex-direction: column;
   background: var(--surface-raised);
   border-radius: 12px;
   padding: 20px 24px;

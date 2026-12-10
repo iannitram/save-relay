@@ -93,6 +93,10 @@ pub struct SyncReport {
     /// `null` when there are no local saves.
     #[serde(default)]
     pub local_card: Option<Card>,
+    /// The folder holding the local files this pull replaced, as they were (K6:
+    /// `<data>/save-relay/safety/<game>/<UTC stamp>/`); `null` when nothing was replaced.
+    #[serde(default)]
+    pub safety_copy: Option<String>,
 }
 
 /// `data` of `status`.
@@ -118,6 +122,54 @@ pub struct StatusData {
     /// A choice waiting for an answer on this machine (`wrap`, M12), `null` when none.
     #[serde(default)]
     pub pending: Option<PendingChoice>,
+    /// A push or checkpoint on this machine began and has not yet left the saves in step with
+    /// the server (the process ended mid-push, the network went, a conflict): the next `pull`
+    /// sends them first, or asks (#365).
+    #[serde(default)]
+    pub push_waiting: bool,
+    /// A checkpoint could not write this machine's open-elsewhere mark back (the write failed,
+    /// or the server was unreachable), so a later `remark` or checkpoint writes it (#490).
+    #[serde(default)]
+    pub mark_waiting: bool,
+}
+
+/// One game's verdict in `mirror status` (X9): the game id and what `mirror::compare` gives
+/// (`empty`, `in_sync`, `seed`, `fast_forward`, `diverged`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MirrorGameVerdict {
+    pub game: String,
+    pub verdict: String,
+}
+
+/// `data` of `mirror status` (X9, `src/cli/mirror.rs`): the two clouds' service keys
+/// (`primary`, `secondary`), each game this machine knows and the verdict `mirror::compare`
+/// gives, and the games whose second cloud is behind (`pending`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MirrorStatus {
+    pub primary: String,
+    pub secondary: String,
+    pub games: Vec<MirrorGameVerdict>,
+    pub pending: Vec<String>,
+}
+
+/// What `remark` did with this machine's open-elsewhere mark (#504).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemarkOutcome {
+    /// The mark-waiting flag was not set: nothing to do, and no server was touched.
+    NothingToDo,
+    /// This machine's mark is on the server.
+    Kept,
+    /// Another machine's mark is there; it was left alone.
+    Elsewhere,
+    /// Another machine pushed a newer revision; nothing was written.
+    MovedOn,
+}
+
+/// `data` of `remark`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemarkData {
+    pub outcome: RemarkOutcome,
 }
 
 /// One row of `history`.
@@ -183,6 +235,10 @@ pub struct RestoreData {
     pub backup: Option<String>,
     pub counts: Counts,
     pub message: String,
+    /// The folder holding the local files this restore replaced, as they were (K6:
+    /// `<data>/save-relay/safety/<game>/<UTC stamp>/`); `null` when nothing was replaced.
+    #[serde(default)]
+    pub safety_copy: Option<String>,
 }
 
 /// `data` of `setup`. Never the password or a token.
@@ -224,6 +280,9 @@ pub struct WhereGame {
     pub held: Option<Held>,
     /// The server's current saves; `null` when nothing was pushed yet.
     pub server: Option<Side>,
+    /// This machine's safety copies of the files pulls and restores replaced (K6), newest first.
+    #[serde(default)]
+    pub safety_copies: Vec<String>,
 }
 
 /// `data` of `where`: every game this machine remembers, by id. Unreachable is an error (exit 5).
@@ -348,6 +407,35 @@ pub struct InstallWrapData {
     pub message: String,
 }
 
+/// `data` of `uninstall`: what it took out of Steam's launch options, which of its own backups it
+/// pruned, what `--forget` removed from this machine, and what it left alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UninstallData {
+    pub dry_run: bool,
+    /// False when no Steam folder was found: there was no launch option to take out.
+    pub steam_found: bool,
+    /// The launch options restored to what they were before save-relay (or that would be).
+    pub changed: Vec<InstallWrapApp>,
+    /// Steam users without a `localconfig.vdf`.
+    #[serde(default)]
+    pub skipped: Vec<InstallWrapSkipped>,
+    /// The backup files this run wrote before rewriting a `localconfig.vdf` (none with `--dry-run`).
+    pub backups_written: Vec<String>,
+    /// Older save-relay backups deleted (or that would be).
+    pub backups_deleted: Vec<String>,
+    /// The newest save-relay backups, kept.
+    pub backups_kept: Vec<String>,
+    /// True when `--forget` ran: the sign-in and the local state folders are gone.
+    pub forgot: bool,
+    /// What `--forget` removed (or would): the stored sign-in and the state folders.
+    pub removed: Vec<String>,
+    /// What this command left in place, one line each.
+    pub kept: Vec<String>,
+    /// How to remove the Decky plugin in Game Mode.
+    pub decky: String,
+    pub message: String,
+}
+
 /// `data` of `answer`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnswerData {
@@ -393,6 +481,16 @@ pub fn success<T: Serialize>(command: &str, data: &T) -> String {
 /// `{"ok":false,"command":<command>,"error":{"code":<error.code()>,"message":<error's Display>}}`
 /// on one line, no trailing newline.
 pub fn failure(command: &str, error: &Error) -> String {
+    failure_line(command, error, false)
+}
+
+/// `failure` with `error.class` added (`retryable`, `not_yet_uploaded`, `reauth_needed`,
+/// `fatal`), for the game-files commands, whose callers decide whether to retry.
+pub fn failure_with_class(command: &str, error: &Error) -> String {
+    failure_line(command, error, true)
+}
+
+fn failure_line(command: &str, error: &Error, with_class: bool) -> String {
     #[derive(Serialize)]
     struct FailureEnvelope<'a> {
         ok: bool,
@@ -404,6 +502,10 @@ pub fn failure(command: &str, error: &Error) -> String {
     struct ErrorDetail {
         code: &'static str,
         message: String,
+        /// Only on the game-files commands (`failure_with_class`): `retryable`,
+        /// `not_yet_uploaded`, `reauth_needed` or `fatal` (`Error::class`).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        class: Option<&'static str>,
     }
 
     serde_json::to_string(&FailureEnvelope {
@@ -412,6 +514,7 @@ pub fn failure(command: &str, error: &Error) -> String {
         error: ErrorDetail {
             code: error.code(),
             message: error.to_string(),
+            class: with_class.then(|| error.class().key()),
         },
     })
     .expect("serializing API failure envelope should not fail")
@@ -430,9 +533,13 @@ pub fn exit_code_for(action: Action) -> i32 {
 /// The exit code of a failed command:
 /// 2 `usage`, `manifest_invalid`, `game_unknown`, `no_such_entry`, `save_location_unclear`,
 /// `steam_not_found`, `steam_running`, `no_pending_choice`;
-/// 4 `not_set_up`, `auth_failed`, `credentials`, `reauth_needed`, `sign_in_failed`;
-/// 5 `server_unreachable`, `server_error`, `state_invalid`, `changed_on_server`, `not_found`;
-/// 1 anything else (`io`).
+/// 4 `not_set_up`, `auth_failed`, `credentials`, `reauth_needed`, `sign_in_failed`,
+/// `token_not_stored`;
+/// 5 `server_unreachable`, `server_error`, `state_invalid`, `changed_on_server`, `not_found`,
+/// `range_unsupported`, `remote_changed`, `not_yet_uploaded`, `download_host_blocked`,
+/// `account_full`;
+/// 1 anything else (`io`, `integrity_failed`, `destination_conflict`, `storage_full`, `busy`,
+/// `incompatible_game_files`, `hub`).
 pub fn exit_code(error: &Error) -> i32 {
     match error {
         Error::Usage(_)
@@ -447,14 +554,30 @@ pub fn exit_code(error: &Error) -> i32 {
         | Error::AuthFailed
         | Error::Credentials(_)
         | Error::ReauthNeeded(_)
-        | Error::SignInFailed(_) => 4,
+        | Error::SignInFailed(_)
+        | Error::TokenNotStored(_) => 4,
         Error::Unreachable(_)
         | Error::Server(_)
+        | Error::TooLarge(_)
+        | Error::RateLimited { .. }
+        | Error::RangeUnsupported(_)
+        | Error::RemoteChanged(_)
+        | Error::RemoteRevised(_)
+        | Error::NotYetUploaded(_)
+        | Error::DownloadHostBlocked(_)
         | Error::StateInvalid(_)
         | Error::Changed
         | Error::ChangedRepair(_)
         | Error::MissingDriveClaim { .. }
+        | Error::AccountFull(_)
         | Error::NotFound(_) => 5,
-        Error::Io(_) => 1,
+        Error::Io(_)
+        | Error::StorageFull(_)
+        | Error::IntegrityFailed(_)
+        | Error::DestinationConflict(_)
+        | Error::IncompatibleGameFiles(_)
+        | Error::Busy(_)
+        | Error::Hub(_)
+        | Error::Pairing(_) => 1,
     }
 }

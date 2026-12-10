@@ -9,9 +9,11 @@ use crate::clients::{Client, ClientSet};
 use crate::creds::{self, CredentialStore, Secret};
 use crate::dropbox::Dropbox;
 use crate::error::{Error, Result};
+use crate::gamefiles::mirror::MirrorSources;
+use crate::gamefiles::GameSource;
 use crate::gdrive::Drive;
 use crate::http::Transport;
-use crate::local::Config;
+use crate::local::{Config, MirrorConfig};
 use crate::oauth::{self, TokenSource};
 use crate::remote::Remote;
 use crate::stamp::Clock;
@@ -101,11 +103,52 @@ pub fn token_account(service: Service, user: &str) -> Result<String> {
     Ok(format!("{}:{user}", service.key()))
 }
 
+/// The credential-store account the game-file sign-in is kept under when save sync is turned off:
+/// `"game-files:<key>:<user>"`, e.g. `game_files_account(Service::Dropbox, "me")` ->
+/// `"game-files:dropbox:me"`. Unlike `token_account` it serves Nextcloud too (an app password).
+/// An empty `user` is `Error::Usage`.
+pub fn game_files_account(service: Service, user: &str) -> Result<String> {
+    if user.is_empty() {
+        return Err(crate::Error::Usage("user must not be empty".into()));
+    }
+    Ok(format!("game-files:{}:{user}", service.key()))
+}
+
 /// A backend opened for a command, and the token source behind it (Google Drive and Dropbox
-/// only). After the command, the caller stores `tokens.rotated()` when it is `Some`.
+/// only). Run the command inside `storing_rotation`, so a rotated refresh token is stored the
+/// moment the service issues it.
 pub struct Opened {
     pub remote: Box<dyn Remote>,
     pub tokens: Option<TokenSource>,
+}
+
+/// Run `work`, a command over the backend `tokens` feeds, with every refresh token the service
+/// rotates written to `store` under the config's `token_account` the moment it is issued
+/// (`TokenSource::storing_rotation_in`, K8). A store that refuses it fails the command with
+/// `Error::TokenNotStored` before the new token is used any further; the store is then tried
+/// once more after `work`, so a store that recovered still keeps the token. `work`'s own error
+/// comes first. With no token source (Nextcloud) this is just `work()`.
+pub fn storing_rotation<T>(
+    tokens: Option<&TokenSource>,
+    config: &Config,
+    store: &dyn CredentialStore,
+    work: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let Some(tokens) = tokens else {
+        return work();
+    };
+    let account = token_account(Service::from_server(&config.server)?, &config.user)?;
+    let result = tokens.storing_rotation_in(store, &account, work);
+    let stored = match tokens.rotated() {
+        Some(rotated) => store.set(&account, &rotated).map_err(|error| match error {
+            Error::Credentials(why) => Error::TokenNotStored(why),
+            other => Error::TokenNotStored(other.code().to_string()),
+        }),
+        None => Ok(()),
+    };
+    let value = result?;
+    stored?;
+    Ok(value)
 }
 
 /// The credential-store account a service's pending sign-in (`oauth::Pending`) waits under
@@ -153,7 +196,7 @@ pub fn open(
     open_with(config, store, transport, clock, &ClientSet::shipped()).map(|opened| opened.remote)
 }
 
-/// `open` with the client ids passed in, and the token source returned for `rotated()`.
+/// `open` with the client ids passed in, and the token source returned for `storing_rotation`.
 pub fn open_with(
     config: &Config,
     store: &dyn CredentialStore,
@@ -191,29 +234,286 @@ pub fn open_with(
     })
 }
 
-/// Open the configured Dropbox backend directly for resumable game-file downloads (#305).
-pub fn open_dropbox(
+/// The second cloud opened like `open_with` opens the first: the mirror's service and user, the
+/// primary's root and device. No credential stored is `Error::NotSetUp`.
+pub fn open_mirror(
+    primary: &Config,
+    mirror: &MirrorConfig,
+    store: &dyn CredentialStore,
+    transport: Arc<dyn Transport>,
+    clock: Clock,
+    clients: &ClientSet,
+) -> Result<Opened> {
+    let config = Config {
+        format: crate::local::FORMAT,
+        server: mirror.server.clone(),
+        user: mirror.user.clone(),
+        root: primary.root.clone(),
+        device: primary.device.clone(),
+    };
+    open_with(&config, store, transport, clock, clients)
+}
+
+/// A game-file source opened for the configured service, with the token source (when the
+/// service uses OAuth) for `storing_rotation`.
+pub struct OpenedGameSource {
+    pub source: Box<dyn GameSource>,
+    pub tokens: Option<TokenSource>,
+    /// The credential account a rotated refresh token is written under: the sync token account
+    /// while save sync is set up, or the game-files account after "turn off save sync". `None`
+    /// for Nextcloud (an app password does not rotate).
+    pub account: Option<String>,
+}
+
+/// The game-file source (`gamefiles::GameSource`) of the service this machine is set up for:
+/// `webdav::WebDav` with the app password for Nextcloud, `dropbox::Dropbox` or `gdrive::Drive`
+/// with a `TokenSource` over the stored refresh token (Drive keeps `drive.file`). No credential
+/// stored is `Error::NotSetUp`. Every game-file entry point opens its source here, so no caller
+/// is tied to one service.
+pub fn open_game_source(
     config: &Config,
     store: &dyn CredentialStore,
     transport: Arc<dyn Transport>,
     clock: Clock,
     clients: &ClientSet,
-) -> Result<(Dropbox, TokenSource)> {
+) -> Result<OpenedGameSource> {
     let service = Service::from_server(&config.server)?;
-    if service != Service::Dropbox {
-        return Err(Error::Usage(
-            "resumable game-file downloads require Dropbox".into(),
-        ));
+    if !service.uses_oauth() {
+        let url = webdav::files_url(&config.server, &config.user)?;
+        let account = creds::account(&config.server, &config.user)?;
+        let password = store.get(&account)?.ok_or(Error::NotSetUp)?;
+        return Ok(OpenedGameSource {
+            source: Box::new(WebDav::new(&url, &config.user, password, transport)),
+            tokens: None,
+            account: None,
+        });
     }
     let refresh = store
         .get(&token_account(service, &config.user)?)?
         .ok_or(Error::NotSetUp)?;
-    let client = client_for(service, clients, None)?;
+    let kind = match service {
+        Service::Gdrive => store.get(&google_client_account(&config.user))?,
+        _ => None,
+    };
+    let client = client_for(service, clients, kind.as_ref().map(Secret::expose))?;
     let provider =
         oauth::provider(service).ok_or_else(|| Error::Usage("no OAuth provider".into()))?;
     let tokens = TokenSource::new(provider, client, refresh, transport.clone(), clock);
     let handle = tokens.clone();
-    Ok((Dropbox::new(tokens, transport), handle))
+    let source: Box<dyn GameSource> = match service {
+        Service::Gdrive => Box::new(Drive::new(tokens, transport, clock)),
+        _ => Box::new(Dropbox::new(tokens, transport)),
+    };
+    Ok(OpenedGameSource {
+        source,
+        tokens: Some(handle),
+        account: Some(token_account(service, &config.user)?),
+    })
+}
+
+/// The game-file source for a machine after "turn off save sync": the game-files setup record
+/// and the game-files account (`game_files_account`), with the Google client kind the record
+/// kept. `Error::NotSetUp` when there is neither. This is the fallback for game-file work only;
+/// the save-sync commands still require the config.
+pub fn open_game_source_from_setup(
+    setup: &crate::local::GameFilesSetup,
+    store: &dyn CredentialStore,
+    transport: Arc<dyn Transport>,
+    clock: Clock,
+    clients: &ClientSet,
+) -> Result<OpenedGameSource> {
+    let service = Service::from_server(&setup.server)?;
+    let account = game_files_account(service, &setup.user)?;
+    let secret = store.get(&account)?.ok_or(Error::NotSetUp)?;
+    if !service.uses_oauth() {
+        let url = webdav::files_url(&setup.server, &setup.user)?;
+        return Ok(OpenedGameSource {
+            source: Box::new(WebDav::new(&url, &setup.user, secret, transport)),
+            tokens: None,
+            account: None,
+        });
+    }
+    let client = client_for(service, clients, setup.client_kind.as_deref())?;
+    let provider =
+        oauth::provider(service).ok_or_else(|| Error::Usage("no OAuth provider".into()))?;
+    let tokens = TokenSource::new(provider, client, secret, transport.clone(), clock);
+    let handle = tokens.clone();
+    let source: Box<dyn GameSource> = match service {
+        Service::Gdrive => Box::new(Drive::new(tokens, transport, clock)),
+        _ => Box::new(Dropbox::new(tokens, transport)),
+    };
+    Ok(OpenedGameSource {
+        source,
+        tokens: Some(handle),
+        account: Some(account),
+    })
+}
+
+/// The second cloud's game-file source, opened like the primary's (`open_game_source`): the
+/// mirror's service and user, its own stored sign-in (the sync token account). The mirror's
+/// `root` and `device` are the primary's and unused for a game-file source. No secret stored is
+/// `Error::NotSetUp`.
+fn open_mirror_game_source(
+    mirror: &MirrorConfig,
+    store: &dyn CredentialStore,
+    transport: Arc<dyn Transport>,
+    clock: Clock,
+    clients: &ClientSet,
+) -> Result<OpenedGameSource> {
+    let config = Config {
+        format: crate::local::FORMAT,
+        server: mirror.server.clone(),
+        user: mirror.user.clone(),
+        root: String::new(),
+        device: String::new(),
+    };
+    open_game_source(&config, store, transport, clock, clients)
+}
+
+/// An opened source, or `None` when that side has no stored sign-in. A missing sign-in is never
+/// an error: the other cloud is used alone.
+fn signed_in(opened: Result<OpenedGameSource>) -> Result<Option<OpenedGameSource>> {
+    match opened {
+        Ok(opened) => Ok(Some(opened)),
+        Err(Error::NotSetUp) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// The one source when only one cloud is signed in, else a `MirrorSource` over both. A rotated
+/// refresh token is kept for whichever cloud's sign-in was opened first, so the primary's while
+/// it is set up.
+fn combine(
+    primary: Option<OpenedGameSource>,
+    secondary: Option<OpenedGameSource>,
+) -> Result<OpenedGameSource> {
+    match (primary, secondary) {
+        (Some(primary), Some(secondary)) => {
+            let tokens = primary.tokens.clone().or_else(|| secondary.tokens.clone());
+            let account = primary
+                .account
+                .clone()
+                .or_else(|| secondary.account.clone());
+            Ok(OpenedGameSource {
+                source: Box::new(MirrorSources::new(primary.source, secondary.source)),
+                tokens,
+                account,
+            })
+        }
+        (Some(primary), None) => Ok(primary),
+        (None, Some(secondary)) => Ok(secondary),
+        (None, None) => Err(Error::NotSetUp),
+    }
+}
+
+/// `open_game_source` combined with the second cloud when one is recorded (docs/assets.md,
+/// docs/services.md): a `MirrorSource` over the two when both are signed in, else whichever one
+/// is. A cloud that is not signed in is skipped, never an error.
+pub fn open_game_source_with_mirror(
+    config: &Config,
+    mirror: Option<&MirrorConfig>,
+    store: &dyn CredentialStore,
+    transport: Arc<dyn Transport>,
+    clock: Clock,
+    clients: &ClientSet,
+) -> Result<OpenedGameSource> {
+    let primary = signed_in(open_game_source(
+        config,
+        store,
+        transport.clone(),
+        clock,
+        clients,
+    ))?;
+    let secondary = match mirror {
+        Some(mirror) => signed_in(open_mirror_game_source(
+            mirror, store, transport, clock, clients,
+        ))?,
+        None => None,
+    };
+    combine(primary, secondary)
+}
+
+/// `open_game_source_from_setup` combined with the second cloud, as `open_game_source_with_mirror`
+/// is for the save-sync config.
+pub fn open_game_source_from_setup_with_mirror(
+    setup: &crate::local::GameFilesSetup,
+    mirror: Option<&MirrorConfig>,
+    store: &dyn CredentialStore,
+    transport: Arc<dyn Transport>,
+    clock: Clock,
+    clients: &ClientSet,
+) -> Result<OpenedGameSource> {
+    let primary = signed_in(open_game_source_from_setup(
+        setup,
+        store,
+        transport.clone(),
+        clock,
+        clients,
+    ))?;
+    let secondary = match mirror {
+        Some(mirror) => signed_in(open_mirror_game_source(
+            mirror, store, transport, clock, clients,
+        ))?,
+        None => None,
+    };
+    combine(primary, secondary)
+}
+
+/// `open_game_source` for game-file work: the save-sync config's service when it is set up,
+/// else the record "turn off save sync" kept. When a second cloud is recorded, the two are
+/// combined into a `MirrorSource` (docs/assets.md, docs/services.md); a side that is not signed
+/// in is skipped. `Error::NotSetUp` when neither cloud exists.
+pub fn open_game_files_source(
+    store: &crate::local::LocalStore,
+    creds: &dyn CredentialStore,
+    transport: Arc<dyn Transport>,
+    clock: Clock,
+    clients: &ClientSet,
+) -> Result<OpenedGameSource> {
+    if let Some(config) = store.load_config()? {
+        let mirror = store.load_mirror()?;
+        return open_game_source_with_mirror(
+            &config,
+            mirror.as_ref(),
+            creds,
+            transport,
+            clock,
+            clients,
+        );
+    }
+    let setup = store.load_game_files_setup()?.ok_or(Error::NotSetUp)?;
+    let mirror = store.load_mirror()?;
+    open_game_source_from_setup_with_mirror(
+        &setup,
+        mirror.as_ref(),
+        creds,
+        transport,
+        clock,
+        clients,
+    )
+}
+
+/// Like `storing_rotation`, for a game-file source: a rotated refresh token goes to the account
+/// `opened` was opened with (the sync token account, or the game-files account after sync-off).
+pub fn storing_game_rotation<T>(
+    opened: &OpenedGameSource,
+    store: &dyn CredentialStore,
+    work: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let (Some(tokens), Some(account)) = (opened.tokens.as_ref(), opened.account.as_deref()) else {
+        return work();
+    };
+    let result = tokens.storing_rotation_in(store, account, work);
+    let stored = match tokens.rotated() {
+        Some(rotated) => store.set(account, &rotated).map_err(|error| match error {
+            Error::Credentials(why) => Error::TokenNotStored(why),
+            other => Error::TokenNotStored(other.code().to_string()),
+        }),
+        None => Ok(()),
+    };
+    let value = result?;
+    stored?;
+    Ok(value)
 }
 
 /// The `Remote` of an OAuth service over `tokens`.

@@ -1,23 +1,57 @@
 //! The app password (Nextcloud) or refresh token (Google Drive, Dropbox), kept in the system's
 //! credential store and nowhere else (SPEC.md M6): never in a file, a log, an error message or
-//! `--json` output. A Nextcloud password is filed under `account`, a refresh token under
+//! `--json` output, unless a game embedding save-relay opts in to `FileStore` (M6, owner ruling
+//! 2026-12-05). A Nextcloud password is filed under `account`, a refresh token under
 //! `service::token_account`, a sign-in waiting for `setup --finish` under
 //! `"pending:<service key>"` (`oauth::Pending`). `KeyringStore` (Secret Service on
 //! Linux, Credential Manager on Windows, Keychain on macOS) is behind the `keyring` feature;
-//! `MemoryStore` is for tests; a mobile build brings its own `CredentialStore`.
+//! `MemoryStore` is for tests; a mobile build brings its own `CredentialStore`. A host whose
+//! builds change code identity on every update (a Mac app signed ad hoc or self-signed) may pick
+//! `FileStore`, one private file, over the keychain, with `MigratingStore` moving an existing
+//! login out of the keychain once (`creds/file.rs`); the CLI itself never does.
 
 use crate::error::{Error, Result};
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Mutex;
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+mod file;
+mod wipe;
+pub use file::{FileStore, MigratingStore};
+#[cfg(feature = "http")]
+pub(crate) use wipe::read_wiping;
+pub(crate) use wipe::{
+    json_secret, json_str, line, lossy_text, read_whole, secret_from_json_bytes, to_json,
+};
 
 /// The service name every stored password is filed under.
 pub const SERVICE: &str = "save-relay";
 
 /// A password or token. `Debug` and `Display` print `***`, so it cannot leak through a log line.
 /// On purpose: the redaction must exist before anything can print one.
+///
+/// Dropping one overwrites its bytes with zeros first (the `zeroize` crate's volatile writes,
+/// which the compiler cannot remove), so a password or token does not stay in freed memory
+/// (K8). A copy made through `expose` (a header, a form body) is the caller's to wipe.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Secret(String);
+
+impl Secret {
+    /// Overwrite every byte of the allocation with zeros (what `Drop` does).
+    fn wipe(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        self.wipe();
+    }
+}
+
+/// A marker the tests check: `Secret` wipes itself when dropped.
+impl ZeroizeOnDrop for Secret {}
 
 impl Secret {
     pub fn new(value: impl Into<String>) -> Secret {
@@ -49,6 +83,23 @@ pub trait CredentialStore {
     fn set(&self, account: &str, secret: &Secret) -> Result<()>;
     /// Remove it; removing a missing one is `Ok`.
     fn delete(&self, account: &str) -> Result<()>;
+    /// Keep only `accounts`, for a store that keeps them in one file (`FileStore`). Used by
+    /// "turn off save sync" when a delete failed, so a healthy file keeps only the game-files
+    /// account. A store with no file cannot do it.
+    fn retain(&self, _accounts: &[&str]) -> Result<()> {
+        Err(Error::Credentials(format!(
+            "the {} credential store cannot keep a subset of accounts",
+            self.kind()
+        )))
+    }
+    /// Remove the store's whole login file (`FileStore`); a missing file is fine. Used by
+    /// "turn off save sync" when a credential file does not read.
+    fn remove_file(&self) -> Result<()> {
+        Err(Error::Credentials(format!(
+            "the {} credential store keeps no login file",
+            self.kind()
+        )))
+    }
     /// A short name for `setup`'s output: "memory", "secret-service", "windows-credential-manager",
     /// "macos-keychain".
     fn kind(&self) -> &'static str;
@@ -70,6 +121,13 @@ pub fn account(server: &str, user: &str) -> Result<String> {
         return Err(Error::Usage("server URL must include a host".into()));
     }
     Ok(format!("{user}@{host}"))
+}
+
+/// The account a home-network hub pairing key is filed under (issue #510): `hub/<app-id>/<peer>`,
+/// namespaced so it never collides with the `user@host` accounts of `account`. The app id and peer
+/// name are checked by the caller (`hub::peers`) so neither can carry a `/`, `\`, `..` or NUL.
+pub fn hub_account(app: &str, peer: &str) -> String {
+    format!("hub/{app}/{peer}")
 }
 
 /// Passwords in a map, for tests. Interior mutability, used through `&self`.
@@ -230,6 +288,28 @@ impl CredentialStore for KeyringStore {
     }
 }
 
+#[cfg(test)]
+mod wipe_tests {
+    use super::*;
+
+    fn wipes_on_drop<T: ZeroizeOnDrop>() {}
+
+    #[test]
+    fn a_secret_is_wiped_when_dropped() {
+        // Compile-time: `Secret` carries the wipe-on-drop marker, and `Drop` calls `wipe`.
+        wipes_on_drop::<Secret>();
+        let mut secret = Secret::new(String::from("hunter2-refresh-token"));
+        let (pointer, capacity) = (secret.0.as_ptr(), secret.0.capacity());
+        secret.wipe();
+        // SAFETY: the allocation is still owned by `secret` (wiping keeps the capacity), and
+        // `zeroize` wrote every byte of it, so all `capacity` bytes are initialised.
+        let bytes = unsafe { std::slice::from_raw_parts(pointer, capacity) };
+        assert_eq!(secret.0.as_ptr(), pointer, "the same allocation");
+        assert!(bytes.iter().all(|&b| b == 0), "{bytes:?}");
+        assert_eq!(secret.expose(), "");
+    }
+}
+
 #[cfg(all(test, feature = "keyring"))]
 mod tests {
     use super::*;
@@ -256,15 +336,39 @@ mod tests {
     #[test]
     #[ignore]
     fn keyring_round_trip() {
+        /// Removes the account when dropped, so a failed assertion still cleans up. Deleting a
+        /// missing account is fine, so the successful path is guarded too.
+        struct Account<'a> {
+            store: &'a KeyringStore,
+            name: String,
+        }
+        impl Drop for Account<'_> {
+            fn drop(&mut self) {
+                let _ = self.store.delete(&self.name);
+            }
+        }
+
         let store = KeyringStore::new();
-        let account = format!("save-relay-test-{}@throwaway.invalid", std::process::id());
-        assert!(store.get(&account).unwrap().is_none());
-        store.set(&account, &Secret::new("first")).unwrap();
-        assert_eq!(store.get(&account).unwrap().unwrap().expose(), "first");
-        store.set(&account, &Secret::new("second")).unwrap();
-        assert_eq!(store.get(&account).unwrap().unwrap().expose(), "second");
-        store.delete(&account).unwrap();
-        assert!(store.get(&account).unwrap().is_none());
-        store.delete(&account).unwrap();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let unique = format!(
+            "save-relay-test-{}-{nanos}@throwaway.invalid",
+            std::process::id()
+        );
+        let account = Account {
+            store: &store,
+            name: unique,
+        };
+        let name = account.name.as_str();
+        assert!(store.get(name).unwrap().is_none());
+        store.set(name, &Secret::new("first")).unwrap();
+        assert_eq!(store.get(name).unwrap().unwrap().expose(), "first");
+        store.set(name, &Secret::new("second")).unwrap();
+        assert_eq!(store.get(name).unwrap().unwrap().expose(), "second");
+        store.delete(name).unwrap();
+        assert!(store.get(name).unwrap().is_none());
+        store.delete(name).unwrap();
     }
 }

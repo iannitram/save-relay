@@ -1,0 +1,56 @@
+# The 3DS console app's platform layer (#341, #405): a libcurl transport for save-relay's
+# backends and save-archive access through the console's FS service. Its own workspace, so the
+# root crate's `cargo build`, `cargo test` and clippy never build it.
+#
+# Host:    cargo test --manifest-path 3ds/Cargo.toml
+# Console: see 3ds/README.md (devkitPro, nightly, cargo-3ds).
+[package]
+name = "save-relay-3ds"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "save-relay on a Nintendo 3DS: curl transport and save-archive access"
+repository = "https://github.com/iannitram/save-relay"
+publish = false
+
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "save-relay-3ds"
+path = "src/main.rs"
+
+[dependencies]
+# The engine itself, with no network stack or keyring: this crate brings the Transport.
+save-relay = { path = "..", default-features = false }
+# libcurl with mbedTLS: on the console, devkitPro's 3ds-curl and 3ds-mbedtls portlibs.
+curl-sys = { version = "0.4", default-features = false }
+libc = "0.2"
+log = "0.4"
+# The console's install core (X20, #728): parse the publish documents (`install.json`, X16) and
+# verify each downloaded piece's SHA-256. Same versions the root crate uses.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[target.'cfg(target_os = "horizon")'.dependencies]
+# libctru bindings (rust3ds, Zlib). Pinned to the commit Cloudpoint builds against.
+ctru-sys = { git = "https://github.com/rust3ds/ctru-rs", rev = "618776d02995444b00b84a5518240f16ea9c2c5e" }
+# The high-level bindings (Apt, Gfx, Hid, Console), same pin as ctru-sys above.
+ctru-rs = { git = "https://github.com/rust3ds/ctru-rs", rev = "618776d02995444b00b84a5518240f16ea9c2c5e" }
+
+# `ctru-rs` pulls in `pthread-3ds` and `shim-3ds`, and each asks for `ctru-sys` from the default
+# branch of rust3ds/ctru-rs, which has moved past the pin above: that is a second package with
+# `links = "ctru"` beside the first, which cargo refuses, and `ctru-sys` is on no registry to
+# patch to. So every request for it from that repository is redirected to the pinned copy in
+# `patches/ctru-sys/` (rust3ds/ctru-rs at the same commit, Zlib licence, its LICENSE is beside
+# it); the rust3ds/ctru-rs workspace redirects them to its own members the same way. Drop this
+# table when upstream pins those two dependencies. Not a `[patch.crates-io]`: the `libz-sys`
+# stand-in stays applied by the CI command line only.
+[patch.'https://github.com/rust3ds/ctru-rs.git']
+ctru-sys = { path = "patches/ctru-sys" }
+
+[package.metadata.cargo-3ds]
+romfs_dir = "romfs"

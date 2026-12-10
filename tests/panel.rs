@@ -6,8 +6,8 @@
 use save_relay::api::PanelData;
 use save_relay::cli::{self, Command};
 use save_relay::panel::{
-    self, api_args, parse_request, response, route, token_from_bytes, Request, Route, API_COMMANDS,
-    TOKEN_HEADER,
+    self, api_args, api_call, parse_request, response, route, token_from_bytes, Request, Route,
+    API_COMMANDS, TOKEN_HEADER,
 };
 use serde_json::Value;
 use std::fs;
@@ -380,12 +380,19 @@ fn every_panel_command_is_accepted_by_its_own_shape() {
             "where" => args(command, "{}"),
             "launch-option" => args(command, r#"{"appid":1}"#),
             "install-wrap" | "steam-games" => args(command, "{}"),
+            "mirror-status" | "mirror-sync" => args(command, "{}"),
             "restore" => args(command, r#"{"game":"g","entry":"e"}"#),
             "answer" => args(command, r#"{"game":"g","answer":"wait"}"#),
             "setup" => args(command, r#"{"service":"gdrive","no-browser":true}"#),
             _ => args(command, r#"{"game":"g"}"#),
         };
-        assert_eq!(line[0], command);
+        let words: Vec<&str> = match command {
+            "mirror-status" => vec!["mirror", "status"],
+            "mirror-sync" => vec!["mirror", "sync"],
+            other => vec![other],
+        };
+        let got: Vec<&str> = line[..words.len()].iter().map(String::as_str).collect();
+        assert_eq!(got, words);
         assert_eq!(line.last().map(String::as_str), Some("--json"));
     }
 }
@@ -483,6 +490,104 @@ fn setup_signs_in_to_drive_or_dropbox_without_a_browser_of_its_own() {
 }
 
 #[test]
+fn setup_finishes_a_sign_in_and_dropbox_code_goes_to_standard_input() {
+    // #440: a controller can finish the sign-in the panel started.
+    assert_eq!(
+        args("setup", r#"{"service":"gdrive","finish":true}"#),
+        ["setup", "--service", "gdrive", "--finish", "--json"]
+    );
+    let call = api_call("setup", br#"{"service":"gdrive","finish":true}"#).expect("gdrive");
+    assert!(call.stdin.is_empty());
+    let call = api_call(
+        "setup",
+        br#"{"service":"dropbox","finish":true,"code":"  aBc-123_x \t"}"#,
+    )
+    .expect("dropbox");
+    assert_eq!(
+        call.argv,
+        ["setup", "--service", "dropbox", "--finish", "--json"]
+    );
+    assert_eq!(&call.stdin[..], b"aBc-123_x\n");
+    assert!(
+        !call.argv.iter().any(|word| word.contains("aBc")),
+        "the code never goes into argv"
+    );
+    let call = api_call("setup", br#"{"service":"dropbox","no-browser":true}"#).expect("start");
+    assert!(call.stdin.is_empty());
+
+    // Match Decky's UTF-8 byte limit and Rust's Unicode White_Space trimming.
+    for (code, expected) in [
+        ("x".repeat(512), "x".repeat(512)),
+        ("\u{e9}".repeat(256), "\u{e9}".repeat(256)),
+        ("\u{2003}abc\u{3000}".into(), "abc".into()),
+        ("\u{1c}abc\u{1f}".into(), "\u{1c}abc\u{1f}".into()),
+    ] {
+        let body = serde_json::json!({"service":"dropbox","finish":true,"code":code});
+        let call = api_call("setup", body.to_string().as_bytes()).expect("valid code");
+        assert_eq!(&call.stdin[..], format!("{expected}\n").as_bytes());
+        assert_eq!(
+            call.argv,
+            ["setup", "--service", "dropbox", "--finish", "--json"]
+        );
+    }
+    for code in ["\u{e9}".repeat(257), "\u{1f600}".repeat(129)] {
+        refused(
+            "setup",
+            &serde_json::json!({"service":"dropbox","finish":true,"code":code}).to_string(),
+        );
+    }
+
+    refused("setup", r#"{"service":"dropbox","finish":true,"code":""}"#);
+    refused(
+        "setup",
+        r#"{"service":"dropbox","finish":true,"code":"   "}"#,
+    );
+    refused(
+        "setup",
+        r#"{"service":"dropbox","finish":true,"code":"a\nb"}"#,
+    );
+    refused(
+        "setup",
+        r#"{"service":"dropbox","finish":true,"code":"a\u0000b"}"#,
+    );
+    refused("setup", r#"{"service":"dropbox","finish":true,"code":7}"#);
+    refused(
+        "setup",
+        &serde_json::json!({"service":"dropbox","finish":true,"code":"x".repeat(513)}).to_string(),
+    );
+    refused(
+        "setup",
+        r#"{"service":"dropbox","no-browser":true,"code":"abc"}"#,
+    );
+    refused(
+        "setup",
+        r#"{"service":"gdrive","finish":true,"code":"abc"}"#,
+    );
+    refused("setup", r#"{"service":"gdrive","finish":false}"#);
+    refused("setup", r#"{"service":"nextcloud","finish":true}"#);
+    refused("status", r#"{"game":"g","code":"abc"}"#);
+}
+
+#[test]
+fn a_dropbox_finish_posted_to_the_server_runs_with_the_code_on_standard_input() {
+    let data = start(fake_run(Vec::new()));
+    let header = format!("{TOKEN_HEADER}: {}", token_in(&data.url));
+    let (status, body) = post(
+        data.port,
+        "/api/setup",
+        Some(header),
+        r#"{"service":"dropbox","finish":true,"code":"abc123"}"#,
+    );
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    let envelope: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(
+        envelope["data"]["argv"],
+        serde_json::json!(["setup", "--service", "dropbox", "--finish", "--json"])
+    );
+    assert_eq!(envelope["data"]["stdin"], "abc123\n");
+}
+
+#[test]
 fn a_body_that_is_not_a_json_object_is_refused() {
     refused("status", "[]");
     refused("status", "\"game\"");
@@ -516,11 +621,69 @@ fn unused_panel_parameters_are_refused() {
 fn a_response_is_an_http_1_1_answer_with_length_and_no_store() {
     assert_eq!(
         response(200, "text/plain", b"hi"),
-        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nhi".to_vec()
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nCache-Control: no-store\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\nhi".to_vec()
     );
     let forbidden = String::from_utf8(response(403, "text/plain", b"")).unwrap();
     assert!(forbidden.starts_with("HTTP/1.1 403 Forbidden\r\n"));
     assert!(forbidden.contains("Content-Length: 0\r\n"));
+}
+
+#[test]
+fn the_token_page_is_served_only_to_the_users_own_top_level_navigation() {
+    let page = |extra: &[(&str, &str)]| {
+        let mut request = parsed("GET", "/", &[], "");
+        for (name, value) in extra {
+            request.headers.push((name.to_string(), value.to_string()));
+        }
+        route(&request, TOKEN)
+    };
+    // A typed address, a bookmark or the opened browser, and a client with no fetch metadata.
+    let own = [("Sec-Fetch-Site", "none"), ("Sec-Fetch-Dest", "document")];
+    assert_eq!(page(&own), Route::Asset("index.html"));
+    assert_eq!(
+        page(&[("Sec-Fetch-Site", "same-origin")]),
+        Route::Asset("index.html")
+    );
+    // Another site's link or frame, or any embedding, never gets the token.
+    for hostile in [
+        [
+            ("Sec-Fetch-Site", "cross-site"),
+            ("Sec-Fetch-Dest", "iframe"),
+        ],
+        [
+            ("Sec-Fetch-Site", "same-site"),
+            ("Sec-Fetch-Dest", "document"),
+        ],
+        [
+            ("Sec-Fetch-Site", "cross-site"),
+            ("Sec-Fetch-Dest", "document"),
+        ],
+        [("Sec-Fetch-Site", "none"), ("Sec-Fetch-Dest", "iframe")],
+        [
+            ("Sec-Fetch-Site", "same-origin"),
+            ("Sec-Fetch-Dest", "frame"),
+        ],
+        [
+            ("Sec-Fetch-Site", "same-origin"),
+            ("Sec-Fetch-Dest", "embed"),
+        ],
+        [
+            ("Sec-Fetch-Site", "same-origin"),
+            ("Sec-Fetch-Dest", "object"),
+        ],
+        [
+            ("Sec-Fetch-Site", "cross-site"),
+            ("Sec-Fetch-Dest", "empty"),
+        ],
+    ] {
+        assert_eq!(page(&hostile), Route::Forbidden, "{hostile:?}");
+    }
+    // `/index.html` is the same page.
+    let mut framed = parsed("GET", "/index.html", &[], "");
+    framed
+        .headers
+        .push(("Sec-Fetch-Dest".into(), "iframe".into()));
+    assert_eq!(route(&framed, TOKEN), Route::Forbidden);
 }
 
 // ---- the panel arm of the command line ------------------------------------------------------
@@ -605,8 +768,10 @@ fn panel_refuses_a_bad_port_and_stray_words() {
 
 /// The fake command runner: a `--json` envelope that echoes its arguments. `picture` writes
 /// `picture_bytes` to its `--out` file (an empty file for "no picture"); `status` with `game`
-/// `broken` prints no envelope.
-fn fake_run(picture_bytes: Vec<u8>) -> impl Fn(&[String]) -> (i32, Vec<u8>) + Send + 'static {
+/// `broken` prints no envelope. The envelope's `stdin` is what the command was given on it.
+fn fake_run(
+    picture_bytes: Vec<u8>,
+) -> impl Fn(&[String], &[u8]) -> (i32, Vec<u8>) + Send + 'static {
     fake_run_seen(picture_bytes, None)
 }
 
@@ -614,8 +779,8 @@ fn fake_run(picture_bytes: Vec<u8>) -> impl Fn(&[String]) -> (i32, Vec<u8>) + Se
 fn fake_run_seen(
     picture_bytes: Vec<u8>,
     seen: Option<mpsc::Sender<Vec<String>>>,
-) -> impl Fn(&[String]) -> (i32, Vec<u8>) + Send + 'static {
-    move |args: &[String]| {
+) -> impl Fn(&[String], &[u8]) -> (i32, Vec<u8>) + Send + 'static {
+    move |args: &[String], stdin: &[u8]| {
         if args[0] == "picture" {
             if let Some(seen) = &seen {
                 let _ = seen.send(args.to_vec());
@@ -631,15 +796,21 @@ fn fake_run_seen(
         let envelope = serde_json::json!({
             "ok": true,
             "command": args[0],
-            "data": { "argv": args },
+            "data": { "argv": args, "stdin": String::from_utf8_lossy(stdin) },
         });
         (0, envelope.to_string().into_bytes())
     }
 }
 
+/// How long the socket helpers wait for the panel: its announcement, and one request's answer.
+/// The panel answers in milliseconds, but a loaded runner (48 test threads beside a parallel
+/// release build) can leave its threads unscheduled for many seconds on Windows. A server that
+/// never answers still fails the test, here, and the message says so.
+const PANEL_DEADLINE: Duration = Duration::from_secs(60);
+
 /// Serve on port 0 in a thread; the announcement gives the port and the URL with the token.
 /// The thread serves until the test process ends.
-fn start(run: impl Fn(&[String]) -> (i32, Vec<u8>) + Send + Sync + 'static) -> PanelData {
+fn start(run: impl Fn(&[String], &[u8]) -> (i32, Vec<u8>) + Send + Sync + 'static) -> PanelData {
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
         let announce = |data: &PanelData| {
@@ -648,7 +819,7 @@ fn start(run: impl Fn(&[String]) -> (i32, Vec<u8>) + Send + Sync + 'static) -> P
         let _ = panel::serve(Some(0), false, &announce, &run);
     });
     receiver
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(PANEL_DEADLINE)
         .expect("the panel announces its URL")
 }
 
@@ -674,15 +845,31 @@ fn token_in(url: &str) -> String {
         .to_string()
 }
 
-/// Send `request` and read the answer to its end (the server closes the connection).
+/// Send `request` and read the answer to its end (the server closes the connection). The wait
+/// tolerates a loaded runner but not a server that never answers: that fails the test at
+/// `PANEL_DEADLINE` with a message naming the request.
 fn exchange(port: u16, request: &[u8]) -> Vec<u8> {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
     stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
+        .set_read_timeout(Some(PANEL_DEADLINE))
+        .expect("timeout");
+    stream
+        .set_write_timeout(Some(PANEL_DEADLINE))
         .expect("timeout");
     stream.write_all(request).expect("send");
     let mut answer = Vec::new();
-    stream.read_to_end(&mut answer).expect("read the answer");
+    if let Err(error) = stream.read_to_end(&mut answer) {
+        let request_line = String::from_utf8_lossy(request)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        panic!(
+            "the panel sent no complete answer within {PANEL_DEADLINE:?} ({error}; \
+             request line {request_line:?}; received {} bytes)",
+            answer.len()
+        );
+    }
     answer
 }
 
@@ -992,7 +1179,7 @@ fn a_malformed_request_is_a_400_and_the_next_connection_is_still_served() {
 
 #[test]
 fn a_panicking_request_gets_500_and_the_server_serves_the_next_request() {
-    let server = start(|args| {
+    let server = start(|args, _stdin| {
         if args.get(1).map(String::as_str) == Some("panic") {
             panic!("scripted request panic");
         }
@@ -1027,7 +1214,7 @@ fn a_slow_request_does_not_block_another_connection() {
     let gate = Arc::new((Mutex::new(false), Condvar::new()));
     let slow_gate = Arc::clone(&gate);
     let (started, started_rx) = mpsc::channel();
-    let server = start(move |args| {
+    let server = start(move |args, _stdin| {
         if args.get(1).map(String::as_str) == Some("slow") {
             let _ = started.send(());
             let (lock, ready) = &*slow_gate;
@@ -1075,4 +1262,63 @@ fn a_port_that_is_taken_is_an_error_and_nothing_is_announced() {
     let run = fake_run(Vec::new());
     let error = panel::serve(Some(port), false, &announce, &run).expect_err("port in use");
     assert_eq!(error.code(), "io");
+}
+
+/// The whole head of an answer (status line and headers) as text.
+fn head_of(answer: &[u8]) -> String {
+    let end = answer
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("a header end");
+    String::from_utf8_lossy(&answer[..end]).into_owned()
+}
+
+#[test]
+fn every_answer_forbids_framing_and_a_framed_page_request_gets_no_token() {
+    let data = start(fake_run(Vec::new()));
+    let token = token_in(&data.url);
+    let header = format!("{TOKEN_HEADER}: {token}");
+    let page = |extra: &str| {
+        exchange(
+            data.port,
+            format!("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n{extra}\r\n").as_bytes(),
+        )
+    };
+    let answers = [
+        // the page, a refusal, a bad request, an unknown route, an API answer, a picture miss
+        page(""),
+        page("Sec-Fetch-Site: cross-site\r\nSec-Fetch-Dest: iframe\r\n"),
+        exchange(data.port, b"GET / HTTP/1.0\r\n\r\n"),
+        exchange(
+            data.port,
+            format!("GET /nope HTTP/1.1\r\nHost: 127.0.0.1\r\n{header}\r\n\r\n").as_bytes(),
+        ),
+        exchange(
+            data.port,
+            format!(
+                "POST /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\n{header}\r\nContent-Length: 2\r\n\r\n{{}}"
+            )
+            .as_bytes(),
+        ),
+        exchange(
+            data.port,
+            format!("GET /picture/g/e HTTP/1.1\r\nHost: 127.0.0.1\r\n{header}\r\n\r\n").as_bytes(),
+        ),
+    ];
+    for answer in &answers {
+        let head = head_of(answer);
+        assert!(head.contains("\r\nX-Frame-Options: DENY"), "{head}");
+        assert!(
+            head.contains("\r\nContent-Security-Policy: frame-ancestors 'none'"),
+            "{head}"
+        );
+    }
+    // The page for the user's own navigation has the token; the framed request is refused and
+    // its answer, like every refusal, has no token in it.
+    let (status, body) = split(&answers[0]);
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    assert!(String::from_utf8_lossy(&body).contains(&token));
+    let (status, body) = split(&answers[1]);
+    assert_eq!(status, "HTTP/1.1 403 Forbidden");
+    assert!(!String::from_utf8_lossy(&body).contains(&token));
 }

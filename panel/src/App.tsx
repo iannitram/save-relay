@@ -7,13 +7,15 @@ import type {
   HistoryData,
   InstallWrapData,
   LaunchOptionData,
+  MirrorStatus,
   PendingChoice,
+  SetupData,
   SignInPrompt,
   StatusData,
   SteamGamesData,
   WhereData,
 } from "./api.ts";
-import { call, choose, PanelError, restore, signIn } from "./actions.ts";
+import { call, choose, finishSignIn, PanelError, restore, signIn } from "./actions.ts";
 import type { Bridge } from "./bridge.ts";
 import {
   ConflictView,
@@ -51,6 +53,8 @@ export function App({ bridge, pictureUrl, token }: AppProps) {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [addedOverrides, setAddedOverrides] = useState<Record<number, boolean>>({});
+  const [mirror, setMirror] = useState<MirrorStatus | null>(null);
+  const [mirrorBusy, setMirrorBusy] = useState(false);
 
   // The last rows shown: a `status` that fails keeps that game's pending choice from them.
   const shown = useRef<GameRow[]>([]);
@@ -58,6 +62,11 @@ export function App({ bridge, pictureUrl, token }: AppProps) {
   const load = useCallback(async () => {
     try {
       const { games } = await call<WhereData>(bridge, "where", {});
+      // The second cloud is optional (X9): a failure (no second cloud, or the call throws)
+      // hides the row and shows no error. A bridge that answers with anything else (an old
+      // backend, or a test double) leaves no row too.
+      const mirrorStatus = await call<MirrorStatus>(bridge, "mirror-status", {}).catch(() => null);
+      setMirror(mirrorStatus && Array.isArray(mirrorStatus.games) && Array.isArray(mirrorStatus.pending) ? mirrorStatus : null);
       const loaded = await Promise.all(
         games.map(async (g): Promise<GameRow> => {
           const status = await call<StatusData>(bridge, "status", { game: g.game }).catch(() => undefined);
@@ -75,6 +84,18 @@ export function App({ bridge, pictureUrl, token }: AppProps) {
       setError(message(e));
     }
   }, [bridge]);
+
+  const syncMirror = useCallback(async () => {
+    setMirrorBusy(true);
+    try {
+      await call(bridge, "mirror-sync", {});
+    } catch {
+      // A failed sync leaves the row as it was; the reload below re-reads the status.
+    } finally {
+      setMirrorBusy(false);
+    }
+    await load();
+  }, [bridge, load]);
 
   useEffect(() => {
     void load();
@@ -101,6 +122,9 @@ export function App({ bridge, pictureUrl, token }: AppProps) {
           onPending={() => go({ view: "pending" })}
           onSignIn={() => go({ view: "signin" })}
           onAddGames={() => go({ view: "add-games" })}
+          mirror={mirror}
+          mirrorBusy={mirrorBusy}
+          onSync={() => void syncMirror()}
         />
       );
     case "add-games":
@@ -381,14 +405,48 @@ function Timeline(props: {
 function SignIn(props: { bridge: Bridge; onBack: () => void }) {
   const [prompt, setPrompt] = useState<SignInPrompt | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [finishing, setFinishing] = useState(false);
+  const [done, setDone] = useState<SetupData | null>(null);
+  // Each sign-in shown is one session; an answer for a session the person has left is dropped.
+  const session = useRef(0);
+  useEffect(() => () => { session.current += 1; }, []);
+  const finish = useCallback(
+    (shown: SignInPrompt, code?: string) => {
+      const mine = session.current;
+      setFinishing(true);
+      setError(null);
+      finishSignIn(props.bridge, shown.service === "dropbox" ? "dropbox" : "gdrive", code).then(
+        (data) => mine === session.current && setDone(data),
+        (e) => mine === session.current && setError(message(e)),
+      ).finally(() => mine === session.current && setFinishing(false));
+    },
+    [props.bridge],
+  );
+  const show = (next: SignInPrompt | null) => {
+    session.current += 1;
+    setPrompt(next);
+    setDone(null);
+    setFinishing(false);
+    setError(null);
+    // Google's device flow finishes by itself once the code is entered on the phone.
+    if (next?.service === "gdrive") finish(next);
+  };
   return (
     <SignInView
       prompt={prompt}
       error={error}
-      onPick={(service) =>
-        signIn(props.bridge, service).then(setPrompt, (e) => setError(message(e)))
-      }
-      onBack={() => (prompt ? setPrompt(null) : props.onBack())}
+      finishing={finishing}
+      done={done}
+      onPick={(service) => {
+        const mine = ++session.current;
+        setError(null);
+        signIn(props.bridge, service).then(
+          (next) => mine === session.current && show(next),
+          (e) => mine === session.current && setError(message(e)),
+        );
+      }}
+      onFinish={(code) => prompt && finish(prompt, code)}
+      onBack={() => (prompt ? show(null) : props.onBack())}
     />
   );
 }

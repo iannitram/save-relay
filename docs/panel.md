@@ -4,7 +4,7 @@ See your games, their save history and any pending choices, in a browser or in G
 
 ## Open the panel in a browser
 
-`save-relay panel` starts a local server on 127.0.0.1 only (no other computer can reach it) and opens the page in the default browser. `--port` picks the port (1 to 65535; without it any free port is used). `--no-open` prints the address and does not open a browser. The address has a token in it (`?token=`) that changes every run; every request needs it. Close the window or press Ctrl+C to stop.
+`save-relay panel` starts a local server on 127.0.0.1 only (no other computer can reach it) and opens the page in the default browser. `--port` picks the port (1 to 65535; without it any free port is used). `--no-open` prints the address and does not open a browser. The address has no token in it; the page the browser opens carries a token that changes every run, and every later request needs it. Only a browser window you open gets that page (not a frame, not another site), and every answer forbids being shown in a frame (`X-Frame-Options: DENY`, `frame-ancestors 'none'`). Close the window or press Ctrl+C to stop.
 
 ```text
 save-relay panel
@@ -41,7 +41,9 @@ In Game Mode, the Decky bridge reads the current Launch Options through Steam's 
 
 Pick Google Drive or Dropbox in the panel. It shows a QR code and the sign-in address. Open the address on a phone or computer and sign in; for Google Drive, type the code the panel shows.
 
-The panel cannot finish the sign-in. Finish it in a terminal on this machine with the `--finish` flag for your service. For Dropbox, type the code Dropbox showed you when the command asks.
+The panel finishes the sign-in itself, so a controller is enough. For Google Drive it waits while you enter the code on your phone, then says it is signed in; if that fails, press Check again. For Dropbox, allow Save Relay on the page, then type the code Dropbox shows into the panel's code field (in Game Mode, Steam's on-screen keyboard) and press Finish. The code goes to setup with `--finish` on standard input, never on the command line.
+
+A sign-in started in a terminal can still be finished there:
 
 ```text
 save-relay setup --service gdrive --finish

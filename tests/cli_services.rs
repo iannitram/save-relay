@@ -754,9 +754,25 @@ fn setup_without_a_service_asks_and_takes_a_number_or_a_key() {
         assert!(out.contains("sign-in failed"), "{out}");
     }
     // "3" and "dropbox" start the Dropbox browser sign-in, which asks for the App folder only.
+    // Its loopback port is fixed (`clients::DROPBOX_REDIRECT`) and lies in Linux's ephemeral
+    // range, so another process can hold it for a moment; that run never opens the browser.
+    // Retry only that case, so a busy port is not read as a missing sign-in.
     for answer in ["3\n", "dropbox\n"] {
-        let (code, out) = machine.run_in(&transport, browser, false, "setup --device desk", answer);
-        assert_eq!(code, 4, "{out}");
+        let mut attempts = 0;
+        let out = loop {
+            let (code, out) =
+                machine.run_in(&transport, browser, false, "setup --device desk", answer);
+            assert_eq!(code, 4, "{out}");
+            attempts += 1;
+            if !out.contains("port 53710 is in use") || attempts == 50 {
+                break out;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        };
+        assert!(
+            !out.contains("port 53710 is in use"),
+            "port 53710 stayed busy: {out}"
+        );
     }
 
     let urls = opened.lock().unwrap().clone();

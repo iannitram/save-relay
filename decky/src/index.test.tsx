@@ -44,7 +44,9 @@ async function press(button: number) {
 }
 
 it("loads the real panel through callable(run), navigates by controller, and reads pictures", async () => {
-  host.run.mockImplementation(async (command: string, args: { game?: string }) => {
+  host.run.mockImplementation(async (command: string, args: { game?: string; finish?: boolean }) => {
+    // `setup --finish` for Google waits until the code is entered on a phone: here, never.
+    if (command === "setup" && args.finish) return new Promise<string>(() => undefined);
     const fixture = command === "where" ? where : command === "history" ? history
       : command === "setup" ? setup : { ...status, data: { ...status.data, game: args.game } };
     return JSON.stringify(fixture);
@@ -79,6 +81,8 @@ it("loads the real panel through callable(run), navigates by controller, and rea
   await press(10); // Back -> Google Drive
   await press(1);
   expect(host.run).toHaveBeenCalledWith("setup", { service: "gdrive", "no-browser": true });
+  expect(host.run).toHaveBeenCalledWith("setup", { service: "gdrive", finish: true });
+  expect(container.textContent).toContain("Waiting for you to finish on your phone");
   expect(container.querySelector('svg[role="img"]')).not.toBeNull();
   expect(container.querySelector("style")?.textContent).not.toMatch(/(?:^|\})\s*(?:body|header|:root)\s*\{/);
   const scopedCss = container.querySelector("style")?.textContent ?? "";
@@ -93,6 +97,13 @@ it("shows backend errors in the shared games view", async () => {
   host.run.mockResolvedValue('{"ok":false,"command":"where","error":{"code":"io","message":"save-relay binary not found"}}');
   await act(async () => root.render(plugin().content!));
   expect(container.querySelector('[role="alert"]')?.textContent).toBe("save-relay binary not found");
+});
+
+it("sizes the plugin icon like Decky's own icons (#476)", async () => {
+  await act(async () => root.render(plugin().icon!));
+  const icon = container.querySelector('svg[aria-label="Save Relay"]')!;
+  expect(icon.getAttribute("width")).toBe("1em");
+  expect(icon.getAttribute("height")).toBe("1em");
 });
 
 it("locks Game Mode style floors at >= 14px font size and >= 40px min-height (#202: the Quick Access scale)", async () => {

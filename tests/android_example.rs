@@ -1,0 +1,258 @@
+//! The debug Android harness (#484): the manifest, the activity's checks and the build script's
+//! inputs stay what `docs/android.md` says. Text only; no Android tool runs here.
+
+fn read(path: &str) -> String {
+    std::fs::read_to_string(path).unwrap_or_else(|error| panic!("{path}: {error}"))
+}
+
+const MANIFEST: &str = "bindings/android/example/AndroidManifest.xml";
+const ACTIVITY: &str = "bindings/android/example/src/org/saverelay/example/CheckActivity.kt";
+const BUILD: &str = "bindings/android/example/build.sh";
+const DOC: &str = "docs/android.md";
+
+#[test]
+fn the_manifest_can_reach_the_network_and_is_started_by_adb() {
+    let manifest = read(MANIFEST);
+    assert!(
+        manifest.contains(r#"android:name="android.permission.INTERNET""#),
+        "the manifest must declare the INTERNET permission"
+    );
+    assert!(
+        manifest.contains(r#"android:minSdkVersion="29""#),
+        "the manifest's minSdkVersion must be 29"
+    );
+    assert!(
+        manifest.contains(r#"android:targetSdkVersion="35""#),
+        "the manifest's targetSdkVersion must be 35"
+    );
+    assert!(
+        manifest.contains(r#"android:debuggable="true""#),
+        "the harness is a debug app"
+    );
+    assert!(
+        manifest.contains(r#"android:extractNativeLibs="true""#),
+        "the harness extracts the native library"
+    );
+    assert!(
+        !manifest.contains("android.intent.category.LAUNCHER"),
+        "the activity has no launcher category: adb starts it by component"
+    );
+
+    let activity = manifest
+        .split("<activity")
+        .nth(1)
+        .expect("the manifest declares an activity");
+    let activity = &activity[..activity.find('>').expect("the activity tag ends")];
+    assert!(
+        activity.contains(r#"android:name=".CheckActivity""#),
+        "the manifest must declare .CheckActivity"
+    );
+    assert!(
+        activity.contains(r#"android:exported="true""#),
+        ".CheckActivity must be exported so `am start` from adb can reach it"
+    );
+}
+
+/// The check names on the docs' `Checks:` line, each in backticks.
+fn documented_checks(docs: &str) -> Vec<String> {
+    let line = docs
+        .lines()
+        .find(|line| line.trim_start().starts_with("Checks:"))
+        .expect("docs/android.md has a line that starts with `Checks:`");
+    let mut names = Vec::new();
+    let mut rest = line;
+    while let Some(start) = rest.find('`') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('`') else { break };
+        names.push(after[..end].to_string());
+        rest = &after[end + 1..];
+    }
+    names
+}
+
+#[test]
+fn the_activity_handles_every_check_the_docs_name() {
+    let docs = read(DOC);
+    assert!(
+        docs.contains("## The debug harness (device checks over adb)"),
+        "docs/android.md must have the debug harness section"
+    );
+    let checks = documented_checks(&docs);
+    assert!(!checks.is_empty(), "docs/android.md names no checks");
+    let activity = read(ACTIVITY);
+    for check in &checks {
+        assert!(
+            activity.contains(check.as_str()),
+            "CheckActivity.kt does not handle the documented check {check}"
+        );
+    }
+}
+
+/// The input names a script's header lists, one per line as `#   NAME  description`.
+fn header_inputs(script: &str) -> Vec<String> {
+    let body_at = script
+        .find("set -euo pipefail")
+        .expect("build.sh starts with set -euo pipefail");
+    let mut names = Vec::new();
+    for line in script[..body_at].lines() {
+        let Some(rest) = line.strip_prefix("#   ") else {
+            continue;
+        };
+        let Some(first) = rest.split_whitespace().next() else {
+            continue;
+        };
+        if first.len() > 1 && first.chars().all(|c| c.is_ascii_uppercase() || c == '_') {
+            names.push(first.to_string());
+        }
+    }
+    names
+}
+
+#[test]
+fn the_build_script_uses_every_input_its_header_names() {
+    let script = read(BUILD);
+    let body_at = script
+        .find("set -euo pipefail")
+        .expect("build.sh starts with set -euo pipefail");
+    let body = &script[body_at..];
+    let inputs = header_inputs(&script);
+    for name in [
+        "AAR",
+        "ANDROID_JAR",
+        "BUILD_TOOLS",
+        "KOTLINC",
+        "OUT_DIR",
+        "JAVA_HOME",
+    ] {
+        assert!(
+            inputs.iter().any(|input| input == name),
+            "build.sh's header does not name the input {name}"
+        );
+    }
+    for name in &inputs {
+        assert!(
+            body.contains(name.as_str()),
+            "build.sh names the input {name} but does not use it"
+        );
+    }
+}
+
+/// Every regular file below `root`, as paths relative to the working directory.
+fn files_under(root: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut dirs = vec![std::path::PathBuf::from(root)];
+    while let Some(dir) = dirs.pop() {
+        let entries =
+            std::fs::read_dir(&dir).unwrap_or_else(|error| panic!("{}: {error}", dir.display()));
+        for entry in entries {
+            let path = entry
+                .unwrap_or_else(|error| panic!("{}: {error}", dir.display()))
+                .path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                out.push(path.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// #594: the cleartext host is a debug-only socket client. Android's cleartext switch and network
+/// security config stay out of every manifest and script, `CleartextTestHost` is referenced only
+/// inside `bindings/android/example/`, and the example's build compiles it.
+#[test]
+fn the_cleartext_host_stays_in_the_example_app() {
+    for root in ["bindings", "scripts"] {
+        for path in files_under(root) {
+            let text =
+                std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{path}: {error}"));
+            for word in ["usesCleartextTraffic", "networkSecurityConfig"] {
+                assert!(
+                    !text.contains(word),
+                    "{path} names {word}; the harness sends cleartext through its own socket only"
+                );
+            }
+            if path.starts_with("bindings/android/example/") {
+                continue;
+            }
+            assert!(
+                !text.contains("CleartextTestHost"),
+                "{path} references CleartextTestHost outside bindings/android/example/"
+            );
+        }
+    }
+    let build = read(BUILD);
+    assert!(
+        build.contains("CleartextTestHost.kt"),
+        "build.sh must compile CleartextTestHost.kt"
+    );
+}
+
+/// The text of a Kotlin declaration, from `start` up to `end` (or the file's end).
+fn declaration<'a>(text: &'a str, start: &str, end: &str) -> &'a str {
+    let from = text
+        .find(start)
+        .unwrap_or_else(|| panic!("CheckActivity.kt has no `{start}`"));
+    let rest = &text[from..];
+    let to = rest.find(end).unwrap_or(rest.len());
+    &rest[..to]
+}
+
+/// #594: the harness names `setup`, `pull` and `push` in its `CHECKS` set and its `list`
+/// envelope, validates a game id with the documented regex, and `docs/android.md` names them.
+#[test]
+fn the_activity_names_the_setup_pull_and_push_checks() {
+    let activity = read(ACTIVITY);
+    let checks = declaration(&activity, "val CHECKS", "val GAME_ID");
+    let list = declaration(&activity, "const val LIST_ENVELOPE", "\n    }");
+    let docs = read(DOC);
+    let documented = documented_checks(&docs);
+    for check in ["setup", "pull", "push"] {
+        let quoted = format!("\"{check}\"");
+        assert!(
+            checks.contains(&quoted),
+            "CheckActivity.kt's CHECKS does not name {check}"
+        );
+        assert!(
+            list.contains(&format!("\\\"{check}\\\"")),
+            "CheckActivity.kt's LIST_ENVELOPE does not name {check}"
+        );
+        assert!(
+            documented.iter().any(|name| name == check),
+            "docs/android.md does not name the {check} check"
+        );
+    }
+    assert!(
+        activity.contains(r#"Regex("[a-z0-9][a-z0-9-]{0,63}")"#),
+        "CheckActivity.kt's GAME_ID must be the regex [a-z0-9][a-z0-9-]{{0,63}}"
+    );
+}
+
+/// CI's first real build of the APK failed because a comment in the manifest held `--es`: XML
+/// forbids `--` inside a comment, and aapt2 answers "not well-formed". Check every comment.
+#[test]
+fn no_xml_comment_in_the_manifest_holds_a_double_dash() {
+    let manifest = read(MANIFEST);
+    let mut rest = manifest.as_str();
+    let mut comments = 0;
+    while let Some(start) = rest.find("<!--") {
+        let after = &rest[start + 4..];
+        let end = after
+            .find("-->")
+            .expect("an XML comment in the manifest is never closed");
+        let body = &after[..end];
+        assert!(
+            !body.contains("--"),
+            "an XML comment may not contain `--` (aapt2: not well-formed): {body}"
+        );
+        assert!(
+            !body.ends_with('-'),
+            "an XML comment may not end with `-`: {body}"
+        );
+        comments += 1;
+        rest = &after[end + 3..];
+    }
+    assert!(comments > 0, "the manifest has its header comment");
+}

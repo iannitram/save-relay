@@ -457,3 +457,29 @@ fn a_retried_conditional_write_that_committed_is_its_own_write() {
     assert_eq!(backend.get("g/state.json").unwrap().0, b"two");
     assert_eq!(backend.get("g/entry/a.sav").unwrap().0, b"saves");
 }
+
+// #420: the game-file blocked-host probe. One request to the API host, no retry, no wait.
+#[test]
+fn the_blocked_host_probe_is_one_account_request_and_names_the_content_host_only() {
+    use save_relay::gamefiles::GameSource;
+    let r = Harness::new();
+    assert_eq!(r.content_host(), Some("content.dropboxapi.com"));
+    assert!(r.api_reachable());
+    assert!(r
+        .fake
+        .requests()
+        .iter()
+        .any(|line| line.contains("users/get_current_account")));
+    // The API host not answering is `false` (the harness panics on any sleep: none happens).
+    r.set_reachable(false);
+    assert!(!r.api_reachable());
+}
+
+#[test]
+fn the_blocked_host_probe_counts_an_http_error_answer_as_reachable() {
+    use save_relay::gamefiles::GameSource;
+    let (dropbox, t, waits) = injected(vec![Response::new(503, "busy")]);
+    assert!(dropbox.api_reachable());
+    assert_eq!(*t.calls.lock().unwrap(), 1); // one request, no retry
+    assert!(waits.lock().unwrap().is_empty());
+}

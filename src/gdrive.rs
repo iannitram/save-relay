@@ -15,12 +15,15 @@
 pub mod guard;
 
 use crate::error::{Error, Result};
+use crate::gamefiles::{GameSource, RangeAnswer};
 use crate::http::{Request, Response, Transport};
 use crate::oauth::TokenSource;
 use crate::remote::{Precondition, Remote, RemoteEntry};
 use crate::stamp::Clock;
 use crate::webdav::encode_segment;
+use md5::{Digest, Md5};
 use serde_json::{json, Value};
+use sha2::Sha256;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -211,9 +214,129 @@ pub struct Drive {
     transport: Arc<dyn Transport>,
     clock: Clock,
     wait: Arc<dyn Fn(u64)>,
+    /// `Remote::put_file` sends a file larger than this as a resumable upload.
+    stream_threshold: u64,
+    /// The bytes per resumable upload request.
+    upload_chunk: usize,
 }
 
+/// The chunk of a resumable upload (`Remote::put_file`). Drive wants every chunk but the last
+/// to be a multiple of `RESUMABLE_GRANULE`.
+pub const UPLOAD_CHUNK: usize = 32 * RESUMABLE_GRANULE;
+/// Drive's unit for a resumable upload chunk: 256 KiB.
+pub const RESUMABLE_GRANULE: usize = 256 * 1024;
+/// How many answers in a row may confirm no new byte before a resumable upload gives up.
+const MAX_STALLS: u32 = 3;
+/// How many times one upload may start a new session after the old one was lost.
+const MAX_RESTARTS: u32 = 2;
+
 const FILE_FIELDS: &str = "id,name,mimeType,size,version,createdTime,appProperties";
+/// The fields a resumable upload asks for, with the checksums the commit is checked against.
+const UPLOAD_FIELDS: &str =
+    "id,name,mimeType,size,version,createdTime,appProperties,md5Checksum,sha256Checksum";
+/// The fields the post-commit check reads.
+const CHECKSUM_FIELDS: &str = "id,size,md5Checksum,sha256Checksum";
+
+/// Where a Drive resumable upload session stands: the session URL Drive returned, the total
+/// length of the file, and the offset Drive has confirmed. A caller that keeps it (on disk,
+/// say) passes it back to `Drive::upload_large` to carry on after a crash or a process restart.
+/// A session lasts about a week; a lost one starts over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriveUploadCursor {
+    pub session: String,
+    pub total: u64,
+    pub offset: u64,
+}
+
+/// A committed Drive upload: the file's id, size, and `md5Checksum`, which is the MD5 of the
+/// bytes read (the SHA-256 of those bytes was checked too).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriveUploaded {
+    pub id: String,
+    pub size: u64,
+    pub md5: String,
+}
+
+/// The MD5 and SHA-256 of the bytes read, kept for the commit check.
+#[derive(Clone)]
+struct Checksums {
+    md5: Md5,
+    sha256: Sha256,
+}
+
+impl Default for Checksums {
+    fn default() -> Checksums {
+        Checksums {
+            md5: Md5::new(),
+            sha256: Sha256::new(),
+        }
+    }
+}
+
+impl Checksums {
+    fn reset(&mut self) {
+        *self = Checksums::default();
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        self.md5.update(bytes);
+        self.sha256.update(bytes);
+    }
+
+    fn finish(self) -> (String, String) {
+        (hex(&self.md5.finalize()), hex(&self.sha256.finalize()))
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn is_hex(text: &str, len: usize) -> bool {
+    text.len() == len && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// A checksum as it may be shown in an error: the value itself only when it is the expected
+/// hex shape, so service-controlled text is never echoed.
+fn checksum_label(text: &str, len: usize) -> &str {
+    if is_hex(text, len) {
+        text
+    } else if text.is_empty() {
+        "missing"
+    } else {
+        "invalid"
+    }
+}
+
+/// Fill `buffer` from `source`; fewer bytes than asked is `Error::Io`, since the size was
+/// measured before the upload started.
+fn read_exact_upload(source: &mut dyn crate::remote::ReadSeek, buffer: &mut [u8]) -> Result<()> {
+    source.read_exact(buffer).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::UnexpectedEof {
+            Error::Io("the file got shorter while it was uploaded".into())
+        } else {
+            error.into()
+        }
+    })
+}
+
+/// Hash `source` from byte 0 up to `offset` (the part a resumed session already holds).
+fn hash_prefix(
+    source: &mut dyn crate::remote::ReadSeek,
+    offset: u64,
+    sums: &mut Checksums,
+) -> Result<()> {
+    source.seek(std::io::SeekFrom::Start(0))?;
+    let mut left = offset;
+    let mut buffer = vec![0u8; 1024 * 1024];
+    while left > 0 {
+        let take = left.min(buffer.len() as u64) as usize;
+        read_exact_upload(source, &mut buffer[..take])?;
+        sums.update(&buffer[..take]);
+        left -= take as u64;
+    }
+    Ok(())
+}
 
 fn split_path(path: &str) -> (&str, &str) {
     path.rsplit_once('/').unwrap_or(("", path))
@@ -268,6 +391,9 @@ fn too_slow() -> Error {
     Error::Unreachable("drive: the write took too long".into())
 }
 
+/// Retries (with waits) of one save-sync request after a 429 or 5xx.
+const SYNC_RETRIES: u32 = 3;
+
 impl Drive {
     pub fn new(tokens: TokenSource, transport: Arc<dyn Transport>, clock: Clock) -> Drive {
         Drive {
@@ -275,7 +401,18 @@ impl Drive {
             transport,
             clock,
             wait: Arc::new(|seconds| std::thread::sleep(Duration::from_secs(seconds))),
+            stream_threshold: crate::remote::STREAM_THRESHOLD,
+            upload_chunk: UPLOAD_CHUNK,
         }
+    }
+
+    /// `Remote::put_file` sends a file over `threshold` bytes as a resumable upload in
+    /// `chunk`-byte requests (clamped to 1 to `http::MAX_REQUEST_BODY`). Drive itself wants a
+    /// multiple of `RESUMABLE_GRANULE`; tests pass a few bytes to the fake.
+    pub fn with_streaming(mut self, threshold: u64, chunk: usize) -> Drive {
+        self.stream_threshold = threshold;
+        self.upload_chunk = chunk.clamp(1, crate::http::MAX_REQUEST_BODY);
+        self
     }
 
     /// Replace retry waits (seconds); tests can record them without sleeping.
@@ -285,18 +422,44 @@ impl Drive {
     }
 
     fn send(&self, request: Request, path: &str, held_since: Option<u64>) -> Result<Response> {
-        self.send_inner(request, path, held_since, false)
+        self.send_inner(request, path, held_since, &[], SYNC_RETRIES)
     }
 
-    // Keep raw 409 only for the claim step. Never include response bodies in errors: an
-    // API or proxy can echo credentials. Recheck a guarded upload's deadline on every retry.
+    /// A game-file request: no retries or waits in here. The engine owns the retry budget and
+    /// waits in stop-aware slices, so a cancel is never stuck behind this loop's sleeps and the
+    /// budgets do not multiply. A 429/5xx comes back at once (with its `Retry-After`).
+    fn send_game(&self, request: Request, path: &str, pass: &[u16]) -> Result<Response> {
+        self.send_inner(request, path, None, pass, 0)
+    }
+
+    // `pass` lists statuses handed back raw: 409 for the claim step, 416 for a game-file range.
+    // Never include response bodies in errors: an API or proxy can echo credentials. Recheck a
+    // guarded upload's deadline on every retry.
     fn send_inner(
         &self,
         request: Request,
         path: &str,
         held_since: Option<u64>,
-        claiming: bool,
+        pass: &[u16],
+        max_retries: u32,
     ) -> Result<Response> {
+        self.exchange(request, path, held_since, pass, max_retries, None)
+    }
+
+    /// `send_inner`; with a `sink`, a success answer's body is streamed into it (at most its
+    /// `u64` bytes) through `Transport::send_to`. A request with no bound of its own gets
+    /// `http::MAX_ANSWER_BYTES` (K5); an answer past its bound is `Error::TooLarge`.
+    fn exchange(
+        &self,
+        request: Request,
+        path: &str,
+        held_since: Option<u64>,
+        pass: &[u16],
+        max_retries: u32,
+        mut sink: Option<(&mut dyn std::io::Write, u64)>,
+    ) -> Result<Response> {
+        let request = crate::http::bounded(request);
+        let limit = request.max_response_bytes.unwrap_or(0) as u64;
         let mut refreshed = false;
         let mut retries = 0;
         loop {
@@ -306,11 +469,18 @@ impl Drive {
             {
                 return Err(too_slow());
             }
-            let response = self.transport.send(
-                &request
-                    .clone()
-                    .header("Authorization", &format!("Bearer {}", token.expose())),
-            )?;
+            // `bearer` pre-sizes the header and the `Request` wipes it when dropped (K8).
+            let outgoing = request.clone().bearer(token.expose());
+            drop(token);
+            let sent = match sink.as_mut() {
+                Some((out, max)) => self.transport.send_to(&outgoing, &mut **out, *max),
+                None => self.transport.send(&outgoing),
+            };
+            drop(outgoing);
+            let response = sent.map_err(|error| {
+                let limit = sink.as_ref().map_or(limit, |(_, max)| *max);
+                crate::http::too_large(error, &format!("the drive answer for {path}"), limit)
+            })?;
             if response.status == 401 {
                 if refreshed {
                     return Err(Error::ReauthNeeded("Google Drive".into()));
@@ -319,24 +489,41 @@ impl Drive {
                 refreshed = true;
                 continue;
             }
-            let rate_limited = response.status == 403
-                && serde_json::from_slice::<Value>(&response.body)
-                    .ok()
-                    .and_then(|body| body["error"]["errors"].as_array().cloned())
-                    .is_some_and(|errors| {
-                        errors.iter().any(|error| {
-                            matches!(
-                                error["reason"].as_str(),
-                                Some("rateLimitExceeded" | "userRateLimitExceeded")
-                            )
-                        })
-                    });
+            let reasons = if response.status == 403 {
+                error_reasons(&response.body)
+            } else {
+                Vec::new()
+            };
+            let rate_limited = reasons.iter().any(|reason| {
+                matches!(
+                    reason.as_str(),
+                    "rateLimitExceeded" | "userRateLimitExceeded"
+                )
+            });
             if response.status == 429
                 || response.status >= 500 && response.status <= 599
                 || rate_limited
             {
-                if retries == 3 {
-                    return Err(Error::Server(format!("drive: HTTP {}", response.status)));
+                if retries >= max_retries {
+                    // A rate-limited 403 that outlasts the retries is still a rate limit:
+                    // say 429, so it stays retryable and is never read as a refusal.
+                    let message = if rate_limited {
+                        "drive: HTTP 429 (rate limited)".to_string()
+                    } else {
+                        format!("drive: HTTP {}", response.status)
+                    };
+                    return Err(
+                        match response
+                            .header_value("Retry-After")
+                            .and_then(|value| value.trim().parse::<u64>().ok())
+                        {
+                            Some(seconds) => Error::RateLimited {
+                                message,
+                                retry_after_secs: Some(seconds),
+                            },
+                            None => Error::Server(message),
+                        },
+                    );
                 }
                 let seconds = response
                     .header_value("Retry-After")
@@ -349,8 +536,16 @@ impl Drive {
             }
             return match response.status {
                 200..=299 => Ok(response),
-                409 if claiming => Ok(response),
+                status if pass.contains(&status) => Ok(response),
                 404 => Err(Error::NotFound(path.into())),
+                // An upload to a full account: say so, instead of a bare 403.
+                403 if reasons.iter().any(|r| r == "storageQuotaExceeded") => {
+                    Err(Error::AccountFull("Google Drive".into()))
+                }
+                403 => Err(Error::Server(match reasons.first() {
+                    Some(reason) => format!("drive: HTTP 403 ({reason})"),
+                    None => "drive: HTTP 403".into(),
+                })),
                 status => Err(Error::Server(format!("drive: HTTP {status}"))),
             };
         }
@@ -479,6 +674,355 @@ impl Drive {
         Ok((parse_file(&response.text())?, server_secs(&response)))
     }
 
+    /// A resumable upload (`uploadType=resumable`) of the `len` bytes of `source`, used by
+    /// `Remote::put_file`: the bytes go up `upload_chunk` at a time, each request carrying
+    /// `Content-Range`; Drive's 308 `Range` says how much it holds, and the next request starts
+    /// there (so a chunk that landed in part is not sent twice). Memory is one chunk, whatever
+    /// `len` is (K5).
+    fn upload_resumable(
+        &self,
+        file: Option<&DriveFile>,
+        metadata: &Value,
+        source: &mut dyn crate::remote::ReadSeek,
+        len: u64,
+    ) -> Result<(DriveFile, Option<u64>)> {
+        let name = file.map_or("", |file| file.name.as_str());
+        let (written, now, _) = self.resumable_session(
+            file,
+            metadata,
+            name,
+            source,
+            len,
+            self.upload_chunk,
+            None,
+            false,
+            &mut |_| {},
+        )?;
+        Ok((written, now))
+    }
+
+    /// Open a resumable upload session for `len` bytes and return its URL. The session URL must
+    /// be under `UPLOAD`, so the token is never sent anywhere else.
+    fn open_session(
+        &self,
+        file: Option<&DriveFile>,
+        metadata: &Value,
+        len: u64,
+        name: &str,
+    ) -> Result<String> {
+        let (method, endpoint) = match file {
+            Some(file) => ("PATCH", format!("files/{}", encode_segment(&file.id))),
+            None => ("POST", "files".into()),
+        };
+        let opened = self.send(
+            Request::new(
+                method,
+                &format!("{UPLOAD}/{endpoint}?uploadType=resumable&fields={UPLOAD_FIELDS}"),
+            )
+            .header("Content-Type", "application/json; charset=UTF-8")
+            .header("X-Upload-Content-Type", "application/octet-stream")
+            .header("X-Upload-Content-Length", &len.to_string())
+            .body(metadata.to_string().into_bytes()),
+            name,
+            None,
+        )?;
+        opened
+            .header_value("Location")
+            .map(str::trim)
+            .filter(|url| url.starts_with(&format!("{UPLOAD}/")))
+            .map(str::to_string)
+            .ok_or_else(|| Error::Server("drive: no upload session in the answer".into()))
+    }
+
+    /// One resumable upload from `source`: a session (or the kept `resume` cursor), then
+    /// `chunk_size` bytes per `PUT`, with Drive's 308 `Range` as the server-confirmed offset.
+    /// A lost session (404/410) starts over, at most `MAX_RESTARTS` times. With `verify`, keep
+    /// the MD5 and SHA-256 of the bytes read and return them for the caller to check.
+    #[allow(clippy::too_many_arguments)]
+    fn resumable_session(
+        &self,
+        file: Option<&DriveFile>,
+        metadata: &Value,
+        name: &str,
+        source: &mut dyn crate::remote::ReadSeek,
+        len: u64,
+        chunk_size: usize,
+        resume: Option<DriveUploadCursor>,
+        verify: bool,
+        progress: &mut dyn FnMut(&DriveUploadCursor),
+    ) -> Result<(DriveFile, Option<u64>, Option<Checksums>)> {
+        let mut sums = verify.then(Checksums::default);
+        // A kept cursor comes from outside (a file on disk), so its session URL is held to `UPLOAD`
+        // like a fresh one: the token is never sent to another host.
+        let mut resume = resume.filter(|cursor| {
+            cursor.total == len
+                && cursor.offset <= len
+                && cursor.session.starts_with(&format!("{UPLOAD}/"))
+        });
+        let mut restarts = 0u32;
+        'sessions: loop {
+            let mut session = match resume.take() {
+                Some(cursor) => {
+                    if let Some(sums) = sums.as_mut() {
+                        sums.reset();
+                        hash_prefix(source, cursor.offset, sums)?;
+                    }
+                    cursor
+                }
+                None => {
+                    if let Some(sums) = sums.as_mut() {
+                        sums.reset();
+                    }
+                    DriveUploadCursor {
+                        session: self.open_session(file, metadata, len, name)?,
+                        total: len,
+                        offset: 0,
+                    }
+                }
+            };
+            let mut stalls = 0;
+            // Keep the current chunk across retries/partial acks so `source` is read once in
+            // order and never sought backward (the bytes hashed are exactly those sent).
+            let mut chunk = Vec::new();
+            let mut chunk_start = session.offset;
+            loop {
+                let offset = session.offset;
+                let take = (len - offset).min(chunk_size as u64) as usize;
+                if offset >= chunk_start && offset <= chunk_start + chunk.len() as u64 {
+                    chunk.drain(..(offset - chunk_start) as usize);
+                    chunk_start = offset;
+                } else {
+                    chunk.clear();
+                    chunk_start = offset;
+                }
+                if chunk.len() < take {
+                    let have = chunk.len();
+                    let read_at = chunk_start + have as u64;
+                    chunk.resize(take, 0);
+                    source.seek(std::io::SeekFrom::Start(read_at))?;
+                    read_exact_upload(source, &mut chunk[have..])?;
+                }
+                let range = if take == 0 {
+                    format!("bytes */{len}")
+                } else {
+                    format!("bytes {offset}-{}/{len}", offset + take as u64 - 1)
+                };
+                let response = self.send_inner(
+                    Request::new("PUT", &session.session)
+                        .header("Content-Range", &range)
+                        .body(chunk.clone()),
+                    name,
+                    None,
+                    &[308, 404, 410],
+                    SYNC_RETRIES,
+                )?;
+                if response.status == 404 || response.status == 410 {
+                    if restarts < MAX_RESTARTS {
+                        restarts += 1;
+                        resume = None;
+                        continue 'sessions;
+                    }
+                    return Err(Error::Server(
+                        "drive: the upload session was lost again; try again later".into(),
+                    ));
+                }
+                if response.status != 308 {
+                    if let Some(sums) = sums.as_mut() {
+                        sums.update(&chunk[..take.min(chunk.len())]);
+                    }
+                    let written = parse_file(&response.text())?;
+                    if written.size != len {
+                        return Err(Error::Server(format!(
+                            "drive: the uploaded file is {} bytes, expected {len}",
+                            written.size
+                        )));
+                    }
+                    if session.offset != len {
+                        session.offset = len;
+                        progress(&session);
+                    }
+                    return Ok((written, server_secs(&response), sums));
+                }
+                let sent_end = offset + take as u64;
+                // `Range: bytes=0-<last>`; none means no byte is held yet.
+                let held = match response.header_value("Range") {
+                    None => 0,
+                    Some(range) => range
+                        .trim()
+                        .strip_prefix("bytes=0-")
+                        .and_then(|last| last.parse::<u64>().ok())
+                        .and_then(|last| last.checked_add(1))
+                        .ok_or_else(|| Error::Server("drive: a bad upload range".into()))?,
+                };
+                if held < offset || held > sent_end {
+                    return Err(Error::Server("drive: a bad upload range".into()));
+                }
+                if let Some(sums) = sums.as_mut() {
+                    let landed = (held - offset) as usize;
+                    if landed > 0 {
+                        sums.update(&chunk[..landed.min(chunk.len())]);
+                    }
+                }
+                if held == offset && take > 0 {
+                    stalls += 1;
+                    if stalls > MAX_STALLS {
+                        return Err(Error::Server("drive: the upload made no progress".into()));
+                    }
+                } else {
+                    stalls = 0;
+                }
+                session.offset = held;
+                progress(&session);
+                if take == 0 && held == len {
+                    return Err(Error::Server(
+                        "drive: the upload holds every byte but did not finish".into(),
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Upload everything `source` holds to `path` through a resumable session, `chunk` bytes per
+    /// request (1 to `http::MAX_REQUEST_BODY`; every chunk but the last should be a multiple of
+    /// `RESUMABLE_GRANULE` for Drive itself). The size is measured first by seeking to the end,
+    /// and the file is created under the folder `path` names (as `Remote::put` would).
+    ///
+    /// After each confirmed request `progress` gets the cursor; passing a kept cursor as
+    /// `resume` carries on from it (the bytes before it are read again to hash them, not sent).
+    /// A retried request that had already landed moves on from Drive's `Range`; a lost session
+    /// (404/410) starts over, at most `MAX_RESTARTS` times.
+    ///
+    /// The committed file must be the size, MD5 and SHA-256 of the bytes read, else
+    /// `Error::Server` names both: the file changed while it was read, or Drive holds
+    /// something else. When Drive gives no `sha256Checksum` the file is read back to hash it.
+    pub fn upload_large(
+        &self,
+        path: &str,
+        source: &mut dyn crate::remote::ReadSeek,
+        chunk: usize,
+        resume: Option<DriveUploadCursor>,
+        progress: &mut dyn FnMut(&DriveUploadCursor),
+    ) -> Result<DriveUploaded> {
+        if path.is_empty() {
+            return Err(Error::Server("drive: cannot write the files root".into()));
+        }
+        if chunk == 0 || chunk > crate::http::MAX_REQUEST_BODY {
+            return Err(Error::Usage(format!(
+                "the upload chunk must be 1 to {} bytes",
+                crate::http::MAX_REQUEST_BODY
+            )));
+        }
+        let len = source.seek(std::io::SeekFrom::End(0))?;
+        let (parent, name) = split_path(path);
+        let parent = self.folder(parent)?;
+        let existing = pick(&self.children(&parent.id, Some(name))?, name).cloned();
+        if existing.as_ref().is_some_and(|file| file.is_dir) {
+            return Err(Error::Server("drive: a folder is there".into()));
+        }
+        let metadata = match &existing {
+            None => json!({"name": name, "parents": [parent.id]}),
+            Some(_) => json!({}),
+        };
+        let (written, _, sums) = self.resumable_session(
+            existing.as_ref(),
+            &metadata,
+            name,
+            source,
+            len,
+            chunk,
+            resume,
+            true,
+            progress,
+        )?;
+        let sums = sums.ok_or_else(|| Error::Server("drive: no checksums were kept".into()))?;
+        self.check_upload(&written, path, len, sums)
+    }
+
+    /// Check a committed upload against Drive's size and `md5Checksum`, and against the
+    /// SHA-256 of the bytes read (Drive's `sha256Checksum` when present, else the file read
+    /// back and hashed). A mismatch is `Error::Server` naming both values.
+    fn check_upload(
+        &self,
+        written: &DriveFile,
+        path: &str,
+        len: u64,
+        sums: Checksums,
+    ) -> Result<DriveUploaded> {
+        let response = self.send(
+            Request::new(
+                "GET",
+                &format!(
+                    "{API}/files/{}?fields={CHECKSUM_FIELDS}",
+                    encode_segment(&written.id)
+                ),
+            ),
+            path,
+            None,
+        )?;
+        let value: Value = serde_json::from_slice(&response.body)
+            .map_err(|_| Error::Server("drive: bad checksum answer".into()))?;
+        let got_size = match &value["size"] {
+            Value::String(text) if is_digits(text) => text.parse::<u64>().ok(),
+            Value::Number(number) => number.as_u64(),
+            _ => None,
+        };
+        let (md5, sha256) = sums.finish();
+        let got_md5 = value["md5Checksum"].as_str().unwrap_or_default();
+        if got_size != Some(len) || !got_md5.eq_ignore_ascii_case(&md5) {
+            let got_size = got_size.map_or("an unknown number of".to_string(), |n| n.to_string());
+            return Err(Error::Server(format!(
+                "drive: the uploaded file is {got_size} bytes with md5 {}, but {len} bytes with md5 {md5} were read",
+                checksum_label(got_md5, 32)
+            )));
+        }
+        match value["sha256Checksum"].as_str() {
+            Some(got) if is_hex(got, 64) => {
+                if !got.eq_ignore_ascii_case(&sha256) {
+                    return Err(Error::Server(format!(
+                        "drive: the uploaded file has sha256 {got}, but {sha256} was read"
+                    )));
+                }
+            }
+            Some(_) => {
+                return Err(Error::Server(format!(
+                    "drive: the uploaded file has an invalid sha256 checksum, but {sha256} was read"
+                )));
+            }
+            None => {
+                let got = self.read_back_sha256(&written.id, path, len)?;
+                if !got.eq_ignore_ascii_case(&sha256) {
+                    return Err(Error::Server(format!(
+                        "drive: the uploaded file reads back as sha256 {got}, but {sha256} was read"
+                    )));
+                }
+            }
+        }
+        Ok(DriveUploaded {
+            id: written.id.clone(),
+            size: len,
+            md5,
+        })
+    }
+
+    /// The SHA-256 of the file `id` read back from Drive, for a commit Drive gave no
+    /// `sha256Checksum` for.
+    fn read_back_sha256(&self, id: &str, path: &str, len: u64) -> Result<String> {
+        let bound = usize::try_from(len)
+            .map_err(|_| Error::TooLarge("the uploaded file is too large to read back".into()))?;
+        let response = self.send(
+            Request::new(
+                "GET",
+                &format!("{API}/files/{}?alt=media", encode_segment(id)),
+            )
+            .max_response_bytes(bound),
+            path,
+            None,
+        )?;
+        let mut hasher = Sha256::new();
+        hasher.update(&response.body);
+        Ok(hex(&hasher.finalize()))
+    }
+
     fn guarded_put(
         &self,
         path: &str,
@@ -511,7 +1055,8 @@ impl Drive {
                     ),
                 &file.name,
                 None,
-                true,
+                &[409],
+                SYNC_RETRIES,
             )?;
             let claim = if response.status == 409 {
                 let taken = self
@@ -695,6 +1240,41 @@ impl Drive {
     }
 }
 
+/// The `error.errors[].reason` values of a Drive error body, in order. Only short ASCII-letter
+/// reasons are kept, so no other service text reaches an error message.
+fn error_reasons(body: &[u8]) -> Vec<String> {
+    serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|body| body["error"]["errors"].as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|error| error["reason"].as_str())
+        .filter(|reason| {
+            !reason.is_empty()
+                && reason.len() <= 64
+                && reason.bytes().all(|byte| byte.is_ascii_alphabetic())
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The ids in a `files.list` page whose `mimeType` is a Google Workspace type other than a
+/// folder (`application/vnd.google-apps.*`): files with no stored bytes.
+fn google_native_ids(body: &[u8]) -> Vec<String> {
+    serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|page| page["files"].as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter(|file| {
+            file["mimeType"].as_str().is_some_and(|mime| {
+                mime.starts_with("application/vnd.google-apps.") && mime != FOLDER_MIME
+            })
+        })
+        .filter_map(|file| file["id"].as_str().map(str::to_owned))
+        .collect()
+}
+
 fn oldest(files: Vec<DriveFile>) -> Vec<DriveFile> {
     let mut by_name = BTreeMap::<String, DriveFile>::new();
     for file in files {
@@ -706,6 +1286,244 @@ fn oldest(files: Vec<DriveFile>) -> Vec<DriveFile> {
         }
     }
     by_name.into_values().collect()
+}
+
+/// The most `files.list` pages one path segment of a game file may take to resolve.
+const GAME_LOOKUP_PAGES: usize = 16;
+/// The longest `files.list` page a game-file lookup reads.
+const GAME_LOOKUP_BYTES: usize = 256 * 1024;
+/// The longest `files.get` metadata answer a game-file check reads.
+const GAME_METADATA_BYTES: usize = 64 * 1024;
+/// The fields a game-file metadata check asks for.
+const GAME_FIELDS: &str = "id,name,mimeType,size,version,trashed";
+
+/// A 403 that is not a rate limit, on a game file, by Drive's reason. Only an access reason
+/// names `drive.file` (the app reads only files it created or was given; the scope is never
+/// widened); a file Drive flags as abusive, a Google Docs-type file and a download policy each
+/// say so instead. `acknowledgeAbuse` is never set.
+fn no_access(error: Error, path: &str) -> Error {
+    let Error::Server(message) = &error else {
+        return error;
+    };
+    let Some(rest) = message.strip_prefix("drive: HTTP 403") else {
+        return error;
+    };
+    let reason = rest
+        .strip_prefix(" (")
+        .and_then(|rest| rest.strip_suffix(')'))
+        .unwrap_or("");
+    let why = match reason {
+        "" | "appNotAuthorizedToFile" | "insufficientFilePermissions" | "forbidden" => {
+            "this app may read only files it created or was given (drive.file)"
+        }
+        "cannotDownloadAbusiveFile" => {
+            "Drive flagged this file as malware or abuse and will not serve it; replace the file"
+        }
+        "fileNotDownloadable" => {
+            "this is a Google Docs, Sheets or Slides file, not a stored file; upload the real file"
+        }
+        "downloadQuotaExceeded" => {
+            "Drive's download quota for this file is used up; Drive lifts it on its own schedule, and this download is not retried automatically"
+        }
+        "domainPolicy" | "cannotDownloadFile" => {
+            "a Drive or domain policy does not allow downloading this file"
+        }
+        _ => "Drive refused the download",
+    };
+    let shown = if reason.is_empty() {
+        String::new()
+    } else {
+        format!(" ({reason})")
+    };
+    // A fixed 403 status first, then the path: digits in the path never decide the class.
+    Error::Server(format!("drive: HTTP 403{shown} for {path}: {why}"))
+}
+
+/// A lookup or metadata answer past its bound is a service error, not a range problem.
+fn too_long(error: Error, path: &str, what: &str) -> Error {
+    match crate::gamefiles::over_bound(error, path) {
+        Error::RangeUnsupported(_) => Error::Server(format!("drive: {what} is too long")),
+        other => no_access(other, path),
+    }
+}
+
+impl Drive {
+    /// The one child called `name` of folder `parent`, for the game file `path`: a bounded,
+    /// paginated `files.list` (at most `GAME_LOOKUP_PAGES` pages of `GAME_LOOKUP_BYTES`).
+    /// None is `NotFound(path)` (under `drive.file` that includes a file the app may not see);
+    /// two or more is an error naming the path, never a pick, unlike save sync's oldest-wins.
+    fn game_child(&self, parent: &DriveFile, name: &str, path: &str) -> Result<(DriveFile, bool)> {
+        let base = format!(
+            "{API}/files?q={}&fields={LIST_FIELDS}&spaces=drive&pageSize=100",
+            encode_segment(&children_query(&parent.id, Some(name)))
+        );
+        let mut url = base.clone();
+        let mut found: Option<(DriveFile, bool)> = None;
+        for _ in 0..GAME_LOOKUP_PAGES {
+            let response = self
+                .send_game(
+                    Request::new("GET", &url).max_response_bytes(GAME_LOOKUP_BYTES),
+                    path,
+                    &[],
+                )
+                .map_err(|error| too_long(error, path, "a folder listing page"))?;
+            let page = parse_files(&response.text())?;
+            let native = google_native_ids(&response.body);
+            for file in page.files.into_iter().filter(|file| file.name == name) {
+                if found.is_some() {
+                    return Err(Error::Server(format!(
+                        "drive: more than one item is named '{name}' on the way to {path}; remove or rename the extra one"
+                    )));
+                }
+                let is_native = native.contains(&file.id);
+                found = Some((file, is_native));
+            }
+            match page.next_page {
+                None => return found.ok_or_else(|| Error::NotFound(path.into())),
+                Some(next) => url = format!("{base}&pageToken={}", encode_segment(&next)),
+            }
+        }
+        Err(Error::Server(
+            "drive: too many listing pages looking up a game file".into(),
+        ))
+    }
+
+    /// The game file at `path`, resolved afresh from My Drive's root one segment at a time. A
+    /// folder, or a missing segment, is `NotFound(path)`; a file without a version (or version
+    /// 0) is an error, never taken as version 0.
+    fn game_file(&self, path: &str) -> Result<DriveFile> {
+        crate::gamefiles::check_file_path(path)?;
+        let mut current = root();
+        let mut native = false;
+        for part in path.split('/') {
+            if !current.is_dir {
+                return Err(Error::NotFound(path.into()));
+            }
+            (current, native) = self.game_child(&current, part, path)?;
+        }
+        if current.is_dir {
+            return Err(Error::NotFound(path.into()));
+        }
+        if native {
+            // Docs, Sheets and Slides have no stored bytes to fetch in ranges; never ask.
+            return Err(Error::Server(format!(
+                "drive: {path} is a Google Docs, Sheets or Slides file, not a stored file; upload the real file"
+            )));
+        }
+        if current.version == 0 {
+            return Err(Error::Server(format!("drive: no version for {path}")));
+        }
+        Ok(current)
+    }
+
+    /// `file`'s current metadata; trashed is `NotFound(path)`.
+    fn game_metadata(&self, file: &DriveFile, path: &str) -> Result<DriveFile> {
+        let response = self
+            .send_game(
+                Request::new(
+                    "GET",
+                    &format!(
+                        "{API}/files/{}?fields={GAME_FIELDS}",
+                        encode_segment(&file.id)
+                    ),
+                )
+                .max_response_bytes(GAME_METADATA_BYTES),
+                path,
+                &[],
+            )
+            .map_err(|error| too_long(error, path, "a metadata answer"))?;
+        let trashed = serde_json::from_slice::<Value>(&response.body)
+            .ok()
+            .and_then(|value| value["trashed"].as_bool())
+            .unwrap_or(false);
+        if trashed {
+            return Err(Error::NotFound(path.into()));
+        }
+        parse_file(&response.text())
+    }
+
+    fn media_url(file: &DriveFile) -> String {
+        format!("{API}/files/{}?alt=media", encode_segment(&file.id))
+    }
+}
+
+/// Game files from Drive under `drive.file` (docs/assets.md). Each request resolves the path
+/// afresh (bounded lookups, duplicates refused), so a chunk costs one `files.list` per path
+/// segment, the media request and one metadata check. The identity is `<file id>:<version>`:
+/// a resumed or later chunk whose file now has another id or version is `remote_changed`
+/// before any bytes are asked for, and a version or size that changed while a chunk was in
+/// flight is `remote_changed` after it. These checks do not bind the media bytes atomically:
+/// only the final size and SHA-256 against the manifest allow publication.
+impl GameSource for Drive {
+    fn service(&self) -> &'static str {
+        "gdrive"
+    }
+
+    fn read_bounded(&self, path: &str, max: usize) -> Result<Vec<u8>> {
+        let max = max.min(crate::gamefiles::MANIFEST_MAX_BYTES);
+        let file = self.game_file(path)?;
+        let response = self
+            .send_game(
+                Request::new("GET", &Self::media_url(&file))
+                    .header("Accept-Encoding", "identity")
+                    .max_response_bytes(max),
+                path,
+                &[],
+            )
+            .map_err(|error| {
+                no_access(
+                    crate::gamefiles::over_manifest_bound(error, path, max),
+                    path,
+                )
+            })?;
+        Ok(response.body)
+    }
+
+    fn fetch(&self, path: &str, start: u64, len: u64) -> Result<RangeAnswer> {
+        self.fetch_matching(path, start, len, None)
+    }
+
+    fn fetch_matching(
+        &self,
+        path: &str,
+        start: u64,
+        len: u64,
+        expected: Option<&str>,
+    ) -> Result<RangeAnswer> {
+        let end = crate::gamefiles::range_end(start, len)?;
+        let file = self.game_file(path)?;
+        let identity = format!("{}:{}", file.id, file.version);
+        if expected.is_some_and(|want| want != identity) {
+            return Err(Error::RemoteRevised(format!(
+                "{path} is another file or version on Drive now"
+            )));
+        }
+        let response = self
+            .send_game(
+                Request::new("GET", &Self::media_url(&file))
+                    .header("Range", &format!("bytes={start}-{end}"))
+                    .header("Accept-Encoding", "identity")
+                    .max_response_bytes(crate::gamefiles::range_response_bound(len)),
+                path,
+                &[416],
+            )
+            .map_err(|error| no_access(crate::gamefiles::over_bound(error, path), path))?;
+        let after = self.game_metadata(&file, path)?;
+        if after.version != file.version || after.size != file.size {
+            return Err(Error::RemoteRevised(format!(
+                "{path} changed on Drive while a chunk was read"
+            )));
+        }
+        let header = |name: &str| response.header_value(name).map(str::to_string);
+        Ok(RangeAnswer {
+            status: response.status,
+            content_range: header("Content-Range"),
+            content_encoding: header("Content-Encoding"),
+            content_type: header("Content-Type"),
+            identity: Some(identity),
+            body: response.body,
+        })
+    }
 }
 
 impl Remote for Drive {
@@ -809,7 +1627,8 @@ impl Remote for Drive {
             Request::new(
                 "GET",
                 &format!("{API}/files/{}?alt=media", encode_segment(&file.id)),
-            ),
+            )
+            .max_response_bytes(crate::remote::MAX_GET_BYTES),
             path,
             None,
         )?;
@@ -824,47 +1643,50 @@ impl Remote for Drive {
         ))
     }
 
+    fn get_to(&self, path: &str, out: &mut dyn std::io::Write, max: u64) -> Result<String> {
+        let file = self.resolve(path)?;
+        if file.is_dir {
+            return Err(Error::NotFound(path.into()));
+        }
+        self.exchange(
+            Request::new(
+                "GET",
+                &format!("{API}/files/{}?alt=media", encode_segment(&file.id)),
+            )
+            .max_response_bytes(crate::http::ERROR_BODY_BYTES),
+            path,
+            None,
+            &[],
+            SYNC_RETRIES,
+            Some((out, max)),
+        )?;
+        // As in `get`: the bytes and the etag must be of one version.
+        let seen = self.metadata(&file.id, path)?;
+        if file.version != seen.version || file.claim != seen.claim {
+            return Err(Error::Changed);
+        }
+        Ok(guard::make_etag(
+            file.version,
+            file.claim.as_deref().unwrap_or(""),
+        ))
+    }
+
     fn put(&self, path: &str, bytes: &[u8], pre: &Precondition) -> Result<String> {
-        if path.is_empty() {
-            return Err(Error::Server("drive: cannot write the files root".into()));
+        self.write(path, Body::Bytes(bytes), pre)
+    }
+
+    fn put_file(
+        &self,
+        path: &str,
+        source: &mut dyn crate::remote::ReadSeek,
+        len: u64,
+        pre: &Precondition,
+    ) -> Result<String> {
+        if len <= self.stream_threshold {
+            let bytes = crate::remote::read_whole(source, len)?;
+            return self.put(path, &bytes, pre);
         }
-        let (parent, name) = split_path(path);
-        let parent = self.folder(parent)?;
-        let existing = pick(&self.children(&parent.id, Some(name))?, name).cloned();
-        match pre {
-            Precondition::Absent if existing.is_some() => return Err(Error::Changed),
-            Precondition::Match(etag) => {
-                let file = existing.filter(|file| !file.is_dir).ok_or(Error::Changed)?;
-                return self.guarded_put(path, &file, &parent.id, bytes, etag);
-            }
-            _ => {}
-        }
-        if existing.as_ref().is_some_and(|file| file.is_dir) {
-            return Err(Error::Server("drive: a folder is there".into()));
-        }
-        let fresh = self.generate_id()?;
-        let mut metadata = json!({"appProperties": {guard::CLAIM_PROPERTY: fresh}});
-        if existing.is_none() {
-            metadata["name"] = json!(name);
-            metadata["parents"] = json!([parent.id]);
-        }
-        let (written, now) = self.upload(existing.as_ref(), &metadata, bytes, None)?;
-        if existing.is_none() {
-            let files = self.children(&parent.id, Some(name))?;
-            if pick(&files, name).map(|file| &file.id) != Some(&written.id) {
-                self.send(
-                    Request::new(
-                        "DELETE",
-                        &format!("{API}/files/{}", encode_segment(&written.id)),
-                    ),
-                    path,
-                    None,
-                )?;
-                return Err(Error::Changed);
-            }
-        }
-        self.clean_claims(&parent.id, now)?;
-        Ok(guard::make_etag(written.version, &fresh))
+        self.write(path, Body::Stream(source, len), pre)
     }
 
     fn mkcol(&self, dir: &str) -> Result<()> {
@@ -954,6 +1776,71 @@ impl Remote for Drive {
             )?;
         }
         Ok(())
+    }
+}
+
+/// What `Drive::write` sends: bytes in memory (`put`), or a file read in chunks (`put_file`).
+enum Body<'a> {
+    Bytes(&'a [u8]),
+    Stream(&'a mut dyn crate::remote::ReadSeek, u64),
+}
+
+impl Drive {
+    /// `Remote::put` and `put_file`: `Any` updates or creates, `Absent` creates then keeps the
+    /// oldest, `Match` runs the guard (in memory). A stream goes up as a resumable upload.
+    fn write(&self, path: &str, body: Body<'_>, pre: &Precondition) -> Result<String> {
+        if path.is_empty() {
+            return Err(Error::Server("drive: cannot write the files root".into()));
+        }
+        let (parent, name) = split_path(path);
+        let parent = self.folder(parent)?;
+        let existing = pick(&self.children(&parent.id, Some(name))?, name).cloned();
+        match pre {
+            Precondition::Absent if existing.is_some() => return Err(Error::Changed),
+            Precondition::Match(etag) => {
+                let file = existing.filter(|file| !file.is_dir).ok_or(Error::Changed)?;
+                // A guarded write is `state.json`'s, small: it is held in memory.
+                let bytes = match body {
+                    Body::Bytes(bytes) => std::borrow::Cow::Borrowed(bytes),
+                    Body::Stream(source, len) => {
+                        std::borrow::Cow::Owned(crate::remote::read_whole(source, len)?)
+                    }
+                };
+                return self.guarded_put(path, &file, &parent.id, &bytes, etag);
+            }
+            _ => {}
+        }
+        if existing.as_ref().is_some_and(|file| file.is_dir) {
+            return Err(Error::Server("drive: a folder is there".into()));
+        }
+        let fresh = self.generate_id()?;
+        let mut metadata = json!({"appProperties": {guard::CLAIM_PROPERTY: fresh}});
+        if existing.is_none() {
+            metadata["name"] = json!(name);
+            metadata["parents"] = json!([parent.id]);
+        }
+        let (written, now) = match body {
+            Body::Bytes(bytes) => self.upload(existing.as_ref(), &metadata, bytes, None)?,
+            Body::Stream(source, len) => {
+                self.upload_resumable(existing.as_ref(), &metadata, source, len)?
+            }
+        };
+        if existing.is_none() {
+            let files = self.children(&parent.id, Some(name))?;
+            if pick(&files, name).map(|file| &file.id) != Some(&written.id) {
+                self.send(
+                    Request::new(
+                        "DELETE",
+                        &format!("{API}/files/{}", encode_segment(&written.id)),
+                    ),
+                    path,
+                    None,
+                )?;
+                return Err(Error::Changed);
+            }
+        }
+        self.clean_claims(&parent.id, now)?;
+        Ok(guard::make_etag(written.version, &fresh))
     }
 }
 
