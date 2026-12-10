@@ -91,3 +91,33 @@ To revoke: remove save-relay's access at [myaccount.google.com](https://myaccoun
 - Not exercised over `CurlTransport` with a real TLS handshake to `api.dropboxapi.com`, nor against a live Dropbox account or the live Dropbox app registration's no-redirect code flow.
 - Not connected to a console QR rendering screen or on-screen keyboard UI (those are separate issues).
 - The Google Drive device-code flow (`3ds/src/drive_signin.rs`, X19) has only been host unit tested (`cargo test --manifest-path 3ds/Cargo.toml drive_signin`), against `save_relay::fake::FakeDrive` with invented tokens: not built for the console, not exercised over `CurlTransport` with a real TLS handshake to `oauth2.googleapis.com`, nor run against a live Google account or the live device flow.
+
+## Publishing a game for the console
+
+The console app installs games from the cloud (roadmap X16; the installer itself is X20). A 3DS card is FAT32, which holds no single file over 4 GiB, and the console's installer wants resumable, individually verified pieces, so a game's CIA is cut into pieces before it is published. `save-relay 3ds pack` splits one CIA into `title.cia.000`, `title.cia.001`, ... of `--piece-mib` each (default 256; a piece is at most 2 GiB, so it always fits), hashes each piece with SHA-256 and writes `install.json` beside them. The tool does no cryptography and reads no keys: it does not build a CIA from a cartridge dump — that conversion needs keys and is made outside this repo.
+
+The steps, on the owner's computer:
+
+1. Cut the CIA into pieces and write `install.json` into a fresh (or empty) folder:
+
+   ```sh
+   save-relay 3ds pack game.cia --title-id 00040000e00abc00 --version 0 --out prepared
+   ```
+
+   `--title-id` is the title's 16 hex digits, `--version` the title version to record, and `--install-bytes` may name the size the console checks its free space against (the CIA's own size when left out, the conservative figure).
+
+2. Publish the folder to both clouds (the `3ds` folder token is #723; `--mirror` is X13):
+
+   ```sh
+   save-relay game-files publish the-game 3ds --folder prepared --mirror
+   ```
+
+The published layout is the game-files one under the `3ds` folder:
+
+```text
+game-files/<app>/3ds/manifest.json
+game-files/<app>/3ds/files/install.json
+game-files/<app>/3ds/files/title.cia.NNN
+```
+
+`manifest.json` lists every piece with its size and SHA-256, so the console's installer fetches each piece in a resumable way and verifies it before installing.
