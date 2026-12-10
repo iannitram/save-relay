@@ -5,6 +5,8 @@
 //!   checks are always on.
 //! - [`signin`]: host-testable Dropbox OAuth (PKCE) sign-in with no browser on the console and
 //!   atomic SD-card refresh-token storage (#619).
+//! - [`drive_signin`]: host-testable Google Drive device-code sign-in with no browser on the
+//!   console, the refresh token alone in its own SD-card file beside the Dropbox one (X19).
 //! - [`install`]: the host-testable core of installing a published game from a cloud: plan (read
 //!   `install.json`, check the version and the SD card's room), resumable piece downloads with a
 //!   SHA-256 check each, and streaming them into the console's install service (X20, X21, #728).
@@ -14,6 +16,7 @@
 //!
 //! Parts are adapted from dwalker109/cloudpoint (MIT); see `NOTICE` and each file's header.
 
+pub mod drive_signin;
 pub mod http;
 pub mod install;
 pub mod signin;

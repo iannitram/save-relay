@@ -4,6 +4,8 @@
 //! chunk. Three services implement `GameSource`: Dropbox (`dropbox::Dropbox`), Nextcloud over
 //! WebDAV (`webdav::WebDav`) and Google Drive (`gdrive::Drive`); the engine knows nothing
 //! provider-specific, and `tests/gamefiles_providers.rs` runs one contract against all three.
+//! `mirror::MirrorSource` wraps two of them and falls back per request, so a download survives
+//! one cloud going down (docs/assets.md, docs/services.md).
 //!
 //! - `manifest`: the strict v1 manifest (relative path, size, SHA-256) and its path rules.
 //! - `engine`: plan, run (checkpointed `.part` files, resume, verify, no-replace publish),
@@ -19,6 +21,7 @@
 pub mod engine;
 pub(crate) mod fsx;
 pub mod manifest;
+pub mod mirror;
 pub mod publish;
 pub mod readonly;
 pub mod swap;

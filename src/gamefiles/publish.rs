@@ -206,6 +206,33 @@ pub fn publish(
     Ok(done)
 }
 
+/// What a mirrored publish did: the primary's result and the second cloud's, each written the
+/// same way `publish` writes one cloud.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirroredPublished {
+    pub primary: Published,
+    pub secondary: Published,
+}
+
+/// Publish the same prepared folder to the primary and then to the second cloud, each with its
+/// `manifest.json` written last, so either cloud alone holds a complete, installable game. The
+/// primary is published first; its error is returned and nothing is sent to the second. A failed
+/// second cloud leaves the primary complete and installable, and a rerun skips what each cloud
+/// already has because `publish` resumes from its own `.publishing.json` and published manifest.
+pub fn publish_mirrored(
+    primary: &dyn Remote,
+    secondary: &dyn Remote,
+    folder: &Path,
+    manifest: &Manifest,
+    layout: &Layout,
+    os: HostOs,
+    progress: &mut dyn FnMut(&str),
+) -> Result<MirroredPublished> {
+    let primary = publish(primary, folder, manifest, layout, os, &mut *progress)?;
+    let secondary = publish(secondary, folder, manifest, layout, os, &mut *progress)?;
+    Ok(MirroredPublished { primary, secondary })
+}
+
 /// Write the resume record after one uploaded file.
 fn write_record(remote: &dyn Remote, path: &str, record: &Record) -> Result<()> {
     let bytes = serde_json::to_vec(record)

@@ -14,7 +14,7 @@ use save_relay::gamefiles::manifest::Manifest;
 use save_relay::gamefiles::publish::publish;
 use save_relay::gamefiles::{engine, GameSource, HostOs, Layout, RangeAnswer, State};
 use save_relay::http::{Request, Response, Transport};
-use save_relay::local::{Config, LocalStore};
+use save_relay::local::{Config, LocalStore, MirrorConfig};
 use save_relay::oauth::{TokenSource, DROPBOX, GOOGLE};
 use save_relay::platform::{AppDirs, PathVars};
 use save_relay::remote::{MemoryRemote, Precondition, ReadSeek, Remote, RemoteEntry};
@@ -1009,5 +1009,93 @@ fn a_republish_reuploads_a_recorded_file_that_is_gone_from_the_service() {
             "{label}"
         );
         assert_eq!(fs::read(dest.join("small.bin")).unwrap(), small, "{label}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// A mirrored publish writes the same files and manifest to both clouds (X13, ADR 0012)
+// ---------------------------------------------------------------------------------------
+
+/// One transport for both clouds of a mirrored publish: a request goes to the fake whose host
+/// it names (`dropbox`, else Drive).
+struct Router(Arc<FakeDropbox>, Arc<FakeDrive>);
+
+impl Transport for Router {
+    fn send(&self, request: &Request) -> Result<Response> {
+        if request.url.contains("dropbox") {
+            self.0.send(request)
+        } else {
+            self.1.send(request)
+        }
+    }
+}
+
+#[test]
+fn a_mirrored_publish_writes_the_same_manifest_to_both_clouds() {
+    let env = Env::new();
+    let primary = Arc::new(FakeDropbox::new());
+    let secondary = Arc::new(FakeDrive::new());
+    env.store
+        .save_config(&Config {
+            format: 1,
+            server: "dropbox".into(),
+            user: ACCOUNT.into(),
+            root: "save-relay".into(),
+            device: "desk".into(),
+        })
+        .unwrap();
+    env.creds
+        .set(
+            &token_account(Service::Dropbox, ACCOUNT).unwrap(),
+            &Secret::new(REFRESH_TOKEN),
+        )
+        .unwrap();
+    env.store
+        .save_mirror(&MirrorConfig {
+            format: 1,
+            server: "gdrive".into(),
+            user: ACCOUNT.into(),
+        })
+        .unwrap();
+    env.creds
+        .set(
+            &token_account(Service::Gdrive, ACCOUNT).unwrap(),
+            &Secret::new(REFRESH_TOKEN),
+        )
+        .unwrap();
+    let transport: Arc<dyn Transport> = Arc::new(Router(primary.clone(), secondary.clone()));
+
+    let prepared = env.dir("prepared");
+    let (big, small) = (body(12, 30_000), body(13, 2_000));
+    write_prepared(&prepared, &[("data/a.bin", &big), ("b.bin", &small)]);
+    let (code, e) = env.json(
+        transport,
+        &format!(
+            "game-files publish {APP} {} --folder {} --mirror",
+            os().token(),
+            prepared.display()
+        ),
+    );
+    assert_eq!(code, 0, "{e}");
+    assert_eq!(e["data"]["files_uploaded"], 2, "{e}");
+    assert_eq!(e["data"]["secondary"]["files_uploaded"], 2, "{e}");
+    assert_eq!(e["data"]["secondary"]["remote_root"], root(APP), "{e}");
+
+    // Both clouds hold byte-identical manifests and the same payload.
+    let dropbox = Backend::Dropbox(primary.clone());
+    let drive = Backend::Drive(secondary.clone());
+    let path = manifest_path(APP);
+    let a = dropbox.remote_file(&path).expect("the primary manifest");
+    let b = drive.remote_file(&path).expect("the second cloud manifest");
+    assert_eq!(a, b, "the two manifests are byte-identical");
+    for cloud in [&dropbox, &drive] {
+        assert_eq!(
+            cloud.remote_file(&format!("{}/files/data/a.bin", root(APP))),
+            Some(big.clone())
+        );
+        assert_eq!(
+            cloud.remote_file(&format!("{}/files/b.bin", root(APP))),
+            Some(small.clone())
+        );
     }
 }

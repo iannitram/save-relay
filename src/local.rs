@@ -3,6 +3,10 @@
 //! ```text
 //! <config>/save-relay/config.json        Config: service (in `server`), user, root, device;
 //!                                        never a password or token
+//! <config>/save-relay/mirror.json        MirrorConfig: the second cloud's service and user;
+//!                                        never a password or token
+//! <config>/save-relay/settings.json      SessionSettings: device-local prompt preferences
+//!                                        (`ask_off` for first-start "Not now" and sync-off)
 //! <data>/save-relay/last/<game>.json     state::LastSynced: what this machine last synced
 //! <data>/save-relay/games/<game>.json    GameRecord: the manifest and saves folder last used
 //! <data>/save-relay/session/<game>.json  Session: when this machine's last `pull` ran (M14 playtime)
@@ -24,9 +28,37 @@ use crate::state::LastSynced;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The config format this build reads and writes.
 pub const FORMAT: u32 = 1;
+
+fn default_format() -> u32 {
+    FORMAT
+}
+
+/// `<config>/save-relay/settings.json`: device-local session preferences that outlive
+/// `config.json` (so "Not now" is remembered before save sync is set up and after "Turn off
+/// save sync" removes `config.json`). Every field uses `#[serde(default)]` so older or partial
+/// files still load.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSettings {
+    #[serde(default = "default_format")]
+    pub format: u32,
+    /// True once the player chose "Not now" on the first-start offer or turned save sync off:
+    /// do not ask to set up save sync again on start.
+    #[serde(default)]
+    pub ask_off: bool,
+}
+
+impl Default for SessionSettings {
+    fn default() -> Self {
+        SessionSettings {
+            format: FORMAT,
+            ask_off: false,
+        }
+    }
+}
 
 /// Local evidence from one Drive guarded write that observed the exact 409 then 404 sequence.
 /// It is scoped to a game path and Drive file identity, and is never synced to another device.
@@ -54,6 +86,17 @@ pub struct Config {
     pub root: String,
     /// This machine's name in history entries (`layout::device_slug` form).
     pub device: String,
+}
+
+/// `<config>/mirror.json`: the second cloud. No secret in it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MirrorConfig {
+    pub format: u32,
+    /// The service key `gdrive` or `dropbox` (`service::Service::from_server`).
+    pub server: String,
+    /// The account's e-mail address as the service reports it (the refresh token is filed under
+    /// `service::token_account`).
+    pub user: String,
 }
 
 /// A game seen on this machine, so later commands can name it by id alone.
@@ -217,6 +260,78 @@ impl LocalStore {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error.into()),
         }
+    }
+
+    /// `None` when there is no second cloud recorded yet. Unreadable JSON, or a format this
+    /// build does not read, is `Error::StateInvalid`.
+    pub fn load_mirror(&self) -> Result<Option<MirrorConfig>> {
+        let mirror: Option<MirrorConfig> = read_json(&self.dirs.config.join("mirror.json"))?;
+        match mirror {
+            Some(mirror) if mirror.format != FORMAT => Err(Error::StateInvalid(format!(
+                "mirror format {} is not {FORMAT}",
+                mirror.format
+            ))),
+            other => Ok(other),
+        }
+    }
+
+    /// Creates the folder as needed. Writes only `mirror.json`; `config.json` is not touched.
+    pub fn save_mirror(&self, mirror: &MirrorConfig) -> Result<()> {
+        write_json(&self.dirs.config.join("mirror.json"), mirror)
+    }
+
+    /// Remove the second cloud's record after its credentials have been deleted. Missing is fine.
+    pub fn clear_mirror(&self) -> Result<()> {
+        match fs::remove_file(self.dirs.config.join("mirror.json")) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn session_settings_path(&self) -> PathBuf {
+        self.dirs.config.join("settings.json")
+    }
+
+    /// Device-local session settings (`<config>/save-relay/settings.json`). A missing file
+    /// returns the defaults (`ask_off: false`); unreadable JSON or an unknown format is
+    /// `Error::StateInvalid` and the file is left untouched.
+    pub fn load_session_settings(&self) -> Result<SessionSettings> {
+        let settings: Option<SessionSettings> = read_json(&self.session_settings_path())?;
+        match settings {
+            Some(settings) if settings.format != FORMAT => Err(Error::StateInvalid(format!(
+                "session settings format {} is not {FORMAT}",
+                settings.format
+            ))),
+            Some(settings) => Ok(settings),
+            None => Ok(SessionSettings::default()),
+        }
+    }
+
+    /// Write device-local session settings atomically to `<config>/save-relay/settings.json`.
+    pub fn save_session_settings(&self, settings: &SessionSettings) -> Result<()> {
+        write_json(&self.session_settings_path(), settings)
+    }
+
+    /// Whether the player already opted out of the first-start save-sync offer ("Not now" or
+    /// "Turn off save sync"). A missing or unreadable settings file answers `false`.
+    pub fn ask_off(&self) -> bool {
+        self.load_session_settings()
+            .is_ok_and(|settings| settings.ask_off)
+    }
+
+    /// Set `ask_off` in `<config>/save-relay/settings.json`. An unreadable file is left as it is
+    /// and returns `Error::StateInvalid`.
+    pub fn set_ask_off(&self, off: bool) -> Result<()> {
+        let mut settings = self.load_session_settings()?;
+        settings.ask_off = off;
+        self.save_session_settings(&settings)
+    }
+
+    /// Remember that the player chose "Not now" (or turned save sync off) so the first-start
+    /// offer is not shown again.
+    pub fn remember_not_now(&self) -> Result<()> {
+        self.set_ask_off(true)
     }
 
     /// `None` when save sync was never turned off on this machine. A record that does not read
@@ -609,6 +724,215 @@ pub(crate) fn write_json<T: Serialize>(path: &std::path::Path, value: &T) -> Res
     let mut text = serde_json::to_string_pretty(value)
         .map_err(|error| Error::StateInvalid(error.to_string()))?;
     text.push('\n');
-    craft_atomic::atomic_write(path, text.as_bytes())?;
-    Ok(())
+    write_bytes(path, text.as_bytes()).map_err(Error::from)
+}
+
+/// How many times a save whose attribute copy lost a race is tried again against the new original
+/// before the copy is skipped. Two writers of one file can replace it between the metadata read
+/// that starts a save and the access-ACL copy that finishes it; the next attempt reads the new
+/// original's metadata (`write_json: give each write its own temp file`, #147, made the writers
+/// independent, so they meet in that window).
+const ATTRIBUTE_RACE_RETRIES: usize = 5;
+
+/// The temp files this process has made for the attribute-skipping fallback.
+static FALLBACK_TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+/// [`write_json`]'s write: `attempt` is [`craft_atomic::atomic_write`] in production and a fake in
+/// the unit tests. A failure to keep the original's attributes because the original was replaced,
+/// removed or had its mode changed while they were being copied is retried against the original as
+/// it is now; after [`ATTRIBUTE_RACE_RETRIES`] retries the attributes are skipped so a save that
+/// keeps losing that race still lands. Any other attribute error, such as a genuinely unreadable
+/// attribute on an unchanged original, is returned at once and never weakened.
+fn write_bytes(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_bytes_with(path, bytes, craft_atomic::atomic_write)
+}
+
+fn write_bytes_with(
+    path: &std::path::Path,
+    bytes: &[u8],
+    mut attempt: impl FnMut(&std::path::Path, &[u8]) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    for _ in 0..=ATTRIBUTE_RACE_RETRIES {
+        match attempt(path, bytes) {
+            Ok(()) => return Ok(()),
+            Err(error) if attribute_copy_raced(&error) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    write_bytes_without_attributes(path, bytes)
+}
+
+/// Whether `error` is craft-atomic refusing because the original changed while its extended
+/// attributes (on Linux, its POSIX access ACL) were being copied. A changed file has to be retried
+/// against the new one instead of reported as an unreadable attribute.
+fn attribute_copy_raced(error: &std::io::Error) -> bool {
+    let message = error.to_string();
+    if !message.contains("the original's extended attributes cannot be kept") {
+        return false;
+    }
+    message.contains("was replaced while saving")
+        || message.contains("changed while saving")
+        || error.kind() == std::io::ErrorKind::NotFound
+}
+
+/// The last resort of [`write_bytes`]: write a temp file of our own in the same folder, flush it,
+/// and rename it over `path`, without copying the replaced file's attributes. The original is
+/// never truncated or removed before the rename, so a failure leaves it as it was. The temp file
+/// name is unique per process, and it is removed when the write fails.
+fn write_bytes_without_attributes(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "local file has no parent folder",
+        )
+    })?;
+    let name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "local file has no name")
+    })?;
+    let mut temp_name = std::ffi::OsString::from(".");
+    temp_name.push(name);
+    temp_name.push(format!(
+        ".{}.{}.tmp",
+        std::process::id(),
+        FALLBACK_TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let temp = parent.join(temp_name);
+    let result = (|| {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        file.write_all(bytes)?;
+        if let Ok(metadata) = fs::symlink_metadata(path) {
+            if metadata.is_file() {
+                file.set_permissions(metadata.permissions())?;
+            }
+        }
+        file.sync_all()?;
+        drop(file);
+        craft_atomic::retry_rename(craft_atomic::RenameRetry::platform(), || {
+            fs::rename(&temp, path)
+        })
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "save-relay-local-{}-{}",
+                std::process::id(),
+                NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn race_error(path: &Path) -> std::io::Error {
+        std::io::Error::other(format!(
+            "cannot save {}: the original's extended attributes cannot be kept ({} was replaced while saving); the original file was not changed",
+            path.display(),
+            path.display()
+        ))
+    }
+
+    fn missing_error(path: &Path) -> std::io::Error {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!(
+                "cannot save {}: the original's extended attributes cannot be kept (No such file or directory (os error 2)); the original file was not changed",
+                path.display()
+            ),
+        )
+    }
+
+    fn unreadable_error(path: &Path) -> std::io::Error {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "cannot save {}: the original's extended attributes cannot be kept (Permission denied (os error 13)); the original file was not changed",
+                path.display()
+            ),
+        )
+    }
+
+    #[test]
+    fn an_attribute_race_is_retried_and_then_skipped() {
+        let dir = TempDir::new();
+        let path = dir.0.join("record.json");
+        let mut attempts = 0;
+        write_bytes_with(&path, b"new", |path, _| {
+            attempts += 1;
+            Err(race_error(path))
+        })
+        .unwrap();
+        assert_eq!(attempts, ATTRIBUTE_RACE_RETRIES + 1);
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        let names: Vec<_> = fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("record.json")]);
+    }
+
+    #[test]
+    fn a_successful_retry_stops_without_skipping() {
+        let dir = TempDir::new();
+        let path = dir.0.join("record.json");
+        let mut attempts = 0;
+        write_bytes_with(&path, b"new", |path, bytes| {
+            attempts += 1;
+            if attempts == 1 {
+                Err(race_error(path))
+            } else {
+                write_bytes_without_attributes(path, bytes)
+            }
+        })
+        .unwrap();
+        assert_eq!(attempts, 2);
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+    }
+
+    #[test]
+    fn a_removed_original_counts_as_an_attribute_race() {
+        assert!(attribute_copy_raced(&missing_error(Path::new(
+            "record.json"
+        ))));
+    }
+
+    #[test]
+    fn an_unreadable_attribute_on_an_unchanged_original_is_not_weakened() {
+        let dir = TempDir::new();
+        let path = dir.0.join("record.json");
+        let mut attempts = 0;
+        let error = write_bytes_with(&path, b"new", |path, _| {
+            attempts += 1;
+            Err(unreadable_error(path))
+        })
+        .unwrap_err();
+        assert_eq!(attempts, 1);
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(!path.exists());
+    }
 }
