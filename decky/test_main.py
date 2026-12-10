@@ -173,7 +173,9 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
         for command, args, expected in cases:
             with self.subTest(command=command, args=args):
                 self.process.communicate.return_value = (
-                    json.dumps({"ok": True, "command": command, "data": {}}).encode(),
+                    json.dumps(
+                        {"ok": True, "command": expected[0], "data": {}}
+                    ).encode(),
                     None,
                 )
                 await self.plugin._run(command, args, "owned-output")

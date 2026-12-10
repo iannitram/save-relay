@@ -266,7 +266,7 @@ class Plugin:
             if (
                 not isinstance(envelope, dict)
                 or type(envelope.get("ok")) is not bool
-                or envelope.get("command") != command
+                or envelope.get("command") != argv[0]
                 or (envelope["ok"] and "data" not in envelope)
                 or (
                     not envelope["ok"]

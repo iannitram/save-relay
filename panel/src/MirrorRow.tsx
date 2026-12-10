@@ -40,7 +40,10 @@ export function MirrorRow({ status, busy, onSync }: MirrorRowProps) {
       </p>
     );
   }
-  const waiting = status.pending.length;
+  const waiting = new Set([
+    ...status.pending,
+    ...status.games.filter((row) => row.verdict !== "in_sync").map((row) => row.game),
+  ]).size;
   const line = busy
     ? "Syncing"
     : `${serviceLabel(status.secondary)} is behind: ${waiting} ${waiting === 1 ? "game" : "games"} waiting`;
