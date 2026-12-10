@@ -409,7 +409,7 @@ jobs:
       NIGHTLY: nightly-2026-10-19
       CARGO_3DS_VERSION: 0.1.5
       # The image tag above (the `container` block cannot read `env`): change both together, and
-      # `PORTLIBS_KEY` too (a step checks the three agree).
+      # `PORTLIBS_KEY` too (a step checks the image, the package list and the key agree).
       DEVKITARM_IMAGE: "20260610"
       PORTLIBS: "3ds-curl 3ds-mbedtls 3ds-zlib"
       PORTLIBS_KEY: "dkp-portlibs-20260610-3ds-curl-3ds-mbedtls-3ds-zlib-v1"
@@ -424,9 +424,15 @@ jobs:
       # `PORTLIBS_KEY`) names the image tag and the package list; the next step fails if the key
       # and those two values disagree, so changing either one rebuilds the cache.
       - name: Check the portlibs cache key matches the image and package list
+        env:
+          CONTAINER_IMAGE: ${{ job.container.image }}
         run: |
-          expected="dkp-portlibs-${DEVKITARM_IMAGE}-$(echo "$PORTLIBS" | tr ' ' '-')-v1"
-          test "$PORTLIBS_KEY" = "$expected" || { echo "::error::PORTLIBS_KEY is $PORTLIBS_KEY, expected $expected"; exit 1; }
+          test "$CONTAINER_IMAGE" = "devkitpro/devkitarm:${DEVKITARM_IMAGE}" || { echo "::error::container image is $CONTAINER_IMAGE but DEVKITARM_IMAGE is $DEVKITARM_IMAGE"; exit 1; }
+          prefix="dkp-portlibs-${DEVKITARM_IMAGE}-$(echo "$PORTLIBS" | tr ' ' '-')-v"
+          case "$PORTLIBS_KEY" in
+            "$prefix"[0-9]*) ;;
+            *) echo "::error::PORTLIBS_KEY is $PORTLIBS_KEY, expected ${prefix}<n>"; exit 1 ;;
+          esac
       - name: Restore the portlibs
         id: portlibs
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
