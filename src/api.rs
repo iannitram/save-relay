@@ -461,6 +461,24 @@ pub struct PanelData {
     pub port: u16,
 }
 
+/// `data` of `hub find` (#509): the hubs on the home network that serve one app.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubFindData {
+    pub hubs: Vec<HubFound>,
+}
+
+/// One hub `hub find` found (`hub::discover::Found`), for the envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubFound {
+    /// The hub's free-text name.
+    pub hub: String,
+    /// The address as a string.
+    pub addr: String,
+    pub port: u64,
+    /// The OS tokens the hub serves (`HostOs::token`, e.g. `["linux","android"]`).
+    pub targets: Vec<String>,
+}
+
 /// `{"ok":true,"command":<command>,"data":<data>}` on one line, no trailing newline.
 pub fn success<T: Serialize>(command: &str, data: &T) -> String {
     #[derive(Serialize)]

@@ -36,6 +36,7 @@
 //! save-relay 3ds pack <file.cia> --title-id <16 hex> --version <n> --out <dir> [--piece-mib <n>] [--install-bytes <n>] [--json]
 //!                    (cut a CIA into pieces for the console and write install.json; no sign-in, no setup)
 //! save-relay hub publish --app <id> --os <os> --from <dir> [--build-id <id>] [--json]
+//! save-relay hub find --app <id> [--wait-ms <n>] [--os <os>] [--json]
 //! save-relay help | --help | -h
 //! save-relay version | --version | -V
 //! ```
@@ -317,7 +318,8 @@ pub enum Command {
     /// #724: `3ds pack`, cut a CIA into pieces for the console and write `install.json`. A plain
     /// file tool: no sign-in, no setup.
     ThreeDs(ThreeDsCommand),
-    /// #500: `hub publish`, offer a prepared folder on this build computer's home-network hub.
+    /// #500, #509: `hub publish`, offer a prepared folder on this build computer's home-network
+    /// hub; `hub find`, list the hubs on the home network that serve one app.
     #[cfg(feature = "hub")]
     Hub(HubCommand),
     Help,
@@ -862,6 +864,12 @@ pub fn parse(args: &[String]) -> Result<Args> {
         "3ds" => Command::ThreeDs(threeds::parse(&args[1..])?),
         #[cfg(feature = "hub")]
         "hub" => Command::Hub(hub::parse(&args[1..])?),
+        #[cfg(not(feature = "hub"))]
+        "hub" => {
+            return Err(Error::Usage(
+                "save-relay was built without the hub feature".into(),
+            ));
+        }
         "panel" => {
             let flags = split(&args[1..], &["--port"], &["--no-open"])?;
             require(&flags.positionals, 0, &[])?;
@@ -1180,7 +1188,7 @@ pub fn command_name(command: &Command) -> &'static str {
 /// The help text printed by `help`.
 pub fn usage() -> &'static str {
     #[cfg(feature = "hub")]
-    const HUB: &str = "  hub publish --app <id> --os <os> --from <dir> [--build-id <id>]\n";
+    const HUB: &str = "  hub publish --app <id> --os <os> --from <dir> [--build-id <id>]\n  hub find --app <id> [--wait-ms <n>] [--os <os>]\n          (default --wait-ms 2000; plain text is one line per hub, `<name> <addr>:<port> <targets comma-joined>`, or `no hubs found`)\n";
     #[cfg(not(feature = "hub"))]
     const HUB: &str = "";
     static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
