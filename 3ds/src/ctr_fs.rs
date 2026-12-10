@@ -5,9 +5,9 @@
 //! commit 51a71d61b107fa92ed014f0b05f8a7c006f7f851; the full licence text is in `NOTICE`.
 //!
 //! Changed from Cloudpoint: its private `chunktree` dependency (the `Leaf`/`Tree` traits) is
-//! gone; the archive gives a plain save-set API instead: [`SaveArchive::list_files`],
-//! [`SaveArchive::read_file`], [`SaveArchive::write_file`], [`SaveArchive::delete_file`] and
-//! [`SaveArchive::commit`]. Paths are save-relay's `/`-separated relative paths, checked before
+//! gone; [`CtrArchive`] implements [`crate::sync::SaveArchive`], a plain save-set API instead:
+//! list, read, write, delete and commit, and [`CtrConsole`] opens a title's archives through the
+//! FS service (#677). Paths are save-relay's `/`-separated relative paths, checked before
 //! use. The GBA (FS_PXI) archive, the title icon readers and the logging of every call are left
 //! out. Extdata keeps Cloudpoint's rule: it cannot be resized in place, so a file whose size
 //! changes is deleted and created again at the new size.
@@ -17,6 +17,7 @@ mod ffi;
 use crate::ctr_path::{
     extdata_low_id, join_dir_entry, parent_dirs, relative_to_inner, validate_inner,
 };
+use crate::sync::{ArchiveKind, FileInfo};
 use ctru_sys::{
     fsMakePath, FS_Archive, FS_Path, Handle, ARCHIVE_EXTDATA, ARCHIVE_USER_SAVEDATA,
     FS_ATTRIBUTE_DIRECTORY, FS_OPEN_READ, FS_OPEN_WRITE, FS_WRITE_FLUSH, MEDIATYPE_SD, PATH_ASCII,
@@ -25,31 +26,16 @@ use ctru_sys::{
 use std::ffi::{c_void, CString};
 use std::io::{Error, ErrorKind, Result};
 
-/// Which archive to open.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ArchiveKind {
-    /// An SD-installed title's save data.
-    SaveData { title_id: u64 },
-    /// An extdata archive on the SD card (never shared extdata).
-    ExtData { extdata_id: u64 },
-}
-
-/// One file in an archive: its relative path (`a/b.bin`) and size in bytes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ArchiveFile {
-    pub path: String,
-    pub size: u64,
-}
-
-/// An open archive. Writes reach the card only after [`SaveArchive::commit`].
+/// An open archive on the console. Writes reach the card only after
+/// [`crate::sync::SaveArchive::commit`].
 #[derive(Debug)]
-pub struct SaveArchive {
+pub struct CtrArchive {
     kind: ArchiveKind,
     handle: FS_Archive,
 }
 
-impl SaveArchive {
-    pub fn open(kind: ArchiveKind) -> Result<SaveArchive> {
+impl CtrArchive {
+    pub fn open(kind: ArchiveKind) -> Result<CtrArchive> {
         let (words, archive_id) = match kind {
             ArchiveKind::SaveData { title_id } => (
                 [
@@ -70,22 +56,14 @@ impl SaveArchive {
             data: words.as_ptr() as *const c_void,
         };
         let handle = ffi::open_archive(archive_id, path)?;
-        Ok(SaveArchive { kind, handle })
+        Ok(CtrArchive { kind, handle })
     }
 
     pub fn kind(&self) -> ArchiveKind {
         self.kind
     }
 
-    /// Every file in the archive, sorted by path.
-    pub fn list_files(&self) -> Result<Vec<ArchiveFile>> {
-        let mut out = Vec::new();
-        self.walk("/", &mut out)?;
-        out.sort_by(|a, b| a.path.cmp(&b.path));
-        Ok(out)
-    }
-
-    fn walk(&self, dir: &str, out: &mut Vec<ArchiveFile>) -> Result<()> {
+    fn walk(&self, dir: &str, out: &mut Vec<FileInfo>) -> Result<()> {
         let path = InnerPath::new(dir)?;
         let entries = {
             let handle = Dir::open(self.handle, &path)?;
@@ -103,7 +81,7 @@ impl SaveArchive {
             if entry.attributes & FS_ATTRIBUTE_DIRECTORY != 0 {
                 self.walk(&full, out)?;
             } else {
-                out.push(ArchiveFile {
+                out.push(FileInfo {
                     path: full[1..].to_string(),
                     size: entry.fileSize,
                 });
@@ -111,9 +89,17 @@ impl SaveArchive {
         }
         Ok(())
     }
+}
 
-    /// The whole file at `rel`.
-    pub fn read_file(&self, rel: &str) -> Result<Vec<u8>> {
+impl crate::sync::SaveArchive for CtrArchive {
+    fn list_files(&self) -> Result<Vec<FileInfo>> {
+        let mut out = Vec::new();
+        self.walk("/", &mut out)?;
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(out)
+    }
+
+    fn read_file(&self, rel: &str) -> Result<Vec<u8>> {
         let path = InnerPath::relative(rel)?;
         let file = File::open(self.handle, &path, FS_OPEN_READ as u32)?;
         let size = ffi::file_size(file.0)?;
@@ -136,7 +122,7 @@ impl SaveArchive {
     /// Note: for [`ArchiveKind::ExtData`], files cannot be resized in place and extdata has no
     /// transactional commit, so changing a file's size deletes and recreates it. Callers should
     /// back up important extdata before overwriting.
-    pub fn write_file(&self, rel: &str, data: &[u8]) -> Result<()> {
+    fn write_file(&self, rel: &str, data: &[u8]) -> Result<()> {
         let path = InnerPath::relative(rel)?;
         let len = data.len() as u64;
         match File::open(self.handle, &path, FS_OPEN_READ as u32) {
@@ -188,14 +174,14 @@ impl SaveArchive {
         Ok(())
     }
 
-    pub fn delete_file(&self, rel: &str) -> Result<()> {
+    fn delete_file(&self, rel: &str) -> Result<()> {
         let path = InnerPath::relative(rel)?;
         ffi::delete_file(self.handle, path.fs_path())
     }
 
     /// Commits a save data archive and clears the title's secure value so the game accepts the
     /// new save. Extdata needs no commit.
-    pub fn commit(&self) -> Result<()> {
+    fn commit(&self) -> Result<()> {
         if let ArchiveKind::SaveData { title_id } = self.kind {
             ffi::commit_archive(self.handle)?;
             ffi::reset_secure_value(title_id)?;
@@ -204,7 +190,16 @@ impl SaveArchive {
     }
 }
 
-impl Drop for SaveArchive {
+/// Opens a title's archives through the console's FS service (#677).
+pub struct CtrConsole;
+
+impl crate::sync::Console for CtrConsole {
+    fn open(&self, kind: ArchiveKind) -> Result<Box<dyn crate::sync::SaveArchive>> {
+        Ok(Box::new(CtrArchive::open(kind)?))
+    }
+}
+
+impl Drop for CtrArchive {
     fn drop(&mut self) {
         if let Err(e) = ffi::close_archive(self.handle) {
             log::warn!("closing a save archive: {e}");
