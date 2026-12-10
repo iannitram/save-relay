@@ -18,6 +18,10 @@ publish = false
 [lib]
 path = "src/lib.rs"
 
+[[bin]]
+name = "save-relay-3ds"
+path = "src/main.rs"
+
 [dependencies]
 # The engine itself, with no network stack or keyring: this crate brings the Transport.
 save-relay = { path = "..", default-features = false }
@@ -29,6 +33,19 @@ log = "0.4"
 [target.'cfg(target_os = "horizon")'.dependencies]
 # libctru bindings (rust3ds, Zlib). Pinned to the commit Cloudpoint builds against.
 ctru-sys = { git = "https://github.com/rust3ds/ctru-rs", rev = "618776d02995444b00b84a5518240f16ea9c2c5e" }
+# The high-level bindings (Apt, Gfx, Hid, Console), same pin as ctru-sys above.
+ctru-rs = { git = "https://github.com/rust3ds/ctru-rs", rev = "618776d02995444b00b84a5518240f16ea9c2c5e" }
+
+# `ctru-rs` pulls in `pthread-3ds` and `shim-3ds`, and each asks for `ctru-sys` from the default
+# branch of rust3ds/ctru-rs, which has moved past the pin above: that is a second package with
+# `links = "ctru"` beside the first, which cargo refuses, and `ctru-sys` is on no registry to
+# patch to. So every request for it from that repository is redirected to the pinned copy in
+# `patches/ctru-sys/` (rust3ds/ctru-rs at the same commit, Zlib licence, its LICENSE is beside
+# it); the rust3ds/ctru-rs workspace redirects them to its own members the same way. Drop this
+# table when upstream pins those two dependencies. Not a `[patch.crates-io]`: the `libz-sys`
+# stand-in stays applied by the CI command line only.
+[patch.'https://github.com/rust3ds/ctru-rs.git']
+ctru-sys = { path = "patches/ctru-sys" }
 
 [package.metadata.cargo-3ds]
 romfs_dir = "romfs"

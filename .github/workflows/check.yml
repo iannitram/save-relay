@@ -391,6 +391,59 @@ jobs:
       - run: cargo clippy --locked --manifest-path 3ds/Cargo.toml --all-targets -- -D warnings
       - run: cargo test --locked --manifest-path 3ds/Cargo.toml
 
+  # Console build only (#341): a CI artifact, never a release asset in 1.0, and nothing here has
+  # been run on a real console. The Cloudpoint-derived `libz-sys` stand-in (`3ds/patches/libz-sys`,
+  # which links devkitPro's zlib) is applied only by this job's `--config` below, not wired into
+  # `3ds/Cargo.toml`, because it breaks host builds; its pins (image tag, nightly, cargo-3ds) are
+  # raised by hand here and in `3ds/README.md`; Dependabot does not track them.
+  threeds-console:
+    runs-on: ubuntu-latest
+    container:
+      image: devkitpro/devkitarm:20260610
+    timeout-minutes: 45
+    # The container's default shell is sh, which has no `set -o pipefail`.
+    defaults:
+      run:
+        shell: bash
+    env:
+      NIGHTLY: nightly-2026-10-19
+      CARGO_3DS_VERSION: 0.1.5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install tools
+        run: |
+          set -euo pipefail
+          apt-get update && apt-get install -y --no-install-recommends curl ca-certificates clang pkg-config git python3 build-essential
+      - name: Install the portlibs
+        # pkg.devkitpro.org sometimes answers 403 to a runner: retry before failing.
+        run: |
+          for attempt in 1 2 3 4; do
+            dkp-pacman -Sy --noconfirm 3ds-curl 3ds-mbedtls 3ds-zlib && exit 0
+            echo "dkp-pacman failed (attempt $attempt); retrying in 30 s"
+            sleep 30
+          done
+          exit 1
+      - name: Install Rust
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain "$NIGHTLY" --profile minimal --component rust-src
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Install cargo-3ds
+        run: cargo install cargo-3ds --version "$CARGO_3DS_VERSION" --locked
+      - name: Check the CA bundle is not older than a year
+        run: python3 3ds/check_cacert.py
+      - name: Build the console app
+        working-directory: 3ds
+        run: cargo 3ds build --release --config 'patch.crates-io.libz-sys.path="patches/libz-sys"'
+      - name: Hash the artifact
+        run: sha256sum 3ds/target/armv6k-nintendo-3ds/release/save-relay-3ds.3dsx
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: save-relay-3ds
+          path: 3ds/target/armv6k-nintendo-3ds/release/save-relay-3ds.3dsx
+          retention-days: 14
+          if-no-files-found: error
+
   release-gates:
     # The release workflow's gate scripts (#374): shellcheck, then their tests, with a stub `gh`
     # and recorded codesign output, so they need neither GitHub nor a Mac.
@@ -454,7 +507,8 @@ jobs:
   integration:
     # The built CLI against a real WebDAV server (tests/cli_webdav.rs, ignored by `cargo test`).
     # Linux runs Nextcloud in a container; Windows and macOS run rclone's WebDAV server, pinned.
-    # Every server answers at http://127.0.0.1:8080/remote.php/dav/files/admin/. Each rclone zip is
+    # Every server answers at http://127.0.0.1:<port>/remote.php/dav/files/admin/ (8080 on Linux and
+    # Windows; the macOS job picks a free port, since two jobs can share one host). Each rclone zip is
     # checked against its SHA-256 from https://downloads.rclone.org/<version>/SHA256SUMS before it
     # is unpacked.
     timeout-minutes: 30
@@ -566,11 +620,12 @@ jobs:
       - name: Integration tests (macOS, rclone)
         if: runner.os == 'macOS'
         env:
-          SR_WEBDAV_SERVER: http://127.0.0.1:8080
           SR_WEBDAV_USER: admin
           SR_WEBDAV_PASSWORD: ci-rclone-password
         run: |
           set -euo pipefail
+          port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
+          export SR_WEBDAV_SERVER="http://127.0.0.1:$port"
           version=v1.73.5
           case "$(uname -m)" in
             arm64) arch=arm64; sha256=b9e265eb7a098743d0726c05c73fe207d355950fb8481e0b226c0c00173da1e8 ;;
@@ -585,13 +640,18 @@ jobs:
           chmod +x "$rclone_bin"
           root="$dir/dav-root"
           mkdir -p "$root"
-          "$rclone_bin" serve webdav "$root" --addr 127.0.0.1:8080 --baseurl /remote.php/dav/files/admin --user admin --pass "$SR_WEBDAV_PASSWORD" > "$dir/rclone.log" 2>&1 &
+          "$rclone_bin" serve webdav "$root" --addr "127.0.0.1:$port" --baseurl /remote.php/dav/files/admin --user admin --pass "$SR_WEBDAV_PASSWORD" > "$dir/rclone.log" 2>&1 &
           server=$!
           trap 'kill "$server" 2>/dev/null || true' EXIT
+          ready=
           for _ in $(seq 1 30); do
-            if curl -s -o /dev/null http://127.0.0.1:8080/remote.php/dav/files/admin/; then break; fi
+            if curl -s -o /dev/null "$SR_WEBDAV_SERVER/remote.php/dav/files/admin/"; then ready=yes; break; fi
             sleep 1
           done
+          if [ -z "$ready" ]; then
+            cat "$dir/rclone.log"
+            exit 1
+          fi
           cargo test --locked --test cli_webdav -- --ignored --test-threads=1
           # The publisher's upload falls back to one PUT on rclone, which has no chunked upload (#385).
           cargo test --locked --test webdav_chunked_live -- --ignored --test-threads=1 --nocapture
@@ -604,7 +664,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # The macOS leg runs on push, workflow_dispatch and schedule only; it swaps the default keychain.
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","windows-latest","macos-latest"]') }}
     # Plain `matrix.os`, NOT the self-hosted expression the other jobs use: this job swaps the
     # default keychain on macOS, and the Mac mini runners belong to the owner's own account, so the
     # macOS leg stays on GitHub's hosted, disposable runner (owner's machine, PM ruling 2026-12-09).
