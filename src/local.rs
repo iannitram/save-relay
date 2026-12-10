@@ -5,6 +5,8 @@
 //!                                        never a password or token
 //! <config>/save-relay/mirror.json        MirrorConfig: the second cloud's service and user;
 //!                                        never a password or token
+//! <config>/save-relay/settings.json      SessionSettings: device-local prompt preferences
+//!                                        (`ask_off` for first-start "Not now" and sync-off)
 //! <data>/save-relay/last/<game>.json     state::LastSynced: what this machine last synced
 //! <data>/save-relay/games/<game>.json    GameRecord: the manifest and saves folder last used
 //! <data>/save-relay/session/<game>.json  Session: when this machine's last `pull` ran (M14 playtime)
@@ -30,6 +32,33 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The config format this build reads and writes.
 pub const FORMAT: u32 = 1;
+
+fn default_format() -> u32 {
+    FORMAT
+}
+
+/// `<config>/save-relay/settings.json`: device-local session preferences that outlive
+/// `config.json` (so "Not now" is remembered before save sync is set up and after "Turn off
+/// save sync" removes `config.json`). Every field uses `#[serde(default)]` so older or partial
+/// files still load.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSettings {
+    #[serde(default = "default_format")]
+    pub format: u32,
+    /// True once the player chose "Not now" on the first-start offer or turned save sync off:
+    /// do not ask to set up save sync again on start.
+    #[serde(default)]
+    pub ask_off: bool,
+}
+
+impl Default for SessionSettings {
+    fn default() -> Self {
+        SessionSettings {
+            format: FORMAT,
+            ask_off: false,
+        }
+    }
+}
 
 /// Local evidence from one Drive guarded write that observed the exact 409 then 404 sequence.
 /// It is scoped to a game path and Drive file identity, and is never synced to another device.
@@ -258,6 +287,51 @@ impl LocalStore {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error.into()),
         }
+    }
+
+    fn session_settings_path(&self) -> PathBuf {
+        self.dirs.config.join("settings.json")
+    }
+
+    /// Device-local session settings (`<config>/save-relay/settings.json`). A missing file
+    /// returns the defaults (`ask_off: false`); unreadable JSON or an unknown format is
+    /// `Error::StateInvalid` and the file is left untouched.
+    pub fn load_session_settings(&self) -> Result<SessionSettings> {
+        let settings: Option<SessionSettings> = read_json(&self.session_settings_path())?;
+        match settings {
+            Some(settings) if settings.format != FORMAT => Err(Error::StateInvalid(format!(
+                "session settings format {} is not {FORMAT}",
+                settings.format
+            ))),
+            Some(settings) => Ok(settings),
+            None => Ok(SessionSettings::default()),
+        }
+    }
+
+    /// Write device-local session settings atomically to `<config>/save-relay/settings.json`.
+    pub fn save_session_settings(&self, settings: &SessionSettings) -> Result<()> {
+        write_json(&self.session_settings_path(), settings)
+    }
+
+    /// Whether the player already opted out of the first-start save-sync offer ("Not now" or
+    /// "Turn off save sync"). A missing or unreadable settings file answers `false`.
+    pub fn ask_off(&self) -> bool {
+        self.load_session_settings()
+            .is_ok_and(|settings| settings.ask_off)
+    }
+
+    /// Set `ask_off` in `<config>/save-relay/settings.json`. An unreadable file is left as it is
+    /// and returns `Error::StateInvalid`.
+    pub fn set_ask_off(&self, off: bool) -> Result<()> {
+        let mut settings = self.load_session_settings()?;
+        settings.ask_off = off;
+        self.save_session_settings(&settings)
+    }
+
+    /// Remember that the player chose "Not now" (or turned save sync off) so the first-start
+    /// offer is not shown again.
+    pub fn remember_not_now(&self) -> Result<()> {
+        self.set_ask_off(true)
     }
 
     /// `None` when save sync was never turned off on this machine. A record that does not read
