@@ -114,10 +114,10 @@ mod tests {
             (0x0001_0004, 0x13C),
             (0x0001_0005, 0x7C),
         ] {
-            let bytes = cia(sig, block, 0x0004_0000_0012_3400, 0xA00, 0x350);
+            let bytes = cia(sig, block, 0x0004_0000_e123_4000, 0xA00, 0x350);
             assert_eq!(
                 title_id(&bytes),
-                Prefix::TitleId(0x0004_0000_0012_3400),
+                Prefix::TitleId(0x0004_0000_e123_4000),
                 "{sig:#x}"
             );
         }
@@ -125,7 +125,7 @@ mod tests {
 
     #[test]
     fn a_short_prefix_asks_for_more_and_never_guesses() {
-        let bytes = cia(0x0001_0004, 0x13C, 0x0004_0000_0012_3400, 0xA00, 0x350);
+        let bytes = cia(0x0001_0004, 0x13C, 0x0004_0000_e123_4000, 0xA00, 0x350);
         assert_eq!(title_id(&bytes[..8]), Prefix::Need(0x10));
         let Prefix::Need(n) = title_id(&bytes[..0x2040]) else {
             panic!("expected Need");
