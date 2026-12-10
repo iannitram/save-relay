@@ -391,6 +391,59 @@ jobs:
       - run: cargo clippy --locked --manifest-path 3ds/Cargo.toml --all-targets -- -D warnings
       - run: cargo test --locked --manifest-path 3ds/Cargo.toml
 
+  # Console build only (#341): a CI artifact, never a release asset in 1.0, and nothing here has
+  # been run on a real console. The Cloudpoint-derived `libz-sys` stand-in (`3ds/patches/libz-sys`,
+  # which links devkitPro's zlib) is applied only by this job's `--config` below, not wired into
+  # `3ds/Cargo.toml`, because it breaks host builds; its pins (image tag, nightly, cargo-3ds) are
+  # raised by hand here and in `3ds/README.md`; Dependabot does not track them.
+  threeds-console:
+    runs-on: ubuntu-latest
+    container:
+      image: devkitpro/devkitarm:20260610
+    timeout-minutes: 45
+    # The container's default shell is sh, which has no `set -o pipefail`.
+    defaults:
+      run:
+        shell: bash
+    env:
+      NIGHTLY: nightly-2026-10-19
+      CARGO_3DS_VERSION: 0.1.5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install tools
+        run: |
+          set -euo pipefail
+          apt-get update && apt-get install -y --no-install-recommends curl ca-certificates clang pkg-config git python3 build-essential
+      - name: Install the portlibs
+        # pkg.devkitpro.org sometimes answers 403 to a runner: retry before failing.
+        run: |
+          for attempt in 1 2 3 4; do
+            dkp-pacman -Sy --noconfirm 3ds-curl 3ds-mbedtls 3ds-zlib && exit 0
+            echo "dkp-pacman failed (attempt $attempt); retrying in 30 s"
+            sleep 30
+          done
+          exit 1
+      - name: Install Rust
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain "$NIGHTLY" --profile minimal --component rust-src
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Install cargo-3ds
+        run: cargo install cargo-3ds --version "$CARGO_3DS_VERSION" --locked
+      - name: Check the CA bundle is not older than a year
+        run: python3 3ds/check_cacert.py
+      - name: Build the console app
+        working-directory: 3ds
+        run: cargo 3ds build --release --config 'patch.crates-io.libz-sys.path="patches/libz-sys"'
+      - name: Hash the artifact
+        run: sha256sum 3ds/target/armv6k-nintendo-3ds/release/save-relay-3ds.3dsx
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: save-relay-3ds
+          path: 3ds/target/armv6k-nintendo-3ds/release/save-relay-3ds.3dsx
+          retention-days: 14
+          if-no-files-found: error
+
   release-gates:
     # The release workflow's gate scripts (#374): shellcheck, then their tests, with a stub `gh`
     # and recorded codesign output, so they need neither GitHub nor a Mac.
