@@ -200,6 +200,7 @@ The JSON records `LocalStore` writes, and `steam/cloud.json` through the same wr
 | `src/platform.rs` | present | `Platform`, `PathVars` (home, data, config, documents), `AppDirs` | `manifest`, `local`, `cli` |
 | `src/manifest.rs` | present | `Manifest` JSON: format 1, or 2 with `strict_scope` (#303); id, name, per-platform saves template, `saves_from: "launcher"`, include, exclude; placeholder expansion | `platform`; read by `scan`, `sync`, `cli` |
 | `src/mirror.rs` | present (X4) | the two-cloud mirror: `Which`, `Side`, `Verdict`, `compare`; later copy, reconcile, run, tree | `state`, `stamp` |
+| `src/mirror/tree.rs` | present (X11) | `verify_tree` (`VerifyReport`: same bytes under a folder on two clouds, each file hashed as it streams through `get_to`) and `copy_tree` (`CopyOptions`, `CopyTreeReport`: plan, copy only missing files with `Precondition::Absent`, read back and verify; never delete or overwrite a different file) | `remote`, `scan`, `error` |
 | `src/glob.rs` | present | `matches`, `selected` | `scan` |
 | `src/scan.rs` | present | `FileEntry`, `SaveSet`, `scan`; skips reserved names; skips symlinks silently | `glob`, `card` |
 | `src/stamp.rs` | present | UTC text both ways | `layout`, `state`, `sync` |
