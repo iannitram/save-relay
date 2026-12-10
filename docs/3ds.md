@@ -80,3 +80,17 @@ Under [ADR 0005](adr/0005-3ds-direct-to-dropbox.md), the 3DS console app talks t
 - Not built for `armv6k-nintendo-3ds` and not run on a real Nintendo 3DS or New 3DS XL.
 - Not exercised over `CurlTransport` with a real TLS handshake to `api.dropboxapi.com`, nor against a live Dropbox account or the live Dropbox app registration's no-redirect code flow.
 - Not connected to a console QR rendering screen or on-screen keyboard UI (those are separate issues).
+
+## Installing a game
+
+Under the same direct-to-service route (ADR 0005), the console app installs a published game from the owner's own service with a small installer of its own, `3ds/src/install.rs` (X20, X21, #728). The 3DS cannot use `gamefiles::engine` (it needs Unix file calls the console does not have), so this core sits over the same `GameSource` the three clouds already implement — including the `MirrorSource` that reads "either cloud" (X14) — and over an `InstallTarget`, the console's install service behind a trait (X21). It does not touch the console's real title install here; that is a separate issue.
+
+1. **Plan (`install::plan`).** The game must be published: `game-files/<app-id>/3ds/manifest.json` must exist (X16 writes it last, so it is the "complete" marker), and the document is `game-files/<app-id>/3ds/files/install.json` (the format X16 writes: title id, version, installed size and a piece list of name, size and SHA-256). Pieces are `game-files/<app-id>/3ds/files/<name>`. From the documents alone it computes `need_bytes = sum(piece sizes) + install_bytes + FREE_MARGIN` (8 MiB), then refuses, before a byte is fetched: an installed version `>=` the document's version (`AlreadyInstalled`; an older installed version proceeds as an update), then a card without `need_bytes` free (`NoSpace`).
+2. **Resumable, verified download.** Each piece is fetched in small ranges from the length already on the card into `staging/<name>.part` (a dropped connection resumes inside the piece), hashed as it arrives, and renamed to `staging/<name>` only when its SHA-256 matches the document. A mismatch removes the `.part` (`Corrupt`), a source error keeps it (`Source`), a piece already named `staging/<name>` is not fetched again, and `stop` ends the run `Cancelled` at the next piece boundary with the pieces kept.
+3. **One install, then cleanup.** Only once every piece is verified on the card is the install begun (`begin`), and the pieces are read in order in small buffers and streamed into `write`. A `write` or `finish` error calls `cancel` exactly once, returns `Target`, and keeps the verified pieces for the next try. On success the pieces are deleted.
+
+### What was not run on a real console
+
+- Only host unit tests have been run (`cargo test --manifest-path 3ds/Cargo.toml install`), with an in-memory `GameSource` and `InstallTarget` over invented bytes.
+- The console's real install service (`InstallTarget` over libctru: free space on `sdmc:`, the installed title version, and a CIA streamed into the title install service) is not written here, and no game has been installed on a console.
+- Not built for `armv6k-nintendo-3ds` and not run on a real Nintendo 3DS or New 3DS XL.

@@ -597,6 +597,9 @@ dependencies = [
  "libc",
  "log",
  "save-relay",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
