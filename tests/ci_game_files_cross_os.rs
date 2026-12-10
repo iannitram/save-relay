@@ -55,7 +55,10 @@ fn step(job: &str, name_part: &str) -> String {
 #[test]
 fn the_cli_game_files_test_file_exists_and_is_ignored_by_default() {
     let text = read("tests/cli_game_files_webdav.rs");
-    assert!(text.contains("#[ignore"), "the WebDAV game-files CLI test must be #[ignore]d");
+    assert!(
+        text.contains("#[ignore"),
+        "the WebDAV game-files CLI test must be #[ignore]d"
+    );
 }
 
 #[test]
@@ -63,7 +66,10 @@ fn windows_and_macos_legs_run_it_against_rclone() {
     let job = integration_job();
     for os in ["Windows", "macOS"] {
         let leg = step(&job, &format!("Integration tests ({os}"));
-        assert!(!leg.is_empty(), "no `Integration tests ({os}, ...)` step in the integration job");
+        assert!(
+            !leg.is_empty(),
+            "no `Integration tests ({os}, ...)` step in the integration job"
+        );
         assert!(
             leg.contains("--test cli_game_files_webdav"),
             "the {os} leg does not run `cargo test --test cli_game_files_webdav -- --ignored`"
