@@ -14,7 +14,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 
 const APP: &str = "the-game";
-const TITLE: u64 = 0x0004_0000_0012_3400;
+const TITLE: u64 = 0x0004_0000_e012_3400;
 
 fn root() -> String {
     format!("game-files/{APP}/3ds")
