@@ -24,6 +24,8 @@ You can keep a second copy of prepared game files on another service and let the
 
 `save-relay game-files plan` and `download` then read the primary and fall back to the second whenever the primary cannot answer: a dropped connection, a missing file, a service error, a busy service, or an expired sign-in. A download that started on one cloud finishes on the other, and the engine's own final size and SHA-256 check still decides what is installed. When only one of the two is signed in, that one is used alone. The C interface (`save_relay_game_files_plan` and `_download`) and the Kotlin and Swift wrappers do the same.
 
+`save-relay game-files publish <app-id> <os> --folder <dir> --mirror` writes the same prepared folder to the primary and then the second cloud, each with its `manifest.json` written last, so either cloud alone holds a complete, installable game. The primary is published first: its failure stops before anything goes to the second, while a failed second cloud leaves the primary complete and a re-run skips what each cloud already has. `--mirror` without a second cloud is a usage error naming the flag; without it, `publish` writes only the primary as before. The `--json` envelope's `data` gains `secondary`, the second cloud's result. See [game-file downloads](assets.md#command-line-310-485).
+
 ## Nextcloud
 
 Use your Nextcloud address and user name. Create an app password in Nextcloud and supply it on standard input. An app password is separate from your normal account password and can be revoked in Nextcloud.
