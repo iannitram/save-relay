@@ -11,8 +11,9 @@ use save_relay::remote::MemoryRemote;
 use save_relay::scan::{FileEntry, SaveSet};
 use save_relay::sync::{history, pull, push, restore, status, Game, Session};
 use save_relay::threeds::layout::{
-    self, check_manifest, check_set, emulator_to_set, from_emulator_path, from_set_path,
-    set_to_emulator, Archive, ArchiveFile, ExtdataId, TitleId,
+    self, check_manifest, check_set, emulator_extdata_dir, emulator_title_data_dir,
+    emulator_to_set, from_emulator_path, from_set_path, set_to_emulator, Archive, ArchiveFile,
+    ExtdataId, TitleId, EMULATOR_SDMC, EXTDATA_USER, SAVE_ARCHIVE,
 };
 use std::fs;
 
@@ -516,4 +517,68 @@ fn the_engine_refuses_a_3ds_save_set_outside_the_contract() {
         Err(Error::StateInvalid(_))
     ));
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn emulator_dir_helpers_are_the_prefix_of_every_emulator_path() {
+    // Four invented titles (unique ids 0xE00000..=0xEFFFFF) and four invented extdata ids.
+    let titles = [
+        TitleId::new(0x0004_0000_e00a_bc00).unwrap(),
+        TitleId::new(0x0004_0000_e012_3400).unwrap(),
+        TitleId::new(0x0004_0000_e0fe_dc00).unwrap(),
+        TitleId::new(0x0004_0000_eab0_cd00).unwrap(),
+    ];
+    let ids = [
+        ExtdataId::new(0x00e0_0001).unwrap(),
+        ExtdataId::new(0x00e1_2345).unwrap(),
+        ExtdataId::new(0x00ef_abcd).unwrap(),
+        ExtdataId::new(0x00e0_fe12).unwrap(),
+    ];
+    let save_paths = ["main", "folder/slot 1.bin", "deep/er/file"];
+    let ext_paths = ["data.dat", "deep/er/file", "pages/00"];
+
+    for &title in &titles {
+        let dir = emulator_title_data_dir(title);
+        assert!(dir.starts_with(EMULATOR_SDMC), "{dir}");
+        assert_eq!(
+            dir,
+            format!(
+                "{EMULATOR_SDMC}/title/{:08x}/{:08x}/data",
+                title.high(),
+                title.low()
+            )
+        );
+        for path in save_paths {
+            let file = ArchiveFile::new(Archive::SaveData, path).unwrap();
+            assert_eq!(
+                file.emulator_path(title),
+                format!("{dir}/{SAVE_ARCHIVE}/{path}")
+            );
+        }
+    }
+    for &id in &ids {
+        let dir = emulator_extdata_dir(id);
+        assert!(dir.starts_with(EMULATOR_SDMC), "{dir}");
+        assert_eq!(
+            dir,
+            format!("{EMULATOR_SDMC}/extdata/00000000/{:08X}", id.value())
+        );
+        for path in ext_paths {
+            let file = ArchiveFile::new(Archive::ExtData(id), path).unwrap();
+            assert_eq!(
+                file.emulator_path(titles[0]),
+                format!("{dir}/{EXTDATA_USER}/{path}")
+            );
+        }
+    }
+
+    // Two exact strings for the contract's example title and extdata id.
+    assert_eq!(
+        emulator_title_data_dir(title()),
+        format!("{EMULATOR_SDMC}/title/00040000/e00abc00/data")
+    );
+    assert_eq!(
+        emulator_extdata_dir(ext(0xe00abc)),
+        format!("{EMULATOR_SDMC}/extdata/00000000/00E00ABC")
+    );
 }
