@@ -13,7 +13,8 @@ use crate::transfer::RECORD;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::BufWriter;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// What `copy_entry` did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,8 +128,15 @@ fn copy_file(
     expected: Option<&FileEntry>,
     scratch: &Path,
 ) -> Result<()> {
-    let scratch_path = scratch.join(hash_bytes(relative.as_bytes()));
-    let handle = File::create(&scratch_path)?;
+    // One file per call, so two copies into the same scratch folder (one process, many threads)
+    // never write the same name; the guard removes it whatever the outcome.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let scratch_path = ScratchFile(scratch.join(format!(
+        "{}-{}",
+        hash_bytes(relative.as_bytes()),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )));
+    let handle = File::create(&scratch_path.0)?;
     let mut writer = HashingWriter::new(BufWriter::new(handle));
     let max = expected.map_or(size, |file| file.size);
     match from.get_to(path, &mut writer, max) {
@@ -147,9 +155,18 @@ fn copy_file(
     if let Some(parent) = parent_of(&remote_path) {
         ensure_dir(to, parent)?;
     }
-    let mut source = File::open(&scratch_path)?;
+    let mut source = File::open(&scratch_path.0)?;
     to.put_file(&remote_path, &mut source, size, &Precondition::Any)?;
     Ok(())
+}
+
+/// A scratch file that is deleted when it goes out of scope.
+struct ScratchFile(PathBuf);
+
+impl Drop for ScratchFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// A file whose bytes do not match its file list entry.
