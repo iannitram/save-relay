@@ -208,6 +208,10 @@ pub fn install(
         bytes_out: 0,
     };
     session.download_all(&pieces, stop)?;
+    // A stop that arrived during the last download still cancels, before anything is installed.
+    if stop.load(Ordering::Relaxed) {
+        return Err(InstallError::Cancelled);
+    }
     session.stream(&pieces)?;
     session.clean_up(&pieces);
     log::info!("3ds install complete: title {:#018x}", plan.title_id);
@@ -275,6 +279,8 @@ impl Session<'_> {
             fs::remove_file(&part_path).map_err(target_error)?;
             have = 0;
         }
+        // The resumed prefix counts as done.
+        self.bytes_in = self.bytes_in.saturating_add(have);
         if have > 0 {
             let mut file = File::open(&part_path).map_err(target_error)?;
             let mut buf = vec![0u8; COPY_BUFFER];
@@ -301,6 +307,28 @@ impl Session<'_> {
                 .source
                 .fetch(&path, have, want)
                 .map_err(|err| InstallError::Source(err.to_string()))?;
+            // A resume must be answered with the bytes from `have`: anything else (a refusal's
+            // error page, the whole file again, an encoded body) is a source error, and the
+            // `.part` stays for a later resume.
+            let range_ok = if have == 0 {
+                matches!(answer.status, 200 | 206)
+            } else {
+                answer.status == 206
+                    && answer
+                        .content_range
+                        .as_deref()
+                        .is_some_and(|range| range.starts_with(&format!("bytes {have}-")))
+            };
+            let plain = answer
+                .content_encoding
+                .as_deref()
+                .is_none_or(|encoding| encoding.is_empty() || encoding == "identity");
+            if !range_ok || !plain {
+                return Err(InstallError::Source(format!(
+                    "the service did not answer the range for {path} as asked (status {})",
+                    answer.status
+                )));
+            }
             let body = answer.body;
             if body.is_empty() {
                 return Err(InstallError::Source(format!(
@@ -423,8 +451,15 @@ fn prepare(
     }
 
     let title_id = parse_title_id(&doc.title_id)?;
+    let mut names = std::collections::HashSet::new();
     for piece in &doc.pieces {
         check_piece_name(&piece.name)?;
+        if !names.insert(piece.name.as_str()) {
+            return Err(InstallError::Source(format!(
+                "install.json names the piece {:?} twice",
+                piece.name
+            )));
+        }
     }
 
     // Saturating: a sum that overflows is far past any card, so it answers NoSpace below.
@@ -473,8 +508,12 @@ fn parse_title_id(text: &str) -> Result<u64, InstallError> {
 
 /// Refuse a piece name that is empty or could escape `staging/`.
 fn check_piece_name(name: &str) -> Result<(), InstallError> {
-    let unsafe_name =
-        name.is_empty() || name.contains('/') || name.contains('\\') || matches!(name, "." | "..");
+    // `<name>.part` is the download's own partial file, so no piece may end that way.
+    let unsafe_name = name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || matches!(name, "." | "..")
+        || name.ends_with(".part");
     if unsafe_name {
         return Err(InstallError::Source(format!(
             "install.json names an unsafe piece: {name:?}"
