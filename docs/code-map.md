@@ -242,7 +242,7 @@ The JSON records `LocalStore` writes, and `steam/cloud.json` through the same wr
 | `src/mirror/reconcile.rs` | planned (#715) | `reconcile_game`, `MirrorReport`: seed, fast-forward, or settle a divergence (newer wins, the other kept in history on both) | `mirror`, `mirror/copy`, `remote`, `state` |
 | `src/mirror/run.rs` | planned (#716) | `push_mirrored`, `pull_mirrored`, `checkpoint_mirrored`, `retry_pending`; `LocalStore::{mirror_pending, mark_mirror_pending, clear_mirror_pending}` | `sync`, `mirror/reconcile`, `local` |
 | `src/mirror/tree.rs` | planned (#713) | `verify_tree` (byte for byte) and `copy_tree` (dry run, no deletes, never overwrites, read-back check) | `remote` |
-| `src/cli/mirror.rs` | planned (#717, #720) | `save-relay mirror status`, `sync`, `verify`, `copy`; `pull`, `push` and `checkpoint` run through `mirror::run` when `mirror.json` exists | `cli`, `mirror`, `service` |
+| `src/cli/mirror.rs` | present (#717); #720 adds `verify`, `copy` | `save-relay mirror status` and `mirror sync` (X8); `pull`, `push` and `checkpoint` run through `mirror::run` when `mirror.json` exists, and their `data.mirror` says what the mirror did | `cli`, `mirror`, `service` |
 | `src/gamefiles/mirror.rs` | planned (#722) | `MirrorSource`: one `GameSource` over two clouds, per-request fallback, identity `mirror:<total>` | `gamefiles`, `service` |
 | `src/sync.rs` | present | the engine: `pull` (keeps `SAFETY_KEEP` (3) safety copies per game and names the new one in `SyncReport::safety_copy`, K6), `push`, `checkpoint` (a push that keeps the mark and the session, #364), `remark` (a delayed write of the mark a checkpoint could not make, #490), `status`, `history`, `restore` (keeps a safety copy and refuses while the game writes, K6/#459), `repair`, `where_open`, `picture`; `carry_left_out`; `check_strict_scope` (with `threeds::layout::check_set` for a 3DS game, remote and local). Per-game lock via `lock` | everything above |
 | `src/api.rs` | present | the envelope, the typed `data` shapes, exit codes. Global `status` and `sign-out` data are built in `cli.rs`, not here | `cli`, `ffi`, `panel` |
@@ -367,6 +367,8 @@ save-relay answer  <game> keep-server|keep-local|play-anyway|wait [--slot <n>]
 save-relay where
 save-relay picture <game> <entry> --out <file> [--slot <n>]
 save-relay panel   [--port <n>] [--no-open]
+save-relay mirror  status
+save-relay mirror  sync [<game>]
 save-relay setup   [nextcloud] (--server|--url) <url> --user <name> [--password-stdin] [--device <name>] [--root <folder>]
 save-relay setup   (gdrive|dropbox | --service gdrive|dropbox) [--no-browser | --finish] [--device <name>] [--root <folder>]
 save-relay help | --help | -h
@@ -390,10 +392,12 @@ Exactly one line on stdout with `--json`, and the return value of every C functi
 
 | Command | Shape | Fields |
 |---|---|---|
-| `pull`, `push` | `SyncReport` | `game`, `action`, `revision`, `server`, `local` (`Side`: device, time, revision), `backup`, `counts` (uploaded, downloaded, deleted), `message`, `held`, `server_card`, `local_card`, `safety_copy` (K6: the folder of the replaced local files) |
+| `pull`, `push` | `SyncReport` | `game`, `action`, `revision`, `server`, `local` (`Side`: device, time, revision), `backup`, `counts` (uploaded, downloaded, deleted), `message`, `held`, `server_card`, `local_card`, `safety_copy` (K6: the folder of the replaced local files), `mirror` (X8: only when a second cloud is set up; `served_by` (primary · secondary), `verdict` (empty · in_sync · seed · fast_forward · diverged) and `pending`) |
 | `status <game>` | `StatusData` | `game`, `service`, `reachable`, `would`, `server`, `local`, `last_synced_revision`, `local_changed`, `message`, `held`, `pending`, `push_waiting` (#365), `mark_waiting` (#490), `mirror` (X3: `null`, or the second cloud's `service`, `user`, `signed_in`) |
 | `remark` | `RemarkData` | `outcome` (#504) |
 | `status` (no game) | built in `cli.rs` | `configured`, `service`, `account`, `mirror` (X3: `null`, or the second cloud's `service`, `user`, `signed_in`); no network |
+| `mirror status` | built in `cli/mirror.rs` | `primary`, `secondary` (service keys), `games[]` (game, verdict), `pending[]` (the game ids whose second cloud is behind); a read-only look at both clouds (X8) |
+| `mirror sync [<game>]` | built in `cli/mirror.rs` | `synced[]` (the game ids whose reconcile ran and left the clouds level), `pending[]` (the ids still behind); with no game, every game this machine knows (X8) |
 | `sign-out` | built in `cli.rs` | `{}` |
 | `sync-off` | built in `cli.rs` | `{}` |
 | `history` | `HistoryData` | `game`, `current`, `entries[]` (entry, device, time, current, card) |
@@ -424,6 +428,8 @@ Values:
 | Field | Values |
 |---|---|
 | `status.would` | `noop` · `adopt` · `pull` · `push` · `conflict` · `offline` · `held` |
+| `mirror.served_by` | `primary` · `secondary` |
+| `mirror.verdict`, `mirror status.games[].verdict` | `empty` · `in_sync` · `seed` · `fast_forward` · `diverged` |
 | `remark.outcome` | `nothing_to_do` · `kept` · `elsewhere` · `moved_on` (#504) |
 | `repair.markers[].status` | `releasable` · `releasable_set_aside` · `released` · `set_aside` · `kept_later` · `unreadable` · `skipped_state_moved` |
 | `setup.service` | `nextcloud` · `gdrive` · `dropbox` |
