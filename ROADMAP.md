@@ -148,6 +148,25 @@ Read when this branch was cut (main `d1d60e7`). All have one review by the 2026-
 | #330 | #319 3DS bridge design | idle; the bridge is the fallback only |
 | #552, #641, #642 | none | 3 Dependabot minor updates (cargo, actions, pnpm); major updates are skipped until after 1.0 (#604) |
 
+## Owner questions
+
+Six are open, all asked on #710 (X2) with a recommended answer each; nothing below waits on them except where a row says so. Q1-Q11 were ruled on 2026-11-25 and are written into Decisions above.
+
+| Q | Question | Recommended | Who it blocks |
+|---|---|---|---|
+| O1 | Approve SPEC M22 (saves and prepared game files on two clouds) | approve | the Must row; no code waits on it |
+| O2 | When the two clouds disagree: newest wins with the older kept in history on both, or ask each time | newest wins, older kept | X6 and X7 follow ADR 0012's draft until answered |
+| O3 | Which 3DS titles, and in what form for the console (CIAs built from the cartridge dumps, or titles installed another way); the console's card size. The dumps found on disk are four zipped `.3ds` cartridge images, one of exactly 4 GiB, which cannot sit on a FAT32 card as one file | CIAs, cut into pieces (X16) | X18's 3DS part, X25, X28 |
+| O4 | Which libraries to copy into both clouds (the Dropbox App folder's ACNH and Uncharted trees, the craft-app builds, the 3DS titles) and where the craft-app builds live | the list the owner gives | X18 |
+| O5 | "Private Google Drive folder" means the folder Save Relay creates in the owner's Drive (`drive.file`), not a hand-made folder; files already in the Drive stay out of the app's reach | confirm | X13, X18 |
+| O6 | Is the Google consent screen "In production"? In "Testing" every Drive sign-in ends after 7 days | In production | X17, X28 |
+
+## Run order to 1.0
+
+Order: agent work (P, the 3DS steps T, the hub and phone steps N, and the two-cloud steps X) lands, then the gate release candidate (R1, #387; rc.3 was cut early, #338), then the owner gates G1-G7 and G10-G12 run against that tag, then the design pass (D), then the 1.0 acceptance (G8 and G9, which depend on D1) and the final tag. **rc.3 was not to be cut while the interim #324 downloader was exported as it was:** #331 (merged 2026-11-25) replaced its engine, and the two C functions remain only as deprecated compatibility wrappers on the new engine (Q7). P rows are independent unless a row says otherwise; an owner gate blocks only its dependents. A defect found at a gate gets its own issue, a fix and a new RC before the gate is repeated.
+
+"needs issue" marks a step with no issue yet, with the title to file.
+
 ### Status of each step (2026-12-09)
 
 | Step | Status |
