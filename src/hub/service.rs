@@ -21,7 +21,7 @@
 //! Before reading the header, the server sets the socket's read and write timeouts to the request
 //! timeout (default [`REQUEST_TIMEOUT`], 10 seconds), so a silent peer is dropped promptly.
 //! [`Operation::Pair`] is dispatched whether or not the device is paired; [`Operation::Files`]
-//! checks that the claimed name is in `peers.json`, switches the socket to
+//! checks that the claimed name is in `peers.json` with its key in the credential store, switches the socket to
 //! [`IO_TIMEOUT`](super::stream::IO_TIMEOUT), and only then calls the files handler.
 //!
 //! Wire values are per-app (`RouteWire`): an app that already shipped passes its own 8-byte magic
@@ -29,14 +29,13 @@
 
 use super::channel::transfer_error;
 use super::host::{RequestHook, RequestRecord};
-use super::peers::find_peer;
+use super::peers::{find_peer, HubPeers};
 use super::stream::{Stream, TcpHubStream};
 use crate::error::{Error, Result};
 use crate::gamefiles::HostOs;
 use sha2_hub::{Digest, Sha256};
 use std::io::{self, Read, Write};
 use std::net::SocketAddr;
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// Default timeout for reading a connection's routing header before a transfer begins.
@@ -267,10 +266,10 @@ pub fn read_route(
 pub fn serve_request(
     stream: &mut dyn Stream,
     wire: &RouteWire,
-    hub_dir: &Path,
+    peers: &HubPeers<'_>,
     handler: &mut dyn RequestHandler,
 ) -> Result<()> {
-    serve_request_reported(stream, wire, hub_dir, REQUEST_TIMEOUT, handler).1
+    serve_request_reported(stream, wire, peers, REQUEST_TIMEOUT, handler).1
 }
 
 /// Handle one already-accepted home-network connection, returning a [`RequestReport`] alongside
@@ -281,17 +280,17 @@ pub fn serve_request(
 ///
 /// - [`Operation::Pair`]: dispatched to [`RequestHandler::pair`] whether or not the device is
 ///   paired, keeping `request_timeout` on the stream until the handler adjusts it.
-/// - [`Operation::Files`]: checks `hub_dir/peers.json` for the exact claimed device name; an
-///   unpaired name is refused with `Error::Hub` without calling [`RequestHandler::files`]. For a
+/// - [`Operation::Files`]: looks the exact claimed device name up in `peers` (its name and its
+///   key); an unpaired name is refused with `Error::Hub` without calling [`RequestHandler::files`]. For a
 ///   paired device, switches `stream` to [`IO_TIMEOUT`](super::stream::IO_TIMEOUT) via
 ///   [`Stream::configure_transfer`] and calls [`RequestHandler::files`].
 ///
-/// The returned [`RequestReport`] names the device only when it is paired in `hub_dir/peers.json`
+/// The returned [`RequestReport`] names the device only when it is paired in `peers`
 /// after the request; otherwise it reports [`UNPAIRED_DEVICE`] (`"unpaired"`).
 pub fn serve_request_reported(
     stream: &mut dyn Stream,
     wire: &RouteWire,
-    hub_dir: &Path,
+    peers: &HubPeers<'_>,
     request_timeout: Duration,
     handler: &mut dyn RequestHandler,
 ) -> (Option<RequestReport>, Result<()>) {
@@ -306,7 +305,7 @@ pub fn serve_request_reported(
                 handler.pair(stream, &device, target)?;
             }
             Operation::Files => {
-                let paired = find_peer(hub_dir, &device)?.is_some();
+                let paired = find_peer(peers.hub_dir, peers.store, peers.app, &device)?.is_some();
                 if !paired {
                     return Err(hub_error("this device is not paired"));
                 }
@@ -319,7 +318,10 @@ pub fn serve_request_reported(
     .map_err(route_error);
 
     let report = learned.map(|(operation, device)| {
-        let paired = find_peer(hub_dir, &device).ok().flatten().is_some();
+        let paired = find_peer(peers.hub_dir, peers.store, peers.app, &device)
+            .ok()
+            .flatten()
+            .is_some();
         RequestReport {
             operation,
             device: if paired {
@@ -387,7 +389,7 @@ impl Stream for CountingStream<'_> {
 pub fn serve_request_hooked(
     stream: &mut dyn Stream,
     wire: &RouteWire,
-    hub_dir: &Path,
+    peers: &HubPeers<'_>,
     request_timeout: Duration,
     handler: &mut dyn RequestHandler,
     addr: Option<SocketAddr>,
@@ -399,7 +401,7 @@ pub fn serve_request_hooked(
         written: 0,
     };
     let (report, result) =
-        serve_request_reported(&mut counting, wire, hub_dir, request_timeout, handler);
+        serve_request_reported(&mut counting, wire, peers, request_timeout, handler);
     let bytes_sent = counting.written;
     let elapsed = started.elapsed();
     if let Some(hook) = hook {
@@ -442,16 +444,17 @@ pub fn connect(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::creds::MemoryStore;
     use crate::error::PairFailure;
     use crate::hub::host::RequestHook;
     use crate::hub::pair::{pair_device_in, pair_hub_in, PairWire};
-    use crate::hub::peers::{add_peer, Peer};
+    use crate::hub::peers::{remember_peer, HubPeers};
     use crate::hub::session::PairingSession;
     use crate::hub::stream::MemoryHubStream;
     use std::fs;
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
@@ -590,9 +593,12 @@ mod tests {
         assert_eq!(err.code(), "hub");
     }
 
+    const APP: &str = "example-game";
+
     static NEXT_TEST_DIR: AtomicU64 = AtomicU64::new(0);
 
-    struct TempDir(PathBuf);
+    /// A hub folder and the credential store that goes with it.
+    struct TempDir(PathBuf, MemoryStore);
 
     impl TempDir {
         fn new(label: &str) -> Self {
@@ -602,7 +608,15 @@ mod tests {
                 NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed)
             ));
             fs::create_dir(&path).unwrap();
-            Self(path)
+            Self(path, MemoryStore::new())
+        }
+
+        fn peers(&self) -> HubPeers<'_> {
+            HubPeers {
+                hub_dir: &self.0,
+                store: &self.1,
+                app: APP,
+            }
         }
 
         fn path(&self) -> &Path {
@@ -640,11 +654,17 @@ mod tests {
         wire: PairWire,
         session: Arc<Mutex<PairingSession>>,
         hub_dir: PathBuf,
+        store: Arc<MemoryStore>,
     }
 
     impl RequestHandler for RealPairHandler {
         fn pair(&mut self, stream: &mut dyn Stream, device: &str, _target: HostOs) -> Result<()> {
-            pair_hub_in(stream, &self.wire, &self.session, device, &self.hub_dir)?;
+            let peers = HubPeers {
+                hub_dir: &self.hub_dir,
+                store: &*self.store,
+                app: APP,
+            };
+            pair_hub_in(stream, &self.wire, &self.session, device, &peers)?;
             Ok(())
         }
 
@@ -668,13 +688,12 @@ mod tests {
         let listener_addr = listener.local_addr().unwrap();
         let wire = RouteWire::for_app("example-game");
         let hub_dir = TempDir::new("hook-loopback");
-        add_peer(hub_dir.path(), Peer::new("paired-deck", &[7u8; 32])).unwrap();
+        remember_peer(hub_dir.path(), &hub_dir.1, APP, "paired-deck", &[7u8; 32]).unwrap();
 
         let seen = Arc::new(Mutex::new(Vec::new()));
         let hook = record_hook(Arc::clone(&seen));
 
         // 1. Pair (unpaired) over loopback: one write of 7 bytes.
-        let dir_1 = hub_dir.path().to_path_buf();
         let hook_1 = Arc::clone(&hook);
         let (peer_1, written_1) = thread::scope(|scope| {
             let client = scope.spawn(move || {
@@ -699,7 +718,7 @@ mod tests {
             serve_request_hooked(
                 &mut stream,
                 &wire,
-                &dir_1,
+                &hub_dir.peers(),
                 REQUEST_TIMEOUT,
                 &mut handler,
                 Some(peer),
@@ -712,7 +731,6 @@ mod tests {
         assert_eq!(written_1, 7);
 
         // 2. Files (paired) over loopback: multiple writes totalling 13 bytes.
-        let dir_2 = hub_dir.path().to_path_buf();
         let hook_2 = Arc::clone(&hook);
         let (peer_2, written_2) = thread::scope(|scope| {
             let client = scope.spawn(move || {
@@ -737,7 +755,7 @@ mod tests {
             serve_request_hooked(
                 &mut stream,
                 &wire,
-                &dir_2,
+                &hub_dir.peers(),
                 REQUEST_TIMEOUT,
                 &mut handler,
                 Some(peer),
@@ -750,7 +768,6 @@ mod tests {
         assert_eq!(written_2, 13);
 
         // 3. Files (unpaired) over loopback: refused with 0 bytes written, hook still fires once.
-        let dir_3 = hub_dir.path().to_path_buf();
         let hook_3 = Arc::clone(&hook);
         let peer_3 = thread::scope(|scope| {
             let client = scope.spawn(move || {
@@ -775,7 +792,7 @@ mod tests {
             let err = serve_request_hooked(
                 &mut stream,
                 &wire,
-                &dir_3,
+                &hub_dir.peers(),
                 REQUEST_TIMEOUT,
                 &mut handler,
                 Some(peer),
@@ -848,7 +865,7 @@ mod tests {
         let result = serve_request_hooked(
             &mut server,
             &wire,
-            hub_dir.path(),
+            &hub_dir.peers(),
             REQUEST_TIMEOUT,
             &mut handler,
             None,
@@ -909,7 +926,11 @@ mod tests {
                         &mut client,
                         &pair_wire_client,
                         "home-hub",
-                        &device_path,
+                        &HubPeers {
+                            hub_dir: &device_path,
+                            store: &MemoryStore::new(),
+                            app: APP,
+                        },
                         &mut |digits| {
                             assert_eq!(digits.len(), 6);
                             *observed_digits_client.lock().unwrap() = Some(digits.to_owned());
@@ -929,15 +950,20 @@ mod tests {
                     )
                 });
 
+                let handler_store = Arc::new(MemoryStore::new());
                 let mut handler = RealPairHandler {
                     wire: pair_wire.clone(),
                     session: Arc::clone(&session),
                     hub_dir: hub_dir.path().to_path_buf(),
+                    store: Arc::clone(&handler_store),
                 };
                 let res = serve_request_hooked(
                     &mut server,
                     &route_wire,
-                    hub_dir.path(),
+                    &HubPeers {
+                        store: &*handler_store,
+                        ..hub_dir.peers()
+                    },
                     REQUEST_TIMEOUT,
                     &mut handler,
                     None,

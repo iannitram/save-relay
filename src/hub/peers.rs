@@ -8,15 +8,20 @@
 // (`save_hub_config`, the remembered hub's idea only, as `remember_hub`). See NOTICE. Changes
 // here: the file lives in a folder the app names (`peers_path`), not ACNH's own config folder;
 // it is written private (`0600`) and its bytes, and every key, are wiped from memory once used
-// (K8); `add_peer` is new; since #510 a pairing key sits in the credential store
-// (`remember_peer`, `pairing_key`, `forget_peer`) and `peers.json` holds names only.
-//! The devices this one has paired with, kept in `peers.json` in the app's hub folder. The
-//! older `Peer` records (the name and the 32-byte key both sides derived when they paired, in
-//! the file) are what `add_peer` and the pairing exchange still use. Since #510 a pairing key
-//! never sits in a plain file on the newer path: `remember_peer` files it in the credential
-//! store under `hub/<app>/<peer>` and `peers.json` holds names only, read back with
-//! `pairing_key` and removed with `forget_peer`. The hub this device remembers (name and last
-//! address) is a small `hub.json` beside `peers.json` (`remember_hub`).
+// (K8); since #510 a pairing key sits in the credential store (`remember_peer`, `pairing_key`,
+// `forget_peer`), `peers.json` holds names only, and an older file with keys is moved over.
+//! The devices this one has paired with. Their names are in `peers.json` in the app's hub
+//! folder; each 32-byte pairing key is in the host's credential store under `hub/<app>/<peer>`
+//! and never in a file of this module's (`remember_peer`, `pairing_key`, `find_peer`,
+//! `forget_peer`). The hub this device remembers (name and last address) is a small `hub.json`
+//! beside `peers.json` (`remember_hub`).
+//!
+//! A `peers.json` written before #510 holds `device` and `key_hex` records. The first call here
+//! that reads it (`read_peers`, `find_peer`, `pairing_key`, `remember_peer`, `forget_peer` or
+//! `remove_peer`, so also a pairing, a handshake or a served request) moves each key into the
+//! store and only then rewrites the file as names, in one atomic step. A failure leaves the old
+//! file whole, and the next call does the move again. A record whose name could not be filed
+//! (it holds `/`, `\`, `..` or NUL) is dropped: that device pairs again.
 
 use crate::creds::{hub_account, json_str, read_whole, to_json, CredentialStore, Secret};
 use crate::error::{Error, Result};
@@ -32,8 +37,8 @@ pub const PEERS_FILE: &str = "peers.json";
 /// The file name of the remembered hub, beside `PEERS_FILE` (#510).
 pub const HUB_FILE: &str = "hub.json";
 
-/// A device paired with this one.
-#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// A device paired with this one and its key, held in memory only: it cannot be serialized.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Peer {
     /// The name the other side gave when it paired.
     pub device: String,
@@ -122,13 +127,14 @@ fn not_paired() -> Error {
     Error::Hub("this device is not paired".into())
 }
 
+fn leaves(value: &str) -> bool {
+    value.contains('/') || value.contains('\\') || value.contains("..") || value.contains('\0')
+}
+
 /// The app id and the peer name may not carry `/`, `\`, `..` or NUL, so neither can leave the
 /// folder it names or file a key under a broken account (`Error::Hub`, naming nothing of the
-/// key). Checked by `remember_peer`, `pairing_key` and `forget_peer`.
+/// key). Checked by every function here that takes them.
 fn checked(app: &str, name: &str) -> Result<()> {
-    let leaves = |value: &str| {
-        value.contains('/') || value.contains('\\') || value.contains("..") || value.contains('\0')
-    };
     if leaves(app) || leaves(name) {
         return Err(Error::Hub(
             "the app id and the peer name may not hold `/`, `\\`, `..` or NUL".into(),
@@ -151,18 +157,98 @@ fn invalid() -> Error {
     Error::Hub("the paired-devices file is not valid".into())
 }
 
-/// The remembered peers in `hub_dir`. No file is no peers. A file that does not parse, or a
-/// record whose key is not 64 lowercase hex digits, is `Error::Hub`; an error never carries the
-/// file's contents.
-pub fn read_peers(hub_dir: &Path) -> Result<Vec<Peer>> {
-    let _guard = lock()?;
-    read_peers_unlocked(hub_dir)
+/// Where one app's paired devices are, as the pairing exchange, the channel handshakes and the
+/// request routing take it: the names in `hub_dir`, the keys in the host's `store` under
+/// `app`'s accounts.
+#[derive(Clone, Copy)]
+pub struct HubPeers<'a> {
+    /// The app's hub folder, where `peers.json` lives.
+    pub hub_dir: &'a Path,
+    /// The host's credential store: the keyring, a phone's host store, or `FileStore` where
+    /// there is no Secret Service.
+    pub store: &'a dyn CredentialStore,
+    /// The app id the keys are filed under.
+    pub app: &'a str,
 }
 
-/// Read `peers.json` without acquiring `PEERS_LOCK` (the caller holds it). Every copy of a key on
-/// the way is wiped (K8): the file is read into one buffer of its size, and each `key_hex` is
-/// unescaped straight from that buffer via `json_str`, never through serde_json's scratch buffer.
-fn read_peers_unlocked(hub_dir: &Path) -> Result<Vec<Peer>> {
+/// The names of the remembered peers in `hub_dir`. No file is no peers. A file that does not
+/// parse is `Error::Hub`; an error never carries the file's contents. A file from before #510
+/// is moved to the credential store first (see the module doc).
+pub fn read_peers(hub_dir: &Path, store: &dyn CredentialStore, app: &str) -> Result<Vec<String>> {
+    checked(app, "")?;
+    let _guard = lock()?;
+    read_names_unlocked(hub_dir, store, app)
+}
+
+/// The peer called `device`, with its key read back through `store`; `None` when it is not
+/// paired (no name, no key, or a stored secret that is not a key). A store that fails is its
+/// own error.
+pub fn find_peer(
+    hub_dir: &Path,
+    store: &dyn CredentialStore,
+    app: &str,
+    device: &str,
+) -> Result<Option<Peer>> {
+    checked(app, "")?;
+    // A name that cannot be filed was never remembered.
+    if leaves(device) {
+        return Ok(None);
+    }
+    let _guard = lock()?;
+    Ok(key_unlocked(hub_dir, store, app, device)?.map(|key| Peer::new(device, &key)))
+}
+
+/// `forget_peer`, under the name the pairing notes use.
+pub fn remove_peer(
+    hub_dir: &Path,
+    store: &dyn CredentialStore,
+    app: &str,
+    device: &str,
+) -> Result<bool> {
+    forget_peer(hub_dir, store, app, device)
+}
+
+/// The key of `name`, or `None` when it is not paired. The caller holds `PEERS_LOCK`.
+fn key_unlocked(
+    hub_dir: &Path,
+    store: &dyn CredentialStore,
+    app: &str,
+    name: &str,
+) -> Result<Option<Zeroizing<[u8; 32]>>> {
+    if !read_names_unlocked(hub_dir, store, app)?
+        .iter()
+        .any(|known| known == name)
+    {
+        return Ok(None);
+    }
+    let Some(secret) = store.get(&hub_account(app, name))? else {
+        return Ok(None);
+    };
+    Ok(key_from_hex(secret.expose()))
+}
+
+/// The peer names in `hub_dir/peers.json`, moving a file of records to names first. No file is
+/// no names. The caller holds `PEERS_LOCK`.
+fn read_names_unlocked(
+    hub_dir: &Path,
+    store: &dyn CredentialStore,
+    app: &str,
+) -> Result<Vec<String>> {
+    let Some(bytes) = read_whole(&peers_path(hub_dir))? else {
+        return Ok(Vec::new());
+    };
+    // A file of records fails at its first `{`, before any key is copied anywhere.
+    if let Ok(names) = serde_json::from_slice(&bytes) {
+        return Ok(names);
+    }
+    migrate_unlocked(hub_dir, store, app, parse_records(&bytes)?)
+}
+
+/// The records of a `peers.json` written before #510. A record whose key is not 64 lowercase
+/// hex digits makes the whole file invalid. Every copy of a key on the way is wiped (K8): each
+/// `key_hex` is unescaped straight from the caller's buffer via `json_str`, never through
+/// serde_json's scratch buffer.
+fn parse_records(bytes: &[u8]) -> Result<Vec<Peer>> {
     #[derive(serde::Deserialize)]
     struct RawPeer<'a> {
         device: String,
@@ -170,10 +256,7 @@ fn read_peers_unlocked(hub_dir: &Path) -> Result<Vec<Peer>> {
         key_hex: &'a RawValue,
     }
 
-    let Some(bytes) = read_whole(&peers_path(hub_dir))? else {
-        return Ok(Vec::new());
-    };
-    let raw: Vec<RawPeer<'_>> = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    let raw: Vec<RawPeer<'_>> = serde_json::from_slice(bytes).map_err(|_| invalid())?;
     let mut peers = Vec::with_capacity(raw.len());
     for entry in raw {
         let mut key_hex = json_str(entry.key_hex).ok_or_else(invalid)?;
@@ -188,47 +271,35 @@ fn read_peers_unlocked(hub_dir: &Path) -> Result<Vec<Peer>> {
     Ok(peers)
 }
 
-/// The peer called `device` in `hub_dir`, if it is remembered.
-pub fn find_peer(hub_dir: &Path, device: &str) -> Result<Option<Peer>> {
-    Ok(read_peers(hub_dir)?
-        .into_iter()
-        .find(|peer| peer.device == device))
-}
-
-/// Remember `peer`, replacing any record with its device name (a device that pairs again gets
-/// its new key). Refuses a peer whose key is not 64 lowercase hex digits (`Error::Hub`) and
-/// writes nothing.
-pub fn add_peer(hub_dir: &Path, peer: Peer) -> Result<()> {
-    if !valid_key_hex(&peer.key_hex) {
-        return Err(Error::Hub("the pairing key is not valid".into()));
+/// Move the keys of `records` into `store`, then rewrite `peers.json` as names; those names.
+/// Every key is set, and read back, before the file is touched, so a failure or a crash at any
+/// point leaves the old file whole and a later run does it all again. The caller holds
+/// `PEERS_LOCK`.
+fn migrate_unlocked(
+    hub_dir: &Path,
+    store: &dyn CredentialStore,
+    app: &str,
+    records: Vec<Peer>,
+) -> Result<Vec<String>> {
+    let mut names: Vec<String> = Vec::with_capacity(records.len());
+    for mut record in records {
+        if leaves(&record.device) {
+            continue;
+        }
+        let account = hub_account(app, &record.device);
+        let secret = Secret::new(std::mem::take(&mut record.key_hex));
+        store.set(&account, &secret)?;
+        // A store that drops what it is given must not cost the only copy.
+        if store.get(&account)?.as_ref() != Some(&secret) {
+            return Err(Error::Credentials(
+                "the credential store did not keep a pairing key".into(),
+            ));
+        }
+        names.retain(|known| *known != record.device);
+        names.push(record.device.clone());
     }
-    let _guard = lock()?;
-    let mut peers = read_peers_unlocked(hub_dir)?;
-    peers.retain(|known| known.device != peer.device);
-    peers.push(peer);
-    write_peers(hub_dir, &peers)
-}
-
-/// Forget `device`; whether it was remembered.
-pub fn remove_peer(hub_dir: &Path, device: &str) -> Result<bool> {
-    let _guard = lock()?;
-    let mut peers = read_peers_unlocked(hub_dir)?;
-    let before = peers.len();
-    peers.retain(|peer| peer.device != device);
-    if peers.len() == before {
-        return Ok(false);
-    }
-    write_peers(hub_dir, &peers)?;
-    Ok(true)
-}
-
-/// The peer names in `hub_dir/peers.json` (names only: no key in any encoding). No file is no
-/// names. A file that does not parse is `Error::Hub`; an error never carries the file's contents.
-fn read_names_unlocked(hub_dir: &Path) -> Result<Vec<String>> {
-    let Some(bytes) = read_whole(&peers_path(hub_dir))? else {
-        return Ok(Vec::new());
-    };
-    serde_json::from_slice(&bytes).map_err(|_| invalid())
+    write_names(hub_dir, &names)?;
+    Ok(names)
 }
 
 /// Write the peer `names` (names only) to `hub_dir/peers.json` in one atomic step, private
@@ -245,8 +316,8 @@ fn write_names(hub_dir: &Path, names: &[String]) -> Result<()> {
 /// a file, and its name goes into `peers.json`, which holds names only. Pairing the same device
 /// again drops its old entry and sets the new key; a leftover key with no name is harmless and is
 /// replaced here. One lock covers the names file and the store, and the key is set before the
-/// file is written, so a store that fails leaves no names file. The app id and the peer name are
-/// checked as in `forget_peer`.
+/// file is written, so a store that fails leaves the names as they were. The app id and the peer
+/// name are checked as in `forget_peer`.
 pub fn remember_peer(
     hub_dir: &Path,
     store: &dyn CredentialStore,
@@ -257,7 +328,7 @@ pub fn remember_peer(
     checked(app, name)?;
     let account = hub_account(app, name);
     let _guard = lock()?;
-    let mut names = read_names_unlocked(hub_dir)?;
+    let mut names = read_names_unlocked(hub_dir, store, app)?;
     names.retain(|known| known != name);
     names.push(name.to_string());
     store.set(&account, &Secret::new(key_to_hex(key)))?;
@@ -276,16 +347,7 @@ pub fn pairing_key(
 ) -> Result<Zeroizing<[u8; 32]>> {
     checked(app, name)?;
     let _guard = lock()?;
-    if !read_names_unlocked(hub_dir)?
-        .iter()
-        .any(|known| known == name)
-    {
-        return Err(not_paired());
-    }
-    let Some(secret) = store.get(&hub_account(app, name))? else {
-        return Err(not_paired());
-    };
-    key_from_hex(secret.expose()).ok_or_else(not_paired)
+    key_unlocked(hub_dir, store, app, name)?.ok_or_else(not_paired)
 }
 
 /// Forget the peer `name` of the app `app`: the name comes out of `peers.json` first, then the
@@ -300,7 +362,7 @@ pub fn forget_peer(
     checked(app, name)?;
     let account = hub_account(app, name);
     let _guard = lock()?;
-    let mut names = read_names_unlocked(hub_dir)?;
+    let mut names = read_names_unlocked(hub_dir, store, app)?;
     let before = names.len();
     names.retain(|known| known != name);
     if names.len() != before {
@@ -338,16 +400,6 @@ fn lock() -> Result<std::sync::MutexGuard<'static, ()>> {
     PEERS_LOCK
         .lock()
         .map_err(|_| Error::Hub("the paired-devices file is busy".into()))
-}
-
-/// Write `peers` to `hub_dir/peers.json` in one atomic step, private to this account (`0600` on
-/// Unix; the folder `0700` when it is made here).
-fn write_peers(hub_dir: &Path, peers: &[Peer]) -> Result<()> {
-    // One buffer of the exact length, wiped on drop: `to_vec` would grow it and free each
-    // smaller copy of the keys unwiped (K8).
-    let bytes = to_json(peers)
-        .map_err(|_| Error::Hub("the paired-devices file could not be written".into()))?;
-    write_private(&peers_path(hub_dir), &bytes, hub_dir)
 }
 
 /// Write `bytes` to `path` (making its folder `dir`, `0700` on Unix when it is made here) in one
@@ -422,6 +474,9 @@ fn make_private(_path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::creds::{EnvPasswordStore, MemoryStore};
+
+    const APP: &str = "test-app";
 
     fn folder(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -440,35 +495,192 @@ mod tests {
         key
     }
 
+    fn remember(dir: &Path, store: &MemoryStore, name: &str, byte: u8) {
+        remember_peer(dir, store, APP, name, &key(byte)).unwrap();
+    }
+
+    fn names(dir: &Path, store: &dyn CredentialStore) -> Result<Vec<String>> {
+        read_peers(dir, store, APP)
+    }
+
+    fn found(dir: &Path, store: &dyn CredentialStore, name: &str) -> Option<Peer> {
+        find_peer(dir, store, APP, name).unwrap()
+    }
+
+    /// A `peers.json` as written before #510.
+    fn old_file(dir: &Path, records: &[(&str, &str)]) -> Vec<u8> {
+        let text = format!(
+            "[{}]",
+            records
+                .iter()
+                .map(|(device, key_hex)| format!(
+                    r#"{{"device":{},"key_hex":"{key_hex}"}}"#,
+                    serde_json::to_string(device).unwrap()
+                ))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(peers_path(dir), &text).unwrap();
+        text.into_bytes()
+    }
+
+    /// A store whose `set` works `sets_left` times and then fails.
+    struct FailingStore {
+        inner: MemoryStore,
+        sets_left: Mutex<usize>,
+    }
+
+    impl CredentialStore for FailingStore {
+        fn get(&self, account: &str) -> Result<Option<Secret>> {
+            self.inner.get(account)
+        }
+        fn set(&self, account: &str, secret: &Secret) -> Result<()> {
+            let mut left = self.sets_left.lock().unwrap();
+            if *left == 0 {
+                return Err(Error::Credentials(
+                    "the credential store refused the request".into(),
+                ));
+            }
+            *left -= 1;
+            self.inner.set(account, secret)
+        }
+        fn delete(&self, account: &str) -> Result<()> {
+            self.inner.delete(account)
+        }
+        fn kind(&self) -> &'static str {
+            "failing"
+        }
+    }
+
+    #[test]
+    fn an_old_file_of_records_moves_its_keys_to_the_store() {
+        let dir = folder("migrate");
+        let (one, two) = (key_to_hex(&key(1)), key_to_hex(&key(2)));
+        old_file(&dir, &[("phone", &one), ("tablet", &two)]);
+        let store = MemoryStore::new();
+        assert_eq!(names(&dir, &store).unwrap(), ["phone", "tablet"]);
+        let text = std::fs::read_to_string(peers_path(&dir)).unwrap();
+        assert_eq!(text, r#"["phone","tablet"]"#);
+        for (name, byte) in [("phone", 1), ("tablet", 2)] {
+            assert_eq!(
+                *pairing_key(&dir, &store, APP, name).unwrap(),
+                key(byte),
+                "{name}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_reader_moves_an_old_file() {
+        type Call = fn(&Path, &MemoryStore);
+        let calls: [Call; 5] = [
+            |dir, store| drop(names(dir, store).unwrap()),
+            |dir, store| drop(found(dir, store, "phone")),
+            |dir, store| drop(pairing_key(dir, store, APP, "phone").unwrap()),
+            |dir, store| remember(dir, store, "tablet", 2),
+            |dir, store| assert!(!forget_peer(dir, store, APP, "absent").unwrap()),
+        ];
+        for (n, call) in calls.into_iter().enumerate() {
+            let dir = folder(&format!("migrate-from-{n}"));
+            let old = key_to_hex(&key(1));
+            old_file(&dir, &[("phone", &old)]);
+            let store = MemoryStore::new();
+            call(&dir, &store);
+            let text = std::fs::read_to_string(peers_path(&dir)).unwrap();
+            assert!(!text.contains(&old), "call {n}: {text}");
+            assert_eq!(*pairing_key(&dir, &store, APP, "phone").unwrap(), key(1));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_store_that_fails_part_way_leaves_the_old_file_whole() {
+        let hex: Vec<String> = (1..=3).map(|byte| key_to_hex(&key(byte))).collect();
+        let records = [("a", &*hex[0]), ("b", &*hex[1]), ("c", &*hex[2])];
+        for works in 0..3 {
+            let dir = folder(&format!("migrate-fails-{works}"));
+            let before = old_file(&dir, &records);
+            let failing = FailingStore {
+                inner: MemoryStore::new(),
+                sets_left: Mutex::new(works),
+            };
+            match names(&dir, &failing) {
+                Err(Error::Credentials(message)) => {
+                    assert!(hex.iter().all(|key| !message.contains(key)), "{message}");
+                }
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(std::fs::read(peers_path(&dir)).unwrap(), before);
+            // A later run finishes the job.
+            *failing.sets_left.lock().unwrap() = 3;
+            assert_eq!(names(&dir, &failing).unwrap(), ["a", "b", "c"]);
+            for (name, byte) in [("a", 1), ("b", 2), ("c", 3)] {
+                assert_eq!(*pairing_key(&dir, &failing, APP, name).unwrap(), key(byte));
+            }
+            let text = std::fs::read_to_string(peers_path(&dir)).unwrap();
+            assert!(hex.iter().all(|key| !text.contains(key)), "{text}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_store_that_does_not_keep_a_key_leaves_the_old_file_whole() {
+        let dir = folder("migrate-dropped");
+        let before = old_file(&dir, &[("phone", &key_to_hex(&key(1)))]);
+        // Its `set` writes nothing.
+        let store = EnvPasswordStore::new(Secret::new("something else"));
+        assert!(matches!(names(&dir, &store), Err(Error::Credentials(_))));
+        assert_eq!(std::fs::read(peers_path(&dir)).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_old_record_whose_name_cannot_be_filed_is_dropped() {
+        let dir = folder("migrate-bad-name");
+        let (one, two) = (key_to_hex(&key(1)), key_to_hex(&key(2)));
+        old_file(&dir, &[("a/b", &one), ("phone", &two)]);
+        let store = MemoryStore::new();
+        assert_eq!(names(&dir, &store).unwrap(), ["phone"]);
+        assert_eq!(found(&dir, &store, "a/b"), None);
+        assert!(store.get(&hub_account(APP, "a/b")).unwrap().is_none());
+        let text = std::fs::read_to_string(peers_path(&dir)).unwrap();
+        assert!(!text.contains(&one) && !text.contains(&two), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn no_file_is_no_peers() {
         let dir = folder("none");
-        assert!(read_peers(&dir).unwrap().is_empty());
-        assert_eq!(find_peer(&dir, "phone").unwrap(), None);
-        assert!(!remove_peer(&dir, "phone").unwrap());
+        let store = MemoryStore::new();
+        assert!(names(&dir, &store).unwrap().is_empty());
+        assert_eq!(found(&dir, &store, "phone"), None);
+        assert!(!remove_peer(&dir, &store, APP, "phone").unwrap());
     }
 
     #[test]
     fn peers_are_added_found_replaced_and_removed() {
         let dir = folder("cycle");
-        add_peer(&dir, Peer::new("phone", &key(1))).unwrap();
-        add_peer(&dir, Peer::new("tablet", &key(2))).unwrap();
-        assert_eq!(read_peers(&dir).unwrap().len(), 2);
-        let phone = find_peer(&dir, "phone").unwrap().unwrap();
+        let store = MemoryStore::new();
+        remember(&dir, &store, "phone", 1);
+        remember(&dir, &store, "tablet", 2);
+        assert_eq!(names(&dir, &store).unwrap().len(), 2);
+        let phone = found(&dir, &store, "phone").unwrap();
         assert_eq!(*phone.key().unwrap(), key(1));
         // Pairing again replaces the key.
-        add_peer(&dir, Peer::new("phone", &key(9))).unwrap();
-        let peers = read_peers(&dir).unwrap();
+        remember(&dir, &store, "phone", 9);
+        let peers = names(&dir, &store).unwrap();
         assert_eq!(peers.len(), 2);
         assert_eq!(
-            *find_peer(&dir, "phone").unwrap().unwrap().key().unwrap(),
+            *found(&dir, &store, "phone").unwrap().key().unwrap(),
             key(9)
         );
-        assert!(remove_peer(&dir, "phone").unwrap());
-        assert!(!remove_peer(&dir, "phone").unwrap());
-        let left = read_peers(&dir).unwrap();
+        assert!(remove_peer(&dir, &store, APP, "phone").unwrap());
+        assert!(!remove_peer(&dir, &store, APP, "phone").unwrap());
+        let left = names(&dir, &store).unwrap();
         assert_eq!(left.len(), 1);
-        assert_eq!(left[0].device, "tablet");
+        assert_eq!(left[0], "tablet");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -518,7 +730,8 @@ mod tests {
             format!(r#"[{{"device":"phone","key_hex":"{}"}}]"#, "A".repeat(64)),
         ] {
             std::fs::write(peers_path(&dir), &text).unwrap();
-            match read_peers(&dir) {
+            let store = MemoryStore::new();
+            match names(&dir, &store) {
                 Err(Error::Hub(message)) => {
                     assert!(!message.contains(secret), "{message}");
                     assert!(!message.contains("AAAA"), "{message}");
@@ -526,8 +739,8 @@ mod tests {
                 other => panic!("{other:?}"),
             }
             // A change refuses to rewrite a file it cannot read.
-            assert!(add_peer(&dir, Peer::new("tablet", &key(3))).is_err());
-            assert!(remove_peer(&dir, "phone").is_err());
+            assert!(remember_peer(&dir, &store, APP, "tablet", &key(3)).is_err());
+            assert!(remove_peer(&dir, &store, APP, "phone").is_err());
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -546,13 +759,14 @@ mod tests {
     fn the_file_and_a_new_folder_are_private() {
         use std::os::unix::fs::PermissionsExt;
         let dir = folder("private");
-        add_peer(&dir, Peer::new("phone", &key(1))).unwrap();
+        let store = MemoryStore::new();
+        remember(&dir, &store, "phone", 1);
         let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&peers_path(&dir)), 0o600);
         assert_eq!(mode(&dir), 0o700);
         // A file left looser by something else is tightened on the next write.
         std::fs::set_permissions(peers_path(&dir), std::fs::Permissions::from_mode(0o644)).unwrap();
-        add_peer(&dir, Peer::new("tablet", &key(2))).unwrap();
+        remember(&dir, &store, "tablet", 2);
         assert_eq!(mode(&peers_path(&dir)), 0o600);
         // Tightening a read-only file strips group/other without adding owner write.
         std::fs::set_permissions(peers_path(&dir), std::fs::Permissions::from_mode(0o444)).unwrap();
@@ -563,8 +777,14 @@ mod tests {
     }
 
     #[test]
-    fn add_peer_refuses_an_invalid_key_and_writes_nothing() {
+    fn an_invalid_key_is_refused_and_writes_nothing() {
         let dir = folder("bad-add");
+        let store = MemoryStore::new();
+        // A name that cannot be filed makes no folder, no file and no entry.
+        assert!(remember_peer(&dir, &store, APP, "a/b", &key(1)).is_err());
+        assert!(!peers_path(&dir).exists());
+        assert!(!dir.exists());
+        // A key that is not 64 lowercase hex digits can only come from an old file.
         for bad in [
             "",
             "abc",
@@ -572,60 +792,51 @@ mod tests {
             &"AB".repeat(32),
             &"a".repeat(66),
         ] {
-            let peer = Peer {
-                device: "phone".into(),
-                key_hex: bad.to_string(),
-            };
-            match add_peer(&dir, peer) {
+            let before = old_file(&dir, &[("phone", bad)]);
+            match remember_peer(&dir, &store, APP, "tablet", &key(1)) {
                 Err(Error::Hub(message)) => {
                     assert!(!message.contains("ABAB"), "{message}");
                     assert!(!message.contains("gggg"), "{message}");
                 }
                 other => panic!("{bad:?}: {other:?}"),
             }
-            assert!(!peers_path(&dir).exists());
-            assert!(!dir.exists());
-        }
-        // An existing valid file is left untouched when an invalid peer is refused.
-        add_peer(&dir, Peer::new("phone", &key(1))).unwrap();
-        let before = std::fs::read(peers_path(&dir)).unwrap();
-        assert!(add_peer(
-            &dir,
-            Peer {
-                device: "tablet".into(),
-                key_hex: "AB".repeat(32),
+            assert_eq!(std::fs::read(peers_path(&dir)).unwrap(), before);
+            for name in ["phone", "tablet"] {
+                assert!(store.get(&hub_account(APP, name)).unwrap().is_none());
             }
-        )
-        .is_err());
+        }
+        // One bad record refuses the whole file, the good one before it included.
+        let before = old_file(
+            &dir,
+            &[
+                ("phone", &key_to_hex(&key(1))),
+                ("tablet", &"AB".repeat(32)),
+            ],
+        );
+        assert!(names(&dir, &store).is_err());
         assert_eq!(std::fs::read(peers_path(&dir)).unwrap(), before);
-        assert_eq!(read_peers(&dir).unwrap(), vec![Peer::new("phone", &key(1))]);
+        assert!(store.get(&hub_account(APP, "phone")).unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_json_escaped_key_hex_is_read_correctly() {
         let dir = folder("escaped");
-        std::fs::create_dir_all(&dir).unwrap();
         let escaped = format!(r#"\u0061\u0062{}"#, "cd".repeat(31));
-        std::fs::write(
-            peers_path(&dir),
-            format!(r#"[{{"device":"phone","key_hex":"{escaped}"}}]"#),
-        )
-        .unwrap();
-        let peers = read_peers(&dir).unwrap();
+        old_file(&dir, &[("phone", &escaped)]);
+        let store = MemoryStore::new();
+        let peers = names(&dir, &store).unwrap();
         assert_eq!(peers.len(), 1);
-        assert_eq!(peers[0].device, "phone");
-        assert_eq!(peers[0].key_hex, format!("ab{}", "cd".repeat(31)));
+        assert_eq!(peers[0], "phone");
+        let peer = found(&dir, &store, "phone").unwrap();
+        assert_eq!(peer.key_hex, format!("ab{}", "cd".repeat(31)));
         let mut expected = [0xcd; 32];
         expected[0] = 0xab;
-        assert_eq!(*peers[0].key().unwrap(), expected);
-        assert_eq!(
-            *find_peer(&dir, "phone").unwrap().unwrap().key().unwrap(),
-            expected
-        );
+        assert_eq!(*peer.key().unwrap(), expected);
+        assert_eq!(*pairing_key(&dir, &store, APP, "phone").unwrap(), expected);
         // A non-string key_hex is still rejected without leaking bytes.
         std::fs::write(peers_path(&dir), r#"[{"device":"phone","key_hex":7}]"#).unwrap();
-        assert!(matches!(read_peers(&dir), Err(Error::Hub(_))));
+        assert!(matches!(names(&dir, &store), Err(Error::Hub(_))));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -635,7 +846,7 @@ mod tests {
         use std::time::Duration;
 
         let dir = folder("read-during-write");
-        add_peer(&dir, Peer::new("before", &key(1))).unwrap();
+        remember(&dir, &MemoryStore::new(), "before", 1);
 
         let guard = lock().unwrap();
         let (started_tx, started_rx) = mpsc::channel();
@@ -643,7 +854,7 @@ mod tests {
         let reader_dir = dir.clone();
         let reader = std::thread::spawn(move || {
             started_tx.send(()).unwrap();
-            let result = read_peers(&reader_dir);
+            let result = names(&reader_dir, &MemoryStore::new());
             done_tx.send(result).unwrap();
         });
 
@@ -652,14 +863,14 @@ mod tests {
             done_rx.recv_timeout(Duration::from_millis(30)).is_err(),
             "read must wait while PEERS_LOCK is held"
         );
-        write_peers(&dir, &[Peer::new("after", &key(2))]).unwrap();
+        write_names(&dir, &["after".to_string()]).unwrap();
         drop(guard);
 
         let peers = done_rx
             .recv_timeout(Duration::from_secs(5))
             .unwrap()
             .unwrap();
-        assert_eq!(peers, vec![Peer::new("after", &key(2))]);
+        assert_eq!(peers, ["after"]);
         reader.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -686,11 +897,12 @@ mod tests {
         use std::sync::{Arc, Barrier};
 
         let dir = folder("concurrent");
+        let store = Arc::new(MemoryStore::new());
         for i in 0..4u8 {
-            add_peer(&dir, Peer::new(&format!("keep-{i}"), &key(i))).unwrap();
+            remember(&dir, &store, &format!("keep-{i}"), i);
         }
         for i in 0..8u8 {
-            add_peer(&dir, Peer::new(&format!("drop-{i}"), &key(10 + i))).unwrap();
+            remember(&dir, &store, &format!("drop-{i}"), 10 + i);
         }
 
         let total_threads = 8 + 8 + 4;
@@ -698,30 +910,36 @@ mod tests {
         let mut handles = Vec::with_capacity(total_threads);
 
         for i in 0..8u8 {
-            let dir = dir.clone();
+            let (dir, store) = (dir.clone(), Arc::clone(&store));
             let barrier = Arc::clone(&barrier);
             handles.push(std::thread::spawn(move || {
                 barrier.wait();
-                add_peer(&dir, Peer::new(&format!("added-{i}"), &key(100 + i))).unwrap();
+                remember(&dir, &store, &format!("added-{i}"), 100 + i);
             }));
         }
         for i in 0..8u8 {
-            let dir = dir.clone();
+            let (dir, store) = (dir.clone(), Arc::clone(&store));
             let barrier = Arc::clone(&barrier);
             handles.push(std::thread::spawn(move || {
                 barrier.wait();
-                assert!(remove_peer(&dir, &format!("drop-{i}")).unwrap());
+                assert!(remove_peer(&dir, &*store, APP, &format!("drop-{i}")).unwrap());
             }));
         }
         for _ in 0..4 {
-            let dir = dir.clone();
+            let (dir, store) = (dir.clone(), Arc::clone(&store));
             let barrier = Arc::clone(&barrier);
             handles.push(std::thread::spawn(move || {
                 barrier.wait();
                 for _ in 0..20 {
-                    let peers = read_peers(&dir).unwrap();
-                    assert!(peers.iter().all(|p| p.key().is_ok()));
-                    assert!(find_peer(&dir, "keep-0").unwrap().is_some());
+                    for name in names(&dir, &*store).unwrap() {
+                        // A `drop-` name may be removed between the two reads.
+                        let peer = found(&dir, &*store, &name);
+                        match peer {
+                            Some(peer) => assert!(peer.key().is_ok()),
+                            None => assert!(name.starts_with("drop-"), "{name}"),
+                        }
+                    }
+                    assert!(found(&dir, &*store, "keep-0").is_some());
                 }
             }));
         }
@@ -729,16 +947,16 @@ mod tests {
             handle.join().unwrap();
         }
 
-        let peers = read_peers(&dir).unwrap();
+        let peers = names(&dir, &*store).unwrap();
         assert_eq!(peers.len(), 12);
         for i in 0..4u8 {
-            let found = find_peer(&dir, &format!("keep-{i}")).unwrap().unwrap();
-            assert_eq!(*found.key().unwrap(), key(i));
+            let peer = found(&dir, &*store, &format!("keep-{i}")).unwrap();
+            assert_eq!(*peer.key().unwrap(), key(i));
         }
         for i in 0..8u8 {
-            let found = find_peer(&dir, &format!("added-{i}")).unwrap().unwrap();
-            assert_eq!(*found.key().unwrap(), key(100 + i));
-            assert!(find_peer(&dir, &format!("drop-{i}")).unwrap().is_none());
+            let peer = found(&dir, &*store, &format!("added-{i}")).unwrap();
+            assert_eq!(*peer.key().unwrap(), key(100 + i));
+            assert!(found(&dir, &*store, &format!("drop-{i}")).is_none());
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

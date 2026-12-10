@@ -6,14 +6,15 @@
 // with per-app `ChannelWire` configs instead of a whole bundle transfer.
 #![cfg(feature = "hub")]
 
+use save_relay::creds::MemoryStore;
 use save_relay::hub::{
-    add_peer, handshake, handshake_device_in, handshake_hub_in, ChannelWire, MemoryHubStream, Peer,
-    Stream, CHUNK_SIZE,
+    handshake, handshake_device_in, handshake_hub_in, remember_peer, ChannelWire, HubPeers,
+    MemoryHubStream, Peer, Stream, CHUNK_SIZE,
 };
 use save_relay::{Error, Result};
 use std::fs;
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
@@ -33,8 +34,30 @@ impl HubDir {
         Self(path)
     }
 
-    fn side(&self, name: &str) -> PathBuf {
-        self.0.join(name)
+    fn side(&self, name: &str) -> Side {
+        Side {
+            dir: self.0.join(name),
+            store: MemoryStore::new(),
+        }
+    }
+}
+
+/// The app id the pairing keys are filed under.
+const APP: &str = "example-game";
+
+/// One side's hub folder and its own credential store.
+struct Side {
+    dir: PathBuf,
+    store: MemoryStore,
+}
+
+impl Side {
+    fn peers(&self) -> HubPeers<'_> {
+        HubPeers {
+            hub_dir: &self.dir,
+            store: &self.store,
+            app: APP,
+        }
     }
 }
 
@@ -63,6 +86,12 @@ fn key(seed: u8) -> [u8; 32] {
 
 fn peer(device: &str, seed: u8) -> Peer {
     Peer::new(device, &key(seed))
+}
+
+/// Record `peer` on `side`, its key in that side's store.
+fn remember(side: &Side, peer: Peer) {
+    let dir: &Path = &side.dir;
+    remember_peer(dir, &side.store, APP, &peer.device, &peer.key().unwrap()).unwrap();
 }
 
 #[derive(Default)]
@@ -485,8 +514,8 @@ fn unpaired_device_name_gets_nothing() {
     let dirs = HubDir::new();
     let hub_dir = dirs.side("hub");
     let dev_dir = dirs.side("device");
-    add_peer(&hub_dir, peer("known-phone", 61)).unwrap();
-    add_peer(&dev_dir, peer("my-hub", 61)).unwrap();
+    remember(&hub_dir, peer("known-phone", 61));
+    remember(&dev_dir, peer("my-hub", 61));
 
     let w = wire();
     let (server_stream, mut client_stream) = MemoryHubStream::pair();
@@ -494,11 +523,23 @@ fn unpaired_device_name_gets_nothing() {
         let w_s = w.clone();
         let server = scope.spawn(move || {
             let mut inspected = Inspect::new(server_stream, Fault::None);
-            let res = handshake_hub_in(&mut inspected, &w_s, &hub_dir, "stranger", "android");
+            let res = handshake_hub_in(
+                &mut inspected,
+                &w_s,
+                &hub_dir.peers(),
+                "stranger",
+                "android",
+            );
             (res.map(|_| ()), inspected.metrics)
         });
-        let client =
-            handshake_device_in(&mut client_stream, &w, &dev_dir, "my-hub", "android").map(|_| ());
+        let client = handshake_device_in(
+            &mut client_stream,
+            &w,
+            &dev_dir.peers(),
+            "my-hub",
+            "android",
+        )
+        .map(|_| ());
         drop(client_stream);
         let (served, metrics) = server.join().unwrap();
         (served, client, metrics)
@@ -579,14 +620,14 @@ fn unpaired_hub_name_refuses_device_handshake_before_touching_stream() {
     let dirs = HubDir::new();
     let populated_dir = dirs.side("device-populated");
     let empty_dir = dirs.side("device-empty");
-    add_peer(&populated_dir, peer("known-hub", 67)).unwrap();
+    remember(&populated_dir, peer("known-hub", 67));
 
     let w = wire();
     for dir in [&populated_dir, &empty_dir] {
         let (server_end, client_end) = MemoryHubStream::pair();
         drop(server_end);
         let mut inspected = Inspect::new(client_end, Fault::None);
-        let err = handshake_device_in(&mut inspected, &w, dir, "unknown-hub", "android")
+        let err = handshake_device_in(&mut inspected, &w, &dir.peers(), "unknown-hub", "android")
             .err()
             .unwrap();
         assert_eq!(err, Error::Hub("this device is not paired".into()));
@@ -605,10 +646,10 @@ fn paired_devices_key_under_another_name_fails() {
     let device_b_dir = dirs.side("device-b");
 
     // Hub paired separately with device-a (key 71) and device-b (key 72).
-    add_peer(&hub_dir, peer("device-a", 71)).unwrap();
-    add_peer(&hub_dir, peer("device-b", 72)).unwrap();
-    add_peer(&device_a_dir, peer("my-hub", 71)).unwrap();
-    add_peer(&device_b_dir, peer("my-hub", 72)).unwrap();
+    remember(&hub_dir, peer("device-a", 71));
+    remember(&hub_dir, peer("device-b", 72));
+    remember(&device_a_dir, peer("my-hub", 71));
+    remember(&device_b_dir, peer("my-hub", 72));
 
     let w = wire();
 
@@ -616,15 +657,26 @@ fn paired_devices_key_under_another_name_fails() {
     let (server_stream, mut client_stream) = MemoryHubStream::pair();
     let (served, pulled, metrics) = thread::scope(|scope| {
         let w_s = w.clone();
-        let hub_dir_ref = hub_dir.clone();
+        let hub_dir_ref = &hub_dir;
         let server = scope.spawn(move || {
             let mut inspected = Inspect::new(server_stream, Fault::None);
-            let res = handshake_hub_in(&mut inspected, &w_s, &hub_dir_ref, "device-b", "android");
+            let res = handshake_hub_in(
+                &mut inspected,
+                &w_s,
+                &hub_dir_ref.peers(),
+                "device-b",
+                "android",
+            );
             (res.map(|_| ()), inspected.metrics)
         });
-        let client =
-            handshake_device_in(&mut client_stream, &w, &device_a_dir, "my-hub", "android")
-                .map(|_| ());
+        let client = handshake_device_in(
+            &mut client_stream,
+            &w,
+            &device_a_dir.peers(),
+            "my-hub",
+            "android",
+        )
+        .map(|_| ());
         drop(client_stream);
         let (served, metrics) = server.join().unwrap();
         (served, client, metrics)
@@ -642,12 +694,14 @@ fn paired_devices_key_under_another_name_fails() {
         let (mut s, mut c) = MemoryHubStream::pair();
         let got = thread::scope(|scope| {
             let w_s = w.clone();
-            let hub_dir_ref = hub_dir.clone();
+            let hub_dir_ref = &hub_dir;
             let server = scope.spawn(move || {
-                let mut ch = handshake_hub_in(&mut s, &w_s, &hub_dir_ref, name, "android").unwrap();
+                let mut ch =
+                    handshake_hub_in(&mut s, &w_s, &hub_dir_ref.peers(), name, "android").unwrap();
                 ch.send(&mut s, b"ok", name.as_bytes().to_vec()).unwrap();
             });
-            let mut ch = handshake_device_in(&mut c, &w, dir, "my-hub", "android").unwrap();
+            let mut ch =
+                handshake_device_in(&mut c, &w, &dir.peers(), "my-hub", "android").unwrap();
             let msg = ch.receive(&mut c, b"ok", 64).unwrap();
             server.join().unwrap();
             msg

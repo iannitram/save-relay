@@ -19,11 +19,10 @@
 //! 8-byte tag and HMAC label (`ChannelWire::new`), while a new one takes `ChannelWire::for_app`.
 
 use super::pair::{ct_eq32, hmac32};
-use super::peers::{find_peer, Peer};
+use super::peers::{find_peer, HubPeers, Peer};
 use super::stream::Stream;
 use crate::error::{Error, Result};
 use chacha20poly1305::{AeadInOut, ChaCha20Poly1305, KeyInit as AeadKeyInit, Nonce};
-use std::path::Path;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Plaintext bytes per transfer chunk (the final chunk may be shorter).
@@ -282,31 +281,31 @@ pub fn handshake_peer(
     handshake(stream, wire, &key, target, server)
 }
 
-/// Hub-side handshake: look up `device` in `hub_dir/peers.json` first, refusing an unpaired name
+/// Hub-side handshake: look up `device` in `peers` first, refusing an unpaired name
 /// before any byte moves on `stream`, then authenticate with that peer's key.
 pub fn handshake_hub_in(
     stream: &mut dyn Stream,
     wire: &ChannelWire,
-    hub_dir: &Path,
+    peers: &HubPeers<'_>,
     device: &str,
     target: &str,
 ) -> Result<Channel> {
-    let peer = find_peer(hub_dir, device)
+    let peer = find_peer(peers.hub_dir, peers.store, peers.app, device)
         .map_err(transfer_error)?
         .ok_or_else(|| hub_error("this device is not paired"))?;
     handshake_peer(stream, wire, &peer, target, true)
 }
 
-/// Device-side handshake: look up `hub_name` in `hub_dir/peers.json` first, refusing an unpaired
+/// Device-side handshake: look up `hub_name` in `peers` first, refusing an unpaired
 /// name before any byte moves on `stream`, then authenticate with that peer's key.
 pub fn handshake_device_in(
     stream: &mut dyn Stream,
     wire: &ChannelWire,
-    hub_dir: &Path,
+    peers: &HubPeers<'_>,
     hub_name: &str,
     target: &str,
 ) -> Result<Channel> {
-    let peer = find_peer(hub_dir, hub_name)
+    let peer = find_peer(peers.hub_dir, peers.store, peers.app, hub_name)
         .map_err(transfer_error)?
         .ok_or_else(|| hub_error("this device is not paired"))?;
     handshake_peer(stream, wire, &peer, target, false)
