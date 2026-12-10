@@ -1101,6 +1101,26 @@ fn turn_off_on_the_panic_screen_forgets_setup_and_starts_with_sync_off() {
 }
 
 #[test]
+fn turning_sync_off_with_a_failed_setup_write_changes_nothing() {
+    // The game-files record cannot be written (a folder stands where the file goes): turn-off
+    // returns the error before deleting the sync credential or the config, and the copied
+    // game-file credential is not left behind without its record.
+    let fx = Fx::new("turn-off-write-fails");
+    fx.set_up_with("dropbox", USER, "dropbox-refresh-token");
+    let service = Service::Dropbox;
+    let sync_account = service::token_account(service, USER).unwrap();
+    let game_account = service::game_files_account(service, USER).unwrap();
+    fs::create_dir_all(fx.root.join("data").join("game-files.json")).unwrap();
+
+    let result = save_relay::session::turn_off_sync(&fx.store, &fx.creds);
+
+    assert!(result.is_err(), "{result:?}");
+    assert!(fx.store.load_config().unwrap().is_some());
+    assert!(fx.creds.get(&sync_account).unwrap().is_some());
+    assert!(fx.creds.get(&game_account).unwrap().is_none());
+}
+
+#[test]
 fn the_sign_in_answer_never_prints_a_password() {
     // Sign-in itself runs through save-relay's setup / sign-in start and finish calls, so
     // SignInAnswer carries no password or token field at all.

@@ -273,11 +273,18 @@ pub fn turn_off_sync(store: &LocalStore, creds: &dyn CredentialStore) -> Result<
                 _ => false,
             };
             if copied {
-                let _ = store.save_game_files_setup(&GameFilesSetup {
+                // Nothing is deleted until the setup record is safely written: a copied
+                // game-file credential without its record cannot be opened by downloads.
+                if let Err(error) = store.save_game_files_setup(&GameFilesSetup {
                     server: config.server.clone(),
                     user: config.user.clone(),
                     client_kind,
-                });
+                }) {
+                    if let Some(account) = &game_account {
+                        let _ = creds.delete(account);
+                    }
+                    return Err(error);
+                }
             }
             if let Ok(accounts) = service::credential_accounts(&config) {
                 let mut failed: Vec<String> = Vec::new();
