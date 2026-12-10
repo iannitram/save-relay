@@ -64,7 +64,7 @@ pub(super) fn parse(args: &[&str]) -> Result<HubCommand> {
             let os = match flags.flag("--os") {
                 Some(text) => HostOs::from_token(text).ok_or_else(|| {
                     Error::Usage(format!(
-                        "--os must be android, ios, linux, macos or windows (got '{text}')"
+                        "--os must be android, ios, linux, macos, windows or 3ds (got '{text}')"
                     ))
                 })?,
                 None => return super::missing("--os"),

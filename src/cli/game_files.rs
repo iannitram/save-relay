@@ -257,7 +257,7 @@ pub(super) fn parse(args: &[&str]) -> Result<GameFilesCommand> {
 fn host_os(text: &str) -> Result<HostOs> {
     HostOs::from_token(text).ok_or_else(|| {
         Error::Usage(format!(
-            "<os> must be android, ios, linux, macos or windows (got '{text}')"
+            "<os> must be android, ios, linux, macos, windows or 3ds (got '{text}')"
         ))
     })
 }
