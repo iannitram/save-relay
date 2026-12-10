@@ -4,6 +4,7 @@ Newest first. One line per change of stage, release or decision that the next se
 
 ## Unreleased
 
+- 2026-12-10 CI: the `threeds-console` job restores the devkitPro portlibs from the Actions cache and syncs from `pkg.devkitpro.org` only on a miss (the server answered 403 to the runners), failing loudly if neither works; `docs/3ds.md` says what to do when devkitPro is down (#764).
 - 2026-12-09 v1.0.0-rc.4 prepared (#387): the gate release candidate after the installer, iOS entry point, release gates, Android asset and publisher; the version is `1.0.0-rc.4` in `Cargo.toml`, `Cargo.lock` (the save-relay package), `decky/package.json` and `panel/package.json`; the tag follows the merge.
 - 2026-12-09 3DS: add the console's Google Drive sign-in with no browser (`3ds/src/drive_signin.rs`, X19, superseding the Drive half of #398): the device-code flow over save-relay's `src/oauth.rs` (`GOOGLE`, the `GOOGLE_DEVICE` client, `drive.file` scope only) shows the short code and page for a phone, `finish` polls until the person approved and stores the refresh token alone through `signin::TokenStore` at `sdmc:/3ds/save-relay/gdrive.token`, beside, never inside, the Dropbox file; an expired session, a refusal, or a reply without a refresh token writes no file; host-tested against `FakeDrive` only, not device-verified or run against live Google.
 - 2026-12-09 Game files: a `3ds` folder token (`HostOs::Threeds`), so `game-files/<app-id>/3ds/` can be published and installed beside the other five systems (#723).

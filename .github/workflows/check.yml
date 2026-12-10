@@ -408,21 +408,47 @@ jobs:
     env:
       NIGHTLY: nightly-2026-10-19
       CARGO_3DS_VERSION: 0.1.5
+      # The image tag above, for the portlibs cache key (the `container` block cannot read `env`).
+      DEVKITARM_IMAGE: "20260610"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install tools
         run: |
           set -euo pipefail
           apt-get update && apt-get install -y --no-install-recommends curl ca-certificates clang pkg-config git python3 build-essential
-      - name: Install the portlibs
-        # pkg.devkitpro.org sometimes answers 403 to a runner: retry before failing.
+      # The portlibs come from pkg.devkitpro.org, which has answered 403 to GitHub's runners (#764),
+      # so a run restores them from the Actions cache and only syncs on a miss. The key names the
+      # image tag and the package list: change either and the cache is rebuilt by the next run.
+      - name: Restore the portlibs
+        id: portlibs
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: /opt/devkitpro/portlibs
+          key: dkp-portlibs-${{ env.DEVKITARM_IMAGE }}-3ds-curl-3ds-mbedtls-3ds-zlib-v1
+      - name: Install the portlibs (cache miss)
+        if: steps.portlibs.outputs.cache-hit != 'true'
+        # Retry a refused sync, then fail: a miss never falls back to building without portlibs.
         run: |
+          echo "::warning::portlibs cache miss: syncing from pkg.devkitpro.org"
           for attempt in 1 2 3 4; do
             dkp-pacman -Sy --noconfirm 3ds-curl 3ds-mbedtls 3ds-zlib && exit 0
             echo "dkp-pacman failed (attempt $attempt); retrying in 30 s"
             sleep 30
           done
+          echo "::error::could not install the portlibs from pkg.devkitpro.org and there is no cache (see docs/3ds.md, devkitPro down)"
           exit 1
+      - name: Save the portlibs
+        if: steps.portlibs.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: /opt/devkitpro/portlibs
+          key: dkp-portlibs-${{ env.DEVKITARM_IMAGE }}-3ds-curl-3ds-mbedtls-3ds-zlib-v1
+      - name: Check the portlibs are there
+        run: |
+          set -euo pipefail
+          for f in lib/libcurl.a lib/libmbedtls.a lib/libz.a bin/arm-none-eabi-pkg-config; do
+            test -e "/opt/devkitpro/portlibs/3ds/$f" || { echo "::error::missing /opt/devkitpro/portlibs/3ds/$f"; exit 1; }
+          done
       - name: Install Rust
         run: |
           set -euo pipefail
