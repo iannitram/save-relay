@@ -1367,6 +1367,7 @@ dependencies = [
  "md-5",
  "mdns-sd",
  "poly1305",
+ "portable-atomic",
  "quick-xml",
  "rustix",
  "serde",

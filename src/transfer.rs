@@ -420,7 +420,7 @@ fn replace_if_absent(from: &Path, to: &Path) -> std::io::Result<()> {
     fs::rename(from, to)
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "horizon")))]
 fn move_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     use rustix::fs::{renameat_with, RenameFlags, CWD};
     renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(Into::into)
@@ -443,7 +443,9 @@ fn move_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
-#[cfg(not(any(unix, windows)))]
+// The 3DS (`horizon`) has no `renameat2`: rustix does not support it, and the console never
+// publishes game files through this path.
+#[cfg(not(any(all(unix, not(target_os = "horizon")), windows)))]
 fn move_no_replace(_from: &Path, _to: &Path) -> std::io::Result<()> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
