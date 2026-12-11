@@ -507,11 +507,13 @@ jobs:
         with:
           rust-version: ${{ env.RUST_TOOLCHAIN }}
           command: check advisories
+          arguments: --all-features
       # The 3ds crate is its own workspace with its own lock, so the step above never sees it.
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           rust-version: ${{ env.RUST_TOOLCHAIN }}
           command: check advisories
+          arguments: --all-features
           manifest-path: 3ds/Cargo.toml
 
   frontend:
