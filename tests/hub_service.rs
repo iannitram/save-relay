@@ -855,3 +855,21 @@ fn handler_io_error_is_sanitized_while_pairing_failure_is_preserved() {
     );
     assert_eq!(res.unwrap_err(), Error::Pairing(PairFailure::Closed));
 }
+
+#[test]
+fn write_route_refuses_threeds_before_writing_any_wire_bytes() {
+    let w = wire();
+    let (mut server, mut client) = MemoryHubStream::pair();
+    let err = write_route(
+        &mut client,
+        &w,
+        Operation::Files,
+        "console",
+        HostOs::Threeds,
+    )
+    .expect_err("3DS is never sent on the hub wire in 1.0");
+    assert!(matches!(err, Error::Hub(_)), "{err:?}");
+    drop(client);
+    let mut buf = [0u8; 8];
+    assert_eq!(std::io::Read::read(&mut server, &mut buf).unwrap(), 0);
+}

@@ -170,14 +170,14 @@ fn read_io_error(error: io::Error) -> Error {
 }
 
 fn target_to_byte(target: HostOs) -> Result<u8> {
-    // Byte 5 is `3ds`: reserved, and never sent in 1.0, so the hub's wire format is unchanged.
+    // `3ds` is never sent on the hub wire in 1.0: refuse it before writing any header bytes.
     let byte = match target {
         HostOs::Linux => 0,
         HostOs::Windows => 1,
         HostOs::Macos => 2,
         HostOs::Ios => 3,
         HostOs::Android => 4,
-        HostOs::Threeds => 5,
+        HostOs::Threeds => return Err(hub_error("invalid target")),
     };
     Ok(byte)
 }
