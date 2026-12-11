@@ -259,7 +259,7 @@ pub(super) fn sync(game: Option<String>, cx: &Context) -> Result<Outcome> {
     with_mirror(cx, &config, &mirror, |primary, secondary| {
         let pair = Pair { primary, secondary };
         let placeholder = placeholder_game();
-        let retry = Ctx {
+        let mark_ctx = Ctx {
             layout: &layout,
             device: &config.device,
             now: cx.now,
@@ -267,16 +267,28 @@ pub(super) fn sync(game: Option<String>, cx: &Context) -> Result<Outcome> {
             store: cx.store,
             scratch: &scratch,
         };
-        run::retry_pending(&pair, &retry)?;
-        let targets = match &game {
+        let was_pending = cx.store.mirror_pending()?;
+        let mut targets = was_pending.clone();
+        let requested = match &game {
             Some(id) => vec![id.clone()],
             None => cx.store.list_games()?,
         };
+        for id in requested {
+            if !targets.contains(&id) {
+                targets.push(id);
+            }
+        }
         for id in targets {
             match reconcile_game(primary, secondary, &layout, &id, &scratch) {
-                Ok(_) => {
+                Ok(report) => {
                     cx.store.clear_mirror_pending(&id)?;
-                    synced.push(id);
+                    run::remove_stale_mark_both(&pair, &mark_ctx, &id);
+                    if was_pending.contains(&id)
+                        || !report.state_written.is_empty()
+                        || !report.copied_entries.is_empty()
+                    {
+                        synced.push(id);
+                    }
                 }
                 Err(Error::Unreachable(_)) => {
                     cx.store.mark_mirror_pending(&id)?;

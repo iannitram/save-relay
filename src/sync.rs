@@ -88,6 +88,25 @@ pub fn pull(
     )
 }
 
+/// Run `pull` while the caller holds the game's lock across a larger mirrored operation.
+pub(crate) fn pull_unlocked(
+    s: &Session,
+    game: &Game,
+    store: &LocalStore,
+    resolve: Option<Resolve>,
+    anyway: bool,
+) -> Result<SyncReport> {
+    sync_unlocked(
+        s,
+        game,
+        store,
+        resolve,
+        Intent::Launch,
+        anyway,
+        Ending::Quit,
+    )
+}
+
 /// After the game quits (M2, M3, M5, M11). `plan::decide(Intent::Exit, ..)`, then: Push (upload,
 /// new revision with this device and time, then the record, then retention, best-effort);
 /// unreachable is `Action::Deferred`; the rest as in `pull`. The mark is not read to decide: at exit `decide_with_mark` ignores it.
@@ -107,6 +126,16 @@ pub fn push(
     sync(s, game, store, resolve, Intent::Exit, false, Ending::Quit)
 }
 
+/// Run `push` while the caller holds the game's lock across a larger mirrored operation.
+pub(crate) fn push_unlocked(
+    s: &Session,
+    game: &Game,
+    store: &LocalStore,
+    resolve: Option<Resolve>,
+) -> Result<SyncReport> {
+    sync_unlocked(s, game, store, resolve, Intent::Exit, false, Ending::Quit)
+}
+
 /// A push while the game keeps running (a phone app went to the background; owner ruling
 /// 2026-12-05: "Keep the lock until quit"). It decides and uploads exactly as `push` does, but
 /// after a sync this device keeps its open-elsewhere mark (M11) and its play session (M14):
@@ -121,6 +150,24 @@ pub fn checkpoint(
     resolve: Option<Resolve>,
 ) -> Result<SyncReport> {
     sync(
+        s,
+        game,
+        store,
+        resolve,
+        Intent::Exit,
+        false,
+        Ending::Checkpoint,
+    )
+}
+
+/// Run `checkpoint` while the caller holds the game's lock across a larger mirrored operation.
+pub(crate) fn checkpoint_unlocked(
+    s: &Session,
+    game: &Game,
+    store: &LocalStore,
+    resolve: Option<Resolve>,
+) -> Result<SyncReport> {
+    sync_unlocked(
         s,
         game,
         store,
@@ -152,6 +199,19 @@ fn sync(
 ) -> Result<SyncReport> {
     let id = &game.manifest.id;
     let _lock = crate::lock::acquire(&store.dirs().data, id)?;
+    sync_unlocked(s, game, store, resolve, intent, anyway, ending)
+}
+
+fn sync_unlocked(
+    s: &Session,
+    game: &Game,
+    store: &LocalStore,
+    resolve: Option<Resolve>,
+    intent: Intent,
+    anyway: bool,
+    ending: Ending,
+) -> Result<SyncReport> {
+    let id = &game.manifest.id;
     // #365: the flag goes up before an exit-side push reads or sends anything, so a process that
     // ends mid-push leaves it; only a sync that leaves the saves in step lowers it (below).
     let flag_note = match intent {

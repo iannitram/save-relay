@@ -5,10 +5,10 @@
 //! save-relay pull    <game> [--manifest <file>] [--saves-dir <dir>] [--slot <n>] [--resolve keep-server|keep-local] [--json]
 //! save-relay push    <game> [--manifest <file>] [--saves-dir <dir>] [--slot <n>] [--resolve keep-server|keep-local] [--json]
 //! save-relay push    <game> --checkpoint [...]   (the game goes on: keep the open-elsewhere mark)
-//! save-relay status  <game> [--manifest <file>] [--saves-dir <dir>] [--slot <n>] [--slot <n>] [--json]
+//! save-relay status  <game> [--manifest <file>] [--saves-dir <dir>] [--slot <n>] [--json]
 //! save-relay remark  <game> [--slot <n>] [--json]   (retry a mark a checkpoint could not write)
 //! save-relay history <game> [--slot <n>] [--json]
-//! save-relay restore <game> <entry> [--manifest <file>] [--saves-dir <dir>] [--slot <n>] [--slot <n>] [--json]
+//! save-relay restore <game> <entry> [--manifest <file>] [--saves-dir <dir>] [--slot <n>] [--json]
 //! save-relay pull    <game> --anyway [...]       (play past another machine's open-elsewhere mark)
 //! save-relay wrap    [--game <id>] [--manifest <file>] [--saves-dir <dir>] [--slot <n>] -- <command>...
 //!                    (Steam launch option `save-relay wrap -- %command%`: pull, run, push)
@@ -17,7 +17,7 @@
 //! save-relay install-wrap --no-steam-cloud [--dry-run] [--json]
 //! save-relay answer  <game> keep-server|keep-local|play-anyway|wait [--slot <n>] [--json]
 //! save-relay where   [--json]
-//! save-relay picture <game> <entry> --out <file> [--slot <n>] [--slot <n>] [--json]
+//! save-relay picture <game> <entry> --out <file> [--slot <n>] [--json]
 //! save-relay panel   [--port <n>] [--no-open] [--json]
 //! save-relay mirror  status [--json]
 //! save-relay mirror  sync [<game>] [--json]
@@ -1201,7 +1201,7 @@ Commands:
   push    <game> [--manifest <file>] [--saves-dir <dir>] [--slot <n>] [--resolve keep-server|keep-local] [--checkpoint]
   status  [<game> [--manifest <file>] [--saves-dir <dir>] [--slot <n>]]
   remark  <game> [--slot <n>]
-  sign-out
+  sign-out [--mirror]
   sync-off
   history <game> [--slot <n>]
   repair  <game> [--slot <n>] [--yes]
@@ -1225,12 +1225,12 @@ Commands:
   game-files installed <app-id> --dest <dir> --state <dir>
   game-files cleanup  --state <dir>
   game-files manifest <app-id> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>]
-  game-files publish  <app-id> <os> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>]
+  game-files publish  <app-id> <os> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>] [--mirror]
   3ds pack <file.cia> --title-id <16 hex> --version <n> --out <dir> [--piece-mib <n>] [--install-bytes <n>]
           (cut a CIA into pieces for the console and write install.json; no sign-in, no setup)
 {HUB}  setup   [nextcloud] (--server|--url) <url> --user <name> [--password-stdin] [--device <name>] [--root <folder>]
           (reads the app password from the first line of standard input)
-  setup   (gdrive|dropbox | --service gdrive|dropbox) [--no-browser | --finish] [--device <name>] [--root <folder>]
+  setup   (gdrive|dropbox | --service gdrive|dropbox) [--mirror] [--no-browser | --finish] [--device <name>] [--root <folder>]
           (positional service with --json returns a challenge; --finish reads Dropbox's code from standard input)
   help | --help | -h
   version | --version | -V
@@ -1832,7 +1832,7 @@ fn execute(command: Command, stdin: &mut dyn Read, cx: &Context) -> Result<Outco
     }
 }
 
-/// `save-relay panel`: serves until the process stops (SPEC.md M15). The URL with its token is
+/// `save-relay panel`: serves until the process stops (SPEC.md M15). The token-free URL is
 /// printed first: the `--json` envelope of `api::PanelData`, or a line of text. Each command the
 /// page asks for runs through `run`, the same code as the command line.
 fn panel_command(port: Option<u16>, open: bool, json: bool, stdout: &mut dyn Write) -> i32 {

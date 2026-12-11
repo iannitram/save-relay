@@ -235,6 +235,17 @@ fn a_secondary_that_was_down_is_pending_until_mirror_sync_catches_it_up() {
 }
 
 #[test]
+fn mirror_sync_reports_no_games_when_the_clouds_are_already_in_step() {
+    let m = Machine::new("already-in-step", true);
+    m.save("first");
+    assert_eq!(m.json(&format!("push {}", m.flags()), "").0, 0);
+    let (code, out) = m.json("mirror sync", "");
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(out["data"]["synced"], json!([]));
+    assert_eq!(out["data"]["pending"], json!([]));
+}
+
+#[test]
 fn with_no_second_cloud_pull_and_push_are_as_before_and_mirror_commands_say_so() {
     let m = Machine::new("single", false);
     m.save("first");
