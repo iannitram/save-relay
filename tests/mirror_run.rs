@@ -7,7 +7,7 @@ use save_relay::api::Action;
 use save_relay::layout::Layout;
 use save_relay::mirror::run::{pull_mirrored, push_mirrored, retry_pending, Ctx, Pair};
 use save_relay::mirror::Which::{Primary, Secondary};
-use save_relay::remote::MemoryRemote;
+use save_relay::remote::{MemoryRemote, Remote};
 use std::path::{Path, PathBuf};
 
 fn scratch() -> PathBuf {
@@ -113,6 +113,41 @@ fn a_pull_comes_from_the_secondary_when_the_primary_is_down() {
         (Action::Pulled, Secondary)
     );
     assert_eq!(two.saves(), "first");
+}
+
+#[test]
+fn a_secondary_mark_from_another_device_holds_a_pull_after_primary_recovers() {
+    let (a, b) = (MemoryRemote::new(), MemoryRemote::new());
+    let (one, two, lay, s) = (
+        Machine::new("device-one"),
+        Machine::new("device-two"),
+        layout(),
+        scratch(),
+    );
+    one.write("first");
+    push_mirrored(&pair(&a, &b), &ctx(&one, &lay, &s), None).unwrap();
+    let mark = save_relay::presence::Mark {
+        format: save_relay::presence::FORMAT,
+        device: "device-one".into(),
+        since: save_relay::stamp::rfc3339(one.tick()),
+        revision_read: Some(1),
+    };
+    b.put(
+        &lay.playing_path(GAME),
+        mark.to_json().as_bytes(),
+        &save_relay::remote::Precondition::Absent,
+    )
+    .unwrap();
+
+    let out = pull_mirrored(&pair(&a, &b), &ctx(&two, &lay, &s), None, false).unwrap();
+    assert_eq!(out.report.sync.action, Action::Held);
+    assert_eq!(
+        save_relay::presence::Mark::from_json(
+            std::str::from_utf8(&a.read(&lay.playing_path(GAME)).unwrap()).unwrap()
+        )
+        .unwrap(),
+        mark
+    );
 }
 
 #[test]

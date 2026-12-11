@@ -76,18 +76,18 @@ fn run_engine(
 ) -> Result<(SyncReport, Which)> {
     let primary = session(p.primary, c);
     let report = if checkpoint {
-        sync::checkpoint(&primary, c.game, c.store, resolve)?
+        sync::checkpoint_unlocked(&primary, c.game, c.store, resolve)?
     } else {
-        sync::push(&primary, c.game, c.store, resolve)?
+        sync::push_unlocked(&primary, c.game, c.store, resolve)?
     };
     if report.sync.action != Action::Deferred {
         return Ok((report, Which::Primary));
     }
     let secondary = session(p.secondary, c);
     let report = if checkpoint {
-        sync::checkpoint(&secondary, c.game, c.store, resolve)?
+        sync::checkpoint_unlocked(&secondary, c.game, c.store, resolve)?
     } else {
-        sync::push(&secondary, c.game, c.store, resolve)?
+        sync::push_unlocked(&secondary, c.game, c.store, resolve)?
     };
     Ok((report, Which::Secondary))
 }
@@ -136,6 +136,7 @@ fn finish_push(
 /// Push to both clouds (X7): the engine runs on the primary, or the secondary when the primary
 /// cannot be reached, and the two clouds are reconciled around it.
 pub fn push_mirrored(p: &Pair, c: &Ctx, resolve: Option<Resolve>) -> Result<Mirrored> {
+    let _lock = crate::lock::acquire(&c.store.dirs().data, &c.game.manifest.id)?;
     let (report, served_by) = run_engine(p, c, resolve, false)?;
     Ok(finish_push(p, c, report, served_by, true))
 }
@@ -143,6 +144,7 @@ pub fn push_mirrored(p: &Pair, c: &Ctx, resolve: Option<Resolve>) -> Result<Mirr
 /// A checkpoint to both clouds (X7): as `push_mirrored`, but the mark is left as the engine left
 /// it (a checkpoint keeps this device's open-elsewhere mark).
 pub fn checkpoint_mirrored(p: &Pair, c: &Ctx, resolve: Option<Resolve>) -> Result<Mirrored> {
+    let _lock = crate::lock::acquire(&c.store.dirs().data, &c.game.manifest.id)?;
     let (report, served_by) = run_engine(p, c, resolve, true)?;
     Ok(finish_push(p, c, report, served_by, false))
 }
@@ -157,21 +159,25 @@ pub fn pull_mirrored(
     anyway: bool,
 ) -> Result<Mirrored> {
     let id = &c.game.manifest.id;
+    let _lock = crate::lock::acquire(&c.store.dirs().data, id)?;
     // Bring the clouds level first so the pull reads the newer save. A failure only records the
     // game for the next run; the pull itself still goes ahead.
-    match reconcile_game(p.primary, p.secondary, c.layout, id, c.scratch) {
-        Ok(_) => {
+    let (mirror, pending) = match reconcile_game(p.primary, p.secondary, c.layout, id, c.scratch) {
+        Ok(report) => {
             let _ = c.store.clear_mirror_pending(id);
+            (Some(report), Vec::new())
         }
         Err(_) => {
             let _ = c.store.mark_mirror_pending(id);
+            (None, vec![Which::Secondary])
         }
-    }
+    };
+    preserve_other_mark_on_primary(p, c, id)?;
     let primary = session(p.primary, c);
-    let report = sync::pull(&primary, c.game, c.store, resolve, anyway)?;
+    let report = sync::pull_unlocked(&primary, c.game, c.store, resolve, anyway)?;
     let (report, served_by) = if report.sync.action == Action::Offline {
         let secondary = session(p.secondary, c);
-        let report = sync::pull(&secondary, c.game, c.store, resolve, anyway)?;
+        let report = sync::pull_unlocked(&secondary, c.game, c.store, resolve, anyway)?;
         (report, Which::Secondary)
     } else {
         (report, Which::Primary)
@@ -182,9 +188,33 @@ pub fn pull_mirrored(
     Ok(Mirrored {
         report,
         served_by,
-        mirror: None,
-        pending: Vec::new(),
+        mirror,
+        pending,
     })
+}
+
+/// Preserve another device's secondary-cloud mark when the primary has no mark of its own.
+/// This lets `pull_unlocked` see `Hold::Elsewhere` before it writes this device's mark.
+fn preserve_other_mark_on_primary(p: &Pair, c: &Ctx, game: &str) -> Result<()> {
+    let path = c.layout.playing_path(game);
+    if !matches!(p.primary.get(&path), Err(Error::NotFound(_))) {
+        return Ok(());
+    }
+    let Ok((bytes, _)) = p.secondary.get(&path) else {
+        return Ok(());
+    };
+    let Ok(mark) = Mark::from_json(std::str::from_utf8(&bytes).unwrap_or_default()) else {
+        return Ok(());
+    };
+    if !matches!(
+        presence::check(Some(&mark), c.device),
+        Hold::Elsewhere { .. }
+    ) {
+        return Ok(());
+    }
+    ensure_dir(p.primary, &c.layout.game_dir(game))?;
+    p.primary.put(&path, &bytes, &Precondition::Absent)?;
+    Ok(())
 }
 
 /// Catch up every game whose second cloud is behind: reconcile each, and clear the record when it
@@ -226,7 +256,7 @@ fn remove_stale_mark(p: &Pair, c: &Ctx, game: &str, served_by: Which) {
 
 /// After a retry: remove this device's stale `playing.json` from whichever cloud holds it while
 /// the other has none. Best effort, never an error.
-fn remove_stale_mark_both(p: &Pair, c: &Ctx, game: &str) {
+pub(crate) fn remove_stale_mark_both(p: &Pair, c: &Ctx, game: &str) {
     let path = c.layout.playing_path(game);
     let primary = p.primary.get(&path);
     let secondary = p.secondary.get(&path);
