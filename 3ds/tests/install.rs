@@ -4,7 +4,10 @@
 //! service. Invented bytes only.
 use save_relay::gamefiles::{GameSource, RangeAnswer};
 use save_relay::Error;
-use save_relay_3ds::install::{install, plan, InstallError, InstallTarget, Phase, FREE_MARGIN};
+use save_relay_3ds::install::{
+    install, install_with_chunk, plan, InstallError, InstallTarget, Phase, DEFAULT_CHUNK,
+    FREE_MARGIN,
+};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
@@ -241,6 +244,28 @@ fn install_streams_the_pieces_in_order_into_one_install_and_leaves_no_staging_fi
     );
     assert!(files_in(&dir).is_empty(), "{:?}", files_in(&dir));
     assert!(phases.contains(&Phase::Downloading) && phases.contains(&Phase::Installing));
+    assert_eq!(DEFAULT_CHUNK, 256 * 1024);
+    assert_eq!(source.fetched_bytes(), 3);
+}
+
+#[test]
+fn install_creates_a_missing_staging_directory() {
+    let source = MemSource::new();
+    let dir = std::env::temp_dir().join(format!("save-relay-3ds-missing-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let mut target = rich();
+    install(
+        &source,
+        APP,
+        &dir,
+        &mut target,
+        &AtomicBool::new(false),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert!(dir.is_dir());
+    assert!(files_in(&dir).is_empty());
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -248,10 +273,11 @@ fn a_dropped_connection_keeps_the_part_and_the_next_run_fetches_only_the_rest() 
     let source = MemSource::new();
     *source.fail_after.lock().unwrap() = Some(("title.cia.001".into(), 400));
     let (dir, mut target) = (staging("resume"), rich());
-    let error = install(
+    let error = install_with_chunk(
         &source,
         APP,
         &dir,
+        256,
         &mut target,
         &AtomicBool::new(false),
         &mut |_| {},
@@ -264,10 +290,11 @@ fn a_dropped_connection_keeps_the_part_and_the_next_run_fetches_only_the_rest() 
     );
     *source.fail_after.lock().unwrap() = None;
     source.fetches.lock().unwrap().clear();
-    install(
+    install_with_chunk(
         &source,
         APP,
         &dir,
+        256,
         &mut target,
         &AtomicBool::new(false),
         &mut |_| {},

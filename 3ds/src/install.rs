@@ -39,7 +39,7 @@ const INSTALL_DOC_FORMAT: u32 = 1;
 /// The range length one piece is fetched in, in bytes. Kept small on purpose: the console's heap
 /// is tiny and one request's answer is held whole, so a small range bounds that memory and makes
 /// the download checkpoint often. The pieces a 3DS game publishes are themselves small.
-const CHUNK: u64 = 256;
+pub const DEFAULT_CHUNK: u64 = 256 * 1024;
 
 /// The buffer a verified piece is read in when it is streamed into the install service, in bytes.
 const COPY_BUFFER: usize = 16 * 1024;
@@ -194,6 +194,27 @@ pub fn install(
     stop: &AtomicBool,
     progress: &mut dyn FnMut(&Progress),
 ) -> Result<Plan, InstallError> {
+    install_with_chunk(
+        source,
+        app_id,
+        staging,
+        DEFAULT_CHUNK,
+        target,
+        stop,
+        progress,
+    )
+}
+
+/// Install with a caller-selected range size. A zero-sized range is clamped to one byte.
+pub fn install_with_chunk(
+    source: &dyn GameSource,
+    app_id: &str,
+    staging: &Path,
+    chunk: u64,
+    target: &mut dyn InstallTarget,
+    stop: &AtomicBool,
+    progress: &mut dyn FnMut(&Progress),
+) -> Result<Plan, InstallError> {
     let (plan, pieces) = prepare(source, app_id, target)?;
     let mut session = Session {
         source,
@@ -206,6 +227,7 @@ pub fn install(
         progress,
         bytes_in: 0,
         bytes_out: 0,
+        chunk: chunk.max(1),
     };
     session.download_all(&pieces, stop)?;
     // A stop that arrived during the last download still cancels, before anything is installed.
@@ -232,6 +254,7 @@ struct Session<'a> {
     bytes_in: u64,
     /// Bytes handed to the install service so far.
     bytes_out: u64,
+    chunk: u64,
 }
 
 impl Session<'_> {
@@ -262,10 +285,11 @@ impl Session<'_> {
         Ok(())
     }
 
-    /// Download one piece to `staging/<name>.part` in [`CHUNK`]-byte ranges, hashing as it goes,
+    /// Download one piece to `staging/<name>.part` in configured byte ranges, hashing as it goes,
     /// then rename it to `staging/<name>` when the hash matches. A mismatch removes the `.part`;
     /// a source error keeps it.
     fn download_piece(&mut self, piece: &InstallPiece, index: usize) -> Result<(), InstallError> {
+        fs::create_dir_all(self.staging).map_err(target_error)?;
         let part_path = self.staging.join(format!("{}.part", piece.name));
         let final_path = self.staging.join(&piece.name);
 
@@ -301,7 +325,7 @@ impl Session<'_> {
 
         while have < piece.size {
             let remaining = piece.size - have;
-            let want = remaining.min(CHUNK);
+            let want = remaining.min(self.chunk);
             let path = gamefiles::remote_file_path(self.app_id, HostOs::Threeds, &piece.name);
             let answer = self
                 .source
