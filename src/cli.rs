@@ -3560,8 +3560,7 @@ fn steam_games_data(root: &Path, force: bool, cx: &Context) -> Result<SteamGames
             SteamSaves::Ludusavi
         } else {
             SteamSaves::None
-        }
-        ;
+        };
         games.push(SteamGame {
             app_id,
             name,
