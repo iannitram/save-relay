@@ -161,18 +161,16 @@ pub fn pull_mirrored(
     let id = &c.game.manifest.id;
     let _lock = crate::lock::acquire(&c.store.dirs().data, id)?;
     // Bring the clouds level first so the pull reads the newer save. A failure only records the
-    // game for the next run; the pull itself still goes ahead.
-    let (mirror, pending) = match reconcile_game(p.primary, p.secondary, c.layout, id, c.scratch) {
+    // game for the next run once at least one cloud answers; the pull itself still goes ahead.
+    let (mirror, reconciled) = match reconcile_game(p.primary, p.secondary, c.layout, id, c.scratch)
+    {
         Ok(report) => {
             let _ = c.store.clear_mirror_pending(id);
-            (Some(report), Vec::new())
+            (Some(report), true)
         }
-        Err(_) => {
-            let _ = c.store.mark_mirror_pending(id);
-            (None, vec![Which::Secondary])
-        }
+        Err(_) => (None, false),
     };
-    preserve_other_mark_on_primary(p, c, id)?;
+    preserve_other_mark_on_primary(p, c, id);
     let primary = session(p.primary, c);
     let report = sync::pull_unlocked(&primary, c.game, c.store, resolve, anyway)?;
     let (report, served_by) = if report.sync.action == Action::Offline {
@@ -185,6 +183,12 @@ pub fn pull_mirrored(
     if synced(report.sync.action) {
         copy_mark(p, c, id, served_by);
     }
+    let pending = if !reconciled && report.sync.action != Action::Offline {
+        let _ = c.store.mark_mirror_pending(id);
+        vec![other_cloud(served_by)]
+    } else {
+        Vec::new()
+    };
     Ok(Mirrored {
         report,
         served_by,
@@ -194,27 +198,27 @@ pub fn pull_mirrored(
 }
 
 /// Preserve another device's secondary-cloud mark when the primary has no mark of its own.
-/// This lets `pull_unlocked` see `Hold::Elsewhere` before it writes this device's mark.
-fn preserve_other_mark_on_primary(p: &Pair, c: &Ctx, game: &str) -> Result<()> {
+/// Best effort: a transient write failure or concurrent mark write never aborts `pull_mirrored`.
+fn preserve_other_mark_on_primary(p: &Pair, c: &Ctx, game: &str) {
     let path = c.layout.playing_path(game);
     if !matches!(p.primary.get(&path), Err(Error::NotFound(_))) {
-        return Ok(());
+        return;
     }
     let Ok((bytes, _)) = p.secondary.get(&path) else {
-        return Ok(());
+        return;
     };
     let Ok(mark) = Mark::from_json(std::str::from_utf8(&bytes).unwrap_or_default()) else {
-        return Ok(());
+        return;
     };
     if !matches!(
         presence::check(Some(&mark), c.device),
         Hold::Elsewhere { .. }
     ) {
-        return Ok(());
+        return;
     }
-    ensure_dir(p.primary, &c.layout.game_dir(game))?;
-    p.primary.put(&path, &bytes, &Precondition::Absent)?;
-    Ok(())
+    if ensure_dir(p.primary, &c.layout.game_dir(game)).is_ok() {
+        let _ = p.primary.put(&path, &bytes, &Precondition::Absent);
+    }
 }
 
 /// Catch up every game whose second cloud is behind: reconcile each, and clear the record when it

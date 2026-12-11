@@ -112,7 +112,15 @@ fn a_pull_comes_from_the_secondary_when_the_primary_is_down() {
         (out.report.sync.action, out.served_by),
         (Action::Pulled, Secondary)
     );
+    assert_eq!(out.pending, vec![Primary]);
+    assert_eq!(two.store.mirror_pending().unwrap(), vec![GAME.to_string()]);
     assert_eq!(two.saves(), "first");
+
+    b.set_reachable(false);
+    let one_offline = pull_mirrored(&pair(&a, &b), &ctx(&one, &lay, &s), None, false).unwrap();
+    assert_eq!(one_offline.report.sync.action, Action::Offline);
+    assert!(one_offline.pending.is_empty());
+    assert!(one.store.mirror_pending().unwrap().is_empty());
 }
 
 #[test]
