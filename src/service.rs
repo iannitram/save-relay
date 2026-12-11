@@ -263,6 +263,10 @@ pub struct OpenedGameSource {
     /// while save sync is set up, or the game-files account after "turn off save sync". `None`
     /// for Nextcloud (an app password does not rotate).
     pub account: Option<String>,
+    /// The second cloud's OAuth tokens, when this is a `MirrorSource`.
+    pub secondary_tokens: Option<TokenSource>,
+    /// The credential account for the second cloud's OAuth tokens.
+    pub secondary_account: Option<String>,
 }
 
 /// The game-file source (`gamefiles::GameSource`) of the service this machine is set up for:
@@ -286,6 +290,8 @@ pub fn open_game_source(
             source: Box::new(WebDav::new(&url, &config.user, password, transport)),
             tokens: None,
             account: None,
+            secondary_tokens: None,
+            secondary_account: None,
         });
     }
     let refresh = store
@@ -308,6 +314,8 @@ pub fn open_game_source(
         source,
         tokens: Some(handle),
         account: Some(token_account(service, &config.user)?),
+        secondary_tokens: None,
+        secondary_account: None,
     })
 }
 
@@ -331,6 +339,8 @@ pub fn open_game_source_from_setup(
             source: Box::new(WebDav::new(&url, &setup.user, secret, transport)),
             tokens: None,
             account: None,
+            secondary_tokens: None,
+            secondary_account: None,
         });
     }
     let client = client_for(service, clients, setup.client_kind.as_deref())?;
@@ -346,6 +356,8 @@ pub fn open_game_source_from_setup(
         source,
         tokens: Some(handle),
         account: Some(account),
+        secondary_tokens: None,
+        secondary_account: None,
     })
 }
 
@@ -388,18 +400,13 @@ fn combine(
     secondary: Option<OpenedGameSource>,
 ) -> Result<OpenedGameSource> {
     match (primary, secondary) {
-        (Some(primary), Some(secondary)) => {
-            let tokens = primary.tokens.clone().or_else(|| secondary.tokens.clone());
-            let account = primary
-                .account
-                .clone()
-                .or_else(|| secondary.account.clone());
-            Ok(OpenedGameSource {
-                source: Box::new(MirrorSources::new(primary.source, secondary.source)),
-                tokens,
-                account,
-            })
-        }
+        (Some(primary), Some(secondary)) => Ok(OpenedGameSource {
+            source: Box::new(MirrorSources::new(primary.source, secondary.source)),
+            tokens: primary.tokens,
+            account: primary.account,
+            secondary_tokens: secondary.tokens,
+            secondary_account: secondary.account,
+        }),
         (Some(primary), None) => Ok(primary),
         (None, Some(secondary)) => Ok(secondary),
         (None, None) => Err(Error::NotSetUp),
@@ -500,17 +507,30 @@ pub fn storing_game_rotation<T>(
     store: &dyn CredentialStore,
     work: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
-    let (Some(tokens), Some(account)) = (opened.tokens.as_ref(), opened.account.as_deref()) else {
-        return work();
+    let primary = opened.tokens.as_ref().zip(opened.account.as_deref());
+    let secondary = opened
+        .secondary_tokens
+        .as_ref()
+        .zip(opened.secondary_account.as_deref());
+    let result = match (primary, secondary) {
+        (Some((tokens, account)), Some((secondary, secondary_account))) => tokens
+            .storing_rotation_in(store, account, || {
+                secondary.storing_rotation_in(store, secondary_account, work)
+            }),
+        (Some((tokens, account)), None) => tokens.storing_rotation_in(store, account, work),
+        (None, Some((tokens, account))) => tokens.storing_rotation_in(store, account, work),
+        (None, None) => return work(),
     };
-    let result = tokens.storing_rotation_in(store, account, work);
-    let stored = match tokens.rotated() {
-        Some(rotated) => store.set(account, &rotated).map_err(|error| match error {
-            Error::Credentials(why) => Error::TokenNotStored(why),
-            other => Error::TokenNotStored(other.code().to_string()),
-        }),
-        None => Ok(()),
-    };
+    let stored = [primary, secondary]
+        .into_iter()
+        .flatten()
+        .try_for_each(|(tokens, account)| match tokens.rotated() {
+            Some(rotated) => store.set(account, &rotated).map_err(|error| match error {
+                Error::Credentials(why) => Error::TokenNotStored(why),
+                other => Error::TokenNotStored(other.code().to_string()),
+            }),
+            None => Ok(()),
+        });
     let value = result?;
     stored?;
     Ok(value)
