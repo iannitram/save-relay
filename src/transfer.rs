@@ -1333,7 +1333,8 @@ fn commit(mut staged: Staged, guard: Option<Guard<'_>>) -> Result<Committed> {
                 )
             } else {
                 io_err(target, e)
-            };
+            }
+            ;
             let whole = rollback(&placed, &parts, &moved, rollback_guard);
             return Err(drop_copy(&copy, whole, error));
         }
@@ -1580,18 +1581,7 @@ mod tests {
 
     impl Drop for TempDir {
         fn drop(&mut self) {
-            #[cfg(windows)]
-            if let Ok(entries) = fs::read_dir(&self.0) {
-                for entry in entries.flatten() {
-                    if let Ok(meta) = entry.metadata() {
-                        let mut perms = meta.permissions();
-                        if perms.readonly() {
-                            perms.set_readonly(false);
-                            let _ = fs::set_permissions(entry.path(), perms);
-                        }
-                    }
-                }
-            }
+            let _ = crate::gamefiles::readonly::remove_tree_writable(&self.0);
             let _ = fs::remove_dir_all(&self.0);
         }
     }
