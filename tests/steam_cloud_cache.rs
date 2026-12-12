@@ -35,9 +35,30 @@ impl Transport for Fake {
     }
 }
 
+struct ThreadTempDirs(std::cell::RefCell<Vec<std::path::PathBuf>>);
+
+impl Drop for ThreadTempDirs {
+    fn drop(&mut self) {
+        for path in self.0.borrow_mut().drain(..) {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
+thread_local! {
+    static THREAD_TEMP_DIRS: ThreadTempDirs =
+        const { ThreadTempDirs(std::cell::RefCell::new(Vec::new())) };
+}
+
 fn dirs(name: &str) -> AppDirs {
-    let path = std::env::temp_dir().join(format!("save-relay-cloud-{}-{name}", std::process::id()));
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "save-relay-cloud-{}-{}-{name}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let _ = fs::remove_dir_all(&path);
+    THREAD_TEMP_DIRS.with(|t| t.0.borrow_mut().push(path.clone()));
     AppDirs {
         config: path.join("config"),
         data: path.join("data/save-relay"),
