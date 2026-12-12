@@ -32,10 +32,17 @@ impl Transport for Router {
 }
 
 struct Machine {
+    root: PathBuf,
     store: LocalStore,
     vars: PathVars,
     creds: MemoryStore,
     transport: Arc<dyn Transport>,
+}
+
+impl Drop for Machine {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
 }
 
 fn clock() -> u64 {
@@ -48,9 +55,11 @@ fn no_browser(_url: &str) -> Result<()> {
 
 impl Machine {
     fn new(name: &str) -> Machine {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let root: PathBuf = std::env::temp_dir().join(format!(
-            "save-relay-cli-mirror-{}-{name}",
-            std::process::id()
+            "save-relay-cli-mirror-{}-{}-{name}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
@@ -65,6 +74,7 @@ impl Machine {
             data: root.join("data/save-relay"),
         });
         Machine {
+            root,
             store,
             vars,
             creds: MemoryStore::new(),
