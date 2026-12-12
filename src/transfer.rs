@@ -1333,8 +1333,7 @@ fn commit(mut staged: Staged, guard: Option<Guard<'_>>) -> Result<Committed> {
                 )
             } else {
                 io_err(target, e)
-            }
-            ;
+            };
             let whole = rollback(&placed, &parts, &moved, rollback_guard);
             return Err(drop_copy(&copy, whole, error));
         }
