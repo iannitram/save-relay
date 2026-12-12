@@ -8,10 +8,12 @@
 
 use crate::error::{Error, Result};
 use crate::layout::Layout;
+use crate::local::LocalStore;
 use crate::mirror::copy::copy_entry;
 use crate::mirror::{compare, Side, Verdict, Which};
 use crate::remote::{ensure_dir, Precondition, Remote};
 use crate::state::ServerState;
+use crate::sync::publish_state_bytes;
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -91,14 +93,27 @@ fn etag_ref(cloud: &Cloud) -> Result<&str> {
 /// the game folder, and writes the source `state.json` bytes unchanged with `Absent` (no state
 /// there) or `Match` (its own etag). A divergence copies each side's current entry to the other,
 /// then writes the same merged state (the newer side's, `revision = max + 1`) to both with each
-/// cloud's etag. A refused precondition is `Error::Changed`; entries already copied stay as
-/// harmless history.
+/// cloud's etag. On WebDAV remotes, `<game>/rev/<n>` is claimed first (#777). A refused
+/// precondition is `Error::Changed`; entries already copied stay as harmless history.
 pub fn reconcile_game(
     primary: &dyn Remote,
     secondary: &dyn Remote,
     layout: &Layout,
     game: &str,
     scratch: &Path,
+) -> Result<MirrorReport> {
+    reconcile_game_with_store(primary, secondary, layout, game, scratch, None)
+}
+
+/// `reconcile_game` with an optional `LocalStore` so `DriveClaimEvidence` is saved when a guarded
+/// `state.json` write fails with `Error::MissingDriveClaim` (#777).
+pub fn reconcile_game_with_store(
+    primary: &dyn Remote,
+    secondary: &dyn Remote,
+    layout: &Layout,
+    game: &str,
+    scratch: &Path,
+    store: Option<&LocalStore>,
 ) -> Result<MirrorReport> {
     let primary_cloud = read_cloud(primary, layout, game)?;
     let secondary_cloud = read_cloud(secondary, layout, game)?;
@@ -117,18 +132,22 @@ pub fn reconcile_game(
                 Which::Primary => (&primary_cloud, &secondary_cloud, primary, secondary),
                 Which::Secondary => (&secondary_cloud, &primary_cloud, secondary, primary),
             };
-            let entry = state_ref(from_cloud)?.entry.clone();
+            let source_state = state_ref(from_cloud)?;
+            let entry = source_state.entry.clone();
+            let target_rev = source_state.revision;
             let bytes = from_cloud.state_bytes.as_deref().ok_or_else(|| {
                 Error::StateInvalid("reconcile: the source cloud has no state".into())
             })?;
             ensure_dir(to_remote, &layout.game_dir(game))?;
             copy_entry(from_remote, to_remote, layout, game, &entry, scratch)?;
-            report.copied_entries.push(entry);
+            report.copied_entries.push(entry.clone());
             let pre = match &to_cloud.state_etag {
                 Some(etag) => Precondition::Match(etag.clone()),
                 None => Precondition::Absent,
             };
-            to_remote.put(&layout.state_path(game), bytes, &pre)?;
+            publish_state_bytes(
+                to_remote, layout, None, store, game, target_rev, &entry, bytes, &pre, false,
+            )?;
             report.state_written.push(to);
         }
         Verdict::Diverged { winner } => {
@@ -147,15 +166,39 @@ pub fn reconcile_game(
                 .revision
                 .max(state_ref(&secondary_cloud)?.revision);
             let mut merged = winner_state.clone();
-            merged.revision = highest + 1;
+            merged.revision = highest
+                .checked_add(1)
+                .ok_or_else(|| Error::StateInvalid("revision overflow".into()))?;
             let bytes = serde_json::to_vec_pretty(&merged).map_err(|error| {
                 Error::StateInvalid(format!("cannot serialize the merged state: {error}"))
             })?;
             let primary_pre = Precondition::Match(etag_ref(&primary_cloud)?.to_string());
-            primary.put(&layout.state_path(game), &bytes, &primary_pre)?;
+            publish_state_bytes(
+                primary,
+                layout,
+                None,
+                store,
+                game,
+                merged.revision,
+                &merged.entry,
+                &bytes,
+                &primary_pre,
+                false,
+            )?;
             report.state_written.push(Which::Primary);
             let secondary_pre = Precondition::Match(etag_ref(&secondary_cloud)?.to_string());
-            secondary.put(&layout.state_path(game), &bytes, &secondary_pre)?;
+            publish_state_bytes(
+                secondary,
+                layout,
+                None,
+                store,
+                game,
+                merged.revision,
+                &merged.entry,
+                &bytes,
+                &secondary_pre,
+                false,
+            )?;
             report.state_written.push(Which::Secondary);
             report.kept_loser = Some(match winner {
                 Which::Primary => secondary_entry,
