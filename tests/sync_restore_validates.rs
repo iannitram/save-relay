@@ -21,8 +21,19 @@ struct World {
     layout: Layout,
 }
 
+impl Drop for World {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
 fn world(tag: &str) -> World {
-    let root = std::env::temp_dir().join(format!("save-relay-rv-{}-{tag}", std::process::id()));
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let root = std::env::temp_dir().join(format!(
+        "save-relay-rv-{}-{}-{tag}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(root.join("saves")).unwrap();
     let manifest = Manifest::from_json(
