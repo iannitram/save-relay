@@ -13,9 +13,11 @@ publish = false
 [lib]
 name = "save_relay"
 path = "src/lib.rs"
-# `staticlib` and `cdylib` are for the C interface (feature `ffi`, `src/ffi.rs`): a game port's
-# Android or iOS app links one of them. Without the feature they hold only the Rust library.
-crate-type = ["lib", "staticlib", "cdylib"]
+# `staticlib` (`libsave_relay.a`) is for the C interface (feature `ffi`, `src/ffi.rs`): iOS links
+# it directly and Android (`scripts/android-aar.sh`) links it with the JNI shim into
+# `libsave_relay.so`. Leaving out `cdylib` avoids colliding with `save-relay.exe` on
+# `save_relay.pdb` under `x86_64-pc-windows-msvc` (#782).
+crate-type = ["lib", "staticlib"]
 
 [[bin]]
 name = "save-relay"
