@@ -83,6 +83,12 @@ struct Machine {
     remote: MemoryRemote,
 }
 
+impl Drop for Machine {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
 impl Machine {
     fn new() -> Self {
         let root = std::env::temp_dir().join(format!(
