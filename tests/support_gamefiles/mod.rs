@@ -73,11 +73,35 @@ pub fn manifest(app: &str, files: &[(&str, &[u8])]) -> Vec<u8> {
     .into_bytes()
 }
 
-/// A fresh empty folder under the system temp dir.
+struct ThreadFolders(std::cell::RefCell<Vec<PathBuf>>);
+
+impl Drop for ThreadFolders {
+    fn drop(&mut self) {
+        for path in self.0.borrow_mut().drain(..) {
+            let _ = save_relay::gamefiles::readonly::remove_tree_writable(&path);
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
+thread_local! {
+    static THREAD_FOLDERS: ThreadFolders =
+        const { ThreadFolders(std::cell::RefCell::new(Vec::new())) };
+}
+
+static NEXT_FOLDER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A fresh empty folder under the system temp dir, removed when the test thread exits.
 pub fn folder(name: &str) -> PathBuf {
-    let path = std::env::temp_dir().join(format!("sr-gf-{}-{name}", std::process::id()));
+    let path = std::env::temp_dir().join(format!(
+        "sr-gf-{}-{}-{name}",
+        std::process::id(),
+        NEXT_FOLDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let _ = save_relay::gamefiles::readonly::remove_tree_writable(&path);
     let _ = std::fs::remove_dir_all(&path);
     std::fs::create_dir_all(&path).unwrap();
+    THREAD_FOLDERS.with(|f| f.0.borrow_mut().push(path.clone()));
     path
 }
 

@@ -13,9 +13,10 @@
 //! - `ctr_fs` (console only): a title's save data or extdata archive through the FS service:
 //!   list, read, write, delete and commit.
 //! - [`skip`]: titles whose saves must not be synced.
-//! - [`sync`]: the console's sync core, first slice (#677, T12): the [`sync::SaveArchive`] and
-//!   [`sync::Console`] traits, [`sync::MemConsole`] for host tests, and
-//!   [`sync::collect_title_set`], one title's save data and extdata as the shared 3DS save set.
+//! - [`sync`]: the console's sync core (#677, #671, T12): [`sync::SaveArchive`], [`sync::Console`],
+//!   [`sync::MemConsole`], [`sync::collect_title_set`], [`sync::TitleArchives`],
+//!   [`sync::pull_title`] and [`sync::push_title`] (with `threeds::tie::resolve_conflict` and
+//!   skip-list refusal).
 //!
 //! Parts are adapted from dwalker109/cloudpoint (MIT); see `NOTICE` and each file's header.
 

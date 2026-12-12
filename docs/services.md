@@ -26,6 +26,14 @@ You can keep a second copy of prepared game files on another service and let the
 
 Save sync uses both clouds too. With a second cloud set up, `pull`, `push` and `checkpoint` run through the mirror: a push goes to both clouds, a pull comes from whichever is reachable, and a cloud that was down is recorded and caught up later. Their `--json` envelope's `data.mirror` names the cloud that served the command (`served_by`), the reconcile verdict (`verdict`) and whether the other cloud is behind (`pending`); the text form adds a `Mirror:` line. `save-relay mirror status` is the display: it reads both clouds for every game this machine knows and reports each one's verdict (`games[]`) and the games still behind (`pending[]`). `save-relay mirror sync [<game>]` retries those and reconciles the named game, or every known game, leaving `synced[]` and `pending[]`. Both mirror commands are a usage error (exit 2) naming `--mirror` when no second cloud is set up.
 
+To check that both clouds hold identical bytes or to seed an existing library onto the second cloud without removing or overwriting anything, use `mirror verify` and `mirror copy`. By default both commands inspect the configured save root and `game-files`; `--root <folder>` restricts a run to one folder. `mirror verify` streams and hashes every file on both clouds (`data`: `ok`, `files`, `bytes`, `only_primary`, `only_secondary`, `differ`), exiting 0 when all three difference lists are empty and 1 otherwise. `mirror copy` copies only files absent on the destination cloud (`--from primary` by default, or `--from secondary`), keeps any differing files untouched (`kept_different`), reads every copied file back to verify its SHA-256 (`verified`), and writes nothing under `--dry-run`. It has no `--delete`, `--force` or `--overwrite` flag.
+
+```text
+save-relay mirror copy --dry-run
+save-relay mirror copy
+save-relay mirror verify
+```
+
 `save-relay game-files publish <app-id> <os> --folder <dir> --mirror` writes the same prepared folder to the primary and then the second cloud, each with its `manifest.json` written last, so either cloud alone holds a complete, installable game. The primary is published first: its failure stops before anything goes to the second, while a failed second cloud leaves the primary complete and a re-run skips what each cloud already has. `--mirror` without a second cloud is a usage error naming the flag; without it, `publish` writes only the primary as before. The `--json` envelope's `data` gains `secondary`, the second cloud's result. See [game-file downloads](assets.md#command-line-310-485).
 
 ## Nextcloud

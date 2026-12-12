@@ -1568,12 +1568,29 @@ mod tests {
 
     const GAME: &str = "fixture";
 
-    fn folder(name: &str) -> PathBuf {
+    struct TempDir(PathBuf);
+
+    impl std::ops::Deref for TempDir {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = crate::gamefiles::readonly::remove_tree_writable(&self.0);
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn folder(name: &str) -> TempDir {
         let dir =
             std::env::temp_dir().join(format!("save-relay-transfer-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        dir
+        TempDir(dir)
     }
 
     /// Publish `files` as one history entry on `remote`; returns the entry name and its set.
@@ -1643,7 +1660,7 @@ mod tests {
         tag: &str,
         renames: Option<usize>,
         hook: impl Fn(&str, &Path) + 'static,
-    ) -> (Result<Committed>, PathBuf, PathBuf) {
+    ) -> (Result<Committed>, TempDir, TempDir) {
         guarded_pull_with(tag, renames, false, hook)
     }
 
@@ -1653,7 +1670,7 @@ mod tests {
         renames: Option<usize>,
         read_only: bool,
         hook: impl Fn(&str, &Path) + 'static,
-    ) -> (Result<Committed>, PathBuf, PathBuf) {
+    ) -> (Result<Committed>, TempDir, TempDir) {
         let remote = MemoryRemote::new();
         let (entry, wanted) = publish(&remote, tag, &[("a.sav", b"new-a"), ("b.sav", b"new-b")]);
         let saves = folder(&format!("{tag}-saves"));
@@ -1666,7 +1683,7 @@ mod tests {
         }
         let local = scan(&saves, &["**".to_string()], &[]).unwrap();
         let root = folder(&format!("{tag}-safety"));
-        let dir = saves.clone();
+        let dir = saves.to_path_buf();
         GUARD_HOOK.with(|cell| *cell.borrow_mut() = Some(Box::new(move |point| hook(point, &dir))));
         RENAMES_LEFT.with(|cell| cell.set(renames));
         let result = download_entry_guarded(
@@ -1694,7 +1711,7 @@ mod tests {
         wanted_files: &[(&str, &[u8])],
         local_files: &[(&str, &[u8])],
         hook: impl Fn(&str, &Path) + 'static,
-    ) -> (Result<Committed>, PathBuf, PathBuf) {
+    ) -> (Result<Committed>, TempDir, TempDir) {
         let remote = MemoryRemote::new();
         let (entry, wanted) = publish(&remote, tag, wanted_files);
         let saves = folder(&format!("{tag}-saves"));
@@ -1703,7 +1720,7 @@ mod tests {
         }
         let local = scan(&saves, &["**".to_string()], &[]).unwrap();
         let root = folder(&format!("{tag}-safety"));
-        let dir = saves.clone();
+        let dir = saves.to_path_buf();
         GUARD_HOOK.with(|cell| *cell.borrow_mut() = Some(Box::new(move |point| hook(point, &dir))));
         RENAMES_LEFT.with(|cell| cell.set(None));
         let result = download_entry_guarded(
@@ -1831,7 +1848,7 @@ mod tests {
             )
             .unwrap();
             let copy = prepared.copy.clone().unwrap();
-            let dir = saves.clone();
+            let dir = saves.to_path_buf();
             GUARD_HOOK.with(|cell| {
                 *cell.borrow_mut() = Some(Box::new(move |point| {
                     assert_ne!(point, "copied", "a prepared restore must not copy twice");
@@ -2191,7 +2208,7 @@ mod tests {
             assert_eq!(fs::read(saves.join("b.sav")).unwrap(), b"old-b");
             assert!(names(&root).is_empty());
 
-            let (result, saves, _) = guarded_pull_from(
+            let (result, saves, _root) = guarded_pull_from(
                 "missing-deletion",
                 &[("b.sav", b"new-b")],
                 &[("a.sav", b"old-a"), ("b.sav", b"old-b")],
@@ -2291,7 +2308,7 @@ mod tests {
         )
         .unwrap();
         let root = folder("guarded-fold-safety");
-        let dir = saves.clone();
+        let dir = saves.to_path_buf();
         let visits = std::rc::Rc::new(std::cell::Cell::new(0));
         let count = visits.clone();
         GUARD_HOOK.with(|cell| {
@@ -2342,7 +2359,7 @@ mod tests {
             parts: vec![(part, target.clone())],
             local,
             wanted,
-            saves_dir: saves.clone(),
+            saves_dir: saves.to_path_buf(),
             fold: FOLD_CASE,
         };
         let root = folder("nested-collision-safety");
@@ -2569,7 +2586,7 @@ mod tests {
         let (guarded_counts, copy, notes) = result.unwrap();
         assert!(notes.is_empty());
         let copy = copy.unwrap();
-        assert!(copy.starts_with(root));
+        assert!(copy.starts_with(&*root));
         assert_eq!(fs::read(copy.join("a.sav")).unwrap(), b"old-a");
         assert_eq!(fs::read(copy.join("b.sav")).unwrap(), b"old-b");
         let remote = MemoryRemote::new();
@@ -2716,7 +2733,7 @@ mod tests {
             &local,
         )
         .unwrap();
-        let dir = saves.clone();
+        let dir = saves.to_path_buf();
         GUARD_HOOK.with(|cell| {
             *cell.borrow_mut() = Some(Box::new(move |point| {
                 if point == "before_place" {
@@ -2779,7 +2796,7 @@ mod tests {
         let (result, saves, root) = guarded_pull_with("read-only", None, true, |_, _| {});
         let (_, copy, _) = result.unwrap();
         let copy = copy.expect("a copy is named");
-        assert!(copy.starts_with(&root));
+        assert!(copy.starts_with(&*root));
         assert_eq!(fs::read(copy.join("a.sav")).unwrap(), b"old-a");
         let kept = fs::metadata(copy.join("a.sav")).unwrap();
         assert!(!kept.permissions().readonly(), "the copy is our own file");
@@ -2990,7 +3007,7 @@ mod tests {
         fs::write(outside.join("secret"), b"outside").unwrap();
         let local = scan(&saves, &["**".to_string()], &[]).unwrap();
         let root = folder("link-before-aside-safety");
-        let dir = saves.clone();
+        let dir = saves.to_path_buf();
         let target = outside.join("secret");
         GUARD_HOOK.with(|cell| {
             *cell.borrow_mut() = Some(Box::new(move |point| {

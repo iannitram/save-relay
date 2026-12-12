@@ -241,6 +241,13 @@ struct Env {
     creds: MemoryStore,
 }
 
+impl Drop for Env {
+    fn drop(&mut self) {
+        let _ = save_relay::gamefiles::readonly::remove_tree_writable(&self.root);
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
 impl Env {
     fn new() -> Env {
         let root = std::env::temp_dir().join(format!(

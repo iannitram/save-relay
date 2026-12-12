@@ -17,15 +17,26 @@ const GAME: &str = "fixture";
 
 /// One machine: its own saves folder, its own local records and its manifest's include list.
 struct Machine {
+    root: std::path::PathBuf,
     game: Game,
     store: LocalStore,
     device: &'static str,
 }
 
+impl Drop for Machine {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
 impl Machine {
     fn new(test: &str, name: &'static str, include: &str) -> Machine {
-        let root =
-            std::env::temp_dir().join(format!("save-relay-drift-{}-{test}-{name}", process::id()));
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "save-relay-drift-{}-{}-{test}-{name}",
+            process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         let _ = fs::remove_dir_all(&root);
         let manifest = Manifest::from_json(&format!(
             r#"{{"format":1,"id":"{GAME}","name":"Fixture","saves_from":"launcher",
@@ -41,6 +52,7 @@ impl Machine {
                 config: root.join("config"),
                 data: root.join("data"),
             }),
+            root,
             device: name,
         }
     }

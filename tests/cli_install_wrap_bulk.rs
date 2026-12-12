@@ -23,10 +23,17 @@ fn steam_processes_lock() -> MutexGuard<'static, ()> {
 }
 
 struct Machine {
+    root: PathBuf,
     steam: PathBuf,
     data: PathBuf,
     config: PathBuf,
     home: PathBuf,
+}
+
+impl Drop for Machine {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
 }
 
 impl Machine {
@@ -50,6 +57,7 @@ impl Machine {
         fs::create_dir_all(&config).unwrap();
         fs::create_dir_all(&home).unwrap();
         Machine {
+            root,
             steam,
             data,
             config,

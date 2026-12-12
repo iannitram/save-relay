@@ -36,8 +36,31 @@ fn no_browser(_: &str) -> Result<()> {
 
 #[test]
 fn an_unreachable_network_keeps_the_waiting_sign_in() {
-    let root = std::env::temp_dir().join(format!("save-relay-finish-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+    struct TempDir(std::path::PathBuf);
+    impl std::ops::Deref for TempDir {
+        type Target = std::path::Path;
+        fn deref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl AsRef<std::path::Path> for TempDir {
+        fn as_ref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let root = TempDir(std::env::temp_dir().join(format!(
+        "save-relay-finish-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )));
+    let _ = std::fs::remove_dir_all(&*root);
     let vars = PathVars {
         home: root.join("home"),
         data: root.join("data"),

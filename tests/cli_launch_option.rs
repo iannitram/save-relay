@@ -24,10 +24,32 @@ fn run(root: &std::path::Path, current: &str) -> Value {
 
 #[test]
 fn launch_option_uses_the_cli_binary_and_preserves_current_option_text() {
-    let root =
-        std::env::temp_dir().join(format!("save-relay-launch-option-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
-    fs::create_dir_all(&root).unwrap();
+    struct TempDir(std::path::PathBuf);
+    impl std::ops::Deref for TempDir {
+        type Target = std::path::Path;
+        fn deref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl AsRef<std::path::Path> for TempDir {
+        fn as_ref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let root = TempDir(std::env::temp_dir().join(format!(
+        "save-relay-launch-option-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )));
+    let _ = fs::remove_dir_all(&*root);
+    fs::create_dir_all(&*root).unwrap();
 
     let existing = run(&root, "-novid %command%");
     assert_eq!(existing["ok"], true);
@@ -44,7 +66,6 @@ fn launch_option_uses_the_cli_binary_and_preserves_current_option_text() {
         .as_str()
         .unwrap()
         .ends_with("%command%"));
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

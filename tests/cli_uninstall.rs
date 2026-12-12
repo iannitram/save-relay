@@ -24,7 +24,29 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 const T0: u64 = 1_793_476_260;
 
-fn temp_root(label: &str) -> PathBuf {
+struct TempDir(PathBuf);
+
+impl std::ops::Deref for TempDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for TempDir {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn temp_root(label: &str) -> TempDir {
     let root = std::env::temp_dir().join(format!(
         "save-relay-uninstall-{label}-{}-{}",
         std::process::id(),
@@ -32,12 +54,12 @@ fn temp_root(label: &str) -> PathBuf {
     ));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
-    root
+    TempDir(root)
 }
 
 /// A made-up Steam folder with two users, each with wrapped games, and a machine around it.
 struct Machine {
-    root: PathBuf,
+    root: TempDir,
     steam: PathBuf,
 }
 
@@ -398,7 +420,7 @@ const SERVER: &str = "https://cloud.example.org";
 const USER: &str = "player";
 
 struct Forgettable {
-    root: PathBuf,
+    root: TempDir,
     store: LocalStore,
     vars: PathVars,
     creds: MemoryStore,

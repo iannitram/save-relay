@@ -8,9 +8,38 @@ use std::path::{Path, PathBuf};
 
 const SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
+struct ThreadTempDirs(std::cell::RefCell<Vec<PathBuf>>);
+
+impl Drop for ThreadTempDirs {
+    fn drop(&mut self) {
+        for base in self.0.borrow_mut().drain(..) {
+            #[cfg(unix)]
+            if let Ok(meta) = std::fs::symlink_metadata(&base) {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(
+                    &base,
+                    std::fs::Permissions::from_mode(meta.permissions().mode() | 0o700),
+                );
+            }
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+}
+
+thread_local! {
+    static THREAD_TEMP_DIRS: ThreadTempDirs =
+        const { ThreadTempDirs(std::cell::RefCell::new(Vec::new())) };
+}
+
 fn dirs(name: &str) -> AppDirs {
-    let base = std::env::temp_dir().join(format!("save-relay-local-{name}-{}", std::process::id()));
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let base = std::env::temp_dir().join(format!(
+        "save-relay-local-{name}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let _ = std::fs::remove_dir_all(&base);
+    THREAD_TEMP_DIRS.with(|t| t.0.borrow_mut().push(base.clone()));
     AppDirs {
         config: base.join("cfg").join("save-relay"),
         data: base.join("dat").join("save-relay"),

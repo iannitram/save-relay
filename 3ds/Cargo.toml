@@ -25,7 +25,8 @@ path = "src/main.rs"
 [dependencies]
 # The engine itself, with no network stack or keyring: this crate brings the Transport.
 save-relay = { path = "..", default-features = false }
-# libcurl with mbedTLS: on the console, devkitPro's 3ds-curl and 3ds-mbedtls portlibs.
+# libcurl with mbedTLS on the console (devkitPro's 3ds-curl and 3ds-mbedtls portlibs) and the
+# system libcurl on macOS (`/usr/lib/libcurl.dylib`, no OpenSSL headers).
 curl-sys = { version = "0.4", default-features = false }
 libc = "0.2"
 log = "0.4"
@@ -34,6 +35,15 @@ log = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+# Wipes outgrown and failed HTTP response buffers in `CurlTransport` (K8, #780).
+zeroize = "1"
+
+# On Linux hosts without `libcurl4-openssl-dev` / pkg-config `libcurl`, `curl-sys` compiles its
+# bundled C sources: enabling `ssl` only on Linux links OpenSSL (`libssl-dev`) so TLS options
+# (`CURLOPT_SSLVERSION`) work in host tests without pulling `openssl-sys` onto macOS or Horizon
+# (#780).
+[target.'cfg(target_os = "linux")'.dependencies]
+curl-sys = { version = "0.4", default-features = false, features = ["ssl"] }
 
 [target.'cfg(target_os = "horizon")'.dependencies]
 # libctru bindings (rust3ds, Zlib). Pinned to the commit Cloudpoint builds against.

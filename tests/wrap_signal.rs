@@ -142,11 +142,38 @@ fn signal_game() {
 
 // The tests.
 
-fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("save-relay-signal-{name}-{}", std::process::id()));
+struct Scratch(PathBuf);
+
+impl std::ops::Deref for Scratch {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for Scratch {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn scratch(name: &str) -> Scratch {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "save-relay-signal-{name}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("the scratch folder");
-    dir
+    Scratch(dir)
 }
 
 fn spawn_host(dir: &Path, slow: bool) -> Child {
@@ -219,7 +246,6 @@ fn a_termination_signal_stops_the_game_runs_the_exit_push_and_clears_the_mark() 
     );
     assert!(dir.join("pushed").exists(), "the exit push did not run");
     assert!(!dir.join("mark").exists(), "playing.json mark is still set");
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -236,7 +262,6 @@ fn sighup_is_handled_the_same_way() {
     );
     assert!(dir.join("pushed").exists(), "the exit push did not run");
     assert!(!dir.join("mark").exists(), "playing.json mark is still set");
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -258,7 +283,6 @@ fn the_first_signal_reaches_the_game() {
         process_gone(pid),
         "the game {pid} is still running after the signal"
     );
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -288,7 +312,6 @@ fn a_game_that_ignores_the_stop_is_ended_after_the_bounded_wait_before_the_push(
         process_gone(pid),
         "the game {pid} still runs after the exit push"
     );
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -316,5 +339,4 @@ fn a_second_signal_during_the_exit_push_exits_at_once_and_leaves_the_mark() {
         dir.join("mark").exists(),
         "the mark must stay for the next launch"
     );
-    let _ = fs::remove_dir_all(&dir);
 }

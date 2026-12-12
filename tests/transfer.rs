@@ -12,12 +12,38 @@ const GAME: &str = "g";
 const ENTRY: &str = "20261031T195100Z-deck";
 const BASE: &str = "save-relay/g/history/20261031T195100Z-deck";
 
-fn temp(name: &str) -> PathBuf {
-    let dir =
-        std::env::temp_dir().join(format!("save-relay-transfer-{}-{name}", std::process::id()));
+struct TempDir(PathBuf);
+
+impl std::ops::Deref for TempDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for TempDir {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn temp(name: &str) -> TempDir {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "save-relay-transfer-{}-{}-{name}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    dir
+    TempDir(dir)
 }
 
 fn layout() -> Layout {
@@ -28,7 +54,7 @@ fn scan_all(dir: &Path) -> SaveSet {
     scan(dir, &["**".to_string()], &[]).unwrap()
 }
 
-fn saves(name: &str) -> (PathBuf, SaveSet) {
+fn saves(name: &str) -> (TempDir, SaveSet) {
     let dir = temp(name);
     fs::write(dir.join("a.sav"), b"AAA").unwrap();
     fs::create_dir_all(dir.join("slots").join("one")).unwrap();
@@ -223,7 +249,10 @@ fn download_sets_mtimes() {
     )
     .unwrap();
     for file in &set.files {
-        let path = file.path.split('/').fold(dest.clone(), |p, s| p.join(s));
+        let path = file
+            .path
+            .split('/')
+            .fold(dest.to_path_buf(), |p, s| p.join(s));
         let modified = fs::metadata(path).unwrap().modified().unwrap();
         assert_eq!(modified, UNIX_EPOCH + Duration::from_secs(file.mtime));
     }

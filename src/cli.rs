@@ -21,6 +21,8 @@
 //! save-relay panel   [--port <n>] [--no-open] [--json]
 //! save-relay mirror  status [--json]
 //! save-relay mirror  sync [<game>] [--json]
+//! save-relay mirror  verify [--root <folder>] [--json]
+//! save-relay mirror  copy [--from primary|secondary] [--root <folder>] [--dry-run] [--json]
 //! save-relay setup   [--service nextcloud] --server <url> --user <name> [--device <name>] [--root <folder>] [--json]
 //!                    (reads the app password from the first line of standard input)
 //! save-relay setup   --service gdrive|dropbox [--no-browser | --finish] [--device <name>] [--root <folder>] [--json]
@@ -206,10 +208,18 @@ pub enum Command {
         game: GameArg,
     },
     GlobalStatus,
-    /// X8: `mirror status` (the second cloud's display) and `mirror sync` (catch it up).
+    /// X8, X12: `mirror status`, `mirror sync`, `mirror verify` and `mirror copy`.
     MirrorStatus,
     MirrorSync {
         game: Option<String>,
+    },
+    MirrorVerify {
+        root: Option<String>,
+    },
+    MirrorCopy {
+        from: crate::mirror::Which,
+        root: Option<String>,
+        dry_run: bool,
     },
     SignOut,
     /// `sign-out --mirror`: ends only the second cloud, leaving the primary set up.
@@ -497,7 +507,7 @@ pub fn parse(args: &[String]) -> Result<Args> {
                 Some(sub) => *sub,
                 None => {
                     return Err(Error::Usage(
-                        "mirror needs a subcommand: status or sync".into(),
+                        "mirror needs a subcommand: status, sync, verify or copy".into(),
                     ));
                 }
             };
@@ -522,9 +532,40 @@ pub fn parse(args: &[String]) -> Result<Args> {
                     };
                     Command::MirrorSync { game }
                 }
+                "verify" => {
+                    let flags = split(&args[2..], &["--root"], &[])?;
+                    require(&flags.positionals, 0, &[])?;
+                    let root = match flags.flag("--root") {
+                        Some(value) => Some(Layout::new(value)?.root().to_string()),
+                        None => None,
+                    };
+                    Command::MirrorVerify { root }
+                }
+                "copy" => {
+                    let flags = split(&args[2..], &["--from", "--root"], &["--dry-run"])?;
+                    require(&flags.positionals, 0, &[])?;
+                    let from = match flags.flag("--from") {
+                        None | Some("primary") => crate::mirror::Which::Primary,
+                        Some("secondary") => crate::mirror::Which::Secondary,
+                        Some(other) => {
+                            return Err(Error::Usage(format!(
+                                "unknown --from '{other}': use primary or secondary"
+                            )));
+                        }
+                    };
+                    let root = match flags.flag("--root") {
+                        Some(value) => Some(Layout::new(value)?.root().to_string()),
+                        None => None,
+                    };
+                    Command::MirrorCopy {
+                        from,
+                        root,
+                        dry_run: flags.has("--dry-run"),
+                    }
+                }
                 other => {
                     return Err(Error::Usage(format!(
-                        "unknown mirror subcommand '{other}': use status or sync"
+                        "unknown mirror subcommand '{other}': use status, sync, verify or copy"
                     )));
                 }
             }
@@ -1157,7 +1198,10 @@ pub fn command_name(command: &Command) -> &'static str {
         Command::Push { .. } | Command::Checkpoint { .. } => "push",
         Command::Remark { .. } => "remark",
         Command::Status { .. } | Command::GlobalStatus => "status",
-        Command::MirrorStatus | Command::MirrorSync { .. } => "mirror",
+        Command::MirrorStatus
+        | Command::MirrorSync { .. }
+        | Command::MirrorVerify { .. }
+        | Command::MirrorCopy { .. } => "mirror",
         Command::SignOut | Command::SignOutMirror => "sign-out",
         Command::SyncOff => "sync-off",
         Command::History { .. } => "history",
@@ -1220,6 +1264,8 @@ Commands:
   panel   [--port <n>] [--no-open]
   mirror  status
   mirror  sync [<game>]
+  mirror  verify [--root <folder>]
+  mirror  copy [--from primary|secondary] [--root <folder>] [--dry-run]
   game-files plan     <app-id> --dest <dir> --state <dir> [--legacy-root <root>]
   game-files download <app-id> --dest <dir> --state <dir> [--chunk <bytes>] [--retries <n>] [--legacy-root <root>]
   game-files installed <app-id> --dest <dir> --state <dir>
@@ -1792,6 +1838,12 @@ fn execute(command: Command, stdin: &mut dyn Read, cx: &Context) -> Result<Outco
         Command::GlobalStatus => global_status(cx),
         Command::MirrorStatus => mirror::status(cx),
         Command::MirrorSync { game } => mirror::sync(game, cx),
+        Command::MirrorVerify { root } => mirror::verify(root.as_deref(), cx),
+        Command::MirrorCopy {
+            from,
+            root,
+            dry_run,
+        } => mirror::copy(from, root.as_deref(), dry_run, cx),
         Command::SignOut => sign_out(cx),
         Command::SignOutMirror => sign_out_mirror(cx),
         Command::SyncOff => sync_off(cx),
@@ -1892,22 +1944,39 @@ fn wrap_command(
         Ok(target) => target,
         Err(error) => return start_unsynced(Some(&error), command),
     };
+    let mirror_config = match cx.store.load_mirror() {
+        Ok(mirror_config) => mirror_config,
+        Err(error) => return start_unsynced(Some(&error), command),
+    };
+    let scratch = if mirror_config.is_some() {
+        let dir = mirror::scratch_dir(cx);
+        if let Err(error) = std::fs::create_dir_all(&dir).map_err(Error::from) {
+            return start_unsynced(Some(&error), command);
+        }
+        Some(dir)
+    } else {
+        None
+    };
     // Set once the game has run, so a failure after it (a rotated token that cannot be stored)
     // is a note and never a second start of the game.
     let mut ran: Option<i32> = None;
     let pause = |secs: u64| std::thread::sleep(std::time::Duration::from_secs(secs));
-    let synced = with_remote(&config, cx, |remote| {
-        let engine = SyncEngine {
-            config: &config,
-            remote,
-            clock: cx.net.clock,
-            game: &target,
-            store: cx.store,
-            id: &id,
-        };
-        ran = Some(wrap::run(&engine, cx.store, command, cx.net.clock, &pause));
-        Ok(())
-    });
+    let synced =
+        mirror::with_optional_mirror(cx, &config, mirror_config.as_ref(), |remote, secondary| {
+            let engine = SyncEngine {
+                config: &config,
+                remote,
+                secondary,
+                mirror_unauthenticated: mirror_config.is_some() && secondary.is_none(),
+                scratch: scratch.as_deref(),
+                clock: cx.net.clock,
+                game: &target,
+                store: cx.store,
+                id: &id,
+            };
+            ran = Some(wrap::run(&engine, cx.store, command, cx.net.clock, &pause));
+            Ok(())
+        });
     match ran {
         Some(code) => {
             // with_remote has now attempted to save any rotated refresh token. Keep that
@@ -2012,12 +2081,15 @@ fn ludusavi_located(
     Ok((name, located))
 }
 
-/// The engine a `wrap` runs for one game: `sync::pull` and `sync::push`. Each call builds its own
-/// session with the time of that call, so the push after the game is stamped with the exit time,
-/// not the launch time.
+/// The engine a `wrap` runs for one game: `sync::pull` and `sync::push` (or `mirror::run` when a
+/// second cloud is configured, #776). Each call builds its own session with the time of that call,
+/// so the push after the game is stamped with the exit time, not the launch time.
 struct SyncEngine<'a> {
     config: &'a Config,
     remote: &'a dyn Remote,
+    secondary: Option<&'a dyn Remote>,
+    mirror_unauthenticated: bool,
+    scratch: Option<&'a Path>,
     clock: Clock,
     game: &'a Game,
     store: &'a LocalStore,
@@ -2040,10 +2112,50 @@ impl wrap::Engine for SyncEngine<'_> {
         self.id
     }
     fn pull(&self, resolve: Option<Resolve>, anyway: bool) -> Result<SyncReport> {
-        sync::pull(&self.session()?, self.game, self.store, resolve, anyway)
+        if let (Some(secondary), Some(scratch)) = (self.secondary, self.scratch) {
+            let layout = Layout::new(&self.config.root)?;
+            let pair = run::Pair {
+                primary: self.remote,
+                secondary,
+            };
+            let ctx = run::Ctx {
+                layout: &layout,
+                device: &self.config.device,
+                now: (self.clock)(),
+                game: self.game,
+                store: self.store,
+                scratch,
+            };
+            return Ok(run::pull_mirrored(&pair, &ctx, resolve, anyway)?.report);
+        }
+        let report = sync::pull(&self.session()?, self.game, self.store, resolve, anyway)?;
+        if self.mirror_unauthenticated {
+            let _ = self.store.mark_mirror_pending(self.id);
+        }
+        Ok(report)
     }
     fn push(&self, resolve: Option<Resolve>) -> Result<SyncReport> {
-        sync::push(&self.session()?, self.game, self.store, resolve)
+        if let (Some(secondary), Some(scratch)) = (self.secondary, self.scratch) {
+            let layout = Layout::new(&self.config.root)?;
+            let pair = run::Pair {
+                primary: self.remote,
+                secondary,
+            };
+            let ctx = run::Ctx {
+                layout: &layout,
+                device: &self.config.device,
+                now: (self.clock)(),
+                game: self.game,
+                store: self.store,
+                scratch,
+            };
+            return Ok(run::push_mirrored(&pair, &ctx, resolve)?.report);
+        }
+        let report = sync::push(&self.session()?, self.game, self.store, resolve)?;
+        if self.mirror_unauthenticated {
+            let _ = self.store.mark_mirror_pending(self.id);
+        }
+        Ok(report)
     }
 }
 
@@ -2134,31 +2246,44 @@ fn sync_command(
     let game = load_game(arg, cx)?;
     let mirror_config = cx.store.load_mirror()?;
     let (report, mirror_summary) = match &mirror_config {
-        // X8: with a second cloud, the command runs through the mirror (X7) and its envelope
-        // says what the mirror did.
+        // X8, #776: with a second cloud, run through the mirror (X7), or degrade gracefully to
+        // the primary when the second cloud has no usable stored credential.
         Some(mirror_config) => {
             let layout = Layout::new(&config.root)?;
             let scratch = mirror::scratch_dir(cx);
             std::fs::create_dir_all(&scratch)?;
-            let mirrored =
-                mirror::with_mirror(cx, &config, mirror_config, |primary, secondary| {
-                    let pair = run::Pair { primary, secondary };
-                    let ctx = run::Ctx {
-                        layout: &layout,
-                        device: &config.device,
-                        now: cx.now,
-                        game: &game,
-                        store: cx.store,
-                        scratch: &scratch,
-                    };
-                    match command {
-                        "pull" => run::pull_mirrored(&pair, &ctx, resolve, anyway),
-                        "checkpoint" => run::checkpoint_mirrored(&pair, &ctx, resolve),
-                        _ => run::push_mirrored(&pair, &ctx, resolve),
+            mirror::with_optional_mirror(cx, &config, Some(mirror_config), |primary, secondary| {
+                match secondary {
+                    Some(secondary) => {
+                        let pair = run::Pair { primary, secondary };
+                        let ctx = run::Ctx {
+                            layout: &layout,
+                            device: &config.device,
+                            now: cx.now,
+                            game: &game,
+                            store: cx.store,
+                            scratch: &scratch,
+                        };
+                        let mirrored = match command {
+                            "pull" => run::pull_mirrored(&pair, &ctx, resolve, anyway)?,
+                            "checkpoint" => run::checkpoint_mirrored(&pair, &ctx, resolve)?,
+                            _ => run::push_mirrored(&pair, &ctx, resolve)?,
+                        };
+                        let summary = mirror::MirrorSummary::new(&mirrored);
+                        Ok((mirrored.report, Some(summary)))
                     }
-                })?;
-            let summary = mirror::MirrorSummary::new(&mirrored);
-            (mirrored.report, Some(summary))
+                    None => {
+                        let s = session(&config, primary, cx)?;
+                        let report = match command {
+                            "pull" => sync::pull(&s, &game, cx.store, resolve, anyway)?,
+                            "checkpoint" => sync::checkpoint(&s, &game, cx.store, resolve)?,
+                            _ => sync::push(&s, &game, cx.store, resolve)?,
+                        };
+                        let _ = cx.store.mark_mirror_pending(&game.manifest.id);
+                        Ok((report, Some(mirror::MirrorSummary::primary_pending())))
+                    }
+                }
+            })?
         }
         None => {
             let report = with_remote(&config, cx, |remote| {
@@ -2194,10 +2319,21 @@ fn sync_command(
 /// game id alone is used; when the mark-waiting flag is not set `sync::remark` touches no server.
 fn remark_command(game: &str, cx: &Context) -> Result<Outcome> {
     let config = load_config(cx)?;
-    let result = with_remote(&config, cx, |remote| {
-        let s = session(&config, remote, cx)?;
-        sync::remark(&s, game, cx.store)
-    })?;
+    let mirror_config = cx.store.load_mirror()?;
+    let layout = Layout::new(&config.root)?;
+    let result =
+        mirror::with_optional_mirror(cx, &config, mirror_config.as_ref(), |primary, secondary| {
+            match secondary {
+                Some(secondary) => {
+                    let pair = run::Pair { primary, secondary };
+                    run::remark_mirrored(&pair, &layout, &config.device, cx.now, game, cx.store)
+                }
+                None => {
+                    let s = session(&config, primary, cx)?;
+                    sync::remark(&s, game, cx.store)
+                }
+            }
+        })?;
     let data = api::RemarkData {
         outcome: match result {
             sync::RemarkOutcome::NotWaiting => api::RemarkOutcome::NothingToDo,
@@ -2262,10 +2398,25 @@ fn status(arg: &GameArg, cx: &Context) -> Result<Outcome> {
     let config = load_config(cx)?;
     let game = load_game(arg, cx)?;
     let service = Service::from_server(&config.server)?;
-    let mut data = with_remote(&config, cx, |remote| {
-        let s = session(&config, remote, cx)?;
-        sync::status(&s, &game, cx.store)
-    })?;
+    let mirror_cfg = cx.store.load_mirror()?;
+    let mut data =
+        mirror::with_optional_mirror(cx, &config, mirror_cfg.as_ref(), |primary, secondary| {
+            let s_primary = session(&config, primary, cx)?;
+            let primary_status = sync::status(&s_primary, &game, cx.store)?;
+            if primary_status.reachable {
+                return Ok(primary_status);
+            }
+            let Some(secondary) = secondary else {
+                return Ok(primary_status);
+            };
+            let s_secondary = session(&config, secondary, cx)?;
+            match sync::status(&s_secondary, &game, cx.store) {
+                Ok(sec_status) if sec_status.reachable => Ok(sec_status),
+                Ok(_) => Ok(primary_status),
+                Err(error) if mirror::secondary_cred_unavailable(&error) => Ok(primary_status),
+                Err(error) => Err(error),
+            }
+        })?;
     data.service = service.key().to_string();
     let mirror = mirror_status(cx)?;
     let mut text = format!("Service: {}", service.label());
@@ -2292,10 +2443,21 @@ fn status(arg: &GameArg, cx: &Context) -> Result<Outcome> {
 
 fn history(game: &str, cx: &Context) -> Result<Outcome> {
     let config = load_config(cx)?;
-    let data = with_remote(&config, cx, |remote| {
-        let s = session(&config, remote, cx)?;
-        sync::history(&s, game)
-    })?;
+    let mirror_cfg = cx.store.load_mirror()?;
+    let data =
+        mirror::with_optional_mirror(cx, &config, mirror_cfg.as_ref(), |primary, secondary| {
+            let s = session(&config, primary, cx)?;
+            match sync::history(&s, game) {
+                Err(primary_err @ Error::Unreachable(_)) => match secondary {
+                    Some(sec) => match sync::history(&session(&config, sec, cx)?, game) {
+                        Err(err) if mirror::secondary_cred_unavailable(&err) => Err(primary_err),
+                        other => other,
+                    },
+                    None => Err(primary_err),
+                },
+                other => other,
+            }
+        })?;
     let text = history_text(&data);
     Ok(outcome("history", &data, text, 0))
 }
@@ -2367,10 +2529,40 @@ fn repair_command(
 fn restore(arg: &GameArg, entry: &str, cx: &Context) -> Result<Outcome> {
     let config = load_config(cx)?;
     let game = load_game(arg, cx)?;
-    let data = with_remote(&config, cx, |remote| {
-        let s = session(&config, remote, cx)?;
-        sync::restore(&s, &game, cx.store, entry)
-    })?;
+    let mirror_cfg = cx.store.load_mirror()?;
+    let data = match &mirror_cfg {
+        Some(mirror_cfg) => {
+            let layout = Layout::new(&config.root)?;
+            let scratch = mirror::scratch_dir(cx);
+            std::fs::create_dir_all(&scratch)?;
+            mirror::with_optional_mirror(cx, &config, Some(mirror_cfg), |primary, secondary| {
+                match secondary {
+                    Some(secondary) => {
+                        let pair = run::Pair { primary, secondary };
+                        let ctx = run::Ctx {
+                            layout: &layout,
+                            device: &config.device,
+                            now: cx.now,
+                            game: &game,
+                            store: cx.store,
+                            scratch: &scratch,
+                        };
+                        Ok(run::restore_mirrored(&pair, &ctx, entry)?.report)
+                    }
+                    None => {
+                        let s = session(&config, primary, cx)?;
+                        let restored = sync::restore(&s, &game, cx.store, entry)?;
+                        let _ = cx.store.mark_mirror_pending(&game.manifest.id);
+                        Ok(restored)
+                    }
+                }
+            })?
+        }
+        None => with_remote(&config, cx, |remote| {
+            let s = session(&config, remote, cx)?;
+            sync::restore(&s, &game, cx.store, entry)
+        })?,
+    };
     let mut text = data.message.clone();
     if let Some(backup) = &data.backup {
         text.push_str(&format!(
@@ -2387,10 +2579,31 @@ fn picture_command(
     cx: &Context,
 ) -> Result<Outcome> {
     let config = load_config(cx)?;
-    let data = with_remote(&config, cx, |remote| {
-        let s = session(&config, remote, cx)?;
-        sync::picture(&s, game, entry, out)
-    })?;
+    let mirror_cfg = cx.store.load_mirror()?;
+    let data =
+        mirror::with_optional_mirror(cx, &config, mirror_cfg.as_ref(), |primary, secondary| {
+            let s = session(&config, primary, cx)?;
+            match sync::picture(&s, game, entry, out) {
+                Err(primary_err @ (Error::Unreachable(_) | Error::NotFound(_))) => {
+                    match secondary {
+                        Some(sec) => {
+                            match sync::picture(&session(&config, sec, cx)?, game, entry, out) {
+                                Ok(pic) => Ok(pic),
+                                Err(sec_err)
+                                    if mirror::secondary_cred_unavailable(&sec_err)
+                                        || matches!(primary_err, Error::NotFound(_)) =>
+                                {
+                                    Err(primary_err)
+                                }
+                                Err(sec_err) => Err(sec_err),
+                            }
+                        }
+                        None => Err(primary_err),
+                    }
+                }
+                other => other,
+            }
+        })?;
     let text = format!("Saved the picture of {entry} to {}.", data.path);
     Ok(outcome("picture", &data, text, 0))
 }
@@ -2398,10 +2611,21 @@ fn picture_command(
 fn where_command(cx: &Context) -> Result<Outcome> {
     let config = load_config(cx)?;
     let games = cx.store.list_games()?;
-    let mut data = with_remote(&config, cx, |remote| {
-        let s = session(&config, remote, cx)?;
-        sync::where_open(&s, &games)
-    })?;
+    let mirror_cfg = cx.store.load_mirror()?;
+    let mut data =
+        mirror::with_optional_mirror(cx, &config, mirror_cfg.as_ref(), |primary, secondary| {
+            let s = session(&config, primary, cx)?;
+            match sync::where_open(&s, &games) {
+                Err(primary_err @ Error::Unreachable(_)) => match secondary {
+                    Some(sec) => match sync::where_open(&session(&config, sec, cx)?, &games) {
+                        Err(err) if mirror::secondary_cred_unavailable(&err) => Err(primary_err),
+                        other => other,
+                    },
+                    None => Err(primary_err),
+                },
+                other => other,
+            }
+        })?;
     // K6: the safety copies are this machine's, so they are read here, not from the server;
     // best effort: an unreadable safety folder lists none.
     for row in &mut data.games {
@@ -2462,10 +2686,40 @@ fn answer_command(game: &str, answer: Answer, cx: &Context) -> Result<Outcome> {
         Answer::PlayAnyway => (None, true),
         Answer::Wait => (None, false),
     };
-    let report = with_remote(&config, cx, |remote| {
-        let s = session(&config, remote, cx)?;
-        sync::pull(&s, &game_data, cx.store, resolve, anyway)
-    })?;
+    let mirror_cfg = cx.store.load_mirror()?;
+    let report = match &mirror_cfg {
+        Some(mirror_cfg) => {
+            let layout = Layout::new(&config.root)?;
+            let scratch = mirror::scratch_dir(cx);
+            std::fs::create_dir_all(&scratch)?;
+            mirror::with_optional_mirror(cx, &config, Some(mirror_cfg), |primary, secondary| {
+                match secondary {
+                    Some(secondary) => {
+                        let pair = run::Pair { primary, secondary };
+                        let ctx = run::Ctx {
+                            layout: &layout,
+                            device: &config.device,
+                            now: cx.now,
+                            game: &game_data,
+                            store: cx.store,
+                            scratch: &scratch,
+                        };
+                        Ok(run::pull_mirrored(&pair, &ctx, resolve, anyway)?.report)
+                    }
+                    None => {
+                        let s = session(&config, primary, cx)?;
+                        let r = sync::pull(&s, &game_data, cx.store, resolve, anyway)?;
+                        let _ = cx.store.mark_mirror_pending(&game_data.manifest.id);
+                        Ok(r)
+                    }
+                }
+            })?
+        }
+        None => with_remote(&config, cx, |remote| {
+            let s = session(&config, remote, cx)?;
+            sync::pull(&s, &game_data, cx.store, resolve, anyway)
+        })?,
+    };
     let message = if let Some(pending) = wrap::choice_for(game, &report, cx.now) {
         cx.store.save_pending(&pending)?;
         format!(

@@ -7,11 +7,42 @@ use save_relay::remote::MemoryRemote;
 use save_relay::sync::{history, pull, push, restore, Game, Session};
 use std::fs;
 
+struct TempDir(std::path::PathBuf);
+
+impl std::ops::Deref for TempDir {
+    type Target = std::path::Path;
+
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl AsRef<std::path::Path> for TempDir {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn temp_root(label: &str) -> TempDir {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let root = std::env::temp_dir().join(format!(
+        "save-relay-{label}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&root);
+    TempDir(root)
+}
+
 #[test]
 fn shared_prefixes_keep_games_slots_and_history_isolated() {
-    let root =
-        std::env::temp_dir().join(format!("save-relay-shared-layout-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
+    let root = temp_root("shared-layout");
     let saves = root.join("savedata/1/title");
     fs::create_dir_all(&saves).unwrap();
     let store = LocalStore::new(AppDirs {
@@ -97,14 +128,11 @@ fn shared_prefixes_keep_games_slots_and_history_isolated() {
     assert_eq!(read("SAVEDATA03/progress.dat"), "game 3 v1");
     assert_eq!(read("where.json"), "local metadata");
     assert_eq!(read("SAVEDATA01/cache.tmp"), "local temp");
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
 fn strict_scope_refuses_broad_current_and_historical_records_without_writes() {
-    let root =
-        std::env::temp_dir().join(format!("save-relay-strict-history-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
+    let root = temp_root("strict-history");
     let saves = root.join("saves");
     fs::create_dir_all(saves.join("SAVEDATA01")).unwrap();
     fs::create_dir_all(saves.join("SAVEDATA02")).unwrap();
@@ -181,7 +209,6 @@ fn strict_scope_refuses_broad_current_and_historical_records_without_writes() {
         fs::read_to_string(saves.join("SAVEDATA01/cache.tmp")).unwrap(),
         "temporary"
     );
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

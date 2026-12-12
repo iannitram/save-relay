@@ -10,10 +10,38 @@ use save_relay::mirror::Which::{Primary, Secondary};
 use save_relay::remote::{MemoryRemote, Remote};
 use std::path::{Path, PathBuf};
 
-fn scratch() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("save-relay-run-{}", std::process::id()));
+struct Scratch(PathBuf);
+
+impl std::ops::Deref for Scratch {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for Scratch {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn scratch() -> Scratch {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "save-relay-run-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    dir
+    Scratch(dir)
 }
 
 fn ctx<'a>(m: &'a Machine, lay: &'a Layout, scratch: &'a Path) -> Ctx<'a> {

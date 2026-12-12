@@ -391,8 +391,31 @@ fn the_manifest_is_one_fixed_shape() {
 
 #[test]
 fn the_engine_refuses_a_3ds_save_set_outside_the_contract() {
-    let root = std::env::temp_dir().join(format!("save-relay-3ds-layout-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
+    struct TempDir(std::path::PathBuf);
+    impl std::ops::Deref for TempDir {
+        type Target = std::path::Path;
+        fn deref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl AsRef<std::path::Path> for TempDir {
+        fn as_ref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let root = TempDir(std::env::temp_dir().join(format!(
+        "save-relay-3ds-layout-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )));
+    let _ = fs::remove_dir_all(&*root);
     let saves = root.join("staging");
     let other_saves = root.join("other-staging");
     let write = |dir: &std::path::Path, p: &str, b: &str| {
@@ -516,7 +539,6 @@ fn the_engine_refuses_a_3ds_save_set_outside_the_contract() {
         status(&session(1700), &game(&other_saves), &store("b")),
         Err(Error::StateInvalid(_))
     ));
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

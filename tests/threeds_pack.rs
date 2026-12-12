@@ -1,15 +1,42 @@
 //! Cutting a CIA into pieces a cloud and the console can handle (X18): `save-relay` splits the
 //! file, hashes each piece and writes `install.json`, which the console's install core reads.
-//! Synthetic bytes only: a header-sized prefix and a counting pattern, never a real title.
+//! Synthetic bytes only: a minimal CIA header + TMD prefix and a counting pattern, never a real
+//! title.
 use save_relay::gamefiles::manifest::Manifest;
-use save_relay::threeds::pack::{pack, PackOptions, MAX_PIECE_BYTES};
+use save_relay::threeds::pack::{pack, pack_reader, PackOptions, MAX_PIECE_BYTES};
 use save_relay::Error;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::path::PathBuf;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
 
 const TITLE: u64 = 0x0004_0000_e012_3400;
+const OTHER_TITLE: u64 = 0x0004_0000_e099_8800;
+
+/// Offsets inside [`synthetic_cia_bytes`]: 64-byte aligned header (`0x20`), cert chain (`0x40`),
+/// ticket (`0x40`), then a TMD at `0xC0` with RSA-2048 SHA-256 signature type `0x0001_0004`
+/// (`0x13C` signature block) and big-endian title id at `0xC0 + 4 + 0x13C + 0x4C = 0x24C`.
+const TMD_START: usize = 0xC0;
+const TMD_TITLE_ID_AT: usize = 0x24C;
+const MIN_SYNTHETIC_CIA_LEN: usize = TMD_TITLE_ID_AT + 8;
+
+struct TempDir(PathBuf);
+
+impl Deref for TempDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 
 fn sha(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
@@ -18,17 +45,31 @@ fn sha(bytes: &[u8]) -> String {
         .collect()
 }
 
-fn dir(name: &str) -> PathBuf {
+fn dir(name: &str) -> TempDir {
     let d = std::env::temp_dir().join(format!("save-relay-pack-{}-{name}", std::process::id()));
     let _ = fs::remove_dir_all(&d);
     fs::create_dir_all(&d).unwrap();
-    d
+    TempDir(d)
 }
 
-/// A CIA-shaped file: the header size field (0x2020, little endian) then a counting pattern.
-fn fake_cia(d: &std::path::Path, len: usize) -> (PathBuf, Vec<u8>) {
+fn synthetic_cia_bytes(title_id: u64, len: usize) -> Vec<u8> {
+    assert!(
+        len >= MIN_SYNTHETIC_CIA_LEN,
+        "synthetic CIA needs at least {MIN_SYNTHETIC_CIA_LEN} bytes, got {len}"
+    );
     let mut bytes: Vec<u8> = (0..len).map(|i| (i % 253) as u8).collect();
-    bytes[..4].copy_from_slice(&0x2020u32.to_le_bytes());
+    bytes[..MIN_SYNTHETIC_CIA_LEN].fill(0);
+    bytes[0..4].copy_from_slice(&0x20u32.to_le_bytes());
+    bytes[8..12].copy_from_slice(&0x40u32.to_le_bytes());
+    bytes[12..16].copy_from_slice(&0x40u32.to_le_bytes());
+    bytes[TMD_START..TMD_START + 4].copy_from_slice(&0x0001_0004u32.to_be_bytes());
+    bytes[TMD_TITLE_ID_AT..TMD_TITLE_ID_AT + 8].copy_from_slice(&title_id.to_be_bytes());
+    bytes
+}
+
+/// A synthetic CIA embedding [`TITLE`] in its TMD, followed by a deterministic counting pattern.
+fn fake_cia(d: &Path, len: usize) -> (PathBuf, Vec<u8>) {
+    let bytes = synthetic_cia_bytes(TITLE, len);
     let path = d.join("input.cia");
     fs::write(&path, &bytes).unwrap();
     (path, bytes)
@@ -141,6 +182,191 @@ fn a_refused_input_writes_nothing() {
             "{why}: wrote something"
         );
     }
+}
+
+#[test]
+fn a_mismatched_title_id_is_refused_and_writes_nothing() {
+    let d = dir("mismatch");
+    let (cia, _) = fake_cia(&d, 2000);
+    let out = d.join("out");
+    let wrong = PackOptions {
+        title_id: OTHER_TITLE,
+        ..opts(1000)
+    };
+    let err = pack(&cia, &out, &wrong).unwrap_err();
+    let Error::Usage(msg) = err else {
+        panic!("expected Error::Usage, got {err:?}");
+    };
+    assert!(
+        msg.contains(&format!("{TITLE:016x}")) && msg.contains(&format!("{OTHER_TITLE:016x}")),
+        "message must name both embedded and expected title ids: {msg}"
+    );
+    assert!(!out.exists(), "must write nothing on mismatched title id");
+}
+
+#[test]
+fn a_truncated_or_corrupt_tmd_is_refused_and_writes_nothing() {
+    let d = dir("bad-tmd");
+    let valid = synthetic_cia_bytes(TITLE, 2000);
+
+    let truncated = d.join("truncated.cia");
+    fs::write(&truncated, &valid[..TMD_TITLE_ID_AT + 4]).unwrap();
+
+    let short = d.join("short.cia");
+    fs::write(&short, &valid[..0x80]).unwrap();
+
+    let mut corrupt_bytes = valid;
+    corrupt_bytes[TMD_START..TMD_START + 4].copy_from_slice(&0xDEAD_BEEFu32.to_be_bytes());
+    let corrupt = d.join("corrupt.cia");
+    fs::write(&corrupt, &corrupt_bytes).unwrap();
+
+    for (path, label) in [
+        (&truncated, "truncated-tmd"),
+        (&short, "short-before-tmd"),
+        (&corrupt, "corrupt-sig-type"),
+    ] {
+        let out = d.join(format!("out-{label}"));
+        let err = pack(path, &out, &opts(1000)).unwrap_err();
+        assert!(
+            matches!(err, Error::Usage(_)),
+            "{label}: expected Error::Usage, got {err:?}"
+        );
+        assert!(!out.exists(), "{label}: must not create output folder");
+    }
+}
+
+/// Serves a valid synthetic CIA during the prefix check, then after `SeekFrom::Start(0)` serves
+/// `fail_at` bytes (enough to finish `title.cia.000` and start `title.cia.001`) before failing
+/// either with a read `io::Error` or an unexpected premature EOF.
+struct MidPackFailure {
+    bytes: Vec<u8>,
+    pos: usize,
+    rewound: bool,
+    fail_at: usize,
+    eof_instead_of_err: bool,
+    watch_piece_0: PathBuf,
+    saw_piece_0_on_disk: bool,
+}
+
+impl Read for MidPackFailure {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.rewound && self.pos >= self.fail_at {
+            self.saw_piece_0_on_disk = self.watch_piece_0.is_file();
+            if self.eof_instead_of_err {
+                return Ok(0);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "simulated mid-pack read error",
+            ));
+        }
+        let cap = if self.rewound {
+            (self.fail_at - self.pos).min(buf.len())
+        } else {
+            (self.bytes.len() - self.pos).min(buf.len())
+        };
+        if cap == 0 {
+            return Ok(0);
+        }
+        buf[..cap].copy_from_slice(&self.bytes[self.pos..self.pos + cap]);
+        self.pos += cap;
+        Ok(cap)
+    }
+}
+
+impl Seek for MidPackFailure {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        match pos {
+            SeekFrom::Start(0) => {
+                self.pos = 0;
+                self.rewound = true;
+                Ok(0)
+            }
+            _ => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "unexpected seek",
+            )),
+        }
+    }
+}
+
+#[test]
+fn mid_pack_io_error_cleans_up_partial_pieces_and_writes_no_install_json() {
+    let d = dir("cleanup");
+    let bytes = synthetic_cia_bytes(TITLE, 2500);
+    let total = bytes.len() as u64;
+    let label = d.join("stream.cia");
+
+    // Case 1: fresh output folder created by `pack` is removed completely along with `title.cia.000`.
+    let fresh_out = d.join("fresh").join("nested-out");
+    let mut reader = MidPackFailure {
+        bytes: bytes.clone(),
+        pos: 0,
+        rewound: false,
+        fail_at: 1200,
+        eof_instead_of_err: false,
+        watch_piece_0: fresh_out.join("title.cia.000"),
+        saw_piece_0_on_disk: false,
+    };
+    let err = pack_reader(&mut reader, total, &label, &fresh_out, &opts(1000)).unwrap_err();
+    assert!(
+        matches!(err, Error::Io(_)),
+        "expected Error::Io, got {err:?}"
+    );
+    assert!(
+        reader.saw_piece_0_on_disk,
+        "title.cia.000 must have existed before the mid-pack error triggered cleanup"
+    );
+    assert!(!fresh_out.join("title.cia.000").exists());
+    assert!(!fresh_out.join("title.cia.001").exists());
+    assert!(!fresh_out.join("install.json").exists());
+    assert!(
+        !d.join("fresh").exists(),
+        "newly created output directories must be removed on failure"
+    );
+
+    // Case 2: pre-existing empty output folder stays existing and empty after cleanup.
+    let existing_out = d.join("existing-out");
+    fs::create_dir_all(&existing_out).unwrap();
+    let mut reader = MidPackFailure {
+        bytes: bytes.clone(),
+        pos: 0,
+        rewound: false,
+        fail_at: 1200,
+        eof_instead_of_err: false,
+        watch_piece_0: existing_out.join("title.cia.000"),
+        saw_piece_0_on_disk: false,
+    };
+    let err = pack_reader(&mut reader, total, &label, &existing_out, &opts(1000)).unwrap_err();
+    assert!(
+        matches!(err, Error::Io(_)),
+        "expected Error::Io, got {err:?}"
+    );
+    assert!(reader.saw_piece_0_on_disk);
+    assert!(existing_out.is_dir(), "pre-existing folder must remain");
+    assert!(
+        fs::read_dir(&existing_out).unwrap().next().is_none(),
+        "pre-existing folder must be left completely empty"
+    );
+
+    // Case 3: unexpected premature EOF mid-stream is also an I/O error and cleans up partial pieces.
+    let eof_out = d.join("eof-out");
+    let mut eof_reader = MidPackFailure {
+        bytes,
+        pos: 0,
+        rewound: false,
+        fail_at: 1200,
+        eof_instead_of_err: true,
+        watch_piece_0: eof_out.join("title.cia.000"),
+        saw_piece_0_on_disk: false,
+    };
+    let err = pack_reader(&mut eof_reader, total, &label, &eof_out, &opts(1000)).unwrap_err();
+    assert!(
+        matches!(err, Error::Io(_)),
+        "premature EOF must return Error::Io, got {err:?}"
+    );
+    assert!(eof_reader.saw_piece_0_on_disk);
+    assert!(!eof_out.exists());
 }
 
 #[test]

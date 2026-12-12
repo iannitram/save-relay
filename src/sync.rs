@@ -777,13 +777,29 @@ pub fn remark(s: &Session, game: &str, store: &LocalStore) -> Result<RemarkOutco
         return Ok(RemarkOutcome::NotWaiting);
     }
     let revision_read = store.load_last(game)?.map(|last| last.revision);
-    let hold = keep_or_write_mark(s, store, game, revision_read)?;
+    let outcome = remark_on_unlocked(s, game, store, revision_read)?;
     store.clear_mark_waiting(game)?;
-    Ok(match hold {
+    Ok(outcome)
+}
+
+/// Settle a waiting open-elsewhere mark on one cloud while the caller holds the game's lock
+/// (#776). Does not clear `mark_waiting` so `mirror::run::remark_mirrored` can try both clouds.
+pub(crate) fn remark_on_unlocked(
+    s: &Session,
+    game: &str,
+    store: &LocalStore,
+    revision_read: Option<u64>,
+) -> Result<RemarkOutcome> {
+    Ok(match keep_or_write_mark(s, store, game, revision_read)? {
         MarkHold::Kept => RemarkOutcome::Kept,
         MarkHold::Elsewhere => RemarkOutcome::Elsewhere,
         MarkHold::MovedOn => RemarkOutcome::MovedOn,
     })
+}
+
+/// Remove this device's own `playing.json` on a best-effort basis when another cloud moved on.
+pub(crate) fn clear_own_mark_best_effort(s: &Session, game: &str) {
+    let _ = clear_mark(s, game);
 }
 
 /// What happened to this machine's open-elsewhere mark in a delayed write (#490).
@@ -1007,17 +1023,49 @@ fn write_state(
     next: &ServerState,
     pre: &Precondition,
 ) -> Result<()> {
+    publish_state_bytes(
+        s.remote,
+        &s.layout,
+        Some(&s.device),
+        store,
+        id,
+        revision,
+        entry,
+        next.to_json().as_bytes(),
+        pre,
+        true,
+    )
+}
+
+/// Guarded `state.json` publication shared by `write_state` and `mirror::reconcile` (#777):
+/// claims `rev/<revision>` naming `entry` when `remote.needs_rev_marker()` is true, puts `bytes`
+/// to `state.json` with `pre`, records `DriveClaimEvidence` on `Error::MissingDriveClaim`, removes
+/// `history/<entry>` on a confirmed refusal only when `drop_entry_on_refusal` is true (a fresh
+/// push/restore upload, never a copied or already-held mirror history entry), releases its own
+/// `rev/<revision>` claim when the state write fails, and moves back a set-aside entry on WebDAV.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn publish_state_bytes(
+    remote: &dyn Remote,
+    layout: &Layout,
+    own_device: Option<&str>,
+    store: Option<&LocalStore>,
+    id: &str,
+    revision: u64,
+    entry: &str,
+    bytes: &[u8],
+    pre: &Precondition,
+    drop_entry_on_refusal: bool,
+) -> Result<()> {
     let name = revision.to_string();
-    if let Err(error) = claim_revision(s, id, &name, entry) {
-        if matches!(error, Error::Changed | Error::MissingDriveClaim { .. }) {
-            let _ = s.remote.delete(&s.layout.entry_dir(id, entry));
+    if let Err(error) = claim_revision(remote, layout, own_device, id, &name, entry) {
+        if drop_entry_on_refusal
+            && matches!(error, Error::Changed | Error::MissingDriveClaim { .. })
+        {
+            let _ = remote.delete(&layout.entry_dir(id, entry));
         }
         return Err(error);
     }
-    if let Err(error) = s
-        .remote
-        .put(&s.layout.state_path(id), next.to_json().as_bytes(), pre)
-    {
+    if let Err(error) = remote.put(&layout.state_path(id), bytes, pre) {
         if let Error::MissingDriveClaim {
             path,
             file_id,
@@ -1038,24 +1086,28 @@ fn write_state(
                 );
             }
         }
-        if matches!(error, Error::Changed | Error::MissingDriveClaim { .. }) {
-            let _ = s.remote.delete(&s.layout.entry_dir(id, entry));
+        if drop_entry_on_refusal
+            && matches!(error, Error::Changed | Error::MissingDriveClaim { .. })
+        {
+            let _ = remote.delete(&layout.entry_dir(id, entry));
         }
-        if s.remote.needs_rev_marker() && claim_body(s, id, &name).as_deref() == Some(entry) {
-            let _ = s.remote.delete(&s.layout.rev_path(id, &name));
+        if remote.needs_rev_marker()
+            && claim_body(remote, layout, id, &name).as_deref() == Some(entry)
+        {
+            let _ = remote.delete(&layout.rev_path(id, &name));
         }
         return Err(error);
     }
-    if s.remote.needs_rev_marker() {
-        restore_set_aside_entry(s, id, revision, entry)?;
+    if remote.needs_rev_marker() {
+        restore_set_aside_entry(remote, layout, id, revision, entry)?;
     }
     Ok(())
 }
 
 /// The body of `rev/<name>` (the entry it names), when it can be read.
-fn claim_body(s: &Session, id: &str, name: &str) -> Option<String> {
-    s.remote
-        .get(&s.layout.rev_path(id, name))
+fn claim_body(remote: &dyn Remote, layout: &Layout, id: &str, name: &str) -> Option<String> {
+    remote
+        .get(&layout.rev_path(id, name))
         .ok()
         .and_then(|(bytes, _)| String::from_utf8(bytes).ok())
 }
@@ -1064,12 +1116,23 @@ fn claim_body(s: &Session, id: &str, name: &str) -> Option<String> {
 /// was paused (S2). `repair` checks `state.json` after its move and moves the entry back itself
 /// when the state moved; this check covers the other order, a publish after that check. A move
 /// that finds the entry already back is not an error.
-fn restore_set_aside_entry(s: &Session, id: &str, revision: u64, entry: &str) -> Result<()> {
-    if history_names(s, id)?.iter().any(|name| name == entry) {
+fn restore_set_aside_entry(
+    remote: &dyn Remote,
+    layout: &Layout,
+    id: &str,
+    revision: u64,
+    entry: &str,
+) -> Result<()> {
+    let present = match remote.list(&layout.history_dir(id)) {
+        Ok(children) => children.iter().any(|child| child.name == entry),
+        Err(Error::NotFound(_)) => false,
+        Err(error) => return Err(error),
+    };
+    if present {
         return Ok(());
     }
-    let from = s.layout.set_aside_path(id, revision, entry);
-    match s.remote.move_to(&from, &s.layout.entry_dir(id, entry)) {
+    let from = layout.set_aside_path(id, revision, entry);
+    match remote.move_to(&from, &layout.entry_dir(id, entry)) {
         Ok(()) | Err(Error::NotFound(_)) => Ok(()),
         Err(error) => Err(error),
     }
@@ -1080,16 +1143,26 @@ fn restore_set_aside_entry(s: &Session, id: &str, revision: u64, entry: &str) ->
 /// unless the refusing claim names this machine's own device: a push that lost its link after
 /// its claim left that claim behind, and no one else can release it, so this machine releases it
 /// and claims again (#242 S1). Another machine's claim is never released here (`repair` does that).
-fn claim_revision(s: &Session, id: &str, name: &str, entry: &str) -> Result<()> {
-    if !s.remote.needs_rev_marker() {
+fn claim_revision(
+    remote: &dyn Remote,
+    layout: &Layout,
+    own_device: Option<&str>,
+    id: &str,
+    name: &str,
+    entry: &str,
+) -> Result<()> {
+    if !remote.needs_rev_marker() {
         return Ok(());
     }
-    ensure_dir(s.remote, &s.layout.rev_dir(id))?;
-    let path = s.layout.rev_path(id, name);
-    match s.remote.put(&path, entry.as_bytes(), &Precondition::Absent) {
-        Err(Error::Changed) if own_stranded_claim(s, id, name) => {
-            s.remote.delete(&path)?;
-            s.remote
+    ensure_dir(remote, &layout.rev_dir(id))?;
+    let path = layout.rev_path(id, name);
+    match remote.put(&path, entry.as_bytes(), &Precondition::Absent) {
+        Err(Error::Changed)
+            if own_device
+                .is_some_and(|device| own_stranded_claim(remote, layout, device, id, name)) =>
+        {
+            remote.delete(&path)?;
+            remote
                 .put(&path, entry.as_bytes(), &Precondition::Absent)
                 .map(|_| ())
         }
@@ -1098,10 +1171,16 @@ fn claim_revision(s: &Session, id: &str, name: &str, entry: &str) -> Result<()> 
 }
 
 /// True when `rev/<name>` names an entry of this machine's own device (#242 S1).
-fn own_stranded_claim(s: &Session, id: &str, name: &str) -> bool {
-    claim_body(s, id, name)
+fn own_stranded_claim(
+    remote: &dyn Remote,
+    layout: &Layout,
+    device: &str,
+    id: &str,
+    name: &str,
+) -> bool {
+    claim_body(remote, layout, id, name)
         .and_then(|body| parse_entry_name(&body))
-        .is_some_and(|(_, device)| device == s.device)
+        .is_some_and(|(_, owner)| owner == device)
 }
 
 /// Retention and marker pruning, run after `state.json` is published and `LastSynced` is saved
@@ -1628,6 +1707,17 @@ fn complete_entry(s: &Session, game: &str, entry: &str) -> bool {
 pub fn restore(s: &Session, game: &Game, store: &LocalStore, entry: &str) -> Result<RestoreData> {
     let id = &game.manifest.id;
     let _lock = crate::lock::acquire(&store.dirs().data, id)?;
+    restore_unlocked(s, game, store, entry)
+}
+
+/// Run `restore` while the caller holds the game's lock across a larger mirrored operation (#776).
+pub(crate) fn restore_unlocked(
+    s: &Session,
+    game: &Game,
+    store: &LocalStore,
+    entry: &str,
+) -> Result<RestoreData> {
+    let id = &game.manifest.id;
     let (state, pre, reachable) = read_server(s, id)?;
     if !reachable {
         return Err(Error::Unreachable(format!(

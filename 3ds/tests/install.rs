@@ -148,14 +148,39 @@ impl InstallTarget for MemTarget {
     }
 }
 
-fn staging(name: &str) -> PathBuf {
+struct TempDir(PathBuf);
+
+impl std::ops::Deref for TempDir {
+    type Target = std::path::Path;
+
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl AsRef<std::path::Path> for TempDir {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn staging(name: &str) -> TempDir {
     let d = std::env::temp_dir().join(format!(
-        "save-relay-3ds-install-{}-{name}",
-        std::process::id()
+        "save-relay-3ds-install-{}-{}-{name}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     let _ = fs::remove_dir_all(&d);
     fs::create_dir_all(&d).unwrap();
-    d
+    TempDir(d)
 }
 
 fn rich() -> MemTarget {
@@ -251,8 +276,12 @@ fn install_streams_the_pieces_in_order_into_one_install_and_leaves_no_staging_fi
 #[test]
 fn install_creates_a_missing_staging_directory() {
     let source = MemSource::new();
-    let dir = std::env::temp_dir().join(format!("save-relay-3ds-missing-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
+    let dir = TempDir(std::env::temp_dir().join(format!(
+        "save-relay-3ds-missing-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )));
+    let _ = fs::remove_dir_all(&*dir);
     let mut target = rich();
     install(
         &source,
@@ -265,7 +294,6 @@ fn install_creates_a_missing_staging_directory() {
     .unwrap();
     assert!(dir.is_dir());
     assert!(files_in(&dir).is_empty());
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

@@ -1,30 +1,128 @@
-//! Bringing one game's two clouds back together (X6): seed, fast-forward, diverged (newest wins,
-//! the loser kept in history on both), and a cloud that cannot be reached. Invented saves only.
+//! Bringing one game's two clouds back together (X6, #777): seed, fast-forward, diverged (newest
+//! wins, the loser kept in history on both), a cloud that cannot be reached, WebDAV `rev/<n>`
+//! markers, and Drive claim evidence. Invented saves only.
 #[path = "support/mirror_machine.rs"]
 mod mirror_machine;
 use mirror_machine::{history_of, layout, state_of, Machine, GAME};
-use save_relay::mirror::reconcile::reconcile_game;
+use save_relay::local::DriveClaimEvidence;
+use save_relay::mirror::reconcile::{reconcile_game, reconcile_game_with_store, MirrorReport};
 use save_relay::mirror::Verdict;
 use save_relay::mirror::Which::{Primary, Secondary};
-use save_relay::remote::MemoryRemote;
+use save_relay::remote::{ensure_dir, MemoryRemote, Precondition, Remote, RemoteEntry};
+use save_relay::{Error, Result};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-fn scratch() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("save-relay-reconcile-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+static NEXT_SCRATCH: AtomicUsize = AtomicUsize::new(0);
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "save-relay-reconcile-{}-{}",
+            std::process::id(),
+            NEXT_SCRATCH.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// Every file under the game's folder is byte for byte the same on both clouds, state.json included.
-fn assert_same_bytes(a: &MemoryRemote, b: &MemoryRemote) {
+fn assert_same_bytes(a: &dyn Remote, b: &dyn Remote) {
     let v = save_relay::mirror::tree::verify_tree(a, b, "save-relay").unwrap();
     assert!(v.ok(), "{v:?}");
 }
 
-fn run(
-    a: &MemoryRemote,
-    b: &MemoryRemote,
-) -> save_relay::Result<save_relay::mirror::reconcile::MirrorReport> {
-    reconcile_game(a, b, &layout(), GAME, &scratch())
+fn run(a: &dyn Remote, b: &dyn Remote) -> Result<MirrorReport> {
+    let s = Scratch::new();
+    reconcile_game(a, b, &layout(), GAME, s.path())
+}
+
+/// A WebDAV-like remote (`needs_rev_marker() == true`) with optional failure injection on
+/// `state.json` puts.
+struct MarkedRemote {
+    inner: MemoryRemote,
+    rev_marker: bool,
+    fail_state_put: Option<Error>,
+    set_aside_before_state_put: Option<(u64, String)>,
+}
+
+impl MarkedRemote {
+    fn webdav() -> Self {
+        Self {
+            inner: MemoryRemote::new(),
+            rev_marker: true,
+            fail_state_put: None,
+            set_aside_before_state_put: None,
+        }
+    }
+
+    fn drive_missing_claim(error: Error) -> Self {
+        Self {
+            inner: MemoryRemote::new(),
+            rev_marker: false,
+            fail_state_put: Some(error),
+            set_aside_before_state_put: None,
+        }
+    }
+}
+
+impl Remote for MarkedRemote {
+    fn list(&self, dir: &str) -> Result<Vec<RemoteEntry>> {
+        self.inner.list(dir)
+    }
+
+    fn get(&self, path: &str) -> Result<(Vec<u8>, String)> {
+        self.inner.get(path)
+    }
+
+    fn put(&self, path: &str, bytes: &[u8], pre: &Precondition) -> Result<String> {
+        if path == layout().state_path(GAME) {
+            if let Some((rev, entry)) = &self.set_aside_before_state_put {
+                ensure_dir(&self.inner, &layout().set_aside_dir(GAME))?;
+                self.inner.move_to(
+                    &layout().entry_dir(GAME, entry),
+                    &layout().set_aside_path(GAME, *rev, entry),
+                )?;
+            }
+            if let Some(error) = &self.fail_state_put {
+                return Err(error.clone());
+            }
+        }
+        self.inner.put(path, bytes, pre)
+    }
+
+    fn mkcol(&self, dir: &str) -> Result<()> {
+        self.inner.mkcol(dir)
+    }
+
+    fn copy(&self, from: &str, to: &str) -> Result<()> {
+        self.inner.copy(from, to)
+    }
+
+    fn move_to(&self, from: &str, to: &str) -> Result<()> {
+        self.inner.move_to(from, to)
+    }
+
+    fn delete(&self, path: &str) -> Result<()> {
+        self.inner.delete(path)
+    }
+
+    fn needs_rev_marker(&self) -> bool {
+        self.rev_marker
+    }
 }
 
 #[test]
@@ -140,9 +238,187 @@ fn an_unreachable_cloud_is_an_error_and_nothing_is_written_to_the_other() {
     let before = a.file_paths();
     b.set_reachable(false);
     let error = run(&a, &b).unwrap_err();
-    assert!(
-        matches!(error, save_relay::Error::Unreachable(_)),
-        "{error:?}"
-    );
+    assert!(matches!(error, Error::Unreachable(_)), "{error:?}");
     assert_eq!(a.file_paths(), before);
+}
+
+#[test]
+fn webdav_remotes_claim_rev_markers_on_seed_fast_forward_and_diverged_keeping_raw_state_bytes() {
+    let (a, b) = (MarkedRemote::webdav(), MemoryRemote::new());
+    let one = Machine::new("device-one");
+    one.write("first");
+    one.push_to(&b);
+    let rev1_entry = state_of(&b).unwrap().entry;
+
+    // Custom whitespace on the ahead cloud's state.json must survive Seed byte-for-byte (X6).
+    let (mut raw_rev1, _) = b.get(&layout().state_path(GAME)).unwrap();
+    raw_rev1.extend_from_slice(b"\n\n");
+    b.put(&layout().state_path(GAME), &raw_rev1, &Precondition::Any)
+        .unwrap();
+
+    let seeded = run(&a, &b).unwrap();
+    assert_eq!(
+        seeded.verdict,
+        Verdict::Seed {
+            from: Secondary,
+            to: Primary
+        }
+    );
+    assert_eq!(
+        a.get(&layout().rev_path(GAME, "1")).unwrap().0,
+        rev1_entry.as_bytes()
+    );
+    assert_eq!(a.get(&layout().state_path(GAME)).unwrap().0, raw_rev1);
+
+    // FastForward from secondary to WebDAV primary claims rev/2 and preserves raw bytes.
+    one.write("second");
+    one.push_to(&b);
+    let rev2_entry = state_of(&b).unwrap().entry;
+    let (mut raw_rev2, _) = b.get(&layout().state_path(GAME)).unwrap();
+    raw_rev2.push(b'\n');
+    b.put(&layout().state_path(GAME), &raw_rev2, &Precondition::Any)
+        .unwrap();
+
+    let ff = run(&a, &b).unwrap();
+    assert_eq!(
+        ff.verdict,
+        Verdict::FastForward {
+            from: Secondary,
+            to: Primary
+        }
+    );
+    assert_eq!(
+        a.get(&layout().rev_path(GAME, "2")).unwrap().0,
+        rev2_entry.as_bytes()
+    );
+    assert_eq!(a.get(&layout().state_path(GAME)).unwrap().0, raw_rev2);
+
+    // Diverged: primary and secondary each advance on their own; merged revision 4 claims rev/4
+    // on the WebDAV primary (and not on the non-WebDAV secondary).
+    let two = Machine::new("device-two");
+    two.clock.set(one.clock.get() + 600);
+    save_relay::sync::pull(&two.session(&a), &two.game, &two.store, None, false).unwrap();
+    two.write("from-primary");
+    assert_eq!(two.push_to(&a), save_relay::api::Action::Pushed); // rev 3 on WebDAV primary
+
+    one.clock.set(two.clock.get() + 3_600);
+    one.write("from-secondary");
+    assert_eq!(one.push_to(&b), save_relay::api::Action::Pushed); // rev 3 on non-WebDAV secondary, newer timestamp
+    let winner_entry = state_of(&b).unwrap().entry;
+
+    let div = run(&a, &b).unwrap();
+    assert_eq!(div.verdict, Verdict::Diverged { winner: Secondary });
+    assert_eq!(state_of(&a).unwrap().revision, 4);
+    assert_eq!(state_of(&b).unwrap().revision, 4);
+    assert_eq!(
+        a.get(&layout().rev_path(GAME, "4")).unwrap().0,
+        winner_entry.as_bytes()
+    );
+    assert!(b.get(&layout().rev_path(GAME, "4")).is_err());
+}
+
+#[test]
+fn conflicting_rev_marker_returns_changed_without_overwriting_state_or_deleting_history() {
+    let (a, b) = (MarkedRemote::webdav(), MemoryRemote::new());
+    let one = Machine::new("device-one");
+    one.write("v1");
+    one.push_to(&a);
+    run(&a, &b).unwrap();
+    let v1_state = a.get(&layout().state_path(GAME)).unwrap().0;
+
+    // Secondary advances to rev 2, while another writer already claimed rev/2 on WebDAV primary.
+    one.write("v2");
+    one.push_to(&b);
+    let v2_entry = state_of(&b).unwrap().entry;
+    a.put(
+        &layout().rev_path(GAME, "2"),
+        b"20261101T195100Z-other",
+        &Precondition::Absent,
+    )
+    .unwrap();
+
+    let err = run(&a, &b).unwrap_err();
+    assert_eq!(err, Error::Changed);
+    assert_eq!(a.get(&layout().state_path(GAME)).unwrap().0, v1_state);
+    assert_eq!(
+        a.get(&layout().rev_path(GAME, "2")).unwrap().0,
+        b"20261101T195100Z-other"
+    );
+    assert!(
+        history_of(&a).contains(&v2_entry),
+        "copied history entry must not be deleted on Changed"
+    );
+}
+
+#[test]
+fn failed_state_put_releases_own_rev_claim_keeps_history_and_success_restores_set_aside_entry() {
+    let mut a = MarkedRemote::webdav();
+    let b = MemoryRemote::new();
+    let one = Machine::new("device-one");
+    one.write("v1");
+    one.push_to(&b);
+    let v1_entry = state_of(&b).unwrap().entry;
+
+    a.fail_state_put = Some(Error::Changed);
+    let err = run(&a, &b).unwrap_err();
+    assert_eq!(err, Error::Changed);
+    assert!(
+        a.get(&layout().rev_path(GAME, "1")).is_err(),
+        "reconcile must release its own rev/1 claim when state.json put fails"
+    );
+    assert!(
+        history_of(&a).contains(&v1_entry),
+        "copied entry stays as harmless history"
+    );
+
+    // If repair moved the entry to set-aside right before state.json put succeeded, reconcile
+    // restores it back into history/.
+    a.fail_state_put = None;
+    a.set_aside_before_state_put = Some((1, v1_entry.clone()));
+    let report = run(&a, &b).unwrap();
+    assert_eq!(
+        report.verdict,
+        Verdict::Seed {
+            from: Secondary,
+            to: Primary
+        }
+    );
+    assert!(history_of(&a).contains(&v1_entry));
+    assert!(a.get(&layout().set_aside_path(GAME, 1, &v1_entry)).is_err());
+}
+
+#[test]
+fn missing_drive_claim_records_drive_claim_evidence_when_store_is_passed() {
+    let primary = MemoryRemote::new();
+    let one = Machine::new("device-one");
+    one.write("v1");
+    one.push_to(&primary);
+
+    let secondary = MarkedRemote::drive_missing_claim(Error::MissingDriveClaim {
+        path: layout().state_path(GAME),
+        file_id: "drive-file-42".into(),
+        version: 7,
+        claim: "claim-abc".into(),
+    });
+    let s = Scratch::new();
+    let err = reconcile_game_with_store(
+        &primary,
+        &secondary,
+        &layout(),
+        GAME,
+        s.path(),
+        Some(&one.store),
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::MissingDriveClaim { .. }), "{err:?}");
+    assert_eq!(
+        one.store.load_drive_claim_evidence(GAME).unwrap(),
+        Some(DriveClaimEvidence {
+            format: save_relay::local::FORMAT,
+            state_path: layout().state_path(GAME),
+            file_id: "drive-file-42".into(),
+            version: 7,
+            claim: "claim-abc".into(),
+        })
+    );
 }
