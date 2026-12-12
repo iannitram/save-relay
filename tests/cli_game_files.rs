@@ -107,6 +107,13 @@ struct Machine {
     gate: Arc<Gate>,
 }
 
+impl Drop for Machine {
+    fn drop(&mut self) {
+        let _ = save_relay::gamefiles::readonly::remove_tree_writable(&self.root);
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
 impl Machine {
     /// A set-up Dropbox machine with `APP` on the server.
     fn new(files: &[(&str, &[u8])]) -> Machine {
@@ -1546,13 +1553,32 @@ fn installed_is_offline_and_answers_busy_with_exit_0_while_locked() {
 fn download_falls_back_to_the_second_cloud_when_the_primary_is_down() {
     let _turn = serial();
     let (big, small) = two_files();
-    let root = std::env::temp_dir().join(format!(
+    struct TempRoot(PathBuf);
+    impl std::ops::Deref for TempRoot {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl AsRef<Path> for TempRoot {
+        fn as_ref(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = save_relay::gamefiles::readonly::remove_tree_writable(&self.0);
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let root = TempRoot(std::env::temp_dir().join(format!(
         "sr-cli-gf-mirror-{}-{}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = fs::remove_dir_all(&root);
-    fs::create_dir_all(&root).unwrap();
+    )));
+    let _ = fs::remove_dir_all(&*root);
+    fs::create_dir_all(&*root).unwrap();
     let vars = PathVars {
         home: root.join("home"),
         data: root.join("data"),

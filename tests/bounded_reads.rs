@@ -37,11 +37,38 @@ const CHUNK: usize = 4 * 1024;
 /// The big save: many times the threshold.
 const BIG: usize = 200 * 1024;
 
-fn temp(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("save-relay-k5-{}-{name}", std::process::id()));
+struct TempDir(PathBuf);
+
+impl std::ops::Deref for TempDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for TempDir {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn temp(name: &str) -> TempDir {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "save-relay-k5-{}-{}-{name}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    dir
+    TempDir(dir)
 }
 
 /// Synthetic bytes: `len` of them, counting up.
@@ -54,7 +81,7 @@ fn layout() -> Layout {
 }
 
 /// A saves folder with one big save and one small one.
-fn saves(name: &str) -> (PathBuf, SaveSet) {
+fn saves(name: &str) -> (TempDir, SaveSet) {
     let dir = temp(name);
     fs::write(dir.join("big.sav"), data(BIG, 0)).unwrap();
     fs::create_dir_all(dir.join("slots")).unwrap();
