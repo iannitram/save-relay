@@ -226,7 +226,7 @@ pub fn pull_mirrored(
     }
     let pending = if !reconciled && report.sync.action != Action::Offline {
         let _ = c.store.mark_mirror_pending(id);
-        vec![other_cloud(served_by)])
+        vec![other_cloud(served_by)]
     } else {
         Vec::new()
     };

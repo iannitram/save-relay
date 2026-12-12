@@ -1,14 +1,18 @@
-//! The `mirror` commands (X8, ADR 0012): `save-relay mirror status` is the second-cloud status
-//! display, and `save-relay mirror sync` catches up a second cloud that is behind. The
-//! `pull`/`push`/`checkpoint` wiring lives in `cli.rs`, which calls `with_mirror` here.
+//! The `mirror` commands (X8, X12, ADR 0012, #776, #720): `save-relay mirror status` is the
+//! second-cloud status display, `save-relay mirror sync` catches up a second cloud that is behind,
+//! `save-relay mirror verify` checks that both clouds hold identical bytes, and `save-relay mirror
+//! copy` copies missing files from one cloud to the other with optional `--dry-run` and read-back
+//! verification while removing or replacing nothing. Normal sync and read commands in `cli.rs`
+//! open an optional second cloud via `with_optional_mirror`.
 
 use super::{outcome, Context, Outcome};
 use crate::error::{Error, Result};
 use crate::layout::Layout;
 use crate::local::{Config, MirrorConfig};
 use crate::manifest::Manifest;
-use crate::mirror::reconcile::reconcile_game;
+use crate::mirror::reconcile::reconcile_game_with_store;
 use crate::mirror::run::{self, Ctx, Mirrored, Pair};
+use crate::mirror::tree::{copy_tree, verify_tree, CopyOptions};
 use crate::mirror::{compare, Side, Verdict, Which};
 use crate::platform::AppDirs;
 use crate::remote::Remote;
@@ -46,6 +50,16 @@ impl MirrorSummary {
             served_by,
             verdict,
             pending: !mirrored.pending.is_empty(),
+        }
+    }
+
+    /// Summary when `mirror.json` exists without a usable secondary credential (#776): the primary
+    /// served the operation and the second cloud is behind until signed in and synced.
+    pub(super) fn primary_pending() -> MirrorSummary {
+        MirrorSummary {
+            served_by: "primary",
+            verdict: "in_sync",
+            pending: true,
         }
     }
 
@@ -88,6 +102,30 @@ impl<'a> MirroredSync<'a> {
     }
 }
 
+/// Envelope with a `data` payload and explicit top-level `ok`, used by `mirror verify` and `mirror
+/// copy` when reporting mismatches (exit 1, `"ok": false` with structured `data`).
+fn data_outcome<T: Serialize>(
+    ok: bool,
+    command: &str,
+    data: &T,
+    text: String,
+    code: i32,
+) -> Outcome {
+    #[derive(Serialize)]
+    struct DataEnvelope<'a, T> {
+        ok: bool,
+        command: &'a str,
+        data: &'a T,
+    }
+
+    Outcome {
+        json: serde_json::to_string(&DataEnvelope { ok, command, data })
+            .expect("serializing mirror data envelope should not fail"),
+        text,
+        code,
+    }
+}
+
 /// The `--json` name of a compare verdict (`mirror::Verdict`).
 fn verdict_name(verdict: Verdict) -> &'static str {
     match verdict {
@@ -97,6 +135,11 @@ fn verdict_name(verdict: Verdict) -> &'static str {
         Verdict::FastForward { .. } => "fast_forward",
         Verdict::Diverged { .. } => "diverged",
     }
+}
+
+/// True when opening or using the second cloud failed due to missing or invalid credentials.
+pub(super) fn secondary_cred_unavailable(error: &Error) -> bool {
+    run::secondary_cred_unavailable(error)
 }
 
 /// The primary's config and the second cloud, or `Error::Usage` when no second cloud is set up.
@@ -111,9 +154,24 @@ fn mirror_configs(cx: &Context) -> Result<(Config, MirrorConfig)> {
     Ok((config, mirror))
 }
 
+/// The remote roots `mirror verify` and `mirror copy` inspect: the single `--root` when given, or
+/// both the configured save root (`config.root`) and `"game-files"`.
+fn roots_for(config: &Config, explicit: Option<&str>) -> Result<Vec<String>> {
+    if let Some(root) = explicit {
+        return Ok(vec![Layout::new(root)?.root().to_string()]);
+    }
+    let save_root = Layout::new(&config.root)?.root().to_string();
+    if save_root == "game-files" {
+        Ok(vec![save_root])
+    } else {
+        Ok(vec![save_root, "game-files".to_string()])
+    }
+}
+
 /// Open both clouds and run `body` with them, each inside `storing_rotation` so a rotated refresh
 /// token is stored at once (K8): the primary with `service::open_with`, the second with
-/// `service::open_mirror`.
+/// `service::open_mirror`. Explicit `save-relay mirror` commands call this so missing secondary
+/// credentials surface directly.
 pub(super) fn with_mirror<T>(
     cx: &Context,
     config: &Config,
@@ -145,6 +203,44 @@ pub(super) fn with_mirror<T>(
         };
         service::storing_rotation(secondary.tokens.as_ref(), &mirror_config, cx.creds, || {
             body(&*primary.remote, &*secondary.remote)
+        })
+    })
+}
+
+/// Open the primary cloud (via `super::with_remote`) and, when `mirror` is `Some`, try to open the
+/// second cloud inside its own `storing_rotation` (K8). If the second cloud has no usable stored
+/// credential (`secondary_cred_unavailable`), degrades gracefully to `body(primary, None)` (#776).
+pub(super) fn with_optional_mirror<T>(
+    cx: &Context,
+    config: &Config,
+    mirror: Option<&MirrorConfig>,
+    body: impl FnOnce(&dyn Remote, Option<&dyn Remote>) -> Result<T>,
+) -> Result<T> {
+    super::with_remote(config, cx, |primary| {
+        let Some(mirror) = mirror else {
+            return body(primary, None);
+        };
+        let secondary = match service::open_mirror(
+            config,
+            mirror,
+            cx.creds,
+            cx.net.transport.clone(),
+            cx.net.clock,
+            &cx.net.clients,
+        ) {
+            Ok(opened) => opened,
+            Err(error) if secondary_cred_unavailable(&error) => return body(primary, None),
+            Err(error) => return Err(error),
+        };
+        let mirror_config = Config {
+            format: crate::local::FORMAT,
+            server: mirror.server.clone(),
+            user: mirror.user.clone(),
+            root: config.root.clone(),
+            device: config.device.clone(),
+        };
+        service::storing_rotation(secondary.tokens.as_ref(), &mirror_config, cx.creds, || {
+            body(primary, Some(&*secondary.remote))
         })
     })
 }
@@ -203,6 +299,28 @@ struct StatusData {
 struct SyncData {
     synced: Vec<String>,
     pending: Vec<String>,
+}
+
+/// `data` of `mirror verify` (X12, #720).
+#[derive(Serialize)]
+struct VerifyData {
+    ok: bool,
+    files: u64,
+    bytes: u64,
+    only_primary: Vec<String>,
+    only_secondary: Vec<String>,
+    differ: Vec<String>,
+}
+
+/// `data` of `mirror copy` (X12, #720).
+#[derive(Serialize)]
+struct CopyData {
+    planned: Vec<String>,
+    copied: Vec<String>,
+    same: Vec<String>,
+    kept_different: Vec<String>,
+    bytes: u64,
+    verified: bool,
 }
 
 /// `save-relay mirror status`: for each game this machine knows, what the two clouds hold and the
@@ -279,7 +397,14 @@ pub(super) fn sync(game: Option<String>, cx: &Context) -> Result<Outcome> {
             }
         }
         for id in targets {
-            match reconcile_game(primary, secondary, &layout, &id, &scratch) {
+            match reconcile_game_with_store(
+                primary,
+                secondary,
+                &layout,
+                &id,
+                &scratch,
+                Some(cx.store),
+            ) {
                 Ok(report) => {
                     cx.store.clear_mirror_pending(&id)?;
                     run::remove_stale_mark_both(&pair, &mark_ctx, &id);
@@ -302,6 +427,112 @@ pub(super) fn sync(game: Option<String>, cx: &Context) -> Result<Outcome> {
     let data = SyncData { synced, pending };
     let text = sync_text(&data);
     Ok(outcome("mirror", &data, text, 0))
+}
+
+/// `save-relay mirror verify [--root <folder>]`: compare every file under `--root` (or both the
+/// configured save root and `"game-files"`) across both clouds byte for byte (X12, #720).
+pub(super) fn verify(explicit_root: Option<&str>, cx: &Context) -> Result<Outcome> {
+    let (config, mirror) = mirror_configs(cx)?;
+    let roots = roots_for(&config, explicit_root)?;
+    let mut files = 0u64;
+    let mut bytes = 0u64;
+    let mut only_primary = Vec::new();
+    let mut only_secondary = Vec::new();
+    let mut differ = Vec::new();
+    with_mirror(cx, &config, &mirror, |primary, secondary| {
+        for root in &roots {
+            let part = verify_tree(primary, secondary, root)?;
+            files += part.files;
+            bytes += part.bytes;
+            only_primary.extend(part.only_primary);
+            only_secondary.extend(part.only_secondary);
+            differ.extend(part.differ);
+        }
+        Ok(())
+    })?;
+    only_primary.sort();
+    only_secondary.sort();
+    differ.sort();
+    let ok = only_primary.is_empty() && only_secondary.is_empty() && differ.is_empty();
+    let data = VerifyData {
+        ok,
+        files,
+        bytes,
+        only_primary,
+        only_secondary,
+        differ,
+    };
+    let text = verify_text(&data);
+    let code = if ok { 0 } else { 1 };
+    Ok(data_outcome(ok, "mirror", &data, text, code))
+}
+
+/// `save-relay mirror copy [--from primary|secondary] [--root <folder>] [--dry-run]`: copy files
+/// absent on the target cloud, keeping any differing existing files untouched and verifying every
+/// copied file by read-back SHA-256 (X12, #720).
+pub(super) fn copy(
+    from: Which,
+    explicit_root: Option<&str>,
+    dry_run: bool,
+    cx: &Context,
+) -> Result<Outcome> {
+    let (config, mirror) = mirror_configs(cx)?;
+    let roots = roots_for(&config, explicit_root)?;
+    let scratch = scratch_dir(cx);
+    if !dry_run {
+        std::fs::create_dir_all(&scratch)?;
+    }
+    let opts = CopyOptions { dry_run };
+    let mut planned = Vec::new();
+    let mut copied = Vec::new();
+    let mut same = Vec::new();
+    let mut kept_different = Vec::new();
+    let mut bytes = 0u64;
+    let mut verified = !dry_run;
+    with_mirror(cx, &config, &mirror, |primary, secondary| {
+        let (from_remote, to_remote) = match from {
+            Which::Primary => (primary, secondary),
+            Which::Secondary => (secondary, primary),
+        };
+        let mut noop_progress = |_: &str| {};
+        for root in &roots {
+            let part = copy_tree(
+                from_remote,
+                to_remote,
+                root,
+                &opts,
+                &scratch,
+                &mut noop_progress,
+            )?;
+            planned.extend(part.planned);
+            copied.extend(part.copied);
+            same.extend(part.same);
+            kept_different.extend(part.kept_different);
+            bytes += part.bytes;
+            verified = verified && part.verified;
+        }
+        Ok(())
+    })?;
+    planned.sort();
+    copied.sort();
+    same.sort();
+    kept_different.sort();
+    let data = CopyData {
+        planned,
+        copied,
+        same,
+        kept_different,
+        bytes,
+        verified,
+    };
+    let ok = if dry_run {
+        true
+    } else {
+        data.verified && data.kept_different.is_empty()
+    };
+    let text = copy_text(&data, dry_run);
+    let code = if ok { 0 } else { 1 };
+    Ok(data_outcome(ok, "mirror", &data, text, code))
 }
 
 /// The folder the mirror stages files in while it copies an entry: `<data>/mirror-scratch`.
@@ -380,4 +611,68 @@ fn sync_text(data: &SyncData) -> String {
         ));
     }
     line
+}
+
+/// Text form of `mirror verify`.
+fn verify_text(data: &VerifyData) -> String {
+    if data.ok {
+        return format!(
+            "Verified {} file(s) ({} bytes): both clouds hold the same bytes.",
+            data.files, data.bytes
+        );
+    }
+    let mut lines = Vec::new();
+    for path in &data.only_primary {
+        lines.push(format!("only on primary: {path}"));
+    }
+    for path in &data.only_secondary {
+        lines.push(format!("only on second: {path}"));
+    }
+    for path in &data.differ {
+        lines.push(format!("differ: {path}"));
+    }
+    lines.push(format!(
+        "Mismatch: {} matching file(s) ({} bytes), {} only on primary, {} only on second, {} different.",
+        data.files,
+        data.bytes,
+        data.only_primary.len(),
+        data.only_secondary.len(),
+        data.differ.len()
+    ));
+    lines.join("\n")
+}
+
+/// Text form of `mirror copy`: one line per file, then a summary.
+fn copy_text(data: &CopyData, dry_run: bool) -> String {
+    let mut lines = Vec::new();
+    if dry_run {
+        for path in &data.planned {
+            lines.push(format!("plan: {path}"));
+        }
+    } else {
+        for path in &data.copied {
+            lines.push(format!("copied: {path}"));
+        }
+    }
+    for path in &data.kept_different {
+        lines.push(format!("kept different: {path}"));
+    }
+    if dry_run {
+        lines.push(format!(
+            "Dry run: {} to copy, {} already identical, {} kept different.",
+            data.planned.len(),
+            data.same.len(),
+            data.kept_different.len()
+        ));
+    } else {
+        lines.push(format!(
+            "Copied {} file(s) ({} bytes), {} already identical, {} kept different; verified: {}.",
+            data.copied.len(),
+            data.bytes,
+            data.same.len(),
+            data.kept_different.len(),
+            if data.verified { "yes" } else { "no" }
+        ));
+    }
+    lines.join("\n")
 }
