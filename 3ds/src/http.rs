@@ -1,4 +1,4 @@
-//! save-relay's [`Transport`] over libcurl, for the 3DS console app (#341).
+//! save-relay's [`Transport`] over libcurl, for the 3DS console app (#341, #780).
 //!
 //! Adapted from dwalker109/cloudpoint (MIT licence, Copyright (c) 2026 dwalker109),
 //! `cloudpoint_lib/src/http.rs` at commit 51a71d61b107fa92ed014f0b05f8a7c006f7f851; the full
@@ -7,8 +7,11 @@
 //! console uses devkitPro's libcurl (3ds-curl, with 3ds-mbedtls and 3ds-zlib).
 //!
 //! Changed from Cloudpoint's `CurlHttpClient`:
-//! - one `send` for any method and body, implementing save-relay's `Transport` (Cloudpoint had
-//!   GET, HEAD and PUT; Dropbox needs POST);
+//! - `send` and streaming `send_to` for any method and body, implementing save-relay's `Transport`
+//!   (Cloudpoint had GET, HEAD and PUT; Dropbox and Drive need POST, and `send_to` streams 2xx
+//!   chunks straight to a writer without holding an archive in RAM);
+//! - buffered response bodies grow through [`WipingBuf`], zeroizing outgrown heap allocations and
+//!   failed transfers so OAuth token replies leave no unwiped copies behind (K8);
 //! - certificate and host-name checks set on explicitly; nothing can turn them off, and a
 //!   missing CA bundle is an error, never a panic or an unchecked connection;
 //! - the CA bundle is the one shipped in the app's romfs first, then `sdmc:/config/ssl/`;
@@ -21,11 +24,13 @@
 
 use curl_sys::*;
 use libc::{c_char, c_long, c_void, size_t};
-use save_relay::http::{Request, Response, Transport, MAX_REQUEST_BODY};
+use save_relay::http::{Request, Response, Transport, ERROR_BODY_BYTES, MAX_REQUEST_BODY};
 use save_relay::{Error, Result};
 use std::ffi::{CStr, CString};
+use std::io::Write;
 use std::ptr;
 use std::sync::{Mutex, OnceLock};
+use zeroize::Zeroize;
 
 static CURL_INIT: OnceLock<CURLcode> = OnceLock::new();
 
@@ -50,6 +55,90 @@ pub const CA_BUNDLE_PATHS: &[&str] = &["romfs:/cacert.pem", "sdmc:/config/ssl/ca
 const CONNECT_TIMEOUT_SECS: c_long = 10;
 /// A transfer slower than one byte a second for this long is given up as unreachable.
 const IDLE_TIMEOUT_SECS: c_long = 60;
+
+/// A growing byte buffer that wipes every outgrown heap allocation before freeing it and wipes any
+/// remaining bytes on drop (K8), so OAuth token JSON replies (`access_token`, `refresh_token`) do
+/// not leave unwiped copies in freed heap blocks.
+struct WipingBuf {
+    buf: Vec<u8>,
+    #[cfg(test)]
+    growth_wipes: usize,
+}
+
+impl WipingBuf {
+    fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            #[cfg(test)]
+            growth_wipes: 0,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(cap),
+            growth_wipes: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    fn extend_from_slice(&mut self, chunk: &[u8]) {
+        if chunk.is_empty() {
+            return;
+        }
+        let need = self
+            .buf
+            .len()
+            .checked_add(chunk.len())
+            .expect("response buffer size overflow");
+        if need > self.buf.capacity() {
+            let next_cap = self.buf.capacity().saturating_mul(2).max(need).max(64);
+            let mut bigger = Vec::with_capacity(next_cap);
+            bigger.extend_from_slice(&self.buf);
+            let mut old = std::mem::replace(&mut self.buf, bigger);
+            if old.capacity() > 0 {
+                old.zeroize();
+                #[cfg(test)]
+                {
+                    // SAFETY: `old` is still live and `Vec::zeroize` initialized `0..capacity` to 0.
+                    let wiped = unsafe { std::slice::from_raw_parts(old.as_ptr(), old.capacity()) };
+                    debug_assert!(wiped.iter().all(|&b| b == 0));
+                    self.growth_wipes += 1;
+                }
+            }
+            drop(old);
+        }
+        debug_assert!(self.buf.len() + chunk.len() <= self.buf.capacity());
+        self.buf.extend_from_slice(chunk);
+    }
+
+    /// Move the finished buffer out into [`Response::body`], leaving an empty `Vec` so [`Drop`]
+    /// does not wipe the returned bytes.
+    fn take(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.buf)
+    }
+
+    fn wipe(&mut self) {
+        if self.buf.capacity() > 0 {
+            self.buf.zeroize();
+        }
+    }
+}
+
+impl Drop for WipingBuf {
+    fn drop(&mut self) {
+        self.wipe();
+    }
+}
 
 struct Handle(*mut CURL);
 
@@ -141,10 +230,8 @@ impl CurlTransport {
             handle: Mutex::new(handle),
         })
     }
-}
 
-impl Transport for CurlTransport {
-    fn send(&self, request: &Request) -> Result<Response> {
+    fn exchange(&self, request: &Request, target: callbacks::BodyTarget<'_>) -> Result<Response> {
         if request.body.len() > MAX_REQUEST_BODY {
             return Err(Error::Server(format!(
                 "request body exceeds the {MAX_REQUEST_BODY}-byte limit"
@@ -218,32 +305,26 @@ impl Transport for CurlTransport {
         headers.append("Expect:")?;
         set_ptr(&h, CURLOPT_HTTPHEADER, headers.as_ptr() as *const c_void)?;
 
-        let mut sink = callbacks::Sink {
-            body: Vec::new(),
-            limit: request.max_response_bytes,
-            exceeded: false,
-        };
-        let mut response_headers: Vec<(String, String)> = Vec::new();
-        set_ptr(
-            &h,
-            CURLOPT_WRITEDATA,
-            &mut sink as *mut callbacks::Sink as *mut c_void,
-        )?;
-        set_ptr(
-            &h,
-            CURLOPT_HEADERDATA,
-            &mut response_headers as *mut Vec<(String, String)> as *mut c_void,
-        )?;
+        let streamed = matches!(target, callbacks::BodyTarget::Stream { .. });
+        let mut state = callbacks::TransferState::new(Some(h.0), target);
+        let state_ptr = &mut state as *mut callbacks::TransferState<'_> as *mut c_void;
+        set_ptr(&h, CURLOPT_WRITEDATA, state_ptr)?;
+        set_ptr(&h, CURLOPT_HEADERDATA, state_ptr)?;
 
         let code = unsafe { curl_easy_perform(h.0) };
-        // The pointers to `sink`, `read`, `headers` and the strings are only valid for this
+        // The pointers to `state`, `read`, `headers` and the strings are only valid for this
         // call: clear them before the handle can be used again.
         guard.finish()?;
-        if sink.exceeded {
-            let limit = sink.limit.unwrap_or(0);
-            return Err(Error::Server(format!(
-                "HTTP response body exceeds the {limit}-byte limit"
-            )));
+        if let Some(abort) = state.abort.take() {
+            return Err(match abort {
+                callbacks::AbortReason::BodyLimit(limit) => {
+                    Error::Server(format!("HTTP response body exceeds the {limit}-byte limit"))
+                }
+                callbacks::AbortReason::StreamMax(max) => {
+                    Error::TooLarge(format!("the answer is over the {max}-byte limit"))
+                }
+                callbacks::AbortReason::SinkIo(message) => Error::Io(message),
+            });
         }
         if code != CURLE_OK {
             return Err(Error::Unreachable(format!("{host}: {}", strerror(code))));
@@ -258,11 +339,39 @@ impl Transport for CurlTransport {
         }
         let status = u16::try_from(status)
             .map_err(|_| Error::Server(format!("invalid HTTP status code: {status}")))?;
+        let body = if streamed && (200..300).contains(&status) {
+            Vec::new()
+        } else {
+            state.buf.take()
+        };
         Ok(Response {
             status,
-            headers: response_headers,
-            body: sink.body,
+            headers: state.headers,
+            body,
         })
+    }
+}
+
+impl Transport for CurlTransport {
+    fn send(&self, request: &Request) -> Result<Response> {
+        self.exchange(
+            request,
+            callbacks::BodyTarget::Buffer {
+                limit: request.max_response_bytes,
+            },
+        )
+    }
+
+    fn send_to(&self, request: &Request, sink: &mut dyn Write, max: u64) -> Result<Response> {
+        self.exchange(
+            request,
+            callbacks::BodyTarget::Stream {
+                writer: sink,
+                max,
+                written: 0,
+                error_limit: request.max_response_bytes.unwrap_or(ERROR_BODY_BYTES),
+            },
+        )
     }
 }
 
@@ -414,10 +523,61 @@ impl Drop for Slist {
 mod callbacks {
     use super::*;
 
-    pub(super) struct Sink {
-        pub(super) body: Vec<u8>,
-        pub(super) limit: Option<usize>,
-        pub(super) exceeded: bool,
+    pub(super) enum BodyTarget<'a> {
+        Buffer {
+            limit: Option<usize>,
+        },
+        Stream {
+            writer: &'a mut dyn Write,
+            max: u64,
+            written: u64,
+            error_limit: usize,
+        },
+    }
+
+    pub(super) enum AbortReason {
+        BodyLimit(usize),
+        StreamMax(u64),
+        SinkIo(String),
+    }
+
+    pub(super) struct TransferState<'a> {
+        easy: Option<*mut CURL>,
+        pub(super) headers: Vec<(String, String)>,
+        pub(super) status: Option<u16>,
+        pub(super) buf: WipingBuf,
+        pub(super) target: BodyTarget<'a>,
+        pub(super) abort: Option<AbortReason>,
+    }
+
+    impl<'a> TransferState<'a> {
+        pub(super) fn new(easy: Option<*mut CURL>, target: BodyTarget<'a>) -> Self {
+            Self {
+                easy,
+                headers: Vec::new(),
+                status: None,
+                buf: WipingBuf::new(),
+                target,
+                abort: None,
+            }
+        }
+
+        fn resolved_status(&mut self) -> u16 {
+            if let Some(code) = self.status {
+                return code;
+            }
+            if let Some(easy) = self.easy {
+                let mut raw: c_long = 0;
+                let rc = unsafe { curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &mut raw) };
+                if rc == CURLE_OK && raw > 0 {
+                    if let Ok(code) = u16::try_from(raw) {
+                        self.status = Some(code);
+                        return code;
+                    }
+                }
+            }
+            0
+        }
     }
 
     /// Returning less than it was given makes libcurl stop with a write error.
@@ -436,16 +596,50 @@ mod callbacks {
         if ptr.is_null() || data.is_null() {
             return 0;
         }
-        let sink = unsafe { &mut *(data as *mut Sink) };
-        if let Some(limit) = sink.limit {
-            if sink.body.len().saturating_add(total) > limit {
-                sink.exceeded = true;
-                return 0;
+        let state = unsafe { &mut *(data as *mut TransferState<'_>) };
+        let buf = unsafe { std::slice::from_raw_parts(ptr as *const u8, total) };
+        let status = state.resolved_status();
+        match &mut state.target {
+            BodyTarget::Buffer { limit } => {
+                if let Some(limit) = *limit {
+                    if state.buf.len().saturating_add(total) > limit {
+                        state.abort = Some(AbortReason::BodyLimit(limit));
+                        return 0;
+                    }
+                }
+                state.buf.extend_from_slice(buf);
+                total
+            }
+            BodyTarget::Stream {
+                writer,
+                max,
+                written,
+                error_limit,
+            } => {
+                if (200..300).contains(&status) {
+                    let next = match written.checked_add(total as u64) {
+                        Some(n) if n <= *max => n,
+                        _ => {
+                            state.abort = Some(AbortReason::StreamMax(*max));
+                            return 0;
+                        }
+                    };
+                    if let Err(error) = writer.write_all(buf) {
+                        state.abort = Some(AbortReason::SinkIo(error.to_string()));
+                        return 0;
+                    }
+                    *written = next;
+                    total
+                } else {
+                    if state.buf.len().saturating_add(total) > *error_limit {
+                        state.abort = Some(AbortReason::BodyLimit(*error_limit));
+                        return 0;
+                    }
+                    state.buf.extend_from_slice(buf);
+                    total
+                }
             }
         }
-        let buf = unsafe { std::slice::from_raw_parts(ptr as *const u8, total) };
-        sink.body.extend_from_slice(buf);
-        total
     }
 
     pub(super) extern "C" fn header_cb(
@@ -464,15 +658,24 @@ mod callbacks {
             return 0;
         }
         let buf = unsafe { std::slice::from_raw_parts(ptr as *const u8, total) };
-        let headers = unsafe { &mut *(data as *mut Vec<(String, String)>) };
+        let state = unsafe { &mut *(data as *mut TransferState<'_>) };
         if let Ok(line) = std::str::from_utf8(buf) {
             let line = line.trim_end();
-            if line.starts_with("HTTP/") {
+            if line
+                .get(..5)
+                .is_some_and(|p| p.eq_ignore_ascii_case("HTTP/"))
+            {
                 // A new status line (after `100 Continue`, say): only the last answer's
-                // headers count.
-                headers.clear();
+                // headers and status count.
+                state.headers.clear();
+                state.status = line
+                    .split_ascii_whitespace()
+                    .nth(1)
+                    .and_then(|code| code.parse::<u16>().ok());
             } else if let Some((name, value)) = line.split_once(':') {
-                headers.push((name.trim().to_string(), value.trim().to_string()));
+                state
+                    .headers
+                    .push((name.trim().to_string(), value.trim().to_string()));
             }
         }
         total
@@ -511,10 +714,11 @@ mod callbacks {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
+    use std::io::{self, Read, Write};
     use std::net::TcpListener;
     use std::sync::mpsc;
     use std::thread;
+    use std::time::Duration;
 
     /// What the test server saw: the request head (lines) and body.
     struct Seen {
@@ -563,7 +767,9 @@ mod tests {
                 .unwrap_or(0);
             let mut body = vec![0u8; len];
             s.read_exact(&mut body).unwrap();
-            s.write_all(&reply).unwrap();
+            // Client may abort early on size limits or sink write failures.
+            let _ = s.write_all(&reply);
+            let _ = s.flush();
             let _ = tx.send(Seen { head, body });
         });
         (url, rx)
@@ -741,43 +947,38 @@ mod tests {
 
     #[test]
     fn callbacks_handle_zero_length_null_and_overflow_safely() {
-        let mut sink = callbacks::Sink {
-            body: Vec::new(),
-            limit: Some(16),
-            exceeded: false,
-        };
-        let sink_ptr = &mut sink as *mut callbacks::Sink as *mut c_void;
-        assert_eq!(callbacks::write_cb(ptr::null_mut(), 1, 0, sink_ptr), 0);
+        let mut state =
+            callbacks::TransferState::new(None, callbacks::BodyTarget::Buffer { limit: Some(16) });
+        let state_ptr = &mut state as *mut callbacks::TransferState<'_> as *mut c_void;
+        assert_eq!(callbacks::write_cb(ptr::null_mut(), 1, 0, state_ptr), 0);
         assert_eq!(
-            callbacks::write_cb(ptr::null_mut(), usize::MAX, 2, sink_ptr),
+            callbacks::write_cb(ptr::null_mut(), usize::MAX, 2, state_ptr),
             0
         );
-        assert!(sink.body.is_empty());
+        assert!(state.buf.is_empty());
 
-        let mut headers: Vec<(String, String)> = Vec::new();
-        let hdr_ptr = &mut headers as *mut Vec<(String, String)> as *mut c_void;
-        assert_eq!(callbacks::header_cb(ptr::null_mut(), 1, 0, hdr_ptr), 0);
+        assert_eq!(callbacks::header_cb(ptr::null_mut(), 1, 0, state_ptr), 0);
         assert_eq!(
-            callbacks::header_cb(ptr::null_mut(), usize::MAX, 2, hdr_ptr),
+            callbacks::header_cb(ptr::null_mut(), usize::MAX, 2, state_ptr),
             0
         );
-        assert!(headers.is_empty());
+        assert!(state.headers.is_empty());
 
-        let mut state = callbacks::ReadState {
+        let mut read_state = callbacks::ReadState {
             data: b"abc",
             offset: 0,
         };
-        let state_ptr = &mut state as *mut callbacks::ReadState<'_> as *mut c_void;
-        assert_eq!(callbacks::read_cb(ptr::null_mut(), 1, 0, state_ptr), 0);
+        let read_ptr = &mut read_state as *mut callbacks::ReadState<'_> as *mut c_void;
+        assert_eq!(callbacks::read_cb(ptr::null_mut(), 1, 0, read_ptr), 0);
         assert_eq!(
-            callbacks::read_cb(ptr::null_mut(), usize::MAX, 2, state_ptr),
+            callbacks::read_cb(ptr::null_mut(), usize::MAX, 2, read_ptr),
             CURL_READFUNC_ABORT
         );
         assert_eq!(
-            callbacks::read_cb(ptr::null_mut(), 1, 4, state_ptr),
+            callbacks::read_cb(ptr::null_mut(), 1, 4, read_ptr),
             CURL_READFUNC_ABORT
         );
-        assert_eq!(state.offset, 0);
+        assert_eq!(read_state.offset, 0);
     }
 
     #[test]
@@ -786,5 +987,248 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
+    }
+
+    #[test]
+    fn wiping_buf_preserves_bytes_across_growth_and_zeroes_outgrown_and_wiped_buffers() {
+        let mut wb = WipingBuf::with_capacity(4);
+        let chunks: &[&[u8]] = &[
+            b"{\"access_token\":\"",
+            b"secret-access-token-0123456789-abcdef",
+            b"\",\"refresh_token\":\"",
+            b"secret-refresh-token-9876543210-fedcba-extra-padding-to-force-another-reallocation\"}",
+        ];
+        let mut expected = Vec::new();
+        for chunk in chunks {
+            wb.extend_from_slice(chunk);
+            expected.extend_from_slice(chunk);
+        }
+        assert!(
+            wb.growth_wipes >= 2,
+            "expected multiple zeroed reallocations, got {}",
+            wb.growth_wipes
+        );
+        let ptr_before_take = wb.buf.as_ptr();
+        let taken = wb.take();
+        assert_eq!(taken, expected);
+        assert_eq!(
+            taken.as_ptr(),
+            ptr_before_take,
+            "take() moves without copying"
+        );
+        assert_eq!(wb.len(), 0);
+        assert_eq!(wb.buf.capacity(), 0);
+
+        // Verify in-place zeroization on wipe/drop before the allocation is released.
+        let mut aborted = WipingBuf::with_capacity(32);
+        aborted.extend_from_slice(b"refresh_token=top-secret");
+        let (ptr, cap) = (aborted.buf.as_ptr(), aborted.buf.capacity());
+        aborted.wipe();
+        // SAFETY: `aborted.buf` still owns `ptr..ptr + cap`, initialized to 0 by `Vec::zeroize`.
+        let mem = unsafe { std::slice::from_raw_parts(ptr, cap) };
+        assert_eq!(aborted.buf.as_ptr(), ptr);
+        assert!(mem.iter().all(|&b| b == 0), "{mem:?}");
+    }
+
+    #[test]
+    fn send_to_streams_multi_mib_2xx_body_incrementally_without_buffering_response() {
+        let payload: Vec<u8> = (0..(2 * 1024 * 1024 + 137))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let total_len = payload.len();
+        let first_burst = 128 * 1024;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/archive.bin", listener.local_addr().unwrap());
+        let (first_seen_tx, first_seen_rx) = mpsc::channel::<()>();
+        let server_payload = payload.clone();
+
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            s.set_nodelay(true).unwrap();
+            let mut raw = Vec::new();
+            let mut byte = [0u8; 1];
+            while !raw.ends_with(b"\r\n\r\n") {
+                if s.read(&mut byte).unwrap() == 0 {
+                    break;
+                }
+                raw.push(byte[0]);
+            }
+            write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Length: {total_len}\r\nX-Stream: yes\r\n\r\n"
+            )
+            .unwrap();
+            s.write_all(&server_payload[..first_burst]).unwrap();
+            s.flush().unwrap();
+            // Wait until the client's `Write` sink confirms it received bytes before we send the
+            // remaining ~1.9 MiB: proves `CurlTransport::send_to` streams incrementally rather
+            // than buffering the whole body first.
+            first_seen_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("client sink did not receive streamed chunks incrementally");
+            for chunk in server_payload[first_burst..].chunks(64 * 1024) {
+                s.write_all(chunk).unwrap();
+            }
+            s.flush().unwrap();
+        });
+
+        struct IncrementalSink {
+            out: Vec<u8>,
+            writes: usize,
+            notify: Option<mpsc::Sender<()>>,
+        }
+
+        impl Write for IncrementalSink {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.writes += 1;
+                self.out.extend_from_slice(buf);
+                if self.out.len() >= 32 * 1024 {
+                    if let Some(tx) = self.notify.take() {
+                        let _ = tx.send(());
+                    }
+                }
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut sink = IncrementalSink {
+            out: Vec::new(),
+            writes: 0,
+            notify: Some(first_seen_tx),
+        };
+        // Set a small `max_response_bytes` (like `webdav.rs` does for error bodies) while `max`
+        // bounds the streamed 2xx body.
+        let req = Request::new("GET", &url).max_response_bytes(1024);
+        let resp = transport()
+            .send_to(&req, &mut sink, total_len as u64)
+            .unwrap();
+        server.join().unwrap();
+
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.header_value("x-stream"), Some("yes"));
+        assert!(
+            resp.body.is_empty(),
+            "2xx send_to must return an empty Response.body"
+        );
+        assert!(
+            sink.writes >= 2,
+            "expected multiple incremental writes, got {}",
+            sink.writes
+        );
+        assert_eq!(sink.out, payload);
+    }
+
+    #[test]
+    fn send_to_non_2xx_writes_zero_bytes_to_sink_and_returns_error_body() {
+        struct UntouchedSink(usize);
+        impl Write for UntouchedSink {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0 += buf.len();
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let t = transport();
+        for (reply, expected_status, expected_body) in [
+            (
+                &b"HTTP/1.1 404 Not Found\r\nContent-Length: 19\r\n\r\n{\"error\":\"missing\"}"[..],
+                404u16,
+                &b"{\"error\":\"missing\"}"[..],
+            ),
+            (
+                &b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 409 Conflict\r\nContent-Length: 20\r\n\r\n{\"error\":\"conflict\"}"[..],
+                409u16,
+                &b"{\"error\":\"conflict\"}"[..],
+            ),
+        ] {
+            let (url, _seen) = serve_once(reply.to_vec());
+            let mut sink = UntouchedSink(0);
+            let resp = t
+                .send_to(&Request::new("GET", &format!("{url}/item")), &mut sink, 0)
+                .unwrap();
+            assert_eq!(sink.0, 0, "status {expected_status} must write 0 bytes");
+            assert_eq!(resp.status, expected_status);
+            assert_eq!(resp.body, expected_body);
+        }
+    }
+
+    #[test]
+    fn send_to_refuses_bodies_over_max_and_surfaces_writer_io_errors() {
+        let t = transport();
+
+        // 2xx exceeding `max` returns `Error::TooLarge` and never writes past `max` into `sink`.
+        let body = vec![b'a'; 8192];
+        let mut reply =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+        reply.extend_from_slice(&body);
+        let (url, _seen) = serve_once(reply.clone());
+        let mut partial = Vec::new();
+        let err = t
+            .send_to(
+                &Request::new("GET", &format!("{url}/big")),
+                &mut partial,
+                1000,
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::TooLarge(_)), "{err:?}");
+        assert!(save_relay::http::is_over_limit(&err));
+        assert!(partial.len() <= 1000, "wrote {} > 1000", partial.len());
+
+        // Non-2xx exceeding `request.max_response_bytes` returns `Error::Server` without touching `sink`.
+        let (url, _seen) = serve_once(
+            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 32\r\n\r\n0123456789abcdef0123456789abcdef".to_vec(),
+        );
+        let mut untouched = Vec::new();
+        let err = t
+            .send_to(
+                &Request::new("GET", &format!("{url}/err")).max_response_bytes(8),
+                &mut untouched,
+                1024,
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::Server(_)), "{err:?}");
+        assert!(save_relay::http::is_over_limit(&err));
+        assert!(untouched.is_empty());
+
+        // Sink write failure aborts transfer and surfaces `Error::Io`, leaving the handle clean.
+        struct FailingSink;
+        impl Write for FailingSink {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::other("sd card write failed"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (url, _seen) = serve_once(reply);
+        let err = t
+            .send_to(
+                &Request::new("GET", &format!("{url}/io")),
+                &mut FailingSink,
+                16 * 1024,
+            )
+            .unwrap_err();
+        match err {
+            Error::Io(msg) => assert!(msg.contains("sd card write failed"), "{msg}"),
+            other => panic!("expected Error::Io, got {other:?}"),
+        }
+
+        // Reuse the exact same transport handle immediately afterwards.
+        let (url, _seen) = serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec());
+        let mut clean = Vec::new();
+        let resp = t
+            .send_to(&Request::new("GET", &format!("{url}/after")), &mut clean, 8)
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(clean, b"ok");
     }
 }
