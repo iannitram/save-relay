@@ -1,17 +1,18 @@
-//! Running the engine with the mirror around it (X7, ADR 0012): a push goes to both clouds and a
-//! pull comes from whichever is reachable, with a reconcile (X6) around it, the open-elsewhere
-//! mark kept on both clouds, and a record of games whose second cloud is behind so the next run
-//! catches them up. The engine (`sync`) is unchanged.
+//! Running the engine with the mirror around it (X7, ADR 0012, #776): a push or restore goes to
+//! both clouds and a pull comes from whichever is reachable, with a reconcile (X6) around it, the
+//! open-elsewhere mark kept on both clouds, and a record of games whose second cloud is behind so
+//! the next run catches them up. The engine (`sync`) is unchanged.
 
-use crate::api::{Action, SyncReport};
+use crate::api::{Action, RestoreData, SyncReport};
 use crate::error::{Error, Result};
 use crate::layout::Layout;
 use crate::local::LocalStore;
-use crate::mirror::reconcile::{reconcile_game, MirrorReport};
+use crate::mirror::copy::copy_entry;
+use crate::mirror::reconcile::{reconcile_game_with_store, MirrorReport};
 use crate::mirror::Which;
 use crate::presence::{self, Hold, Mark};
 use crate::remote::{ensure_dir, Precondition, Remote};
-use crate::sync::{self, Game, Resolve, Session};
+use crate::sync::{self, Game, RemarkOutcome, Resolve, Session};
 use std::path::Path;
 
 /// The two clouds a mirrored command works on.
@@ -30,13 +31,31 @@ pub struct Ctx<'a> {
     pub scratch: &'a Path,
 }
 
-/// What a mirrored command did: the engine's report, which cloud served it, the reconcile when
-/// one ran, and the clouds still behind (empty when none).
+/// What a mirrored sync command did: the engine's report, which cloud served it, the reconcile
+/// when one ran, and the clouds still behind (empty when none).
 pub struct Mirrored {
     pub report: SyncReport,
     pub served_by: Which,
     pub mirror: Option<MirrorReport>,
     pub pending: Vec<Which>,
+}
+
+/// What a mirrored `restore` did (#776).
+pub struct MirroredRestore {
+    pub report: RestoreData,
+    pub served_by: Which,
+    pub mirror: Option<MirrorReport>,
+    pub pending: Vec<Which>,
+}
+
+/// True when the second cloud cannot be opened or used because its stored credential is missing,
+/// unreadable, or rejected (#776). Normal sync and read commands degrade gracefully to the
+/// primary cloud rather than failing; explicit `save-relay mirror` commands still surface it.
+pub(crate) fn secondary_cred_unavailable(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::NotSetUp | Error::Credentials(_) | Error::ReauthNeeded(_) | Error::AuthFailed
+    )
 }
 
 /// The engine session for one cloud, built from the command's layout, device and clock.
@@ -75,21 +94,25 @@ fn run_engine(
     checkpoint: bool,
 ) -> Result<(SyncReport, Which)> {
     let primary = session(p.primary, c);
-    let report = if checkpoint {
+    let primary_report = if checkpoint {
         sync::checkpoint_unlocked(&primary, c.game, c.store, resolve)?
     } else {
         sync::push_unlocked(&primary, c.game, c.store, resolve)?
     };
-    if report.sync.action != Action::Deferred {
-        return Ok((report, Which::Primary));
+    if primary_report.sync.action != Action::Deferred {
+        return Ok((primary_report, Which::Primary));
     }
     let secondary = session(p.secondary, c);
-    let report = if checkpoint {
-        sync::checkpoint_unlocked(&secondary, c.game, c.store, resolve)?
+    let secondary_result = if checkpoint {
+        sync::checkpoint_unlocked(&secondary, c.game, c.store, resolve)
     } else {
-        sync::push_unlocked(&secondary, c.game, c.store, resolve)?
+        sync::push_unlocked(&secondary, c.game, c.store, resolve)
     };
-    Ok((report, Which::Secondary))
+    match secondary_result {
+        Ok(report) => Ok((report, Which::Secondary)),
+        Err(error) if secondary_cred_unavailable(&error) => Ok((primary_report, Which::Primary)),
+        Err(error) => Err(error),
+    }
 }
 
 /// After the engine ran on `served_by`: when the saves are in step, reconcile the two clouds
@@ -112,7 +135,14 @@ fn finish_push(
         };
     }
     let id = &c.game.manifest.id;
-    let (mirror, pending) = match reconcile_game(p.primary, p.secondary, c.layout, id, c.scratch) {
+    let (mirror, pending) = match reconcile_game_with_store(
+        p.primary,
+        p.secondary,
+        c.layout,
+        id,
+        c.scratch,
+        Some(c.store),
+    ) {
         Ok(report) => {
             let _ = c.store.clear_mirror_pending(id);
             (Some(report), Vec::new())
@@ -124,6 +154,8 @@ fn finish_push(
     };
     if real_push {
         remove_stale_mark(p, c, id, served_by);
+    } else {
+        copy_own_mark_if_absent(p, c, id, served_by);
     }
     Mirrored {
         report,
@@ -162,8 +194,14 @@ pub fn pull_mirrored(
     let _lock = crate::lock::acquire(&c.store.dirs().data, id)?;
     // Bring the clouds level first so the pull reads the newer save. A failure only records the
     // game for the next run once at least one cloud answers; the pull itself still goes ahead.
-    let (mirror, reconciled) = match reconcile_game(p.primary, p.secondary, c.layout, id, c.scratch)
-    {
+    let (mirror, reconciled) = match reconcile_game_with_store(
+        p.primary,
+        p.secondary,
+        c.layout,
+        id,
+        c.scratch,
+        Some(c.store),
+    ) {
         Ok(report) => {
             let _ = c.store.clear_mirror_pending(id);
             (Some(report), true)
@@ -172,20 +210,23 @@ pub fn pull_mirrored(
     };
     preserve_other_mark_on_primary(p, c, id);
     let primary = session(p.primary, c);
-    let report = sync::pull_unlocked(&primary, c.game, c.store, resolve, anyway)?;
-    let (report, served_by) = if report.sync.action == Action::Offline {
+    let primary_report = sync::pull_unlocked(&primary, c.game, c.store, resolve, anyway)?;
+    let (report, served_by) = if primary_report.sync.action == Action::Offline {
         let secondary = session(p.secondary, c);
-        let report = sync::pull_unlocked(&secondary, c.game, c.store, resolve, anyway)?;
-        (report, Which::Secondary)
+        match sync::pull_unlocked(&secondary, c.game, c.store, resolve, anyway) {
+            Ok(report) => (report, Which::Secondary),
+            Err(error) if secondary_cred_unavailable(&error) => (primary_report, Which::Primary),
+            Err(error) => return Err(error),
+        }
     } else {
-        (report, Which::Primary)
+        (primary_report, Which::Primary)
     };
     if synced(report.sync.action) {
         copy_mark(p, c, id, served_by);
     }
     let pending = if !reconciled && report.sync.action != Action::Offline {
         let _ = c.store.mark_mirror_pending(id);
-        vec![other_cloud(served_by)]
+        vec![other_cloud(served_by)])
     } else {
         Vec::new()
     };
@@ -195,6 +236,141 @@ pub fn pull_mirrored(
         mirror,
         pending,
     })
+}
+
+/// Restore a history entry across both clouds (#776): under one per-game lock, reconcile first
+/// (best effort), run `restore_unlocked` on the primary (or the secondary when the primary is
+/// unreachable or does not hold that older entry), copy any local-changes backup entry, and
+/// reconcile both clouds afterwards.
+pub fn restore_mirrored(p: &Pair, c: &Ctx, entry: &str) -> Result<MirroredRestore> {
+    let id = &c.game.manifest.id;
+    let _lock = crate::lock::acquire(&c.store.dirs().data, id)?;
+    let _ = reconcile_game_with_store(
+        p.primary,
+        p.secondary,
+        c.layout,
+        id,
+        c.scratch,
+        Some(c.store),
+    );
+    let primary = session(p.primary, c);
+    let (report, served_by) = match sync::restore_unlocked(&primary, c.game, c.store, entry) {
+        Ok(report) => (report, Which::Primary),
+        Err(primary_err @ (Error::Unreachable(_) | Error::NoSuchEntry(_))) => {
+            let secondary = session(p.secondary, c);
+            match sync::restore_unlocked(&secondary, c.game, c.store, entry) {
+                Ok(report) => (report, Which::Secondary),
+                Err(sec_err)
+                    if secondary_cred_unavailable(&sec_err)
+                        || matches!(primary_err, Error::NoSuchEntry(_)) =>
+                {
+                    return Err(primary_err);
+                }
+                Err(sec_err) => return Err(sec_err),
+            }
+        }
+        Err(other) => return Err(other),
+    };
+    if let Some(backup) = report.backup.as_deref() {
+        let (from_remote, to_remote) = match served_by {
+            Which::Primary => (p.primary, p.secondary),
+            Which::Secondary => (p.secondary, p.primary),
+        };
+        let _ = copy_entry(from_remote, to_remote, c.layout, id, backup, c.scratch);
+    }
+    let (mirror, pending) = match reconcile_game_with_store(
+        p.primary,
+        p.secondary,
+        c.layout,
+        id,
+        c.scratch,
+        Some(c.store),
+    ) {
+        Ok(m) => {
+            let _ = c.store.clear_mirror_pending(id);
+            (Some(m), Vec::new())
+        }
+        Err(_) => {
+            let _ = c.store.mark_mirror_pending(id);
+            (None, vec![other_cloud(served_by)])
+        }
+    };
+    Ok(MirroredRestore {
+        report,
+        served_by,
+        mirror,
+        pending,
+    })
+}
+
+/// Settle a delayed open-elsewhere mark across both clouds (#776): when `mark_waiting` is set,
+/// acquire the per-game lock once, attempt the conditional mark write on both clouds best-effort,
+/// and clear `mark_waiting` once at least one reachable cloud settles it.
+pub fn remark_mirrored(
+    p: &Pair,
+    layout: &Layout,
+    device: &str,
+    now: u64,
+    game: &str,
+    store: &LocalStore,
+) -> Result<RemarkOutcome> {
+    if !store.mark_waiting(game) {
+        return Ok(RemarkOutcome::NotWaiting);
+    }
+    let _lock = crate::lock::acquire(&store.dirs().data, game)?;
+    if !store.mark_waiting(game) {
+        return Ok(RemarkOutcome::NotWaiting);
+    }
+    let revision_read = store.load_last(game)?.map(|last| last.revision);
+    let primary_session = Session {
+        remote: p.primary,
+        layout: layout.clone(),
+        device: device.to_string(),
+        now,
+    };
+    let secondary_session = Session {
+        remote: p.secondary,
+        layout: layout.clone(),
+        device: device.to_string(),
+        now,
+    };
+    let primary_res = sync::remark_on_unlocked(&primary_session, game, store, revision_read);
+    let secondary_res =
+        match sync::remark_on_unlocked(&secondary_session, game, store, revision_read) {
+            Err(error) if secondary_cred_unavailable(&error) => Err(Error::Unreachable(
+                "secondary credential unavailable".into(),
+            )),
+            other => other,
+        };
+    match (primary_res, secondary_res) {
+        (Ok(p_out), Ok(s_out)) => {
+            if p_out == RemarkOutcome::MovedOn || s_out == RemarkOutcome::MovedOn {
+                if p_out == RemarkOutcome::Kept {
+                    sync::clear_own_mark_best_effort(&primary_session, game);
+                }
+                if s_out == RemarkOutcome::Kept {
+                    sync::clear_own_mark_best_effort(&secondary_session, game);
+                }
+                store.clear_mark_waiting(game)?;
+                return Ok(RemarkOutcome::MovedOn);
+            }
+            store.clear_mark_waiting(game)?;
+            if p_out == RemarkOutcome::Elsewhere || s_out == RemarkOutcome::Elsewhere {
+                Ok(RemarkOutcome::Elsewhere)
+            } else {
+                Ok(p_out)
+            }
+        }
+        (Ok(p_out), Err(_)) => {
+            store.clear_mark_waiting(game)?;
+            Ok(p_out)
+        }
+        (Err(Error::Unreachable(_)), Ok(s_out)) => {
+            store.clear_mark_waiting(game)?;
+            Ok(s_out)
+        }
+        (Err(primary_err), _) => Err(primary_err),
+    }
 }
 
 /// Preserve another device's secondary-cloud mark when the primary has no mark of its own.
@@ -226,7 +402,14 @@ fn preserve_other_mark_on_primary(p: &Pair, c: &Ctx, game: &str) {
 pub fn retry_pending(p: &Pair, c: &Ctx) -> Result<Vec<MirrorReport>> {
     let mut done = Vec::new();
     for game in c.store.mirror_pending()? {
-        match reconcile_game(p.primary, p.secondary, c.layout, &game, c.scratch) {
+        match reconcile_game_with_store(
+            p.primary,
+            p.secondary,
+            c.layout,
+            &game,
+            c.scratch,
+            Some(c.store),
+        ) {
             Ok(report) => {
                 c.store.clear_mirror_pending(&game)?;
                 remove_stale_mark_both(p, c, &game);
@@ -287,6 +470,28 @@ fn copy_mark(p: &Pair, c: &Ctx, game: &str, served_by: Which) {
         if ensure_dir(to, &c.layout.game_dir(game)).is_ok() {
             let _ = to.put(&path, &bytes, &Precondition::Any);
         }
+    }
+}
+
+/// After a checkpoint: copy this device's `playing.json` to the other cloud only when the other
+/// cloud has no mark yet (`Precondition::Absent`), never replacing another device's mark.
+fn copy_own_mark_if_absent(p: &Pair, c: &Ctx, game: &str, served_by: Which) {
+    let (from, to) = match served_by {
+        Which::Primary => (p.primary, p.secondary),
+        Which::Secondary => (p.secondary, p.primary),
+    };
+    let path = c.layout.playing_path(game);
+    let Ok((bytes, _)) = from.get(&path) else {
+        return;
+    };
+    if !names_device(&bytes, c.device) {
+        return;
+    }
+    if !matches!(to.get(&path), Err(Error::NotFound(_))) {
+        return;
+    }
+    if ensure_dir(to, &c.layout.game_dir(game)).is_ok() {
+        let _ = to.put(&path, &bytes, &Precondition::Absent);
     }
 }
 

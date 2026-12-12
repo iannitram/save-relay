@@ -19,7 +19,8 @@ use crate::creds::{self, CredentialStore};
 use crate::error::{Error, Result};
 use crate::http::Transport;
 use crate::layout::Layout;
-use crate::local::{Config, GameFilesSetup, LocalStore};
+use crate::local::{Config, GameFilesSetup, LocalStore, MirrorConfig};
+use crate::mirror::run;
 use crate::service::{self, Service};
 use crate::stamp::Clock;
 use crate::sync::{self, Game, Resolve};
@@ -171,6 +172,25 @@ pub trait Connector {
     /// Return `Err(Error::NotSetUp)` when the config exists but the credential is missing.
     fn open(&self, config: &Config, creds: &dyn CredentialStore) -> Result<service::Opened>;
 
+    /// Open the second cloud configured in `mirror.json` (#776). Defaults to calling
+    /// [`Connector::open`] with a synthetic `Config` carrying `mirror`'s `server` and `user` and
+    /// `primary`'s `root` and `device`, so custom connectors inherit two-cloud support cleanly.
+    fn open_mirror(
+        &self,
+        primary: &Config,
+        mirror: &MirrorConfig,
+        creds: &dyn CredentialStore,
+    ) -> Result<service::Opened> {
+        let config = Config {
+            format: crate::local::FORMAT,
+            server: mirror.server.clone(),
+            user: mirror.user.clone(),
+            root: primary.root.clone(),
+            device: primary.device.clone(),
+        };
+        self.open(&config, creds)
+    }
+
     /// Turn off save sync on this device, keeping any game-file sign-in (#493) and clearing
     /// sync state. The default calls [`turn_off_sync`].
     fn turn_off(&self, store: &LocalStore, creds: &dyn CredentialStore) -> Result<()> {
@@ -210,6 +230,22 @@ impl Connector for TransportConnector {
     fn open(&self, config: &Config, creds: &dyn CredentialStore) -> Result<service::Opened> {
         service::open_with(
             config,
+            creds,
+            self.transport.clone(),
+            self.clock,
+            &self.clients,
+        )
+    }
+
+    fn open_mirror(
+        &self,
+        primary: &Config,
+        mirror: &MirrorConfig,
+        creds: &dyn CredentialStore,
+    ) -> Result<service::Opened> {
+        service::open_mirror(
+            primary,
+            mirror,
             creds,
             self.transport.clone(),
             self.clock,
@@ -352,6 +388,8 @@ enum Opened {
     Sync {
         config: Box<Config>,
         opened: Box<service::Opened>,
+        mirror: Option<(MirrorConfig, Box<service::Opened>)>,
+        mirror_unauthenticated: bool,
     },
     /// Save sync is not set up (`config.json` absent).
     Off,
@@ -424,8 +462,20 @@ impl Controller<'_> {
                     }
                 }
                 Ok(Opened::NeedsSignIn { server, user }) => self.sign_in_again(&server, &user),
-                Ok(Opened::Sync { config, opened }) => {
-                    match self.attempt(&config, &opened, &mut resolve, &mut anyway) {
+                Ok(Opened::Sync {
+                    config,
+                    opened,
+                    mirror,
+                    mirror_unauthenticated,
+                }) => {
+                    match self.attempt(
+                        &config,
+                        &opened,
+                        mirror.as_ref().map(|(m, o)| (m, o.as_ref())),
+                        mirror_unauthenticated,
+                        &mut resolve,
+                        &mut anyway,
+                    ) {
                         Attempt::Start(start) => return start,
                         Attempt::Again => {}
                         Attempt::SignIn { server, user } => self.sign_in_again(&server, &user),
@@ -439,6 +489,8 @@ impl Controller<'_> {
         &self,
         config: &Config,
         opened: &service::Opened,
+        mirror: Option<(&MirrorConfig, &service::Opened)>,
+        mirror_unauthenticated: bool,
         resolve: &mut Option<Resolve>,
         anyway: &mut bool,
     ) -> Attempt {
@@ -452,13 +504,63 @@ impl Controller<'_> {
                 return Attempt::Again;
             }
         };
+        let now = (self.clock)();
         let session = sync::Session {
             remote: opened.remote.as_ref(),
-            layout,
+            layout: layout.clone(),
             device: config.device.clone(),
-            now: (self.clock)(),
+            now,
         };
         let result = service::storing_rotation(opened.tokens.as_ref(), config, self.creds, || {
+            if let Some((mirror_cfg, sec_opened)) = mirror {
+                let mirror_as_config = Config {
+                    format: crate::local::FORMAT,
+                    server: mirror_cfg.server.clone(),
+                    user: mirror_cfg.user.clone(),
+                    root: config.root.clone(),
+                    device: config.device.clone(),
+                };
+                return service::storing_rotation(
+                    sec_opened.tokens.as_ref(),
+                    &mirror_as_config,
+                    self.creds,
+                    || {
+                        let scratch = self.store.dirs().data.join("mirror-scratch");
+                        std::fs::create_dir_all(&scratch)?;
+                        let mut status = sync::status(&session, self.game, self.store)?;
+                        if !status.reachable {
+                            let sec_session = sync::Session {
+                                remote: sec_opened.remote.as_ref(),
+                                layout: layout.clone(),
+                                device: config.device.clone(),
+                                now,
+                            };
+                            match sync::status(&sec_session, self.game, self.store) {
+                                Ok(sec_status) if sec_status.reachable => status = sec_status,
+                                Ok(_) => {}
+                                Err(error) if run::secondary_cred_unavailable(&error) => {}
+                                Err(error) => return Err(error),
+                            }
+                        }
+                        if status.push_waiting {
+                            self.log("a previous push is waiting; pulling to sync");
+                        }
+                        let pair = run::Pair {
+                            primary: opened.remote.as_ref(),
+                            secondary: sec_opened.remote.as_ref(),
+                        };
+                        let ctx = run::Ctx {
+                            layout: &layout,
+                            device: &config.device,
+                            now,
+                            game: self.game,
+                            store: self.store,
+                            scratch: &scratch,
+                        };
+                        run::pull_mirrored(&pair, &ctx, *resolve, *anyway).map(|m| m.report)
+                    },
+                );
+            }
             // Read `status`'s `push_waiting` before pulling. save-relay's `pull` already uploads
             // local changes made offline when the server has not moved, while still enforcing
             // conflict and held checks and acquiring the per-game lock (#438).
@@ -467,7 +569,11 @@ impl Controller<'_> {
                 self.log("a previous push is waiting; pulling to sync");
             }
             // After Play anyway a conflict can still come: its answer goes with `anyway`.
-            sync::pull(&session, self.game, self.store, *resolve, *anyway)
+            let report = sync::pull(&session, self.game, self.store, *resolve, *anyway)?;
+            if mirror_unauthenticated && report.sync.action != api::Action::Offline {
+                let _ = self.store.mark_mirror_pending(&self.game.manifest.id);
+            }
+            Ok(report)
         });
         *resolve = None;
         match decide(&result) {
@@ -601,10 +707,29 @@ impl Controller<'_> {
             return Ok(Opened::Off);
         };
         match self.connector.open(&config, self.creds) {
-            Ok(opened) => Ok(Opened::Sync {
-                config: Box::new(config),
-                opened: Box::new(opened),
-            }),
+            Ok(opened) => {
+                let (mirror, mirror_unauthenticated) = match self.store.load_mirror()? {
+                    None => (None, false),
+                    Some(mirror_cfg) => {
+                        match self.connector.open_mirror(&config, &mirror_cfg, self.creds) {
+                            Ok(sec) => (Some((mirror_cfg, Box::new(sec))), false),
+                            Err(error)
+                                if run::secondary_cred_unavailable(&error)
+                                    || matches!(error, Error::Unreachable(_)) =>
+                            {
+                                (None, true)
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                };
+                Ok(Opened::Sync {
+                    config: Box::new(config),
+                    opened: Box::new(opened),
+                    mirror,
+                    mirror_unauthenticated,
+                })
+            }
             Err(Error::NotSetUp | Error::AuthFailed | Error::ReauthNeeded(_)) => {
                 Ok(Opened::NeedsSignIn {
                     server: config.server,
