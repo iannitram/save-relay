@@ -1191,3 +1191,237 @@ fn a_pull_meeting_busy_behind_a_running_checkpoint_is_shown_as_error_never_offli
     });
     assert_eq!(start, Start::Synced);
 }
+
+#[test]
+fn before_play_with_mirror_fails_over_copies_mark_and_degrades_without_secondary_token() {
+    struct DualConnector {
+        primary: Arc<MemoryRemote>,
+        secondary: Arc<MemoryRemote>,
+    }
+
+    // Intentionally implements ONLY `Connector::open` so existing `Connector` implementations stay
+    // source-compatible while inheriting mirrored support.
+    impl Connector for DualConnector {
+        fn open(&self, config: &Config, creds: &dyn CredentialStore) -> Result<service::Opened> {
+            let service = Service::from_server(&config.server)?;
+            let account = service::token_account(service, &config.user)?;
+            let _stored = creds.get(&account)?.ok_or(Error::NotSetUp)?;
+            let inner = match service {
+                Service::Dropbox => self.primary.clone(),
+                Service::Gdrive => self.secondary.clone(),
+                Service::Nextcloud => unreachable!(),
+            };
+            Ok(service::Opened {
+                remote: Box::new(TestRemote {
+                    inner,
+                    auth_error: None,
+                    broken: Arc::new(AtomicBool::new(false)),
+                    put_gate: None,
+                }),
+                tokens: None,
+            })
+        }
+    }
+
+    let fx = Fx::new("mirror-controller");
+    let primary = Arc::new(MemoryRemote::new());
+    let secondary = Arc::new(MemoryRemote::new());
+    let dual = DualConnector {
+        primary: primary.clone(),
+        secondary: secondary.clone(),
+    };
+
+    fx.set_up_with("dropbox", "player@example.org", "dbx-token");
+    fx.store
+        .save_mirror(&save_relay::local::MirrorConfig {
+            format: FORMAT,
+            server: "gdrive".into(),
+            user: "player@example.org".into(),
+        })
+        .unwrap();
+    fx.creds
+        .set(
+            &service::token_account(Service::Gdrive, "player@example.org").unwrap(),
+            &Secret::new("drv-token"),
+        )
+        .unwrap();
+
+    // Seed a save onto secondary only (e.g. pushed by another device while primary was down).
+    let (desk_game, desk_store) = fx.other("desktop");
+    write_save(&desk_game.saves_dir, "from-secondary");
+    sync::push(
+        &sync::Session {
+            remote: secondary.as_ref(),
+            layout: Layout::new("save-relay").unwrap(),
+            device: "desktop".into(),
+            now: NOW,
+        },
+        &desk_game,
+        &desk_store,
+        None,
+    )
+    .unwrap();
+
+    // Primary is down at launch: Controller::before_play fails over to secondary with no Offline screen.
+    primary.set_reachable(false);
+    let prompt = ScriptPrompt {
+        shown_tx: mpsc::channel().0,
+        reply_rx: Mutex::new(mpsc::channel().1),
+    };
+    let start = Controller {
+        game: &fx.game,
+        store: &fx.store,
+        creds: &fx.creds,
+        connector: &dual,
+        prompt: &prompt,
+        clock: || NOW + 30,
+        log: Box::new(|line| fx.logs.lock().unwrap().push(line.to_string())),
+    }
+    .before_play();
+    assert_eq!(start, Start::Synced);
+    assert_eq!(read_save(&fx.game.saves_dir), "from-secondary");
+    assert_eq!(fx.store.mirror_pending().unwrap(), vec![GAME_ID]);
+
+    // Bring primary back up: next launch reconciles both clouds and writes playing.json to both.
+    primary.set_reachable(true);
+    let start = Controller {
+        game: &fx.game,
+        store: &fx.store,
+        creds: &fx.creds,
+        connector: &dual,
+        prompt: &prompt,
+        clock: || NOW + 60,
+        log: Box::new(|line| fx.logs.lock().unwrap().push(line.to_string())),
+    }
+    .before_play();
+    assert_eq!(start, Start::Synced);
+    let playing = Layout::new("save-relay").unwrap().playing_path(GAME_ID);
+    assert!(primary.read(&playing).is_some() && secondary.read(&playing).is_some());
+    assert!(fx.store.mirror_pending().unwrap().is_empty());
+
+    // Delete secondary's stored token while mirror.json remains: Controller degrades to primary
+    // without showing a SignIn prompt and marks mirror-pending.
+    fx.creds
+        .delete(&service::token_account(Service::Gdrive, "player@example.org").unwrap())
+        .unwrap();
+    let start = Controller {
+        game: &fx.game,
+        store: &fx.store,
+        creds: &fx.creds,
+        connector: &dual,
+        prompt: &prompt,
+        clock: || NOW + 90,
+        log: Box::new(|line| fx.logs.lock().unwrap().push(line.to_string())),
+    }
+    .before_play();
+    assert_eq!(start, Start::Synced);
+    assert_eq!(fx.store.mirror_pending().unwrap(), vec![GAME_ID]);
+}
+
+#[test]
+#[allow(clippy::arc_with_non_send_sync)]
+fn transport_connector_before_play_fails_over_to_second_cloud_over_fake_services() {
+    use save_relay::clients::{Client, ClientSet};
+    use save_relay::fake::{FakeDrive, FakeDropbox, REFRESH_TOKEN};
+    use save_relay::http::{Request, Response, Transport};
+    use save_relay::session::TransportConnector;
+
+    struct FakeRouter {
+        dbx: FakeDropbox,
+        drv: FakeDrive,
+        dbx_down: AtomicBool,
+    }
+    impl Transport for FakeRouter {
+        fn send(&self, request: &Request) -> Result<Response> {
+            let dropbox = request.url.contains("dropbox");
+            if dropbox && self.dbx_down.load(Ordering::SeqCst) {
+                return Err(Error::Unreachable("dropbox is down".into()));
+            }
+            if dropbox {
+                self.dbx.send(request)
+            } else {
+                self.drv.send(request)
+            }
+        }
+    }
+
+    let fx = Fx::new("transport-mirror");
+    let router = Arc::new(FakeRouter {
+        dbx: FakeDropbox::new(),
+        drv: FakeDrive::new(),
+        dbx_down: AtomicBool::new(false),
+    });
+    let client = Client {
+        id: "test-id",
+        secret: Some("test-secret"),
+    };
+    let clients = ClientSet {
+        google_desktop: client,
+        google_device: client,
+        dropbox: Client {
+            id: "test-key",
+            secret: None,
+        },
+    };
+    let transport: Arc<dyn Transport> = router.clone();
+
+    fx.set_up_with("dropbox", "fake@example.org", REFRESH_TOKEN);
+    fx.store
+        .save_mirror(&save_relay::local::MirrorConfig {
+            format: FORMAT,
+            server: "gdrive".into(),
+            user: "fake@example.org".into(),
+        })
+        .unwrap();
+    fx.creds
+        .set(
+            &service::token_account(Service::Gdrive, "fake@example.org").unwrap(),
+            &Secret::new(REFRESH_TOKEN),
+        )
+        .unwrap();
+
+    // Push a save directly to Drive (the second cloud).
+    let (desk_game, desk_store) = fx.other("desktop");
+    write_save(&desk_game.saves_dir, "from-fake-drive");
+    let drv_opened = service::open_mirror(
+        &fx.store.load_config().unwrap().unwrap(),
+        &fx.store.load_mirror().unwrap().unwrap(),
+        &fx.creds,
+        transport.clone(),
+        || NOW,
+        &clients,
+    )
+    .unwrap();
+    sync::push(
+        &sync::Session {
+            remote: drv_opened.remote.as_ref(),
+            layout: Layout::new("save-relay").unwrap(),
+            device: "desktop".into(),
+            now: NOW,
+        },
+        &desk_game,
+        &desk_store,
+        None,
+    )
+    .unwrap();
+
+    // Take Dropbox down and run Controller::before_play with TransportConnector.
+    router.dbx_down.store(true, Ordering::SeqCst);
+    let connector = TransportConnector::new(transport, clients, || NOW + 60);
+    let prompt = ScriptPrompt {
+        shown_tx: mpsc::channel().0,
+        reply_rx: Mutex::new(mpsc::channel().1),
+    };
+    let start = Controller {
+        game: &fx.game,
+        store: &fx.store,
+        creds: &fx.creds,
+        connector: &connector,
+        prompt: &prompt,
+        clock: || NOW + 60,
+        log: Box::new(|line| fx.logs.lock().unwrap().push(line.to_string())),
+    }
+    .before_play();
+    assert_eq!(start, Start::Synced);
+    assert_eq!(read_save(&fx.game.saves_dir), "from-fake-drive");
+}

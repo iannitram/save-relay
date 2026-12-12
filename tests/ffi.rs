@@ -141,6 +141,12 @@ struct Device {
     state: &'static Mutex<App>,
 }
 
+impl Drop for Device {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
 impl Device {
     fn new(name: &str) -> Device {
         let root = std::env::temp_dir().join(format!("sr-ffi-{}-{name}", std::process::id()));

@@ -24,7 +24,7 @@
 //! `frame-ancestors 'none'`. The token must come with every later request (`X-Save-Relay-Token`
 //! header or `token` query for GET).
 //! So other pages in the browser cannot call it; a missing or wrong token is 403. The browser
-//! opens like `oauth::open_browser`. Each connection is handled on its own thread.
+//! opens like `oauth::open_browser`. Up to [`MAX_CONNECTIONS`] connections are handled concurrently.
 
 use crate::api::{self, PanelData};
 use crate::card;
@@ -33,9 +33,12 @@ use crate::oauth;
 use serde_json::Value;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The front end, embedded: (path, bytes, content type).
 pub mod assets {
@@ -93,12 +96,18 @@ pub const API_COMMANDS: [&str; 12] = [
     "mirror-sync",
 ];
 
+/// Maximum concurrent request workers `serve` runs at once.
+pub const MAX_CONNECTIONS: usize = 16;
 /// Request headers larger than this are refused.
 const MAX_HEAD: usize = 16 * 1024;
 /// Request bodies larger than this are refused.
 const MAX_BODY: usize = 1024 * 1024;
 /// A connection that sends nothing for this long is dropped.
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// A connection that cannot receive its answer within this time is dropped.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long an over-limit connection may take to send its request head before `503`.
+const BUSY_READ_TIMEOUT: Duration = Duration::from_millis(25);
 /// The flags of `api_args` that are switches (`true` adds the flag, `false` leaves it out).
 const SWITCHES: [&str; 5] = ["anyway", "finish", "no-browser", "refresh", "remove"];
 /// The longest Dropbox sign-in code the panel passes on (Dropbox's are about 43 characters).
@@ -423,6 +432,7 @@ pub fn response(status: u16, content_type: &str, body: &[u8]) -> Vec<u8> {
         403 => "Forbidden",
         404 => "Not Found",
         500 => "Internal Server Error",
+        503 => "Service Unavailable",
         _ => "Error",
     };
     let head = format!(
@@ -466,15 +476,75 @@ pub fn serve(
         // The URL is already printed, so a browser that does not open is not an error.
         let _ = oauth::open_browser(&url);
     }
+    let active = Arc::new(AtomicUsize::new(0));
     thread::scope(|scope| {
         for stream in listener.incoming().flatten() {
-            scope.spawn(|| handle_connection(stream, &token, run));
+            match ConnectionPermit::try_acquire(&active) {
+                Some(permit) => {
+                    let token = &token;
+                    scope.spawn(move || {
+                        let _permit = permit;
+                        handle_connection(stream, token, run);
+                    });
+                }
+                None => reject_busy(stream),
+            }
         }
     });
     Ok(())
 }
 
+struct ConnectionPermit(Arc<AtomicUsize>);
+
+impl ConnectionPermit {
+    fn try_acquire(active: &Arc<AtomicUsize>) -> Option<Self> {
+        let mut count = active.load(Ordering::Acquire);
+        loop {
+            if count >= MAX_CONNECTIONS {
+                return None;
+            }
+            match active.compare_exchange_weak(
+                count,
+                count + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self(Arc::clone(active))),
+                Err(observed) => count = observed,
+            }
+        }
+    }
+}
+
+impl Drop for ConnectionPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn reject_busy(mut stream: TcpStream) {
+    let _ = stream.set_read_timeout(Some(BUSY_READ_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+    let deadline = Instant::now() + BUSY_READ_TIMEOUT;
+    let mut received = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while received.len() <= MAX_HEAD && Instant::now() < deadline {
+        match parse_request(&received) {
+            Ok(Some(_)) | Err(_) => break,
+            Ok(None) => {}
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => received.extend_from_slice(&chunk[..read]),
+        }
+    }
+    let _ = write_answer(&mut stream, (503, TEXT, b"the panel is busy".to_vec()));
+    let _ = stream.shutdown(Shutdown::Write);
+}
+
 fn handle_connection(mut stream: TcpStream, token: &str, run: &RunCommand) {
+    let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
     // A command that panics is this request's 500; the accept loop and other requests continue.
     let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         handle(&mut stream, token, run)
@@ -493,6 +563,7 @@ type Answer = (u16, &'static str, Vec<u8>);
 /// Read one request from `stream`, answer it and close the connection.
 fn handle(stream: &mut TcpStream, token: &str, run: &RunCommand) -> std::io::Result<()> {
     stream.set_read_timeout(Some(READ_TIMEOUT))?;
+    stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     let mut received = Vec::new();
     let mut chunk = [0u8; 8192];
     let request = loop {
@@ -553,18 +624,37 @@ fn api_answer(command: &str, body: &[u8], run: &RunCommand) -> Answer {
 
 /// A save card's picture, when the command wrote one that `card::check_picture` accepts. The
 /// command writes into a fresh folder under the temporary directory, which is removed here.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn create() -> Option<Self> {
+        let random = oauth::random_bytes().ok()?;
+        let folder = std::env::temp_dir().join(format!(
+            "save-relay-panel-{}",
+            oauth::base64url(&random[..12])
+        ));
+        fs::create_dir(&folder).ok()?;
+        Some(Self(folder))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 fn picture_bytes(
     game: &str,
     entry: &str,
     run: &RunCommand,
 ) -> Option<(card::PictureKind, Vec<u8>)> {
-    let random = oauth::random_bytes().ok()?;
-    let folder = std::env::temp_dir().join(format!(
-        "save-relay-panel-{}",
-        oauth::base64url(&random[..12])
-    ));
-    fs::create_dir(&folder).ok()?;
-    let out = folder.join("picture");
+    let folder = TempDir::create()?;
+    let out = folder.path().join("picture");
     // The picture GET route has already validated these identifiers. This internal command
     // is deliberately separate from the public POST allowlist.
     let argv = vec![
@@ -576,9 +666,10 @@ fn picture_bytes(
         "--json".to_string(),
     ];
     let (code, _) = run(&argv, &[]);
-    let bytes = if code == 0 { fs::read(&out).ok() } else { None };
-    let _ = fs::remove_dir_all(&folder);
-    let bytes = bytes?;
+    if code != 0 {
+        return None;
+    }
+    let bytes = fs::read(&out).ok()?;
     let kind = card::check_picture(&bytes).ok()?;
     Some((kind, bytes))
 }

@@ -28,7 +28,30 @@ const APP: &str = "pub-game";
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
-fn temp_dir(label: &str) -> PathBuf {
+struct TempDir(PathBuf);
+
+impl std::ops::Deref for TempDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for TempDir {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = save_relay::gamefiles::readonly::remove_tree_writable(&self.0);
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn temp_dir(label: &str) -> TempDir {
     let dir = std::env::temp_dir().join(format!(
         "sr-580-{label}-{}-{}",
         std::process::id(),
@@ -36,7 +59,7 @@ fn temp_dir(label: &str) -> PathBuf {
     ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    dir
+    TempDir(dir)
 }
 
 fn write_prepared(folder: &Path, files: &[(&str, &[u8])]) {
@@ -125,7 +148,7 @@ impl Remote for CountingRemote {
 }
 
 struct CliEnv {
-    root: PathBuf,
+    root: TempDir,
     store: LocalStore,
     vars: PathVars,
     creds: MemoryStore,

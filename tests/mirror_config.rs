@@ -13,17 +13,41 @@ use save_relay::Error;
 use std::fs;
 use std::sync::Arc;
 
-fn store(name: &str) -> (LocalStore, std::path::PathBuf) {
+struct TempDir(std::path::PathBuf);
+
+impl std::ops::Deref for TempDir {
+    type Target = std::path::Path;
+
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl AsRef<std::path::Path> for TempDir {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn store(name: &str) -> (LocalStore, TempDir) {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let root = std::env::temp_dir().join(format!(
-        "save-relay-mirror-config-{}-{name}",
-        std::process::id()
+        "save-relay-mirror-config-{}-{}-{name}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     let _ = fs::remove_dir_all(&root);
     let dirs = AppDirs {
         config: root.join("config"),
         data: root.join("data"),
     };
-    (LocalStore::new(dirs), root)
+    (LocalStore::new(dirs), TempDir(root))
 }
 
 fn primary() -> Config {

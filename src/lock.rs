@@ -106,7 +106,29 @@ mod tests {
 
     static NEXT: AtomicUsize = AtomicUsize::new(0);
 
-    fn temp_data_dir(label: &str) -> PathBuf {
+    struct TempDir(PathBuf);
+
+    impl std::ops::Deref for TempDir {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl AsRef<Path> for TempDir {
+        fn as_ref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_data_dir(label: &str) -> TempDir {
         let dir = std::env::temp_dir().join(format!(
             "save-relay-lock-unit-{label}-{}-{}",
             std::process::id(),
@@ -114,7 +136,7 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        dir
+        TempDir(dir)
     }
 
     #[test]
@@ -131,7 +153,6 @@ mod tests {
         assert_eq!(error.class(), Class::Retryable);
         drop(guard);
         let _reacquired = acquire_with_wait(&dir, "demo", Duration::from_millis(10)).unwrap();
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -139,6 +160,5 @@ mod tests {
         let dir = temp_data_dir("two-games");
         let _one = acquire_with_wait(&dir, "game-one", Duration::from_millis(10)).unwrap();
         let _two = acquire_with_wait(&dir, "game-two", Duration::from_millis(10)).unwrap();
-        let _ = fs::remove_dir_all(&dir);
     }
 }

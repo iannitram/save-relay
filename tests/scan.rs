@@ -9,12 +9,39 @@ const EMPTY: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b785
 const ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 const SAVE_ONE: &str = "3c77d1f8a110b064f7ceaaba3a49f5410fa0c834648ba0392c7ad2f94e0e34dc";
 
+struct TempDir(PathBuf);
+
+impl std::ops::Deref for TempDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for TempDir {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 /// A fresh, empty folder for one test.
-fn temp(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("save-relay-scan-{}-{name}", std::process::id()));
+fn temp(name: &str) -> TempDir {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "save-relay-scan-{}-{}-{name}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    dir
+    TempDir(dir)
 }
 
 fn write(dir: &Path, rel: &[&str], bytes: &[u8], mtime: u64) {
@@ -39,7 +66,8 @@ fn hash_bytes_is_lowercase_hex_sha256() {
 
 #[test]
 fn missing_folder_is_an_empty_set() {
-    let dir = temp("missing").join("not-there");
+    let root = temp("missing");
+    let dir = root.join("not-there");
     let set = scan(&dir, &pats(&["**"]), &[]).unwrap();
     assert!(set.files.is_empty());
 }

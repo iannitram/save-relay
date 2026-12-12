@@ -529,10 +529,32 @@ pub fn walk(dir: &Path) -> Vec<String> {
     out
 }
 
-/// A fresh, empty scratch folder for one test.
+struct ThreadScratch(std::cell::RefCell<Vec<PathBuf>>);
+
+impl Drop for ThreadScratch {
+    fn drop(&mut self) {
+        for dir in self.0.borrow_mut().drain(..) {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
+thread_local! {
+    static THREAD_SCRATCH: ThreadScratch =
+        const { ThreadScratch(std::cell::RefCell::new(Vec::new())) };
+}
+
+static NEXT_SCRATCH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A fresh, empty scratch folder for one test, removed when the test thread exits.
 pub fn scratch(test: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("save-relay-3ds-{test}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "save-relay-3ds-{test}-{}-{}",
+        std::process::id(),
+        NEXT_SCRATCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
+    THREAD_SCRATCH.with(|s| s.0.borrow_mut().push(dir.clone()));
     dir
 }

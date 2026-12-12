@@ -106,9 +106,20 @@ struct Device {
     router: Arc<Router>,
 }
 
+impl Drop for Device {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
 /// One device already signed in to Dropbox, and to Drive as the second cloud when `mirror`.
 fn device(name: &str, mirror: bool) -> Device {
-    let root = std::env::temp_dir().join(format!("sr-ffi-mirror-{}-{name}", std::process::id()));
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let root = std::env::temp_dir().join(format!(
+        "sr-ffi-mirror-{}-{}-{name}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let _ = std::fs::remove_dir_all(&root);
     for sub in ["home", "data", "config", "saves"] {
         std::fs::create_dir_all(root.join(sub)).unwrap();

@@ -31,7 +31,15 @@ class SaveRelay(
      */
     val initialized: String =
         synchronized(registry) {
-            take(nativeInit(home, data, config, documents, host)).also { line ->
+            take(
+                nativeInit(
+                    home.encodeToByteArray(),
+                    data.encodeToByteArray(),
+                    config.encodeToByteArray(),
+                    documents?.encodeToByteArray(),
+                    JniHostBridge(host),
+                ),
+            ).also { line ->
                 // Only an instance the library accepted owns the host: a refused one (`busy`,
                 // while a download runs) must never tear down the running download's host.
                 if (line.contains("\"ok\":true")) current = this
@@ -51,10 +59,22 @@ class SaveRelay(
     private var closeRequested = false
 
     fun pull(manifestJson: String?, savesDir: String?, resolve: String? = null): String =
-        take(nativePull(manifestJson, savesDir, resolve))
+        take(
+            nativePull(
+                manifestJson?.encodeToByteArray(),
+                savesDir?.encodeToByteArray(),
+                resolve?.encodeToByteArray(),
+            ),
+        )
 
     fun push(manifestJson: String?, savesDir: String?, resolve: String? = null): String =
-        take(nativePush(manifestJson, savesDir, resolve))
+        take(
+            nativePush(
+                manifestJson?.encodeToByteArray(),
+                savesDir?.encodeToByteArray(),
+                resolve?.encodeToByteArray(),
+            ),
+        )
 
     /**
      * A checkpoint push, for when the app goes to the background and the game goes on: the
@@ -63,7 +83,13 @@ class SaveRelay(
      * clears the mark. The envelope is [push]'s.
      */
     fun checkpoint(manifestJson: String?, savesDir: String?, resolve: String? = null): String =
-        take(nativeCheckpoint(manifestJson, savesDir, resolve))
+        take(
+            nativeCheckpoint(
+                manifestJson?.encodeToByteArray(),
+                savesDir?.encodeToByteArray(),
+                resolve?.encodeToByteArray(),
+            ),
+        )
 
     /**
      * Retries this device's open-elsewhere mark when a checkpoint could not write it back
@@ -72,7 +98,7 @@ class SaveRelay(
      * envelope's `data.outcome` is `nothing_to_do`, `kept`, `elsewhere` or `moved_on`; a failed
      * write or an unreachable server keeps the flag for the next try.
      */
-    fun remark(game: String?): String = take(nativeRemark(game))
+    fun remark(game: String?): String = take(nativeRemark(game?.encodeToByteArray()))
 
     /**
      * The final push of an activity that is being destroyed: [push] on a worker, waited for at
@@ -92,10 +118,18 @@ class SaveRelay(
         savesDir: String?,
         resolve: String? = null,
         timeoutMs: Int = FINAL_PUSH_TIMEOUT_MS,
-    ): String = take(nativePushBounded(manifestJson, savesDir, resolve, timeoutMs))
+    ): String =
+        take(
+            nativePushBounded(
+                manifestJson?.encodeToByteArray(),
+                savesDir?.encodeToByteArray(),
+                resolve?.encodeToByteArray(),
+                timeoutMs,
+            ),
+        )
 
     fun status(manifestJson: String?, savesDir: String?): String =
-        take(nativeStatus(manifestJson, savesDir))
+        take(nativeStatus(manifestJson?.encodeToByteArray(), savesDir?.encodeToByteArray()))
 
     /**
      * Play anyway: `pull --anyway`, after [pull] answered `held` (another device has the game
@@ -103,17 +137,29 @@ class SaveRelay(
      * and this device writes its own. The envelope is [pull]'s.
      */
     fun pullAnyway(manifestJson: String?, savesDir: String?, resolve: String? = null): String =
-        take(nativePullAnyway(manifestJson, savesDir, resolve))
+        take(
+            nativePullAnyway(
+                manifestJson?.encodeToByteArray(),
+                savesDir?.encodeToByteArray(),
+                resolve?.encodeToByteArray(),
+            ),
+        )
 
     /** The server's history of [game] (a manifest id), newest first: the `history` envelope. */
-    fun history(game: String?): String = take(nativeHistory(game))
+    fun history(game: String?): String = take(nativeHistory(game?.encodeToByteArray()))
 
     /**
      * Brings back the history entry [entry] into [savesDir] as the newest revision: the `restore`
      * envelope. Unsynced local changes are kept first as an entry (`data.backup`).
      */
     fun restore(manifestJson: String?, savesDir: String?, entry: String?): String =
-        take(nativeRestore(manifestJson, savesDir, entry))
+        take(
+            nativeRestore(
+                manifestJson?.encodeToByteArray(),
+                savesDir?.encodeToByteArray(),
+                entry?.encodeToByteArray(),
+            ),
+        )
 
     /** Every game this device remembers, who has it open and the server's side: `where`. */
     fun whereOpen(): String = take(nativeWhereOpen())
@@ -167,14 +213,37 @@ class SaveRelay(
         password: String?,
         device: String? = null,
         root: String? = null,
-    ): String = take(nativeSetup(server, user, password, device, root))
+    ): String {
+        val passwordBytes = password?.encodeToByteArray()
+        return try {
+            take(
+                nativeSetup(
+                    server?.encodeToByteArray(),
+                    user?.encodeToByteArray(),
+                    passwordBytes,
+                    device?.encodeToByteArray(),
+                    root?.encodeToByteArray(),
+                ),
+            )
+        } finally {
+            passwordBytes?.fill(0)
+        }
+    }
 
     fun signInStart(
         service: String?,
         redirectUri: String?,
         device: String? = null,
         root: String? = null,
-    ): String = take(nativeSignInStart(service, redirectUri, device, root))
+    ): String =
+        take(
+            nativeSignInStart(
+                service?.encodeToByteArray(),
+                redirectUri?.encodeToByteArray(),
+                device?.encodeToByteArray(),
+                root?.encodeToByteArray(),
+            ),
+        )
 
     /**
      * Completes browser OAuth using the redirect URL returned to the app.
@@ -185,8 +254,14 @@ class SaveRelay(
      * sign-in so the caller can retry briefly once foreground network access is restored.
      * See `docs/android.md`.
      */
-    fun signInFinish(redirectUrl: String?): String =
-        take(nativeSignInFinish(redirectUrl))
+    fun signInFinish(redirectUrl: String?): String {
+        val redirectBytes = redirectUrl?.encodeToByteArray()
+        return try {
+            take(nativeSignInFinish(redirectBytes))
+        } finally {
+            redirectBytes?.fill(0)
+        }
+    }
 
     /**
      * Starts the second cloud's sign-in (`setup --service <gdrive|dropbox> --mirror`, X10): sign
@@ -200,7 +275,15 @@ class SaveRelay(
         redirectUri: String?,
         device: String? = null,
         root: String? = null,
-    ): String = take(nativeMirrorSignInStart(service, redirectUri, device, root))
+    ): String =
+        take(
+            nativeMirrorSignInStart(
+                service?.encodeToByteArray(),
+                redirectUri?.encodeToByteArray(),
+                device?.encodeToByteArray(),
+                root?.encodeToByteArray(),
+            ),
+        )
 
     /**
      * Completes the second cloud's browser sign-in with the redirect URL returned to the app
@@ -208,8 +291,14 @@ class SaveRelay(
      * return to the app before calling this, as [signInFinish]; a `server_unreachable` or
      * `server_error` keeps the pending sign-in for a retry. Blocks: call it off the main thread.
      */
-    fun mirrorSignInFinish(redirectUrl: String?): String =
-        take(nativeMirrorSignInFinish(redirectUrl))
+    fun mirrorSignInFinish(redirectUrl: String?): String {
+        val redirectBytes = redirectUrl?.encodeToByteArray()
+        return try {
+            take(nativeMirrorSignInFinish(redirectBytes))
+        } finally {
+            redirectBytes?.fill(0)
+        }
+    }
 
     // Game files: resumable downloads (docs/assets.md, #305, #309, #310). They come from whichever
     // service this device is signed in to or set up for: the Dropbox App folder, the Nextcloud
@@ -246,7 +335,13 @@ class SaveRelay(
      * request: call it off the main thread.
      */
     fun gameFilesPlan(appId: String?, destDir: String?, stateDir: String?): String =
-        take(nativeGameFilesPlan(appId, destDir, stateDir))
+        take(
+            nativeGameFilesPlan(
+                appId?.encodeToByteArray(),
+                destDir?.encodeToByteArray(),
+                stateDir?.encodeToByteArray(),
+            ),
+        )
 
     /**
      * Downloads or resumes everything missing. Blocks until it finishes, fails or is cancelled
@@ -271,7 +366,13 @@ class SaveRelay(
      */
     fun gameFilesDownload(appId: String?, destDir: String?, stateDir: String?): String =
         trackedDownload("game-files-download") {
-            take(nativeGameFilesDownload(appId, destDir, stateDir))
+            take(
+                nativeGameFilesDownload(
+                    appId?.encodeToByteArray(),
+                    destDir?.encodeToByteArray(),
+                    stateDir?.encodeToByteArray(),
+                ),
+            )
         }
 
     /**
@@ -284,7 +385,13 @@ class SaveRelay(
      * adopt the files).
      */
     fun gameFilesInstalled(appId: String?, destDir: String?, stateDir: String?): String =
-        take(nativeGameFilesInstalled(appId, destDir, stateDir))
+        take(
+            nativeGameFilesInstalled(
+                appId?.encodeToByteArray(),
+                destDir?.encodeToByteArray(),
+                stateDir?.encodeToByteArray(),
+            ),
+        )
 
     /**
      * [gameFilesPlan] for an app whose files sit in a legacy folder (`legacyRoot`, for ACNH
@@ -297,7 +404,15 @@ class SaveRelay(
         destDir: String?,
         stateDir: String?,
         legacyRoot: String?,
-    ): String = take(nativeGameFilesPlanLegacy(appId, destDir, stateDir, legacyRoot))
+    ): String =
+        take(
+            nativeGameFilesPlanLegacy(
+                appId?.encodeToByteArray(),
+                destDir?.encodeToByteArray(),
+                stateDir?.encodeToByteArray(),
+                legacyRoot?.encodeToByteArray(),
+            ),
+        )
 
     /**
      * [gameFilesDownload] for an app whose files sit in a legacy folder (see
@@ -312,7 +427,14 @@ class SaveRelay(
         legacyRoot: String?,
     ): String =
         trackedDownload("game-files-download") {
-            take(nativeGameFilesDownloadLegacy(appId, destDir, stateDir, legacyRoot))
+            take(
+                nativeGameFilesDownloadLegacy(
+                    appId?.encodeToByteArray(),
+                    destDir?.encodeToByteArray(),
+                    stateDir?.encodeToByteArray(),
+                    legacyRoot?.encodeToByteArray(),
+                ),
+            )
         }
 
     /**
@@ -328,7 +450,15 @@ class SaveRelay(
         expectBuildIds: List<String>? = null,
         expectAbi: String? = null,
     ): String =
-        take(nativeGameFilesPlanExpecting(appId, destDir, stateDir, jsonStringArray(expectBuildIds), expectAbi))
+        take(
+            nativeGameFilesPlanExpecting(
+                appId?.encodeToByteArray(),
+                destDir?.encodeToByteArray(),
+                stateDir?.encodeToByteArray(),
+                jsonStringArray(expectBuildIds)?.encodeToByteArray(),
+                expectAbi?.encodeToByteArray(),
+            ),
+        )
 
     /**
      * [gameFilesDownload] with build id and ABI expectations: `expectBuildIds` is the
@@ -344,7 +474,15 @@ class SaveRelay(
         expectAbi: String? = null,
     ): String =
         trackedDownload("game-files-download") {
-            take(nativeGameFilesDownloadExpecting(appId, destDir, stateDir, jsonStringArray(expectBuildIds), expectAbi))
+            take(
+                nativeGameFilesDownloadExpecting(
+                    appId?.encodeToByteArray(),
+                    destDir?.encodeToByteArray(),
+                    stateDir?.encodeToByteArray(),
+                    jsonStringArray(expectBuildIds)?.encodeToByteArray(),
+                    expectAbi?.encodeToByteArray(),
+                ),
+            )
         }
 
     /**
@@ -361,7 +499,16 @@ class SaveRelay(
         expectBuildIds: List<String>? = null,
         expectAbi: String? = null,
     ): String =
-        take(nativeGameFilesPlanLegacyExpecting(appId, destDir, stateDir, legacyRoot, jsonStringArray(expectBuildIds), expectAbi))
+        take(
+            nativeGameFilesPlanLegacyExpecting(
+                appId?.encodeToByteArray(),
+                destDir?.encodeToByteArray(),
+                stateDir?.encodeToByteArray(),
+                legacyRoot?.encodeToByteArray(),
+                jsonStringArray(expectBuildIds)?.encodeToByteArray(),
+                expectAbi?.encodeToByteArray(),
+            ),
+        )
 
     /**
      * [gameFilesDownloadLegacy] with build id and ABI expectations: `legacyRoot` names
@@ -379,7 +526,16 @@ class SaveRelay(
         expectAbi: String? = null,
     ): String =
         trackedDownload("game-files-download") {
-            take(nativeGameFilesDownloadLegacyExpecting(appId, destDir, stateDir, legacyRoot, jsonStringArray(expectBuildIds), expectAbi))
+            take(
+                nativeGameFilesDownloadLegacyExpecting(
+                    appId?.encodeToByteArray(),
+                    destDir?.encodeToByteArray(),
+                    stateDir?.encodeToByteArray(),
+                    legacyRoot?.encodeToByteArray(),
+                    jsonStringArray(expectBuildIds)?.encodeToByteArray(),
+                    expectAbi?.encodeToByteArray(),
+                ),
+            )
         }
 
     /**
@@ -403,7 +559,8 @@ class SaveRelay(
      * Removes the checkpoints and `.part` files in [stateDir] (never the game folder). Answers
      * `busy` while a download runs.
      */
-    fun gameFilesCleanup(stateDir: String?): String = take(nativeGameFilesCleanup(stateDir))
+    fun gameFilesCleanup(stateDir: String?): String =
+        take(nativeGameFilesCleanup(stateDir?.encodeToByteArray()))
 
     /**
      * Compatibility (#324): downloads the files of an inline manifest, through the same engine
@@ -413,11 +570,23 @@ class SaveRelay(
      * [gameFilesDownload].
      */
     fun downloadGameFiles(manifestJson: String?, destDir: String?): String =
-        trackedDownload("game-files") { take(nativeDownloadGameFiles(manifestJson, destDir)) }
+        trackedDownload("game-files") {
+            take(
+                nativeDownloadGameFiles(
+                    manifestJson?.encodeToByteArray(),
+                    destDir?.encodeToByteArray(),
+                ),
+            )
+        }
 
     /** Compatibility (#324): what [destDir] holds of an inline manifest, read offline. */
     fun gameFilesStatus(manifestJson: String?, destDir: String?): String =
-        take(nativeGameFilesStatus(manifestJson, destDir))
+        take(
+            nativeGameFilesStatus(
+                manifestJson?.encodeToByteArray(),
+                destDir?.encodeToByteArray(),
+            ),
+        )
 
     /**
      * Cancels a running download, waits until its call has returned (it is cancelled first, so
@@ -471,67 +640,67 @@ class SaveRelay(
     private fun take(pointer: Long): String {
         if (pointer == 0L) return ""
         return try {
-            nativeRead(pointer)
+            nativeRead(pointer).decodeToString()
         } finally {
             nativeFree(pointer)
         }
     }
 
     private external fun nativeInit(
-        home: String,
-        data: String,
-        config: String,
-        documents: String?,
-        host: SaveRelayHost,
+        home: ByteArray,
+        data: ByteArray,
+        config: ByteArray,
+        documents: ByteArray?,
+        host: JniHostBridge,
     ): Long
 
-    private external fun nativeRead(pointer: Long): String
+    private external fun nativeRead(pointer: Long): ByteArray
 
     private external fun nativeFree(pointer: Long)
 
     private external fun nativeShutdown()
 
     private external fun nativePull(
-        manifestJson: String?,
-        savesDir: String?,
-        resolve: String?,
+        manifestJson: ByteArray?,
+        savesDir: ByteArray?,
+        resolve: ByteArray?,
     ): Long
 
     private external fun nativePush(
-        manifestJson: String?,
-        savesDir: String?,
-        resolve: String?,
+        manifestJson: ByteArray?,
+        savesDir: ByteArray?,
+        resolve: ByteArray?,
     ): Long
 
     private external fun nativeCheckpoint(
-        manifestJson: String?,
-        savesDir: String?,
-        resolve: String?,
+        manifestJson: ByteArray?,
+        savesDir: ByteArray?,
+        resolve: ByteArray?,
     ): Long
 
-    private external fun nativeRemark(game: String?): Long
+    private external fun nativeRemark(game: ByteArray?): Long
 
     private external fun nativePushBounded(
-        manifestJson: String?,
-        savesDir: String?,
-        resolve: String?,
+        manifestJson: ByteArray?,
+        savesDir: ByteArray?,
+        resolve: ByteArray?,
         timeoutMs: Int,
     ): Long
 
-    private external fun nativeStatus(manifestJson: String?, savesDir: String?): Long
+    private external fun nativeStatus(manifestJson: ByteArray?, savesDir: ByteArray?): Long
 
     private external fun nativePullAnyway(
-        manifestJson: String?,
-        savesDir: String?,
-        resolve: String?,
+        manifestJson: ByteArray?,
+        savesDir: ByteArray?,
+        resolve: ByteArray?,
     ): Long
 
-    private external fun nativeHistory(game: String?): Long
+    private external fun nativeHistory(game: ByteArray?): Long
 
     private external fun nativeRestore(
-        manifestJson: String?,
-        savesDir: String?,
-        entry: String?,
+        manifestJson: ByteArray?,
+        savesDir: ByteArray?,
+        entry: ByteArray?,
     ): Long
 
     private external fun nativeWhereOpen(): Long
@@ -549,108 +718,108 @@ class SaveRelay(
     private external fun nativeMirrorOff(): Long
 
     private external fun nativeSetup(
-        server: String?,
-        user: String?,
-        password: String?,
-        device: String?,
-        root: String?,
+        server: ByteArray?,
+        user: ByteArray?,
+        password: ByteArray?,
+        device: ByteArray?,
+        root: ByteArray?,
     ): Long
 
     private external fun nativeSignInStart(
-        service: String?,
-        redirectUri: String?,
-        device: String?,
-        root: String?,
+        service: ByteArray?,
+        redirectUri: ByteArray?,
+        device: ByteArray?,
+        root: ByteArray?,
     ): Long
 
-    private external fun nativeSignInFinish(redirectUrl: String?): Long
+    private external fun nativeSignInFinish(redirectUrl: ByteArray?): Long
 
     private external fun nativeMirrorSignInStart(
-        service: String?,
-        redirectUri: String?,
-        device: String?,
-        root: String?,
+        service: ByteArray?,
+        redirectUri: ByteArray?,
+        device: ByteArray?,
+        root: ByteArray?,
     ): Long
 
-    private external fun nativeMirrorSignInFinish(redirectUrl: String?): Long
+    private external fun nativeMirrorSignInFinish(redirectUrl: ByteArray?): Long
 
     private external fun nativeGameFilesPlan(
-        appId: String?,
-        destDir: String?,
-        stateDir: String?,
+        appId: ByteArray?,
+        destDir: ByteArray?,
+        stateDir: ByteArray?,
     ): Long
 
     private external fun nativeGameFilesDownload(
-        appId: String?,
-        destDir: String?,
-        stateDir: String?,
+        appId: ByteArray?,
+        destDir: ByteArray?,
+        stateDir: ByteArray?,
     ): Long
 
     private external fun nativeGameFilesInstalled(
-        appId: String?,
-        destDir: String?,
-        stateDir: String?,
+        appId: ByteArray?,
+        destDir: ByteArray?,
+        stateDir: ByteArray?,
     ): Long
 
     private external fun nativeGameFilesPlanLegacy(
-        appId: String?,
-        destDir: String?,
-        stateDir: String?,
-        legacyRoot: String?,
+        appId: ByteArray?,
+        destDir: ByteArray?,
+        stateDir: ByteArray?,
+        legacyRoot: ByteArray?,
     ): Long
 
     private external fun nativeGameFilesDownloadLegacy(
-        appId: String?,
-        destDir: String?,
-        stateDir: String?,
-        legacyRoot: String?,
+        appId: ByteArray?,
+        destDir: ByteArray?,
+        stateDir: ByteArray?,
+        legacyRoot: ByteArray?,
     ): Long
 
     private external fun nativeGameFilesPlanExpecting(
-        appId: String?,
-        destDir: String?,
-        stateDir: String?,
-        expectBuildIds: String?,
-        expectAbi: String?,
+        appId: ByteArray?,
+        destDir: ByteArray?,
+        stateDir: ByteArray?,
+        expectBuildIds: ByteArray?,
+        expectAbi: ByteArray?,
     ): Long
 
     private external fun nativeGameFilesDownloadExpecting(
-        appId: String?,
-        destDir: String?,
-        stateDir: String?,
-        expectBuildIds: String?,
-        expectAbi: String?,
+        appId: ByteArray?,
+        destDir: ByteArray?,
+        stateDir: ByteArray?,
+        expectBuildIds: ByteArray?,
+        expectAbi: ByteArray?,
     ): Long
 
     private external fun nativeGameFilesPlanLegacyExpecting(
-        appId: String?,
-        destDir: String?,
-        stateDir: String?,
-        legacyRoot: String?,
-        expectBuildIds: String?,
-        expectAbi: String?,
+        appId: ByteArray?,
+        destDir: ByteArray?,
+        stateDir: ByteArray?,
+        legacyRoot: ByteArray?,
+        expectBuildIds: ByteArray?,
+        expectAbi: ByteArray?,
     ): Long
 
     private external fun nativeGameFilesDownloadLegacyExpecting(
-        appId: String?,
-        destDir: String?,
-        stateDir: String?,
-        legacyRoot: String?,
-        expectBuildIds: String?,
-        expectAbi: String?,
+        appId: ByteArray?,
+        destDir: ByteArray?,
+        stateDir: ByteArray?,
+        legacyRoot: ByteArray?,
+        expectBuildIds: ByteArray?,
+        expectAbi: ByteArray?,
     ): Long
 
     private external fun nativeGameFilesProgress(): Long
 
     private external fun nativeGameFilesCancel(): Long
 
-    private external fun nativeGameFilesCleanup(stateDir: String?): Long
+    private external fun nativeGameFilesCleanup(stateDir: ByteArray?): Long
 
     private external fun nativeGameFilesVersion(): Int
 
-    private external fun nativeDownloadGameFiles(manifestJson: String?, destDir: String?): Long
+    private external fun nativeDownloadGameFiles(manifestJson: ByteArray?, destDir: ByteArray?): Long
 
-    private external fun nativeGameFilesStatus(manifestJson: String?, destDir: String?): Long
+    private external fun nativeGameFilesStatus(manifestJson: ByteArray?, destDir: ByteArray?): Long
 
     companion object {
         /** The whole-interface version this wrapper was written against (`save_relay_interface_version`). */
@@ -711,6 +880,44 @@ class SaveRelay(
         private val registry = Any()
         private var current: SaveRelay? = null
     }
+}
+
+/**
+ * UTF-8 byte-array adapter between `save_relay_jni.c` and [SaveRelayHost] (#779), so JNI callbacks
+ * never go through Modified UTF-8 (`NewStringUTF`) and secret/header arrays are zeroed after use.
+ */
+internal class JniHostBridge(private val host: SaveRelayHost) {
+    fun credentialGet(account: ByteArray): ByteArray? =
+        host.credentialGet(account.decodeToString())
+
+    fun credentialSet(account: ByteArray, secret: ByteArray): Boolean =
+        try {
+            host.credentialSet(account.decodeToString(), secret.decodeToString())
+        } finally {
+            secret.fill(0)
+        }
+
+    fun credentialDelete(account: ByteArray): Boolean =
+        host.credentialDelete(account.decodeToString())
+
+    fun http(
+        method: ByteArray,
+        url: ByteArray,
+        headers: ByteArray?,
+        body: ByteArray,
+        maxResponseBytes: Long,
+    ): ByteArray? =
+        try {
+            host.http(
+                method.decodeToString(),
+                url.decodeToString(),
+                headers?.decodeToString(),
+                body,
+                maxResponseBytes,
+            )
+        } finally {
+            headers?.fill(0)
+        }
 }
 
 private const val HEX_DIGITS = "0123456789abcdef"

@@ -51,7 +51,29 @@ const LOCALCONFIG: &str = r#""UserLocalConfigStore"
 }
 "#;
 
-fn temp_root() -> PathBuf {
+struct TempDir(PathBuf);
+
+impl std::ops::Deref for TempDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for TempDir {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn temp_root() -> TempDir {
     let root = std::env::temp_dir().join(format!(
         "save-relay-steam-launch-{}-{}",
         std::process::id(),
@@ -59,7 +81,7 @@ fn temp_root() -> PathBuf {
     ));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
-    root
+    TempDir(root)
 }
 
 /// Write `text` as `<root>/userdata/<user>/config/localconfig.vdf`; returns the file.
@@ -936,7 +958,7 @@ fn install_and_remove_keep_the_read_only_attribute() {
 }
 
 /// A fake `/proc`: a folder per `(pid, comm)`, each with a `comm` file. Returns its path.
-fn fake_proc(processes: &[(&str, &str)]) -> PathBuf {
+fn fake_proc(processes: &[(&str, &str)]) -> TempDir {
     let proc_root = temp_root();
     for (pid, comm) in processes {
         let dir = proc_root.join(pid);
@@ -1034,7 +1056,8 @@ fn a_scan_skips_entries_that_are_not_pid_folders_or_have_no_comm() {
 fn a_proc_root_that_cannot_be_listed_is_an_io_error() {
     let home = temp_root();
     write_pid_file(&home, LINUX_FLATPAK_PID_FILE, "7");
-    let missing = temp_root().join("no-such-proc");
+    let proc_base = temp_root();
+    let missing = proc_base.join("no-such-proc");
     assert!(matches!(
         steam_running_linux(&home, &missing),
         Err(Error::Io(_))

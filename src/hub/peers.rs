@@ -494,13 +494,34 @@ mod tests {
 
     const APP: &str = "test-app";
 
-    fn folder(name: &str) -> PathBuf {
+    struct TempDir(PathBuf);
+
+    impl std::ops::Deref for TempDir {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl AsRef<Path> for TempDir {
+        fn as_ref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn folder(name: &str) -> TempDir {
         let dir = std::env::temp_dir().join(format!(
             "save-relay-hub-peers-{}-{name}",
             std::process::id()
         ));
-        let _ = std::fs::remove_dir_all(&dir);
-        dir
+        TempDir(dir)
     }
 
     fn key(byte: u8) -> [u8; 32] {
@@ -585,7 +606,6 @@ mod tests {
                 "{name}"
             );
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A store that ignores letter case in account names, as Windows Credential Manager does.
@@ -625,7 +645,6 @@ mod tests {
             assert!(forget_peer(&dir, store, APP, "Phone").unwrap(), "{kind}");
             assert!(store.get(&hub_account(APP, "Phone")).unwrap().is_none());
             assert!(store.get(&hub_account(APP, "phone")).unwrap().is_none());
-            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
@@ -637,7 +656,6 @@ mod tests {
         let store = CaseBlindStore::default();
         assert_eq!(names(&dir, &store).unwrap(), ["Phone"]);
         assert_eq!(*pairing_key(&dir, &store, APP, "Phone").unwrap(), key(2));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -659,7 +677,6 @@ mod tests {
             let text = std::fs::read_to_string(peers_path(&dir)).unwrap();
             assert!(!text.contains(&old), "call {n}: {text}");
             assert_eq!(*pairing_key(&dir, &store, APP, "phone").unwrap(), key(1));
-            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
@@ -689,7 +706,6 @@ mod tests {
             }
             let text = std::fs::read_to_string(peers_path(&dir)).unwrap();
             assert!(hex.iter().all(|key| !text.contains(key)), "{text}");
-            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
@@ -701,7 +717,6 @@ mod tests {
         let store = EnvPasswordStore::new(Secret::new("something else"));
         assert!(matches!(names(&dir, &store), Err(Error::Credentials(_))));
         assert_eq!(std::fs::read(peers_path(&dir)).unwrap(), before);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -715,7 +730,6 @@ mod tests {
         assert!(store.get(&hub_account(APP, "a/b")).unwrap().is_none());
         let text = std::fs::read_to_string(peers_path(&dir)).unwrap();
         assert!(!text.contains(&one) && !text.contains(&two), "{text}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -749,7 +763,6 @@ mod tests {
         let left = names(&dir, &store).unwrap();
         assert_eq!(left.len(), 1);
         assert_eq!(left[0], "tablet");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -810,7 +823,6 @@ mod tests {
             assert!(remember_peer(&dir, &store, APP, "tablet", &key(3)).is_err());
             assert!(remove_peer(&dir, &store, APP, "phone").is_err());
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -841,7 +853,6 @@ mod tests {
         tighten_existing(&peers_path(&dir)).unwrap();
         assert_eq!(mode(&peers_path(&dir)), 0o400);
         std::fs::set_permissions(peers_path(&dir), std::fs::Permissions::from_mode(0o600)).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -884,7 +895,6 @@ mod tests {
         assert!(names(&dir, &store).is_err());
         assert_eq!(std::fs::read(peers_path(&dir)).unwrap(), before);
         assert!(store.get(&hub_account(APP, "phone")).unwrap().is_none());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -905,7 +915,6 @@ mod tests {
         // A non-string key_hex is still rejected without leaking bytes.
         std::fs::write(peers_path(&dir), r#"[{"device":"phone","key_hex":7}]"#).unwrap();
         assert!(matches!(names(&dir, &store), Err(Error::Hub(_))));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -919,7 +928,7 @@ mod tests {
         let guard = lock().unwrap();
         let (started_tx, started_rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
-        let reader_dir = dir.clone();
+        let reader_dir = dir.to_path_buf();
         let reader = std::thread::spawn(move || {
             started_tx.send(()).unwrap();
             let result = names(&reader_dir, &MemoryStore::new());
@@ -940,7 +949,6 @@ mod tests {
             .unwrap();
         assert_eq!(peers, ["after"]);
         reader.join().unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn wipes_on_drop<T: ZeroizeOnDrop>() {}
@@ -978,7 +986,7 @@ mod tests {
         let mut handles = Vec::with_capacity(total_threads);
 
         for i in 0..8u8 {
-            let (dir, store) = (dir.clone(), Arc::clone(&store));
+            let (dir, store) = (dir.to_path_buf(), Arc::clone(&store));
             let barrier = Arc::clone(&barrier);
             handles.push(std::thread::spawn(move || {
                 barrier.wait();
@@ -986,7 +994,7 @@ mod tests {
             }));
         }
         for i in 0..8u8 {
-            let (dir, store) = (dir.clone(), Arc::clone(&store));
+            let (dir, store) = (dir.to_path_buf(), Arc::clone(&store));
             let barrier = Arc::clone(&barrier);
             handles.push(std::thread::spawn(move || {
                 barrier.wait();
@@ -994,7 +1002,7 @@ mod tests {
             }));
         }
         for _ in 0..4 {
-            let (dir, store) = (dir.clone(), Arc::clone(&store));
+            let (dir, store) = (dir.to_path_buf(), Arc::clone(&store));
             let barrier = Arc::clone(&barrier);
             handles.push(std::thread::spawn(move || {
                 barrier.wait();
@@ -1026,6 +1034,5 @@ mod tests {
             assert_eq!(*peer.key().unwrap(), key(100 + i));
             assert!(found(&dir, &*store, &format!("drop-{i}")).is_none());
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

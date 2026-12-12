@@ -1322,3 +1322,206 @@ fn every_answer_forbids_framing_and_a_framed_page_request_gets_no_token() {
     assert_eq!(status, "HTTP/1.1 403 Forbidden");
     assert!(!String::from_utf8_lossy(&body).contains(&token));
 }
+
+#[test]
+fn picture_temp_folder_is_cleaned_up_on_success_early_return_and_panic() {
+    let (dirs_tx, dirs_rx) = mpsc::channel();
+    let server = start(move |args, _stdin| {
+        if args[0] == "picture" {
+            let out_idx = args.iter().position(|word| word == "--out").expect("--out");
+            let out_path = std::path::PathBuf::from(&args[out_idx + 1]);
+            let folder = out_path.parent().expect("temp folder").to_path_buf();
+            assert!(folder.exists(), "temp folder exists while picture runs");
+            let _ = dirs_tx.send(folder);
+            match args[2].as_str() {
+                "ok" => {
+                    fs::write(&out_path, PNG).expect("write png");
+                    return (0, b"{}".to_vec());
+                }
+                "fail" => {
+                    fs::write(&out_path, b"partial").expect("write partial");
+                    return (1, b"{}".to_vec());
+                }
+                "bad-magic" => {
+                    fs::write(&out_path, b"not-an-image").expect("write invalid");
+                    return (0, b"{}".to_vec());
+                }
+                "panic" => {
+                    fs::write(&out_path, PNG).expect("write before panic");
+                    panic!("scripted picture panic");
+                }
+                other => panic!("unexpected entry {other}"),
+            }
+        }
+        let envelope = serde_json::json!({"ok": true, "command": args[0], "data": {}});
+        (0, envelope.to_string().into_bytes())
+    });
+    let token = token_in(&server.url);
+
+    for (entry, expected_prefix) in [
+        ("ok", "HTTP/1.1 200"),
+        ("fail", "HTTP/1.1 404"),
+        ("bad-magic", "HTTP/1.1 404"),
+        ("panic", "HTTP/1.1 500"),
+    ] {
+        let (status, _) = get(
+            server.port,
+            &format!("/picture/steam-1/{entry}?token={token}"),
+            None,
+        );
+        assert!(
+            status.starts_with(expected_prefix),
+            "{entry}: got {status}, expected {expected_prefix}"
+        );
+        let folder = dirs_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("captured temp folder");
+        assert!(
+            !folder.exists(),
+            "{entry}: temp folder {} leaked on disk",
+            folder.display()
+        );
+    }
+
+    let (status, _) = get(server.port, &format!("/?token={token}"), None);
+    assert_eq!(status, "HTTP/1.1 200 OK");
+}
+
+#[test]
+fn concurrent_connections_are_bounded_and_panicking_workers_release_their_permits() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const LIMIT: usize = panel::MAX_CONNECTIONS;
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let slow_gate = Arc::clone(&gate);
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let active_counter = Arc::clone(&in_flight);
+    let peak_counter = Arc::clone(&peak);
+    let (started_tx, started_rx) = mpsc::channel();
+
+    let server = start(move |args, _stdin| {
+        let current = active_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        peak_counter.fetch_max(current, Ordering::SeqCst);
+        struct ActiveDrop(Arc<AtomicUsize>);
+        impl Drop for ActiveDrop {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let _active = ActiveDrop(Arc::clone(&active_counter));
+
+        match args.get(1).map(String::as_str) {
+            Some("hold") | Some("hold-panic") => {
+                let _ = started_tx.send(());
+                let (lock, ready) = &*slow_gate;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = ready.wait(released).unwrap();
+                }
+                drop(released);
+                if args.get(1).map(String::as_str) == Some("hold-panic") {
+                    panic!("scripted held worker panic");
+                }
+            }
+            _ => {}
+        }
+        let envelope = serde_json::json!({"ok": true, "command": args[0], "data": {}});
+        (0, envelope.to_string().into_bytes())
+    });
+    let token = token_in(&server.url);
+
+    let mut held = Vec::with_capacity(LIMIT);
+    for index in 0..LIMIT {
+        let port = server.port;
+        let header = format!("{TOKEN_HEADER}: {token}");
+        let game = if index == 0 { "hold-panic" } else { "hold" };
+        held.push(thread::spawn(move || {
+            post(
+                port,
+                "/api/status",
+                Some(header),
+                &format!(r#"{{"game":"{game}"}}"#),
+            )
+        }));
+    }
+    for _ in 0..LIMIT {
+        started_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("worker entered command");
+    }
+
+    // All 16 worker permits are occupied: excess connections are answered immediately with 503
+    // rather than spawning more worker threads.
+    let mut excess = Vec::new();
+    for _ in 0..8 {
+        let port = server.port;
+        let tok = token.clone();
+        excess.push(thread::spawn(move || {
+            exchange(
+                port,
+                format!("GET /?token={tok} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").as_bytes(),
+            )
+        }));
+    }
+    for join in excess {
+        let raw_answer = join.join().expect("excess connection finished");
+        let head = head_of(&raw_answer);
+        assert!(head.contains("\r\nX-Frame-Options: DENY"), "{head}");
+        assert!(
+            head.contains("\r\nContent-Security-Policy: frame-ancestors 'none'"),
+            "{head}"
+        );
+        let (status, _) = split(&raw_answer);
+        assert_eq!(status, "HTTP/1.1 503 Service Unavailable");
+    }
+    assert!(
+        peak.load(Ordering::SeqCst) <= LIMIT,
+        "peak concurrent workers exceeded {LIMIT}: {}",
+        peak.load(Ordering::SeqCst)
+    );
+
+    // Release the 16 held workers (one panics, 15 succeed).
+    {
+        let (lock, ready) = &*gate;
+        *lock.lock().unwrap() = true;
+        ready.notify_all();
+    }
+    for (index, join) in held.into_iter().enumerate() {
+        let (status, _) = join.join().expect("held worker joined");
+        if index == 0 {
+            assert!(status.starts_with("HTTP/1.1 500"), "{status}");
+        } else {
+            assert_eq!(status, "HTTP/1.1 200 OK");
+        }
+    }
+
+    // All 16 permits—including the panicking worker's—are available again: verify by holding all
+    // 16 simultaneously a second time.
+    {
+        let (lock, _) = &*gate;
+        *lock.lock().unwrap() = false;
+    }
+    let mut second_wave = Vec::with_capacity(LIMIT);
+    for _ in 0..LIMIT {
+        let port = server.port;
+        let header = format!("{TOKEN_HEADER}: {token}");
+        second_wave.push(thread::spawn(move || {
+            post(port, "/api/status", Some(header), r#"{"game":"hold"}"#)
+        }));
+    }
+    for _ in 0..LIMIT {
+        started_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("second-wave worker acquired permit");
+    }
+    {
+        let (lock, ready) = &*gate;
+        *lock.lock().unwrap() = true;
+        ready.notify_all();
+    }
+    for join in second_wave {
+        let (status, _) = join.join().expect("second-wave worker joined");
+        assert_eq!(status, "HTTP/1.1 200 OK");
+    }
+}

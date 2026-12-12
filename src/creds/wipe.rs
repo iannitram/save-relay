@@ -361,16 +361,25 @@ mod tests {
 
     #[test]
     fn read_whole_reads_into_one_exact_buffer() {
-        let path =
-            std::env::temp_dir().join(format!("save-relay-read-whole-{}.bin", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        assert!(read_whole(&path).unwrap().is_none());
+        struct TempFile(std::path::PathBuf);
+        impl Drop for TempFile {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let file = TempFile(std::env::temp_dir().join(format!(
+            "save-relay-read-whole-{}-{}.bin",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        )));
+        let _ = std::fs::remove_file(&file.0);
+        assert!(read_whole(&file.0).unwrap().is_none());
         let data = b"{\"k\":\"secret-value\"}";
-        std::fs::write(&path, data).unwrap();
-        let got = read_whole(&path).unwrap().unwrap();
+        std::fs::write(&file.0, data).unwrap();
+        let got = read_whole(&file.0).unwrap().unwrap();
         assert_eq!(&got[..], data);
         assert_eq!(got.capacity(), got.len());
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

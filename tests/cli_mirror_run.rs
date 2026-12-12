@@ -1,23 +1,38 @@
-//! `pull` and `push` with a second cloud, and `save-relay mirror status` and `mirror sync` (X8),
+//! `pull`, `push`, `checkpoint`, `wrap`, `restore`, `status`, `history`, `where`, `picture` and
+//! `remark` with a second cloud, plus `save-relay mirror status` and `mirror sync` (X8, #776),
 //! end to end through `cli::run_with_net` against the in-memory Dropbox and Drive fakes, either of
 //! which a test can take down. No network, no browser, invented saves only.
 #![allow(clippy::arc_with_non_send_sync)]
 use save_relay::cli::{run_with_net, Net};
 use save_relay::clients::{Client, ClientSet};
-use save_relay::creds::MemoryStore;
+use save_relay::creds::{CredentialStore, MemoryStore};
 use save_relay::fake::{FakeDrive, FakeDropbox, SIGN_IN_CODE};
 use save_relay::http::{Request, Response, Transport};
 use save_relay::local::LocalStore;
 use save_relay::platform::{AppDirs, PathVars};
 use save_relay::remote::MemoryRemote;
+use save_relay::service::{token_account, Service};
 use save_relay::{Error, Result};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 const T0: u64 = 1_793_476_260;
+const ACCOUNT: &str = "fake@example.com";
+
+/// Minimal valid 1x1 RGB PNG (67 bytes) for card picture failover tests.
+const TINY_PNG: &[u8] = &[
+    0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D', b'R',
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+    0xde, 0x00, 0x00, 0x00, 0x0c, b'I', b'D', b'A', b'T', 0x08, 0xd7, 0x63, 0xf8, 0xcf, 0xc0, 0x00,
+    0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d, 0xb0, 0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N',
+    b'D', 0xae, 0x42, 0x60, 0x82,
+];
+
+static CLOCK: AtomicU64 = AtomicU64::new(T0);
+static WRAP_LOCK: Mutex<()> = Mutex::new(());
 
 struct Router {
     dbx: FakeDropbox,
@@ -47,13 +62,43 @@ struct Machine {
     vars: PathVars,
     creds: MemoryStore,
     router: Arc<Router>,
+    now: AtomicU64,
+}
+
+impl Drop for Machine {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
 }
 
 fn clock() -> u64 {
-    T0
+    CLOCK.fetch_add(1, Ordering::SeqCst)
 }
 fn no_browser(_: &str) -> Result<()> {
     Err(Error::SignInFailed("no browser here".into()))
+}
+
+fn wrap_child_plan_path() -> PathBuf {
+    let dir_hash = save_relay::scan::hash_bytes(env!("CARGO_MANIFEST_DIR").as_bytes());
+    std::env::temp_dir().join(format!(
+        "save-relay-cli-mirror-wrap-plan-{}",
+        &dir_hash[..12]
+    ))
+}
+
+#[test]
+#[ignore = "child process spawned by wrap tests in this file"]
+fn wrap_child_helper() {
+    let plan_path = wrap_child_plan_path();
+    let Ok(plan) = fs::read_to_string(&plan_path) else {
+        return;
+    };
+    let mut lines = plan.lines();
+    let save_path = PathBuf::from(lines.next().unwrap());
+    let expected = lines.next().unwrap();
+    let next_bytes = lines.next().unwrap();
+    assert_eq!(fs::read_to_string(&save_path).unwrap(), expected);
+    fs::write(&save_path, next_bytes).unwrap();
 }
 
 impl Machine {
@@ -87,6 +132,7 @@ impl Machine {
             vars,
             creds: MemoryStore::new(),
             router,
+            now: AtomicU64::new(T0),
         };
         assert_eq!(
             m.json("setup --service dropbox --no-browser --device desk", "")
@@ -118,12 +164,13 @@ impl Machine {
         }
         m
     }
-    fn json(&self, line: &str, stdin: &str) -> (i32, Value) {
+    fn run_args(&self, args: &[String], stdin: &str) -> (i32, String) {
         let client = Client {
             id: "test-id",
             secret: Some("test-secret"),
         };
         let transport: Arc<dyn Transport> = self.router.clone();
+        let tick = self.now.fetch_add(60, Ordering::SeqCst);
         let net = Net {
             transport,
             open_browser: &no_browser,
@@ -138,23 +185,26 @@ impl Machine {
                 },
             },
         };
-        let args: Vec<String> = format!("{line} --json")
-            .split_whitespace()
-            .map(String::from)
-            .collect();
         let (mut input, mut output) = (stdin.as_bytes(), Vec::new());
         let code = run_with_net(
-            &args,
+            args,
             &mut input,
             &mut output,
             &MemoryRemote::new(),
             &self.creds,
             &self.store,
             &self.vars,
-            T0,
+            tick,
             &net,
         );
-        let text = String::from_utf8(output).unwrap();
+        (code, String::from_utf8(output).unwrap())
+    }
+    fn json(&self, line: &str, stdin: &str) -> (i32, Value) {
+        let args: Vec<String> = format!("{line} --json")
+            .split_whitespace()
+            .map(String::from)
+            .collect();
+        let (code, text) = self.run_args(&args, stdin);
         (
             code,
             serde_json::from_str(text.trim()).unwrap_or_else(|e| panic!("not JSON ({e}): {text}")),
@@ -262,4 +312,246 @@ fn with_no_second_cloud_pull_and_push_are_as_before_and_mirror_commands_say_so()
             .contains("--mirror"),
         "{out}"
     );
+}
+
+#[test]
+fn missing_secondary_token_degrades_sync_and_read_commands_to_primary_and_keeps_mirror_strict() {
+    let m = Machine::new("degrade-no-token", true);
+    m.creds
+        .delete(&token_account(Service::Gdrive, ACCOUNT).unwrap())
+        .unwrap();
+
+    m.save("v1");
+    let (code, pushed) = m.json(&format!("push {}", m.flags()), "");
+    assert_eq!(code, 0, "{pushed}");
+    assert_eq!(pushed["data"]["action"], "pushed");
+    assert_eq!(pushed["data"]["mirror"]["served_by"], "primary");
+    assert_eq!(pushed["data"]["mirror"]["pending"], true);
+    assert_eq!(m.store.mirror_pending().unwrap(), vec!["demo-game"]);
+
+    m.store.clear_mirror_pending("demo-game").unwrap();
+    m.save("v2");
+    let (code, cp) = m.json(&format!("push --checkpoint {}", m.flags()), "");
+    assert_eq!(code, 0, "{cp}");
+    assert_eq!(cp["data"]["mirror"]["served_by"], "primary");
+    assert_eq!(cp["data"]["mirror"]["pending"], true);
+    assert_eq!(m.store.mirror_pending().unwrap(), vec!["demo-game"]);
+
+    m.store.clear_mirror_pending("demo-game").unwrap();
+    let (code, pulled) = m.json(&format!("pull {}", m.flags()), "");
+    assert_eq!(code, 0, "{pulled}");
+    assert_eq!(pulled["data"]["mirror"]["served_by"], "primary");
+    assert_eq!(pulled["data"]["mirror"]["pending"], true);
+    assert_eq!(m.store.mirror_pending().unwrap(), vec!["demo-game"]);
+
+    let (code, hist) = m.json("history demo-game", "");
+    assert_eq!(code, 0, "{hist}");
+    let entries = hist["data"]["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    let first_entry = entries[1]["entry"].as_str().unwrap().to_string();
+
+    m.store.clear_mirror_pending("demo-game").unwrap();
+    let (code, restored) = m.json(&format!("restore {} {first_entry}", m.flags()), "");
+    assert_eq!(code, 0, "{restored}");
+    assert_eq!(
+        fs::read_to_string(m.root.join("saves/demo.sav")).unwrap(),
+        "v1"
+    );
+    assert_eq!(m.store.mirror_pending().unwrap(), vec!["demo-game"]);
+
+    let (code, st) = m.json(&format!("status {}", m.flags()), "");
+    assert_eq!(code, 0, "{st}");
+    assert_eq!(st["data"]["reachable"], true);
+    assert_eq!(st["data"]["mirror"]["signed_in"], false);
+
+    assert_eq!(m.json("where", "").0, 0);
+    assert_eq!(m.json("remark demo-game", "").0, 0);
+
+    // Explicit `save-relay mirror ...` commands still require both clouds to open.
+    let (code, mstatus) = m.json("mirror status", "");
+    assert_eq!(code, 4, "{mstatus}");
+    assert_eq!(mstatus["error"]["code"], "not_set_up");
+    let (code, msync) = m.json("mirror sync", "");
+    assert_eq!(code, 4, "{msync}");
+    assert_eq!(msync["error"]["code"], "not_set_up");
+}
+
+#[test]
+fn restore_updates_both_clouds_and_fails_over_when_primary_is_down() {
+    let m = Machine::new("restore-mirrored", true);
+    m.save("v1");
+    assert_eq!(m.json(&format!("push {}", m.flags()), "").0, 0);
+    let (_, hist1) = m.json("history demo-game", "");
+    let entry1 = hist1["data"]["current"].as_str().unwrap().to_string();
+
+    m.save("v2");
+    assert_eq!(m.json(&format!("push {}", m.flags()), "").0, 0);
+    let (_, hist2) = m.json("history demo-game", "");
+    let entry2 = hist2["data"]["current"].as_str().unwrap().to_string();
+
+    // Both clouds online: restore updates primary and reconciles secondary immediately.
+    let (code, restored1) = m.json(&format!("restore {} {entry1}", m.flags()), "");
+    assert_eq!(code, 0, "{restored1}");
+    assert_eq!(restored1["data"]["revision"], 3);
+    assert_eq!(
+        fs::read_to_string(m.root.join("saves/demo.sav")).unwrap(),
+        "v1"
+    );
+    let (_, mstatus) = m.json("mirror status", "");
+    assert_eq!(
+        mstatus["data"]["games"],
+        json!([{"game": "demo-game", "verdict": "in_sync"}])
+    );
+    assert_eq!(mstatus["data"]["pending"], json!([]));
+
+    // Primary down: restore fails over to secondary and marks primary pending.
+    m.router.dbx_down.store(true, Ordering::SeqCst);
+    let (code, restored2) = m.json(&format!("restore {} {entry2}", m.flags()), "");
+    assert_eq!(code, 0, "{restored2}");
+    assert_eq!(restored2["data"]["revision"], 4);
+    assert_eq!(
+        fs::read_to_string(m.root.join("saves/demo.sav")).unwrap(),
+        "v2"
+    );
+    assert_eq!(m.store.mirror_pending().unwrap(), vec!["demo-game"]);
+
+    m.router.dbx_down.store(false, Ordering::SeqCst);
+    let (code, synced) = m.json("mirror sync", "");
+    assert_eq!(code, 0, "{synced}");
+    assert_eq!(synced["data"]["synced"], json!(["demo-game"]));
+    let (_, mstatus) = m.json("mirror status", "");
+    assert_eq!(
+        mstatus["data"]["games"],
+        json!([{"game": "demo-game", "verdict": "in_sync"}])
+    );
+}
+
+#[test]
+fn status_history_where_picture_and_remark_fail_over_and_keep_marks_across_both_clouds() {
+    let m = Machine::new("readonly-and-remark", true);
+    fs::write(m.root.join("saves/shot.png"), TINY_PNG).unwrap();
+    fs::write(
+        m.root.join("saves/.save-relay-meta.json"),
+        r#"{"place":"Chapter 1","picture":"shot.png"}"#,
+    )
+    .unwrap();
+    m.save("v1");
+    assert_eq!(m.json(&format!("push {}", m.flags()), "").0, 0);
+    let (_, hist) = m.json("history demo-game", "");
+    let entry = hist["data"]["current"].as_str().unwrap().to_string();
+
+    // Pull while both clouds are up so both carry the open-elsewhere mark.
+    assert_eq!(m.json(&format!("pull {}", m.flags()), "").0, 0);
+
+    // Take primary down: status, history, where, and picture all fail over to secondary.
+    m.router.dbx_down.store(true, Ordering::SeqCst);
+
+    let (code, st) = m.json(&format!("status {}", m.flags()), "");
+    assert_eq!(code, 0, "{st}");
+    assert_eq!(st["data"]["reachable"], true, "{st}");
+    assert_eq!(st["data"]["mirror"]["service"], "gdrive");
+    assert_eq!(st["data"]["mirror"]["signed_in"], true);
+
+    let (code, h) = m.json("history demo-game", "");
+    assert_eq!(code, 0, "{h}");
+    assert_eq!(h["data"]["current"], entry);
+
+    let (code, w) = m.json("where", "");
+    assert_eq!(code, 0, "{w}");
+    assert_eq!(w["data"]["games"][0]["game"], "demo-game");
+    assert_eq!(w["data"]["games"][0]["held"]["device"], "desk");
+
+    let out_pic = m.root.join("pulled-shot.png");
+    let (code, pic) = m.json(
+        &format!("picture demo-game {entry} --out {}", out_pic.display()),
+        "",
+    );
+    assert_eq!(code, 0, "{pic}");
+    assert_eq!(fs::read(&out_pic).unwrap(), TINY_PNG);
+
+    // Bring primary back up, clear marks via push, then test mirrored remark on both clouds.
+    m.router.dbx_down.store(false, Ordering::SeqCst);
+    assert_eq!(m.json(&format!("push {}", m.flags()), "").0, 0);
+    assert!(m.json("where", "").1["data"]["games"][0]["held"].is_null());
+
+    m.store.mark_mark_waiting("demo-game", T0 + 500).unwrap();
+    let (code, rem) = m.json("remark demo-game", "");
+    assert_eq!(code, 0, "{rem}");
+    assert_eq!(rem["data"]["outcome"], "kept");
+    assert!(!m.store.mark_waiting("demo-game"));
+    // Both primary and secondary now carry this device's mark.
+    assert_eq!(
+        m.json("where", "").1["data"]["games"][0]["held"]["device"],
+        "desk"
+    );
+    m.router.dbx_down.store(true, Ordering::SeqCst);
+    assert_eq!(
+        m.json("where", "").1["data"]["games"][0]["held"]["device"],
+        "desk"
+    );
+
+    // Remark also succeeds when primary is down and secondary is online.
+    m.router.dbx_down.store(false, Ordering::SeqCst);
+    assert_eq!(m.json(&format!("push {}", m.flags()), "").0, 0);
+    m.store.mark_mark_waiting("demo-game", T0 + 600).unwrap();
+    m.router.dbx_down.store(true, Ordering::SeqCst);
+    let (code, rem_failover) = m.json("remark demo-game", "");
+    assert_eq!(code, 0, "{rem_failover}");
+    assert_eq!(rem_failover["data"]["outcome"], "kept");
+    assert!(!m.store.mark_waiting("demo-game"));
+}
+
+#[test]
+fn wrap_fails_over_to_secondary_on_launch_and_reconciles_both_clouds_on_exit() {
+    let _guard = WRAP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let plan_path = wrap_child_plan_path();
+    struct PlanGuard(PathBuf);
+    impl Drop for PlanGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+    let _plan_guard = PlanGuard(plan_path.clone());
+
+    let m = Machine::new("wrap-mirrored", true);
+    m.save("v1");
+    assert_eq!(m.json(&format!("push {}", m.flags()), "").0, 0);
+    fs::remove_file(m.root.join("saves/demo.sav")).unwrap();
+
+    // Primary down at launch: wrap pulls v1 from secondary, child writes v2, exit push lands on secondary.
+    m.router.dbx_down.store(true, Ordering::SeqCst);
+    let save_file = m.root.join("saves/demo.sav");
+    fs::write(&plan_path, format!("{}\nv1\nv2\n", save_file.display())).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let wrap_args = vec![
+        "wrap".into(),
+        "--game".into(),
+        "demo-game".into(),
+        "--manifest".into(),
+        m.root.join("demo.json").to_string_lossy().into_owned(),
+        "--saves-dir".into(),
+        m.root.join("saves").to_string_lossy().into_owned(),
+        "--".into(),
+        exe.to_string_lossy().into_owned(),
+        "--exact".into(),
+        "wrap_child_helper".into(),
+        "--ignored".into(),
+    ];
+    let (code, _) = m.run_args(&wrap_args, "");
+    assert_eq!(code, 0);
+    assert_eq!(fs::read_to_string(&save_file).unwrap(), "v2");
+    assert_eq!(m.store.mirror_pending().unwrap(), vec!["demo-game"]);
+
+    // Primary back up: next wrapped session reconciles both clouds on launch and exit.
+    m.router.dbx_down.store(false, Ordering::SeqCst);
+    fs::write(&plan_path, format!("{}\nv2\nv3\n", save_file.display())).unwrap();
+    let (code, _) = m.run_args(&wrap_args, "");
+    assert_eq!(code, 0);
+    assert_eq!(fs::read_to_string(&save_file).unwrap(), "v3");
+    let (_, mstatus) = m.json("mirror status", "");
+    assert_eq!(
+        mstatus["data"]["games"],
+        json!([{"game": "demo-game", "verdict": "in_sync"}])
+    );
+    assert_eq!(mstatus["data"]["pending"], json!([]));
 }

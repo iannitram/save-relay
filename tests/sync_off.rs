@@ -66,7 +66,30 @@ impl Transport for Silent {
     }
 }
 
-fn dirs() -> (PathBuf, LocalStore, PathVars) {
+struct TempDir(PathBuf);
+
+impl std::ops::Deref for TempDir {
+    type Target = std::path::Path;
+
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl AsRef<std::path::Path> for TempDir {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = save_relay::gamefiles::readonly::remove_tree_writable(&self.0);
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn dirs() -> (TempDir, LocalStore, PathVars) {
     let root = std::env::temp_dir().join(format!(
         "sr-sync-off-{}-{}",
         std::process::id(),
@@ -84,7 +107,7 @@ fn dirs() -> (PathBuf, LocalStore, PathVars) {
         config: root.join("config").join("save-relay"),
         data: root.join("data").join("save-relay"),
     });
-    (root, store, vars)
+    (TempDir(root), store, vars)
 }
 
 fn run(

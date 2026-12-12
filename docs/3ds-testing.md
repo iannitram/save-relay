@@ -58,7 +58,7 @@ The same tree is written under each user folder the layouts doc lists (`azahar-e
 
 ### The console app's host tests
 
-`3ds/tests/sync_core.rs` (#677, the sync core's first slice): one title's save set over `MemConsole`, the in-memory console. Run by `cargo test --manifest-path 3ds/Cargo.toml` (step 4), in CI's `threeds-host` job.
+`3ds/tests/sync_core.rs` (#677, the sync core's first slice: one title's save set over `MemConsole`) and `3ds/tests/sync_push.rs` (#671, pushing and pulling one title through the engine over `MemArchive`). Run by `cargo test --manifest-path 3ds/Cargo.toml` (step 4), in CI's `threeds-host` job.
 
 | Case | Test | What it shows |
 |---|---|---|
@@ -67,6 +67,11 @@ The same tree is written under each user folder the layouts doc lists (`azahar-e
 | Refused before any read | `skip_listed_titles_and_ids_outside_the_contract_are_refused_before_any_read` | a skip-listed title, an update title, shared extdata, id 0 and an id over 32 bits are refused; nothing is opened |
 | A bad path, extdata without a save | `a_bad_path_or_extdata_without_a_save_is_refused` | a path outside the contract and a set with extdata but no `savedata/` file are refused |
 | No files | `a_title_with_no_files_gives_an_empty_set` | a title with no files gives an empty set |
+| First push | `a_first_push_then_a_pull_on_a_second_console_round_trips_the_title` | `push_title` stages a title's save data and extdata dated `saved_at`, pushes it through the engine as the current revision and removes the staging folder |
+| Newest wins, tie, clock skew, loser kept | `two_changed_copies_newest_wins_and_a_tie_goes_to_the_service_with_the_loser_kept` | two changed copies settle `Conflict` through `threeds::tie::resolve_conflict` (newest wins, a tie goes to the service's copy, a clock a day fast or slow picks by each device's own time), the losing copy is uploaded as a backup entry, and when the service's copy wins it is written back into the console's save and extdata archives |
+| Open-elsewhere mark | `the_open_elsewhere_mark_is_written_on_pull_and_cleared_on_push` | `pull_title` writes this console's `playing.json` mark and `push_title` clears it |
+| Skip-listed title refused | `a_skip_listed_title_is_refused_with_its_reason_before_anything_is_read_or_sent` | a skip-listed title returns `Error::Usage` with its reason before any archive is read, any staging folder is created or any remote request is sent |
+| Pull without extdata | `a_pull_without_extdata_leaves_local_extdata_untouched` | pulling a save set that carries `savedata/` only updates and commits the save archive while leaving open local extdata archives untouched and uncommitted (`docs/3ds-layouts.md`) |
 
 ### What the host cases do not cover
 

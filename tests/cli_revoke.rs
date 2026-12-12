@@ -128,6 +128,12 @@ struct Rig {
     creds: MemoryStore,
 }
 
+impl Drop for Rig {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
 impl Rig {
     fn new() -> Rig {
         let root = std::env::temp_dir().join(format!(

@@ -704,3 +704,72 @@ fn the_kotlin_wrapper_loads_the_default_library_lazily() {
         "SaveRelay.kt must call SaveRelayLibrary.ensureLoaded() in both init and interfaceVersion()"
     );
 }
+
+/// #779: JNI `NewStringUTF` / `GetStringUTFChars` speak Modified UTF-8 (which aborts CheckJNI or
+/// fails `CStr::to_str` on 4-byte UTF-8 emoji), and HTTP/secret buffers in the JNI shim must be
+/// explicitly wiped before `free` (K8).
+#[test]
+fn the_jni_shim_uses_standard_utf8_byte_arrays_and_wipes_buffers_before_free() {
+    let jni = without_comments(&read("bindings/android/src/main/cpp/save_relay_jni.c"));
+    let relay_kt = without_comments(&read(
+        "bindings/android/src/main/kotlin/org/saverelay/SaveRelay.kt",
+    ));
+
+    for forbidden in [
+        "NewStringUTF",
+        "GetStringUTFChars",
+        "ReleaseStringUTFChars",
+        "GetStringUTFRegion",
+        "jstring",
+    ] {
+        assert!(
+            !contains_ident(&jni, forbidden),
+            "save_relay_jni.c must not use Modified UTF-8 JNI API `{forbidden}`"
+        );
+    }
+
+    // Embedded NUL bytes in incoming UTF-8 byte arrays must be rejected rather than truncated.
+    assert!(
+        jni.contains("memchr(buf, '\\0', len)"),
+        "save_relay_jni.c must reject embedded NUL bytes in incoming UTF-8 byte arrays"
+    );
+
+    // Explicit volatile zero-wipe helper (K8) must be used before freeing `header_text` and
+    // temporary C strings.
+    assert!(
+        jni.contains("volatile uint8_t *"),
+        "save_relay_jni.c must define a volatile byte-wipe helper"
+    );
+    assert!(
+        jni.contains("wipe_and_free(header_text,"),
+        "save_relay_jni.c must wipe header_text before freeing it"
+    );
+    assert!(
+        !jni.contains("free(header_text)"),
+        "save_relay_jni.c must not call bare free(header_text) without wiping first"
+    );
+    assert!(
+        jni.contains("wipe_bytes(box->text,"),
+        "save_relay_jni.c must wipe envelope text before save_relay_free/free"
+    );
+
+    // Every `private external fun` in SaveRelay.kt must marshal strings as ByteArray, not String.
+    for decl in relay_kt.split("private external fun ").skip(1) {
+        let signature = decl.split('\n').take(12).collect::<Vec<_>>().join(" ");
+        let sig_head = signature.split_once(')').unwrap().0;
+        assert!(
+            !contains_ident(sig_head, "String"),
+            "SaveRelay.kt external fun still passes String over JNI: {sig_head}"
+        );
+        let after_params = signature.split_once(')').unwrap().1;
+        let ret_line = after_params.lines().next().unwrap_or(after_params);
+        assert!(
+            !ret_line.trim_start().starts_with(": String"),
+            "SaveRelay.kt external fun still returns String over JNI: {signature}"
+        );
+    }
+    assert!(
+        relay_kt.contains("encodeToByteArray()") && relay_kt.contains("decodeToString()"),
+        "SaveRelay.kt must encode/decode UTF-8 byte arrays across JNI"
+    );
+}
