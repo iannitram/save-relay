@@ -11,17 +11,20 @@
 //! serve one app, over `hub::discover`. `save-relay hub peers` and `hub forget` (#516): list and
 //! remove paired devices for one app (names only, never a pairing key). `save-relay hub pair`
 //! (#520): pair this device with a home-network hub by six-digit numeric comparison and remember
-//! the hub in `hub.json`.
+//! the hub in `hub.json`. `save-relay hub pull` (#524): pull the published game files for this
+//! device's OS from a paired home-network hub into `--dest` staged under `--state`.
 
+use super::game_files::EXIT_CANCELLED;
 use super::{outcome, Context, Outcome};
 use crate::api::{
-    HubFindData, HubForgetData, HubFound, HubPairData, HubPairPromptData, HubPeerEntry,
-    HubPeersData,
+    HubFindData, HubForgetData, HubFound, HubPairData, HubPairPromptData, HubPairedData,
+    HubPeerEntry, HubPeersData, HubPullData,
 };
 use crate::error::{Error, Result};
-use crate::gamefiles::{manifest, HostOs};
+use crate::gamefiles::{manifest, HostOs, State};
 use crate::hub::{
-    discover, is_home_network, name_ok, pair_hub, peers, publish, HubPeers, PairWire, RouteWire,
+    discover, is_home_network, name_ok, pair_hub, peers, publish, pull_hub, FilesWire, HubPeers,
+    PairWire, PullOptions, RouteWire,
 };
 use crate::platform::AppDirs;
 use serde::Serialize;
@@ -43,6 +46,8 @@ pub enum HubCommand {
         address: SocketAddr,
         hub: String,
     },
+    /// `hub paired --app <id> [--wait-ms <n>]`
+    Paired { app_id: String, wait_ms: u64 },
     /// `hub peers --app <id>`
     Peers { app_id: String },
     /// `hub forget --app <id> <name>`
@@ -54,6 +59,14 @@ pub enum HubCommand {
         from: PathBuf,
         build_id: Option<String>,
     },
+    /// `hub pull --app <id> [--address <ip:port>] [--wait-ms <n>] --dest <dir> --state <dir>`
+    Pull {
+        app_id: String,
+        address: Option<SocketAddr>,
+        wait_ms: u64,
+        dest: PathBuf,
+        state: PathBuf,
+    },
 }
 
 impl HubCommand {
@@ -62,9 +75,11 @@ impl HubCommand {
         match self {
             HubCommand::Find { .. } => "hub-find",
             HubCommand::Pair { .. } => "hub-pair",
+            HubCommand::Paired { .. } => "hub-paired",
             HubCommand::Peers { .. } => "hub-peers",
             HubCommand::Forget { .. } => "hub-forget",
             HubCommand::Publish { .. } => "hub-publish",
+            HubCommand::Pull { .. } => "hub-pull",
         }
     }
 }
@@ -77,9 +92,11 @@ pub(super) fn guess_name(args: &[String]) -> String {
     match words.next().map(String::as_str) {
         Some("find") => "hub-find".to_string(),
         Some("pair") => "hub-pair".to_string(),
+        Some("paired") => "hub-paired".to_string(),
         Some("peers") => "hub-peers".to_string(),
         Some("forget") => "hub-forget".to_string(),
         Some("publish") => "hub-publish".to_string(),
+        Some("pull") => "hub-pull".to_string(),
         _ => "hub".to_string(),
     }
 }
@@ -127,11 +144,22 @@ fn check_hub_address(text: &str) -> Result<SocketAddr> {
     Ok(address)
 }
 
+fn check_folder_flag(flags: &super::Flags<'_>, name: &str) -> Result<PathBuf> {
+    match flags.flag(name) {
+        None => super::missing(name),
+        Some("") => Err(Error::Usage(format!("{name} must not be empty"))),
+        Some(path) if path.contains('\0') => {
+            Err(Error::Usage(format!("{name} must not contain NUL")))
+        }
+        Some(path) => Ok(PathBuf::from(path)),
+    }
+}
+
 /// Parse the words after `hub`.
 pub(super) fn parse(args: &[&str]) -> Result<HubCommand> {
     let Some((sub, rest)) = args.split_first() else {
         return Err(Error::Usage(
-            "hub needs find, pair, peers, forget or publish".into(),
+            "hub needs find, pair, paired, peers, forget, publish or pull".into(),
         ));
     };
     match *sub {
@@ -182,6 +210,20 @@ pub(super) fn parse(args: &[&str]) -> Result<HubCommand> {
                 hub,
             })
         }
+        "paired" => {
+            let flags = super::split(rest, &["--app", "--wait-ms"], &[])?;
+            super::require(&flags.positionals, 0, &[])?;
+            let app_id = check_app_flag(&flags)?;
+            let wait_ms = match flags.flag("--wait-ms") {
+                Some(text) => text.parse::<u64>().map_err(|_| {
+                    Error::Usage(format!(
+                        "--wait-ms must be a whole number of milliseconds (got '{text}')"
+                    ))
+                })?,
+                None => DEFAULT_WAIT_MS,
+            };
+            Ok(HubCommand::Paired { app_id, wait_ms })
+        }
         "peers" => {
             let flags = super::split(rest, &["--app"], &[])?;
             super::require(&flags.positionals, 0, &[])?;
@@ -227,8 +269,38 @@ pub(super) fn parse(args: &[&str]) -> Result<HubCommand> {
                 build_id,
             })
         }
+        "pull" => {
+            let flags = super::split(
+                rest,
+                &["--app", "--address", "--wait-ms", "--dest", "--state"],
+                &[],
+            )?;
+            super::require(&flags.positionals, 0, &[])?;
+            let app_id = check_app_flag(&flags)?;
+            let address = match flags.flag("--address") {
+                Some(text) => Some(check_hub_address(text)?),
+                None => None,
+            };
+            let wait_ms = match flags.flag("--wait-ms") {
+                Some(text) => text.parse::<u64>().map_err(|_| {
+                    Error::Usage(format!(
+                        "--wait-ms must be a whole number of milliseconds (got '{text}')"
+                    ))
+                })?,
+                None => DEFAULT_WAIT_MS,
+            };
+            let dest = check_folder_flag(&flags, "--dest")?;
+            let state = check_folder_flag(&flags, "--state")?;
+            Ok(HubCommand::Pull {
+                app_id,
+                address,
+                wait_ms,
+                dest,
+                state,
+            })
+        }
         other => Err(Error::Usage(format!(
-            "unknown hub command '{other}': use find, pair, peers, forget or publish"
+            "unknown hub command '{other}': use find, pair, paired, peers, forget, publish or pull"
         ))),
     }
 }
@@ -430,6 +502,22 @@ pub(super) fn execute(
             let text = format!("{app_id}: paired with hub {hub} at {addr_text}.");
             Ok(outcome("hub-pair", &data, text, 0))
         }
+        HubCommand::Paired { app_id, wait_ms } => {
+            let target = HostOs::current()
+                .filter(|os| *os != HostOs::Threeds)
+                .ok_or_else(|| Error::Hub("this platform cannot choose a paired hub".into()))?;
+            let app_dir = app_hub_dir(cx, app_id);
+            let choice = peers::find_paired(&app_dir, cx.creds, app_id, target, *wait_ms)?;
+            let addr_text = choice.hub_address.to_string();
+            let text = format!("{app_id}: paired hub {} at {addr_text}.", choice.hub_name);
+            let data = HubPairedData {
+                app_id: app_id.clone(),
+                hub_name: choice.hub_name,
+                hub_address: addr_text,
+                peers: choice.peers,
+            };
+            Ok(outcome("hub-paired", &data, text, 0))
+        }
         HubCommand::Peers { app_id } => {
             let app_dir = app_hub_dir(cx, app_id);
             let names = peers::read_peers(&app_dir, cx.creds, app_id)?;
@@ -489,6 +577,111 @@ pub(super) fn execute(
                 store
             );
             Ok(outcome("hub-publish", &data, text, 0))
+        }
+        HubCommand::Pull {
+            app_id,
+            address,
+            wait_ms,
+            dest,
+            state,
+        } => {
+            let target = HostOs::current()
+                .filter(|os| *os != HostOs::Threeds)
+                .ok_or_else(|| Error::Hub("this platform cannot pull from a hub".into()))?;
+            let protected = super::game_files::refuse_overlaps(Some(dest), state, cx.store, cx)?;
+            super::game_files::refuse_foreign_state(state)?;
+            let raw_device = crate::platform::machine_name();
+            let device = if name_ok(&raw_device) {
+                raw_device
+            } else {
+                "device".to_string()
+            };
+            let app_dir = app_hub_dir(cx, app_id);
+            let (resolved_addr, chosen_hub) = match address {
+                Some(addr) => (*addr, None),
+                None => {
+                    let choice = peers::find_paired(&app_dir, cx.creds, app_id, target, *wait_ms)?;
+                    (choice.hub_address, Some(choice.hub_name))
+                }
+            };
+            let hub_peers = HubPeers {
+                hub_dir: &app_dir,
+                store: cx.creds,
+                app: app_id,
+            };
+            let route_wire = RouteWire::for_app(app_id);
+            let files_wire = FilesWire::for_app(app_id);
+            let addr_text = resolved_addr.to_string();
+            let interrupt = super::game_files::prepare_interrupt();
+            let mut last_step: Option<u64> = None;
+            let mut on_progress = |done: u64, total: u64| {
+                if !json {
+                    let step = done.saturating_mul(20).checked_div(total).unwrap_or(20);
+                    if last_step != Some(step) || (done == total && last_step != Some(20)) {
+                        last_step = Some(step);
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "{app_id}: {} of {}",
+                            bytes(done),
+                            bytes(total)
+                        );
+                    }
+                }
+            };
+            let mut pull_opts = PullOptions::new(interrupt, &mut on_progress);
+            pull_opts.engine.protected = protected;
+            let (hub_name, outcome_pull) = pull_hub(
+                resolved_addr,
+                &route_wire,
+                &files_wire,
+                &device,
+                target,
+                chosen_hub.as_deref(),
+                &hub_peers,
+                dest,
+                state,
+                &mut pull_opts,
+            )?;
+            let report = outcome_pull.into_report();
+            let (state_str, text, code) = match report.progress.state {
+                State::Cancelled => (
+                    "cancelled",
+                    format!(
+                        "Stopped at {} of {} files ({} of {}). Run the same command again to continue.",
+                        report.progress.files_done,
+                        report.progress.files_total,
+                        bytes(report.progress.bytes_done),
+                        bytes(report.progress.bytes_total),
+                    ),
+                    EXIT_CANCELLED,
+                ),
+                _ => (
+                    "complete",
+                    format!(
+                        "{app_id}: pulled {} files ({} fetched now, {} already there, {}) from hub {hub_name} at {addr_text}.",
+                        report.progress.files_total,
+                        report.downloaded_files,
+                        report.skipped_files,
+                        bytes(report.bytes_fetched),
+                    ),
+                    0,
+                ),
+            };
+            let data = HubPullData {
+                app_id: app_id.clone(),
+                hub: hub_name,
+                address: addr_text,
+                state: state_str.to_string(),
+                build_id: report.build_id,
+                files_done: report.progress.files_done,
+                files_total: report.progress.files_total,
+                bytes_done: report.progress.bytes_done,
+                bytes_total: report.progress.bytes_total,
+                downloaded_files: report.downloaded_files,
+                skipped_files: report.skipped_files,
+                bytes_fetched: report.bytes_fetched,
+            };
+            Ok(outcome("hub-pull", &data, text, code))
         }
     }
 }
