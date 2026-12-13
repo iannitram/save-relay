@@ -1,20 +1,34 @@
-//! Pushing one 3DS title through the engine (SR-T12b, #620): newest wins, a tie goes to the
-//! service, the loser is kept, the open-elsewhere mark follows pull and push, and a skip-listed
-//! title is refused first. Invented titles and random bytes only.
+//! Pushing one 3DS title through the engine (SR-T12b, #620, and SR-X22, #730): newest wins, a tie
+//! goes to the service, the loser is kept (on both clouds when mirrored), the open-elsewhere mark
+//! follows pull and push, a down secondary is caught up by `retry_title_pending`, `clouds.json`
+//! orders the pair without storing tokens, and a skip-listed title is refused first. Invented
+//! titles and random bytes only.
 mod support;
 #[path = "../../tests/support/threeds_fixtures.rs"]
 mod threeds_fixtures;
 
 use save_relay::api::Action;
+use save_relay::clients::{Client, GOOGLE_DEVICE};
+use save_relay::creds::Secret;
+use save_relay::dropbox::Dropbox;
 use save_relay::error::Error;
+use save_relay::fake::{FakeDrive, FakeDropbox, REFRESH_TOKEN};
+use save_relay::gdrive::Drive;
 use save_relay::layout::Layout;
 use save_relay::local::LocalStore;
+use save_relay::mirror::tree::verify_tree;
+use save_relay::mirror::Which;
+use save_relay::oauth::{TokenSource, DROPBOX, GOOGLE};
 use save_relay::platform::AppDirs;
 use save_relay::remote::{MemoryRemote, Remote};
 use save_relay::sync::{history, where_open, Session};
 use save_relay::threeds::layout::{Archive, ArchiveFile, TitleId};
-use save_relay_3ds::sync::{pull_title, push_title, SaveArchive, TitleArchives};
+use save_relay_3ds::sync::{
+    pull_title, pull_title_mirrored, push_title, push_title_mirrored, retry_title_pending,
+    CloudsSettings, ConsoleCloud, SaveArchive, TitleArchives, SDMC_CLOUDS_PATH,
+};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use support::MemArchive;
 use threeds_fixtures::*;
 
@@ -68,10 +82,14 @@ fn archives<'a>(c: &'a Console, save: &TitleSave) -> TitleArchives<'a> {
     }
 }
 
+fn layout() -> Layout {
+    Layout::new("save-relay").unwrap()
+}
+
 fn session<'a>(remote: &'a dyn Remote, c: &Console, now: u64) -> Session<'a> {
     Session {
         remote,
-        layout: Layout::new("save-relay").unwrap(),
+        layout: layout(),
         device: c.name.into(),
         now,
     }
@@ -81,11 +99,55 @@ fn main_file() -> ArchiveFile {
     ArchiveFile::new(Archive::SaveData, "main").unwrap()
 }
 
-fn entry_main(remote: &MemoryRemote, game: &str, entry: &str) -> Vec<u8> {
-    let dir = Layout::new("save-relay").unwrap().entry_dir(game, entry);
+fn entry_main(remote: &dyn Remote, game: &str, entry: &str) -> Vec<u8> {
+    let dir = layout().entry_dir(game, entry);
     remote
-        .read(&format!("{dir}/savedata/main"))
-        .unwrap_or_else(|| panic!("{entry}/savedata/main is on the service"))
+        .get(&format!("{dir}/savedata/main"))
+        .unwrap_or_else(|e| panic!("{entry}/savedata/main is on the service: {e}"))
+        .0
+}
+
+struct FakeClouds {
+    dropbox_fake: Arc<FakeDropbox>,
+    drive_fake: Arc<FakeDrive>,
+    dropbox: Dropbox,
+    drive: Drive,
+}
+
+#[allow(clippy::arc_with_non_send_sync)]
+fn fake_clouds() -> FakeClouds {
+    let dropbox_fake = Arc::new(FakeDropbox::new());
+    let dropbox_tokens = TokenSource::new(
+        &DROPBOX,
+        Client {
+            id: "test-3ds-dropbox",
+            secret: None,
+        },
+        Secret::new(REFRESH_TOKEN),
+        dropbox_fake.clone(),
+        || T0,
+    );
+    let dropbox = Dropbox::with_sleep(dropbox_tokens, dropbox_fake.clone(), |_| {
+        panic!("unexpected dropbox retry")
+    });
+
+    let drive_fake = Arc::new(FakeDrive::new());
+    let drive_tokens = TokenSource::new(
+        &GOOGLE,
+        GOOGLE_DEVICE,
+        Secret::new(REFRESH_TOKEN),
+        drive_fake.clone(),
+        || T0,
+    );
+    let drive = Drive::new(drive_tokens, drive_fake.clone(), || T0)
+        .with_wait(Arc::new(|_| panic!("unexpected drive retry")));
+
+    FakeClouds {
+        dropbox_fake,
+        drive_fake,
+        dropbox,
+        drive,
+    }
 }
 
 #[test]
@@ -363,7 +425,7 @@ fn a_pull_without_extdata_leaves_local_extdata_untouched() {
     };
     let second_session = Session {
         remote: &remote,
-        layout: Layout::new("save-relay").unwrap(),
+        layout: layout(),
         device: "second".into(),
         now: T0 + 1,
     };
@@ -390,4 +452,251 @@ fn a_pull_without_extdata_leaves_local_extdata_untouched() {
     assert_eq!(second_ext.deletes.get(), 0);
     assert_eq!(second_ext.commits.get(), 0);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn mirrored_push_lands_the_same_save_on_fake_dropbox_and_fake_drive() {
+    let root = scratch("x22-both-push");
+    let clouds = fake_clouds();
+    let settings = CloudsSettings::both(ConsoleCloud::Dropbox);
+    let clouds_path = root.join("clouds.json");
+    settings.save(&clouds_path).unwrap();
+    assert_eq!(CloudsSettings::load(&clouds_path).unwrap(), settings);
+    assert_eq!(SDMC_CLOUDS_PATH, "sdmc:/3ds/save-relay/clouds.json");
+    let raw = std::fs::read_to_string(&clouds_path).unwrap();
+    assert!(
+        !raw.contains("token") && !raw.contains(REFRESH_TOKEN),
+        "{raw}"
+    );
+
+    let pair = settings.primary.pair(&clouds.dropbox, &clouds.drive);
+    let save = TitleSave::generate_with(51, Extdata::Default);
+    let first = console(&root, "first", &save);
+    let lay = layout();
+
+    let out = push_title_mirrored(
+        &pair,
+        &lay,
+        first.name,
+        T0,
+        &first.store,
+        &archives(&first, &save),
+        &first.staging,
+        T0 - 60,
+    )
+    .unwrap();
+    assert_eq!(out.report.sync.action, Action::Pushed);
+    assert_eq!(out.served_by, Which::Primary);
+    assert!(out.pending.is_empty());
+    assert!(first.store.mirror_pending().unwrap().is_empty());
+
+    let id = save.title.game_id();
+    let dbx_hist = history(&session(&clouds.dropbox, &first, T0), &id).unwrap();
+    let drv_hist = history(&session(&clouds.drive, &first, T0), &id).unwrap();
+    assert_eq!(dbx_hist.current, drv_hist.current);
+    let cur = dbx_hist.current.unwrap();
+    assert_eq!(
+        entry_main(&clouds.dropbox, &id, &cur),
+        save.files[&main_file()]
+    );
+    assert_eq!(
+        entry_main(&clouds.drive, &id, &cur),
+        save.files[&main_file()]
+    );
+    assert!(!clouds.dropbox_fake.requests().is_empty());
+    let verified = verify_tree(&clouds.dropbox, &clouds.drive, "save-relay").unwrap();
+    assert!(verified.ok(), "{verified:?}");
+    assert!(!first.staging.exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn secondary_down_on_push_succeeds_via_primary_leaves_pending_and_retry_catches_up() {
+    let root = scratch("x22-sec-down");
+    let clouds = fake_clouds();
+    let pair = ConsoleCloud::Dropbox.pair(&clouds.dropbox, &clouds.drive);
+    let save = TitleSave::generate_with(52, Extdata::Default);
+    let first = console(&root, "first", &save);
+    let lay = layout();
+    let id = save.title.game_id();
+
+    clouds.drive_fake.set_reachable(false);
+    let out = push_title_mirrored(
+        &pair,
+        &lay,
+        first.name,
+        T0,
+        &first.store,
+        &archives(&first, &save),
+        &first.staging,
+        T0 - 30,
+    )
+    .unwrap();
+    assert_eq!(out.report.sync.action, Action::Pushed);
+    assert_eq!(out.served_by, Which::Primary);
+    assert_eq!(out.pending, vec![Which::Secondary]);
+    assert_eq!(first.store.mirror_pending().unwrap(), vec![id.clone()]);
+
+    // While Drive is still down, retry leaves the title pending.
+    let retry_scratch = root.join("first").join("retry-scratch");
+    let still_down = retry_title_pending(
+        &pair,
+        &lay,
+        first.name,
+        T0 + 5,
+        &first.store,
+        &retry_scratch,
+    )
+    .unwrap();
+    assert!(still_down.is_empty());
+    assert_eq!(first.store.mirror_pending().unwrap(), vec![id.clone()]);
+
+    // Once Drive is reachable again, retry catches Drive up byte for byte.
+    clouds.drive_fake.set_reachable(true);
+    let caught_up = retry_title_pending(
+        &pair,
+        &lay,
+        first.name,
+        T0 + 10,
+        &first.store,
+        &retry_scratch,
+    )
+    .unwrap();
+    assert_eq!(caught_up.len(), 1);
+    assert!(first.store.mirror_pending().unwrap().is_empty());
+    assert!(!retry_scratch.exists());
+
+    let verified = verify_tree(&clouds.dropbox, &clouds.drive, "save-relay").unwrap();
+    assert!(verified.ok(), "{verified:?}");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn loser_backup_exists_on_both_clouds_after_a_both_changed_mirrored_push() {
+    // Console newer ("second"), service newer ("first"), and a tie ("first").
+    let cases = [
+        (T0 + 100, T0 + 200, "second"),
+        (T0 + 200, T0 + 100, "first"),
+        (T0 + 150, T0 + 150, "first"),
+    ];
+    for (n, (t_first, t_second, winner)) in cases.into_iter().enumerate() {
+        let root = scratch(&format!("x22-conflict-{n}"));
+        let clouds = fake_clouds();
+        let pair = ConsoleCloud::Dropbox.pair(&clouds.dropbox, &clouds.drive);
+        let lay = layout();
+        let save = TitleSave::generate_with(60 + n as u64, Extdata::Default);
+        let mut first = console(&root, "first", &save);
+        let mut second = console(&root, "second", &save);
+
+        push_title_mirrored(
+            &pair,
+            &lay,
+            first.name,
+            T0 - 900,
+            &first.store,
+            &archives(&first, &save),
+            &first.staging,
+            T0 - 1000,
+        )
+        .unwrap();
+        pull_title_mirrored(
+            &pair,
+            &lay,
+            second.name,
+            T0 - 800,
+            &second.store,
+            &archives(&second, &save),
+            &second.staging,
+            false,
+        )
+        .unwrap();
+
+        let on_first = save.played(1);
+        let on_second = save.played(2);
+        play(&mut first, &on_first);
+        play(&mut second, &on_second);
+
+        push_title_mirrored(
+            &pair,
+            &lay,
+            first.name,
+            t_first,
+            &first.store,
+            &archives(&first, &on_first),
+            &first.staging,
+            t_first,
+        )
+        .unwrap();
+
+        let now = t_first.max(t_second) + 1;
+        let settled = push_title_mirrored(
+            &pair,
+            &lay,
+            second.name,
+            now,
+            &second.store,
+            &archives(&second, &on_second),
+            &second.staging,
+            t_second,
+        )
+        .unwrap();
+        assert!(
+            settled.pending.is_empty(),
+            "case {n}: {:?}",
+            settled.pending
+        );
+
+        let id = save.title.game_id();
+        let backup = settled
+            .report
+            .sync
+            .backup
+            .clone()
+            .expect("the loser is kept");
+        let (won, lost) = if winner == "second" {
+            (&on_second, &on_first)
+        } else {
+            (&on_first, &on_second)
+        };
+
+        // Both clouds must hold the same current entry AND the same loser backup entry.
+        for (cloud_name, cloud) in [
+            ("dropbox", &clouds.dropbox as &dyn Remote),
+            ("drive", &clouds.drive as &dyn Remote),
+        ] {
+            let hist = history(&session(cloud, &second, now), &id).unwrap();
+            let current = hist.current.clone().unwrap();
+            assert!(
+                hist.entries.iter().any(|e| e.entry == backup),
+                "case {n}: {cloud_name} history missing loser backup {backup}"
+            );
+            assert_eq!(
+                entry_main(cloud, &id, &current),
+                won.files[&main_file()],
+                "case {n} winner on {cloud_name}"
+            );
+            assert_eq!(
+                entry_main(cloud, &id, &backup),
+                lost.files[&main_file()],
+                "case {n} loser backup on {cloud_name}"
+            );
+        }
+
+        let verified = verify_tree(&clouds.dropbox, &clouds.drive, "save-relay").unwrap();
+        assert!(verified.ok(), "case {n} trees differ: {verified:?}");
+
+        assert_eq!(
+            second.save.files(),
+            won.archive(Archive::SaveData),
+            "case {n}"
+        );
+        for (xid, archive) in &second.extdata {
+            assert_eq!(
+                archive.files(),
+                won.archive(Archive::ExtData(*xid)),
+                "case {n}"
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

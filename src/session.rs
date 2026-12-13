@@ -25,8 +25,11 @@ use crate::service::{self, Service};
 use crate::stamp::Clock;
 use crate::sync::{self, Game, Resolve};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Both sides of a conflict, as [`SyncReport`] returned them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -254,6 +257,74 @@ impl Connector for TransportConnector {
     }
 }
 
+/// What a bounded final push came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Bounded {
+    /// Finished inside the bound; carries the line `work` returned.
+    Done(String),
+    /// Still running past the bound; it goes on, and the claim stays held until it ends.
+    Late,
+    /// Another final push already holds the claim.
+    Taken,
+}
+
+/// Set while a [`run_bounded`] push runs, so a second one does not queue behind it.
+static FINAL_PUSH: AtomicBool = AtomicBool::new(false);
+
+/// Clears `FINAL_PUSH` whenever a claimed bounded push fails to start, panics or finishes.
+struct FinalPushGuard;
+
+impl Drop for FinalPushGuard {
+    fn drop(&mut self) {
+        FINAL_PUSH.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Claim the process-wide final-push slot (once at a time), run `prepare` on the calling
+/// thread (ffi raises the push-waiting flag here), run `work` on a worker thread named
+/// "save-relay final push", and wait at most `timeout` for it.
+/// - claim already held -> `Ok(Bounded::Taken)`, neither closure runs
+/// - `prepare` returns Err -> that Err, claim released, `work` never runs
+/// - thread cannot start -> `Err(Error::Io("the final push could not start its thread".into()))`, claim released
+/// - `work` panics -> `Err(Error::Io("internal error".into()))`, claim released
+/// - `work` returns Err inside the bound -> that Err, claim released
+/// - inside the bound -> `Ok(Bounded::Done(line))`, claim released
+/// - past the bound -> `Ok(Bounded::Late)`; the claim is released only when `work` ends
+pub fn run_bounded<P, W>(timeout: Duration, prepare: P, work: W) -> Result<Bounded>
+where
+    P: FnOnce() -> Result<()>,
+    W: FnOnce() -> Result<String> + Send + 'static,
+{
+    if FINAL_PUSH
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Ok(Bounded::Taken);
+    }
+    let slot_guard = FinalPushGuard;
+    prepare()?;
+    let (done, finished) = mpsc::channel();
+    let spawned = thread::Builder::new()
+        .name("save-relay final push".into())
+        .spawn(move || {
+            let line = catch_unwind(AssertUnwindSafe(work))
+                .unwrap_or_else(|_| Err(Error::Io("internal error".into())));
+            drop(slot_guard);
+            let _ = done.send(line);
+        });
+    if spawned.is_err() {
+        return Err(Error::Io(
+            "the final push could not start its thread".into(),
+        ));
+    }
+    match finished.recv_timeout(timeout) {
+        Ok(Ok(line)) => Ok(Bounded::Done(line)),
+        Ok(Err(error)) => Err(error),
+        Err(RecvTimeoutError::Disconnected) => Err(Error::Io("internal error".into())),
+        Err(RecvTimeoutError::Timeout) => Ok(Bounded::Late),
+    }
+}
+
 /// Current Unix timestamp in seconds.
 pub fn unix_now() -> u64 {
     SystemTime::now()
@@ -365,6 +436,146 @@ pub enum Start {
     Synced,
     /// Save sync is not set up or was turned off: the game starts with sync off.
     SyncOff,
+}
+
+/// What Sync now came to. `code()` is the number the C interface hands the screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncNow {
+    Synced = 1,
+    NothingNew = 2,
+    Newer = 3,
+    TakenOver = 4,
+    Off = 5,
+    SignedOut = 6,
+    Offline = 7,
+    Error = 8,
+}
+
+impl SyncNow {
+    pub fn code(self) -> i32 {
+        self as i32
+    }
+}
+
+/// Whether Sync now can run now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncReady {
+    Ready = 0,
+    Off = 1,
+    StartedOff = 2,
+    Busy = 3,
+    SignedOut = 4,
+    NotBooted = 5,
+}
+
+impl SyncReady {
+    pub fn code(self) -> i32 {
+        self as i32
+    }
+}
+
+/// One Sync now at a time, on its own thread; the last outcome is polled.
+pub struct SyncNowSlot {
+    running: AtomicBool,
+    outcome: AtomicI32,
+}
+
+struct SlotGuard<'a> {
+    slot: &'a SyncNowSlot,
+    code: i32,
+}
+
+impl Drop for SlotGuard<'_> {
+    fn drop(&mut self) {
+        self.slot.outcome.store(self.code, Ordering::SeqCst);
+        self.slot.running.store(false, Ordering::SeqCst);
+    }
+}
+
+impl SyncNowSlot {
+    pub const fn new() -> SyncNowSlot {
+        SyncNowSlot {
+            running: AtomicBool::new(false),
+            outcome: AtomicI32::new(0),
+        }
+    }
+
+    pub fn running(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
+    }
+
+    /// Runs `work` on a new thread unless one is running. False when it did not start
+    /// (one is running: it is never queued; or the thread could not be made: outcome is Error).
+    pub fn start(&'static self, work: impl FnOnce() -> SyncNow + Send + 'static) -> bool {
+        if self
+            .running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return false;
+        }
+        let mut guard = SlotGuard {
+            slot: self,
+            code: SyncNow::Error.code(),
+        };
+        thread::Builder::new()
+            .name("save-relay sync now".into())
+            .spawn(move || {
+                let outcome = catch_unwind(AssertUnwindSafe(work)).unwrap_or(SyncNow::Error);
+                guard.code = outcome.code();
+                drop(guard);
+            })
+            .is_ok()
+    }
+
+    /// -1 while running, 0 before the first, else the last `SyncNow::code()`. A panic in `work` gives Error.
+    pub fn poll(&self) -> i32 {
+        if self.running.load(Ordering::SeqCst) {
+            -1
+        } else {
+            self.outcome.load(Ordering::SeqCst)
+        }
+    }
+}
+
+impl Default for SyncNowSlot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The process's play state, shared by the controller's calls.
+pub struct PlayState {
+    booted: AtomicBool,
+    pulled: AtomicBool,
+}
+
+impl PlayState {
+    pub const fn new() -> PlayState {
+        PlayState {
+            booted: AtomicBool::new(false),
+            pulled: AtomicBool::new(false),
+        }
+    }
+
+    pub fn record(&self, start: Start) {
+        self.pulled.store(start == Start::Synced, Ordering::SeqCst);
+        self.booted.store(true, Ordering::SeqCst);
+    }
+
+    pub fn booted(&self) -> bool {
+        self.booted.load(Ordering::SeqCst)
+    }
+
+    pub fn pulled(&self) -> bool {
+        self.pulled.load(Ordering::SeqCst)
+    }
+}
+
+impl Default for PlayState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// The before-Play save-sync controller.
@@ -738,6 +949,273 @@ impl Controller<'_> {
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// Sync now: a checkpoint's push, on demand, while the game runs. Never pulls.
+    pub fn sync_now(&self, state: &PlayState) -> SyncNow {
+        match catch_unwind(AssertUnwindSafe(|| self.sync_now_once(state))) {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    self.log("sync now stopped by a panic");
+                    if state.booted() && state.pulled() {
+                        let _ = self
+                            .store
+                            .mark_push_waiting(&self.game.manifest.id, (self.clock)());
+                    }
+                }));
+                SyncNow::Error
+            }
+        }
+    }
+
+    fn sync_now_once(&self, state: &PlayState) -> SyncNow {
+        if !state.booted() || !state.pulled() {
+            return SyncNow::Off;
+        }
+        match crate::scan::scan(
+            &self.game.saves_dir,
+            &self.game.manifest.include,
+            &self.game.manifest.exclude,
+        ) {
+            Ok(set) if set.is_empty() => return SyncNow::NothingNew,
+            Err(_) if !self.game.saves_dir.exists() => return SyncNow::NothingNew,
+            Ok(_) => {}
+            Err(error) => {
+                self.log(&format!("sync now scan failed: {error}"));
+                let _ = self
+                    .store
+                    .mark_push_waiting(&self.game.manifest.id, (self.clock)());
+                return SyncNow::Error;
+            }
+        }
+        let id = &self.game.manifest.id;
+        let now = (self.clock)();
+        let (config, opened, mirror, mirror_unauthenticated) = match self.opened() {
+            Ok(Opened::Off) => return SyncNow::Off,
+            Ok(Opened::NeedsSignIn { .. }) => {
+                self.log("sync now could not run: sign-in needed");
+                let _ = self.store.mark_push_waiting(id, now);
+                return SyncNow::SignedOut;
+            }
+            Ok(Opened::Sync {
+                config,
+                opened,
+                mirror,
+                mirror_unauthenticated,
+            }) => (config, opened, mirror, mirror_unauthenticated),
+            Err(Error::NotSetUp) => return SyncNow::Off,
+            Err(Error::AuthFailed | Error::ReauthNeeded(_)) => {
+                self.log("sync now refused by the service");
+                let _ = self.store.mark_push_waiting(id, now);
+                return SyncNow::SignedOut;
+            }
+            Err(Error::Unreachable(why)) => {
+                self.log(&format!("sync now could not reach the server: {why}"));
+                let _ = self.store.mark_push_waiting(id, now);
+                return SyncNow::Offline;
+            }
+            Err(error) => {
+                self.log(&format!("sync now could not open save sync: {error}"));
+                let _ = self.store.mark_push_waiting(id, now);
+                return SyncNow::Error;
+            }
+        };
+        let layout = match Layout::new(&config.root) {
+            Ok(layout) => layout,
+            Err(error) => {
+                self.log(&format!("sync now layout error: {error}"));
+                let _ = self.store.mark_push_waiting(id, now);
+                return SyncNow::Error;
+            }
+        };
+        let result = service::storing_rotation(opened.tokens.as_ref(), &config, self.creds, || {
+            if let Some((mirror_cfg, sec_opened)) = mirror.as_ref() {
+                let mirror_as_config = Config {
+                    format: crate::local::FORMAT,
+                    server: mirror_cfg.server.clone(),
+                    user: mirror_cfg.user.clone(),
+                    root: config.root.clone(),
+                    device: config.device.clone(),
+                };
+                return service::storing_rotation(
+                    sec_opened.tokens.as_ref(),
+                    &mirror_as_config,
+                    self.creds,
+                    || {
+                        let scratch = self.store.dirs().data.join("mirror-scratch");
+                        std::fs::create_dir_all(&scratch)?;
+                        let pair = run::Pair {
+                            primary: opened.remote.as_ref(),
+                            secondary: sec_opened.remote.as_ref(),
+                        };
+                        let ctx = run::Ctx {
+                            layout: &layout,
+                            device: &config.device,
+                            now,
+                            game: self.game,
+                            store: self.store,
+                            scratch: &scratch,
+                        };
+                        run::checkpoint_mirrored(&pair, &ctx, None).map(|m| m.report)
+                    },
+                );
+            }
+            let session = sync::Session {
+                remote: opened.remote.as_ref(),
+                layout,
+                device: config.device.clone(),
+                now,
+            };
+            let report = sync::checkpoint(&session, self.game, self.store, None)?;
+            if mirror_unauthenticated && report.sync.action == api::Action::Pushed {
+                let _ = self.store.mark_mirror_pending(id);
+            }
+            Ok(report)
+        });
+        match result {
+            Ok(report) => match report.sync.action {
+                api::Action::Pushed => {
+                    let _ = self.store.clear_push_waiting(id);
+                    SyncNow::Synced
+                }
+                api::Action::Noop | api::Action::Adopted => {
+                    let _ = self.store.clear_push_waiting(id);
+                    SyncNow::NothingNew
+                }
+                api::Action::Conflict | api::Action::Held => {
+                    let _ = self.store.mark_push_waiting(id, now);
+                    SyncNow::Newer
+                }
+                api::Action::Offline | api::Action::Deferred => {
+                    let _ = self.store.mark_push_waiting(id, now);
+                    SyncNow::Offline
+                }
+                api::Action::Pulled => {
+                    let _ = self.store.mark_push_waiting(id, now);
+                    SyncNow::Error
+                }
+            },
+            Err(Error::NotSetUp) => SyncNow::Off,
+            Err(Error::AuthFailed | Error::ReauthNeeded(_)) => {
+                self.log("sync now refused by the service");
+                let _ = self.store.mark_push_waiting(id, now);
+                SyncNow::SignedOut
+            }
+            Err(Error::Unreachable(why)) => {
+                self.log(&format!("sync now could not reach the server: {why}"));
+                let _ = self.store.mark_push_waiting(id, now);
+                SyncNow::Offline
+            }
+            Err(error) => {
+                self.log(&format!("sync now error: {error}"));
+                let _ = self.store.mark_push_waiting(id, now);
+                SyncNow::Error
+            }
+        }
+    }
+
+    /// Reads config and credential store only, no network.
+    pub fn sync_now_ready(&self, state: &PlayState, busy: bool) -> SyncReady {
+        if !state.booted() {
+            return SyncReady::NotBooted;
+        }
+        if !state.pulled() {
+            return SyncReady::StartedOff;
+        }
+        if busy {
+            return SyncReady::Busy;
+        }
+        let config = match self.store.load_config() {
+            Ok(Some(config)) => config,
+            Ok(None) | Err(_) => return SyncReady::Off,
+        };
+        let signed_in = service::credential_accounts(&config)
+            .ok()
+            .and_then(|accounts| accounts.into_iter().next())
+            .and_then(|account| self.creds.get(&account).ok().flatten())
+            .is_some();
+        if !signed_in {
+            return SyncReady::SignedOut;
+        }
+        SyncReady::Ready
+    }
+
+    /// The app is back in front: writes a mark a checkpoint could not write, nothing else.
+    pub fn resume(&self, state: &PlayState) {
+        if catch_unwind(AssertUnwindSafe(|| self.resume_once(state))).is_err() {
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                self.log("resume stopped by a panic");
+            }));
+        }
+    }
+
+    fn resume_once(&self, state: &PlayState) {
+        let id = &self.game.manifest.id;
+        if !state.booted() || !state.pulled() || !self.store.mark_waiting(id) {
+            return;
+        }
+        let result: Result<()> = (|| {
+            let (config, opened, mirror) = match self.opened()? {
+                Opened::Sync {
+                    config,
+                    opened,
+                    mirror,
+                    ..
+                } => (config, opened, mirror),
+                Opened::Off => return Ok(()),
+                Opened::NeedsSignIn { .. } => return Err(Error::AuthFailed),
+            };
+            let layout = Layout::new(&config.root)?;
+            let now = (self.clock)();
+            service::storing_rotation(opened.tokens.as_ref(), &config, self.creds, || {
+                if let Some((mirror_cfg, sec_opened)) = mirror.as_ref() {
+                    let mirror_as_config = Config {
+                        format: crate::local::FORMAT,
+                        server: mirror_cfg.server.clone(),
+                        user: mirror_cfg.user.clone(),
+                        root: config.root.clone(),
+                        device: config.device.clone(),
+                    };
+                    return service::storing_rotation(
+                        sec_opened.tokens.as_ref(),
+                        &mirror_as_config,
+                        self.creds,
+                        || {
+                            let pair = run::Pair {
+                                primary: opened.remote.as_ref(),
+                                secondary: sec_opened.remote.as_ref(),
+                            };
+                            run::remark_mirrored(
+                                &pair,
+                                &layout,
+                                &config.device,
+                                now,
+                                id,
+                                self.store,
+                            )
+                            .map(|_| ())
+                        },
+                    );
+                }
+                let session = sync::Session {
+                    remote: opened.remote.as_ref(),
+                    layout,
+                    device: config.device.clone(),
+                    now,
+                };
+                sync::remark(&session, id, self.store).map(|_| ())
+            })
+        })();
+        if let Err(error) = result {
+            self.log(&format!("resume remark failed: {error}"));
+        }
+    }
+
+    /// The restored-into-the-game check.
+    pub fn restored_into_game(&self, state: &PlayState) -> bool {
+        let config_is_set = matches!(self.store.load_config(), Ok(Some(_)));
+        ready_without_prompt(state.booted(), config_is_set, self.store.ask_off())
     }
 
     fn log(&self, line: &str) {

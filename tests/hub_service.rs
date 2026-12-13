@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Adapted from iannitram/ACNH-Universal at d088071a (MIT), crates/core/src/hub/service.rs
-// (request routing header, paired-device enforcement, unpaired logging, and request/transfer
-// timeouts; see NOTICE). Drives `hub::service` directly with stub `RequestHandler`
+// (request routing header, paired-device enforcement, unpaired logging, request/transfer
+// timeouts, and routed client pairing `pair_context` / `DevicePairing` / `pair_hub` / `serve_pair`;
+// see NOTICE). Drives `hub::service` directly with stub `RequestHandler`
 // implementations over `MemoryHubStream` and loopback `TcpHubStream`.
 #![cfg(feature = "hub")]
 
@@ -872,4 +873,670 @@ fn write_route_refuses_threeds_before_writing_any_wire_bytes() {
     drop(client);
     let mut buf = [0u8; 8];
     assert_eq!(std::io::Read::read(&mut server, &mut buf).unwrap(), 0);
+}
+
+mod pair_client {
+    // SPDX-License-Identifier: MIT
+    // Adapted from iannitram/ACNH-Universal at d088071a (MIT), crates/core/src/hub/service.rs lines
+    // 88-195 and 522-558 (see NOTICE): routed client pairing (`pair_context`, `DevicePairing`,
+    // `pair_hub`, `serve_pair`), remembering `hub.json` only on mutual acceptance, and refusing a
+    // changed device name or target in the routing header without recording a peer on either side.
+
+    use save_relay::creds::{hub_account, CredentialStore, FileStore, MemoryStore};
+    use save_relay::gamefiles::HostOs;
+    use save_relay::hub::{
+        pair_context, pair_hub, pairing_key, peers_path, read_peers, read_route, serve_pair,
+        serve_request, write_route, DevicePairing, HubPeers, Operation, PairFailure, PairWire,
+        PairingSession, RequestHandler, RouteWire, Stream, TcpHubStream, HUB_FILE,
+    };
+    use save_relay::{Error, Result};
+    use std::fs;
+    use std::io;
+    use std::net::{Shutdown, SocketAddr, TcpListener};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    const APP: &str = "demo-game";
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "save-relay-hub-pair-client-{label}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct RoutedPairHandler<'a> {
+        pair_wire: PairWire,
+        session: Option<&'a Mutex<PairingSession>>,
+        peers: HubPeers<'a>,
+    }
+
+    impl RequestHandler for RoutedPairHandler<'_> {
+        fn pair(&mut self, stream: &mut dyn Stream, device: &str, target: HostOs) -> Result<()> {
+            serve_pair(
+                stream,
+                &self.pair_wire,
+                self.session,
+                device,
+                target,
+                &self.peers,
+            )?;
+            Ok(())
+        }
+
+        fn files(
+            &mut self,
+            _stream: &mut dyn Stream,
+            _device: &str,
+            _target: HostOs,
+        ) -> Result<()> {
+            unreachable!("pairing tests do not serve files")
+        }
+    }
+
+    fn wait_and_answer(
+        session: &Mutex<PairingSession>,
+        done: &AtomicBool,
+        owner_answer: Option<bool>,
+    ) -> Option<String> {
+        let started = Instant::now();
+        while !done.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(5) {
+            let mut guard = session.lock().unwrap();
+            if let Some(waiting) = guard.waiting() {
+                let digits = waiting.digits;
+                if let Some(answer) = owner_answer {
+                    assert!(guard.answer(waiting.id, answer));
+                }
+                return Some(digits);
+            }
+            drop(guard);
+            thread::sleep(Duration::from_millis(5));
+        }
+        None
+    }
+
+    fn assert_nothing_recorded(hub_dir: &Path, store: &dyn CredentialStore, names: &[&str]) {
+        assert!(!peers_path(hub_dir).exists());
+        assert!(!hub_dir.join(HUB_FILE).exists());
+        assert!(read_peers(hub_dir, store, APP).unwrap().is_empty());
+        for name in names {
+            assert!(store.get(&hub_account(APP, name)).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn pair_context_binds_wire_device_and_target_injectively() {
+        let wire_a = PairWire::for_app("game-a");
+        let wire_b = PairWire::for_app("game-b");
+
+        let base = pair_context(&wire_a, "handheld", HostOs::Linux);
+        assert_eq!(base, pair_context(&wire_a, "handheld", HostOs::Linux));
+        assert_ne!(base, pair_context(&wire_b, "handheld", HostOs::Linux));
+        assert_ne!(base, pair_context(&wire_a, "tablet", HostOs::Linux));
+        assert_ne!(base, pair_context(&wire_a, "handheld", HostOs::Android));
+        assert_ne!(base, pair_context(&wire_a, "handheld", HostOs::Windows));
+        assert_ne!(
+            pair_context(&wire_a, "linux/handheld", HostOs::Android),
+            pair_context(&wire_a, "handheld", HostOs::Linux)
+        );
+    }
+
+    #[test]
+    fn public_address_and_zero_port_are_refused_before_connecting() {
+        let dir = TempDir::new("refused-addrs");
+        let device_dir = dir.path().join("device");
+        let store = MemoryStore::new();
+        let peers = HubPeers {
+            hub_dir: &device_dir,
+            store: &store,
+            app: APP,
+        };
+        let route_wire = RouteWire::for_app(APP);
+        let pair_wire = PairWire::for_app(APP);
+
+        for bad_addr in [
+            "8.8.8.8:4123",
+            "1.1.1.1:9000",
+            "192.0.2.1:9",
+            "[2001:4860:4860::8888]:4123",
+            "[::ffff:192.168.1.10]:4123",
+            "127.0.0.1:0",
+            "192.168.1.10:0",
+        ] {
+            let addr: SocketAddr = bad_addr.parse().unwrap();
+            let err =
+                DevicePairing::connect(addr, &route_wire, &pair_wire, "handheld", HostOs::Linux)
+                    .unwrap_err();
+            assert!(matches!(err, Error::Hub(_)), "{bad_addr}: {err:?}");
+            assert_eq!(err.code(), "hub");
+
+            let mut asked = false;
+            let err = pair_hub(
+                addr,
+                &route_wire,
+                &pair_wire,
+                "handheld",
+                HostOs::Linux,
+                "studio-hub",
+                &peers,
+                |_| {
+                    asked = true;
+                    Ok(true)
+                },
+            )
+            .unwrap_err();
+            assert!(matches!(err, Error::Hub(_)), "{bad_addr}: {err:?}");
+            assert!(
+                !asked,
+                "confirm must not run for refused address {bad_addr}"
+            );
+        }
+        assert_nothing_recorded(&device_dir, &store, &["studio-hub"]);
+    }
+
+    #[test]
+    fn device_pairing_and_pair_hub_succeed_over_loopback_and_remember_peer_key_and_hub_json() {
+        let dir = TempDir::new("loopback-ok");
+        let device_dir = dir.path().join("device");
+        let hub_dir = dir.path().join("hub");
+        let device_store = FileStore::new(dir.path().join("device-creds.json"));
+        let hub_store = FileStore::new(dir.path().join("hub-creds.json"));
+        let route_wire = RouteWire::for_app(APP);
+        let pair_wire = PairWire::for_app(APP);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let session = Mutex::new(PairingSession::new());
+        let done = AtomicBool::new(false);
+
+        let (client_digits, hub_digits) = thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                let (accepted, _) = listener.accept().unwrap();
+                let mut stream = TcpHubStream::from_stream(accepted).unwrap();
+                let peers = HubPeers {
+                    hub_dir: &hub_dir,
+                    store: &hub_store,
+                    app: APP,
+                };
+                let mut handler = RoutedPairHandler {
+                    pair_wire: pair_wire.clone(),
+                    session: Some(&session),
+                    peers,
+                };
+                serve_request(&mut stream, &route_wire, &peers, &mut handler)
+            });
+            let owner = scope.spawn(|| wait_and_answer(&session, &done, Some(true)));
+
+            let device_peers = HubPeers {
+                hub_dir: &device_dir,
+                store: &device_store,
+                app: APP,
+            };
+            let pairing =
+                DevicePairing::connect(addr, &route_wire, &pair_wire, "handheld", HostOs::Linux)
+                    .unwrap();
+            let shown = pairing.digits().to_string();
+            assert_eq!(shown.len(), 6);
+            assert!(shown.bytes().all(|b| b.is_ascii_digit()));
+
+            // Debug representation must never leak digits.
+            let dbg = format!("{pairing:?}");
+            assert!(
+                !dbg.contains(&shown),
+                "DevicePairing Debug leaked digits: {dbg}"
+            );
+
+            pairing.finish(true, "studio-hub", &device_peers).unwrap();
+            done.store(true, Ordering::SeqCst);
+            server.join().unwrap().unwrap();
+            let owner_digits = owner.join().unwrap().expect("hub displayed digits");
+            (shown, owner_digits)
+        });
+
+        assert_eq!(client_digits, hub_digits);
+        assert_eq!(
+            read_peers(&device_dir, &device_store, APP).unwrap(),
+            ["studio-hub"]
+        );
+        assert_eq!(read_peers(&hub_dir, &hub_store, APP).unwrap(), ["handheld"]);
+
+        let device_key = *pairing_key(&device_dir, &device_store, APP, "studio-hub").unwrap();
+        let hub_key = *pairing_key(&hub_dir, &hub_store, APP, "handheld").unwrap();
+        assert_eq!(device_key, hub_key);
+
+        let hub_json_text = fs::read_to_string(device_dir.join(HUB_FILE)).unwrap();
+        let remembered: serde_json::Value = serde_json::from_str(&hub_json_text).unwrap();
+        assert_eq!(remembered["name"], "studio-hub");
+        assert_eq!(remembered["address"], addr.to_string());
+
+        // Re-pairing via `pair_hub` against a new address updates both the key and `hub.json`.
+        let second_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let second_addr = second_listener.local_addr().unwrap();
+        let second_session = Mutex::new(PairingSession::new());
+        let second_done = AtomicBool::new(false);
+
+        thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                let (accepted, _) = second_listener.accept().unwrap();
+                let mut stream = TcpHubStream::from_stream(accepted).unwrap();
+                let peers = HubPeers {
+                    hub_dir: &hub_dir,
+                    store: &hub_store,
+                    app: APP,
+                };
+                let mut handler = RoutedPairHandler {
+                    pair_wire: pair_wire.clone(),
+                    session: Some(&second_session),
+                    peers,
+                };
+                serve_request(&mut stream, &route_wire, &peers, &mut handler)
+            });
+            let owner = scope.spawn(|| wait_and_answer(&second_session, &second_done, Some(true)));
+
+            let device_peers = HubPeers {
+                hub_dir: &device_dir,
+                store: &device_store,
+                app: APP,
+            };
+            pair_hub(
+                second_addr,
+                &route_wire,
+                &pair_wire,
+                "handheld",
+                HostOs::Linux,
+                "studio-hub",
+                &device_peers,
+                |digits| {
+                    assert_eq!(digits.len(), 6);
+                    Ok(true)
+                },
+            )
+            .unwrap();
+            second_done.store(true, Ordering::SeqCst);
+            server.join().unwrap().unwrap();
+            owner.join().unwrap().expect("hub displayed second digits");
+        });
+
+        let updated_key = *pairing_key(&device_dir, &device_store, APP, "studio-hub").unwrap();
+        assert_ne!(updated_key, device_key);
+        assert_eq!(
+            updated_key,
+            *pairing_key(&hub_dir, &hub_store, APP, "handheld").unwrap()
+        );
+        let updated_hub_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(device_dir.join(HUB_FILE)).unwrap()).unwrap();
+        assert_eq!(updated_hub_json["name"], "studio-hub");
+        assert_eq!(updated_hub_json["address"], second_addr.to_string());
+    }
+
+    #[test]
+    fn refused_or_rejected_or_closed_pairing_writes_neither_peer_nor_hub_json() {
+        let route_wire = RouteWire::for_app(APP);
+        let pair_wire = PairWire::for_app(APP);
+
+        // 1. Device refuses (`confirm` returns `Ok(false)`).
+        {
+            let dir = TempDir::new("device-refuses");
+            let (device_dir, hub_dir) = (dir.path().join("device"), dir.path().join("hub"));
+            let (device_store, hub_store) = (MemoryStore::new(), MemoryStore::new());
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let session = Mutex::new(PairingSession::new());
+
+            thread::scope(|scope| {
+                let server = scope.spawn(|| {
+                    let (accepted, _) = listener.accept().unwrap();
+                    let mut stream = TcpHubStream::from_stream(accepted).unwrap();
+                    let peers = HubPeers {
+                        hub_dir: &hub_dir,
+                        store: &hub_store,
+                        app: APP,
+                    };
+                    let mut handler = RoutedPairHandler {
+                        pair_wire: pair_wire.clone(),
+                        session: Some(&session),
+                        peers,
+                    };
+                    serve_request(&mut stream, &route_wire, &peers, &mut handler)
+                });
+
+                let device_peers = HubPeers {
+                    hub_dir: &device_dir,
+                    store: &device_store,
+                    app: APP,
+                };
+                let err = pair_hub(
+                    addr,
+                    &route_wire,
+                    &pair_wire,
+                    "handheld",
+                    HostOs::Linux,
+                    "studio-hub",
+                    &device_peers,
+                    |_| Ok(false),
+                )
+                .unwrap_err();
+                assert_eq!(err, Error::Pairing(PairFailure::Cancelled));
+                assert_eq!(
+                    server.join().unwrap().unwrap_err(),
+                    Error::Pairing(PairFailure::Mismatch)
+                );
+            });
+
+            assert_nothing_recorded(&device_dir, &device_store, &["studio-hub"]);
+            assert_nothing_recorded(&hub_dir, &hub_store, &["handheld"]);
+        }
+
+        // 2. Confirm callback errors (`Err(Error::Io(...))`): refusal is still sent to the hub.
+        {
+            let dir = TempDir::new("confirm-error");
+            let (device_dir, hub_dir) = (dir.path().join("device"), dir.path().join("hub"));
+            let (device_store, hub_store) = (MemoryStore::new(), MemoryStore::new());
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let session = Mutex::new(PairingSession::new());
+
+            thread::scope(|scope| {
+                let server = scope.spawn(|| {
+                    let (accepted, _) = listener.accept().unwrap();
+                    let mut stream = TcpHubStream::from_stream(accepted).unwrap();
+                    let peers = HubPeers {
+                        hub_dir: &hub_dir,
+                        store: &hub_store,
+                        app: APP,
+                    };
+                    let mut handler = RoutedPairHandler {
+                        pair_wire: pair_wire.clone(),
+                        session: Some(&session),
+                        peers,
+                    };
+                    serve_request(&mut stream, &route_wire, &peers, &mut handler)
+                });
+
+                let device_peers = HubPeers {
+                    hub_dir: &device_dir,
+                    store: &device_store,
+                    app: APP,
+                };
+                let err = pair_hub(
+                    addr,
+                    &route_wire,
+                    &pair_wire,
+                    "handheld",
+                    HostOs::Linux,
+                    "studio-hub",
+                    &device_peers,
+                    |_| Err(Error::Io("stdin failed".into())),
+                )
+                .unwrap_err();
+                assert_eq!(err, Error::Io("stdin failed".into()));
+                assert_eq!(
+                    server.join().unwrap().unwrap_err(),
+                    Error::Pairing(PairFailure::Mismatch)
+                );
+            });
+
+            assert_nothing_recorded(&device_dir, &device_store, &["studio-hub"]);
+            assert_nothing_recorded(&hub_dir, &hub_store, &["handheld"]);
+        }
+
+        // 3. Hub owner rejects (`answer(..., false)`).
+        {
+            let dir = TempDir::new("owner-rejects");
+            let (device_dir, hub_dir) = (dir.path().join("device"), dir.path().join("hub"));
+            let (device_store, hub_store) = (MemoryStore::new(), MemoryStore::new());
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let session = Mutex::new(PairingSession::new());
+            let done = AtomicBool::new(false);
+
+            thread::scope(|scope| {
+                let server = scope.spawn(|| {
+                    let (accepted, _) = listener.accept().unwrap();
+                    let mut stream = TcpHubStream::from_stream(accepted).unwrap();
+                    let peers = HubPeers {
+                        hub_dir: &hub_dir,
+                        store: &hub_store,
+                        app: APP,
+                    };
+                    let mut handler = RoutedPairHandler {
+                        pair_wire: pair_wire.clone(),
+                        session: Some(&session),
+                        peers,
+                    };
+                    serve_request(&mut stream, &route_wire, &peers, &mut handler)
+                });
+                let owner = scope.spawn(|| wait_and_answer(&session, &done, Some(false)));
+
+                let device_peers = HubPeers {
+                    hub_dir: &device_dir,
+                    store: &device_store,
+                    app: APP,
+                };
+                let err = pair_hub(
+                    addr,
+                    &route_wire,
+                    &pair_wire,
+                    "handheld",
+                    HostOs::Linux,
+                    "studio-hub",
+                    &device_peers,
+                    |_| Ok(true),
+                )
+                .unwrap_err();
+                done.store(true, Ordering::SeqCst);
+                assert_eq!(err, Error::Pairing(PairFailure::Mismatch));
+                assert_eq!(
+                    server.join().unwrap().unwrap_err(),
+                    Error::Pairing(PairFailure::Mismatch)
+                );
+                owner.join().unwrap().expect("hub displayed digits");
+            });
+
+            assert_nothing_recorded(&device_dir, &device_store, &["studio-hub"]);
+            assert_nothing_recorded(&hub_dir, &hub_store, &["handheld"]);
+        }
+
+        // 4. Hub pairing window is closed (`None`).
+        {
+            let dir = TempDir::new("closed-window");
+            let (device_dir, hub_dir) = (dir.path().join("device"), dir.path().join("hub"));
+            let (device_store, hub_store) = (MemoryStore::new(), MemoryStore::new());
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            thread::scope(|scope| {
+                let server = scope.spawn(|| {
+                    let (accepted, _) = listener.accept().unwrap();
+                    let mut stream = TcpHubStream::from_stream(accepted).unwrap();
+                    let peers = HubPeers {
+                        hub_dir: &hub_dir,
+                        store: &hub_store,
+                        app: APP,
+                    };
+                    let mut handler = RoutedPairHandler {
+                        pair_wire: pair_wire.clone(),
+                        session: None,
+                        peers,
+                    };
+                    serve_request(&mut stream, &route_wire, &peers, &mut handler)
+                });
+
+                let device_peers = HubPeers {
+                    hub_dir: &device_dir,
+                    store: &device_store,
+                    app: APP,
+                };
+                let err = pair_hub(
+                    addr,
+                    &route_wire,
+                    &pair_wire,
+                    "handheld",
+                    HostOs::Linux,
+                    "studio-hub",
+                    &device_peers,
+                    |_| panic!("confirm must not run when hub window is closed"),
+                )
+                .unwrap_err();
+                assert_eq!(err, Error::Pairing(PairFailure::Closed));
+                assert_eq!(
+                    server.join().unwrap().unwrap_err(),
+                    Error::Pairing(PairFailure::Closed)
+                );
+            });
+
+            assert_nothing_recorded(&device_dir, &device_store, &["studio-hub"]);
+            assert_nothing_recorded(&hub_dir, &hub_store, &["handheld"]);
+        }
+    }
+
+    #[test]
+    fn changed_device_name_or_target_between_client_and_hub_pairs_nothing_on_either_side() {
+        // Ported from ACNH-Universal crates/core/src/hub/service.rs lines 522-558:
+        // A man-in-the-middle proxy rewrites the unauthenticated routing header's device name or
+        // target OS while forwarding every pairing exchange byte unchanged. Because both sides bind
+        // the pairing transcript to `pair_context(wire, device, target)`, their derived six digits
+        // differ and their confirmation MACs disagree, so neither side writes a peer record,
+        // credential key, or `hub.json`, even when both people press Accept.
+        let route_wire = RouteWire::for_app(APP);
+        let pair_wire = PairWire::for_app(APP);
+
+        for (client_device, client_target, tampered_device, tampered_target) in [
+            ("handheld-a", HostOs::Linux, "handheld-b", HostOs::Linux),
+            ("handheld-a", HostOs::Linux, "handheld-a", HostOs::Android),
+        ] {
+            let dir = TempDir::new("mitm-header");
+            let (device_dir, hub_dir) = (dir.path().join("device"), dir.path().join("hub"));
+            let (device_store, hub_store) = (MemoryStore::new(), MemoryStore::new());
+            let session = Mutex::new(PairingSession::new());
+            let done = AtomicBool::new(false);
+
+            let hub_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let hub_addr = hub_listener.local_addr().unwrap();
+            let mitm_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mitm_addr = mitm_listener.local_addr().unwrap();
+
+            let (client_res, server_res) = thread::scope(|scope| {
+                let server = scope.spawn(|| {
+                    let (accepted, _) = hub_listener.accept().unwrap();
+                    let mut stream = TcpHubStream::from_stream(accepted).unwrap();
+                    let peers = HubPeers {
+                        hub_dir: &hub_dir,
+                        store: &hub_store,
+                        app: APP,
+                    };
+                    let mut handler = RoutedPairHandler {
+                        pair_wire: pair_wire.clone(),
+                        session: Some(&session),
+                        peers,
+                    };
+                    serve_request(&mut stream, &route_wire, &peers, &mut handler)
+                });
+
+                let mitm = scope.spawn(|| {
+                    let (client_raw, _) = mitm_listener.accept().unwrap();
+                    let mut from_client =
+                        TcpHubStream::from_stream(client_raw.try_clone().unwrap()).unwrap();
+                    let (op, orig_device, orig_target) =
+                        read_route(&mut from_client, &route_wire).unwrap();
+                    assert_eq!(op, Operation::Pair);
+                    assert_eq!(orig_device, client_device);
+                    assert_eq!(orig_target, client_target);
+
+                    let upstream_raw = std::net::TcpStream::connect(hub_addr).unwrap();
+                    let mut to_hub =
+                        TcpHubStream::from_stream(upstream_raw.try_clone().unwrap()).unwrap();
+                    write_route(
+                        &mut to_hub,
+                        &route_wire,
+                        Operation::Pair,
+                        tampered_device,
+                        tampered_target,
+                    )
+                    .unwrap();
+                    drop(from_client);
+                    drop(to_hub);
+
+                    let mut c_read = client_raw.try_clone().unwrap();
+                    let mut u_write = upstream_raw.try_clone().unwrap();
+                    let mut u_read = upstream_raw;
+                    let mut c_write = client_raw;
+
+                    thread::scope(|forward| {
+                        forward.spawn(move || {
+                            let _ = io::copy(&mut c_read, &mut u_write);
+                            let _ = u_write.shutdown(Shutdown::Write);
+                        });
+                        forward.spawn(move || {
+                            let _ = io::copy(&mut u_read, &mut c_write);
+                            let _ = c_write.shutdown(Shutdown::Write);
+                        });
+                    });
+                });
+
+                let device_peers = HubPeers {
+                    hub_dir: &device_dir,
+                    store: &device_store,
+                    app: APP,
+                };
+                let client_res = pair_hub(
+                    mitm_addr,
+                    &route_wire,
+                    &pair_wire,
+                    client_device,
+                    client_target,
+                    "studio-hub",
+                    &device_peers,
+                    |client_digits| {
+                        assert_eq!(client_digits.len(), 6);
+                        let hub_digits = wait_and_answer(&session, &done, Some(true))
+                            .expect("hub displayed digits while waiting for client accept");
+                        assert_ne!(
+                            client_digits, hub_digits,
+                            "tampered routing header must change derived digits"
+                        );
+                        Ok(true)
+                    },
+                );
+                done.store(true, Ordering::SeqCst);
+                let server_res = server.join().unwrap();
+                mitm.join().unwrap();
+                (client_res, server_res)
+            });
+
+            assert_eq!(
+                client_res.unwrap_err(),
+                Error::Pairing(PairFailure::Mismatch)
+            );
+            assert_eq!(
+                server_res.unwrap_err(),
+                Error::Pairing(PairFailure::Mismatch)
+            );
+            assert_nothing_recorded(&device_dir, &device_store, &["studio-hub"]);
+            assert_nothing_recorded(&hub_dir, &hub_store, &[client_device, tampered_device]);
+        }
+    }
 }

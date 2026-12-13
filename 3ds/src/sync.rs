@@ -1,26 +1,383 @@
-//! The console app's sync core (#677, #671, roadmap T12): the [`SaveArchive`] trait and the
-//! [`Console`] that opens a title's archives, [`MemConsole`], an in-memory console for host
-//! tests, [`collect_title_set`], which turns one title's save data and extdata into the shared
-//! 3DS save set [`threeds::layout`](save_relay::threeds::layout) defines, and [`TitleArchives`],
-//! [`pull_title`] and [`push_title`], which drive one title through [`save_relay::sync`] with the
-//! newest-wins conflict rule ([`save_relay::threeds::tie::resolve_conflict`]) and write a pulled
-//! set back into the open archives.
+//! The console app's sync core (#677, #671, #666, #620, #730, roadmap T12 & X22): the
+//! [`SaveArchive`] trait and the [`Console`] that opens a title's archives, [`MemConsole`], an
+//! in-memory console for host tests, [`collect_title_set`], which turns one title's save data and
+//! extdata into the shared 3DS save set [`threeds::layout`](save_relay::threeds::layout) defines,
+//! [`TitleArchives`], [`pull_title`] and [`push_title`], which drive one title through
+//! [`save_relay::sync`] with the newest-wins conflict rule
+//! ([`save_relay::threeds::tie::resolve_conflict`]) and write a pulled set back into the open
+//! archives through staging with full rollback on failure, [`pull_title_mirrored`],
+//! [`push_title_mirrored`] and [`retry_title_pending`], which mirror saves across Dropbox and
+//! Google Drive ([`save_relay::mirror::run`]), and [`CloudsSettings`] (`sdmc:/3ds/save-relay/clouds.json`),
+//! which records which of Dropbox and Google Drive are enabled and which is primary without ever
+//! holding a token.
 
 use save_relay::api::{Action, SyncReport};
 use save_relay::card;
 use save_relay::error::Error;
+use save_relay::layout::Layout;
 use save_relay::local::LocalStore;
+use save_relay::mirror::copy::copy_entry;
+use save_relay::mirror::reconcile::MirrorReport;
+use save_relay::mirror::run::{pull_mirrored, push_mirrored, retry_pending, Ctx, Mirrored, Pair};
+use save_relay::mirror::Which;
+use save_relay::presence::{self, Hold, Mark};
+use save_relay::remote::{Precondition, Remote};
+use save_relay::service::Service;
 use save_relay::sync::{pull, push, Game, Session};
 use save_relay::threeds::{layout, tie};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fmt;
-use std::fs;
-use std::io;
-use std::path::Path;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use crate::skip;
+
+/// Suggested SD-card path for the console's two-cloud preference file (never holds tokens;
+/// tokens live alone in [`crate::signin::DEFAULT_TOKEN_PATH`] and
+/// [`crate::drive_signin::DRIVE_TOKEN_PATH`]).
+pub const SDMC_CLOUDS_PATH: &str = "sdmc:/3ds/save-relay/clouds.json";
+
+/// Schema format version for `clouds.json`.
+pub const CLOUDS_FORMAT: u32 = 1;
+
+/// Upper bound on a `clouds.json` file read from the SD card.
+const MAX_CLOUDS_FILE_BYTES: u64 = 16 * 1024;
+
+/// Conflict-loser marker file written inside `history/<entry>/` by the sync engine.
+const CONFLICT_LOSER_MARKER: &str = ".save-relay-conflict-loser";
+
+static CLOUDS_TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+/// Which of the two console clouds (Dropbox or Google Drive).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ConsoleCloud {
+    /// Dropbox App folder ([`crate::signin`]).
+    Dropbox,
+    /// Google Drive `drive.file` ([`crate::drive_signin`]).
+    GoogleDrive,
+}
+
+impl ConsoleCloud {
+    /// The canonical JSON and CLI key: `"dropbox"` or `"gdrive"`.
+    pub fn key(self) -> &'static str {
+        match self {
+            ConsoleCloud::Dropbox => "dropbox",
+            ConsoleCloud::GoogleDrive => "gdrive",
+        }
+    }
+
+    /// Display label shown to a person: `"Dropbox"` or `"Google Drive"`.
+    pub fn label(self) -> &'static str {
+        match self {
+            ConsoleCloud::Dropbox => "Dropbox",
+            ConsoleCloud::GoogleDrive => "Google Drive",
+        }
+    }
+
+    /// The corresponding [`save_relay::service::Service`].
+    pub fn service(self) -> Service {
+        match self {
+            ConsoleCloud::Dropbox => Service::Dropbox,
+            ConsoleCloud::GoogleDrive => Service::Gdrive,
+        }
+    }
+
+    /// Convert a [`Service`] into a [`ConsoleCloud`]; Nextcloud is not a 1.0 console cloud.
+    pub fn from_service(service: Service) -> save_relay::Result<Self> {
+        match service {
+            Service::Dropbox => Ok(ConsoleCloud::Dropbox),
+            Service::Gdrive => Ok(ConsoleCloud::GoogleDrive),
+            Service::Nextcloud => Err(Error::Usage(
+                "3DS two-cloud sync supports Dropbox and Google Drive only".into(),
+            )),
+        }
+    }
+
+    /// Parse `"dropbox"` or `"gdrive"` (also accepting `"google-drive"`).
+    pub fn parse(text: &str) -> save_relay::Result<Self> {
+        match text {
+            "dropbox" => Ok(ConsoleCloud::Dropbox),
+            "gdrive" | "google-drive" => Ok(ConsoleCloud::GoogleDrive),
+            other => Err(Error::StateInvalid(format!(
+                "clouds.json: unknown console cloud '{other}' (expected 'dropbox' or 'gdrive')"
+            ))),
+        }
+    }
+
+    /// The other console cloud.
+    pub fn other(self) -> Self {
+        match self {
+            ConsoleCloud::Dropbox => ConsoleCloud::GoogleDrive,
+            ConsoleCloud::GoogleDrive => ConsoleCloud::Dropbox,
+        }
+    }
+
+    /// Default SD-card refresh-token path for this cloud.
+    pub fn default_token_path(self) -> &'static str {
+        match self {
+            ConsoleCloud::Dropbox => crate::signin::DEFAULT_TOKEN_PATH,
+            ConsoleCloud::GoogleDrive => crate::drive_signin::DRIVE_TOKEN_PATH,
+        }
+    }
+
+    /// Arrange `dropbox` and `gdrive` into a [`Pair`] with `self` as `primary`.
+    pub fn pair<'a>(self, dropbox: &'a dyn Remote, gdrive: &'a dyn Remote) -> Pair<'a> {
+        match self {
+            ConsoleCloud::Dropbox => Pair {
+                primary: dropbox,
+                secondary: gdrive,
+            },
+            ConsoleCloud::GoogleDrive => Pair {
+                primary: gdrive,
+                secondary: dropbox,
+            },
+        }
+    }
+}
+
+impl Serialize for ConsoleCloud {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.key())
+    }
+}
+
+impl<'de> Deserialize<'de> for ConsoleCloud {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        ConsoleCloud::parse(&text).map_err(serde::de::Error::custom)
+    }
+}
+
+fn default_clouds_format() -> u32 {
+    CLOUDS_FORMAT
+}
+
+/// Non-secret two-cloud settings stored at [`SDMC_CLOUDS_PATH`] (`sdmc:/3ds/save-relay/clouds.json`).
+///
+/// Records which of Dropbox and Google Drive are enabled on the console and which is primary.
+/// Refresh tokens never live in this file; any JSON carrying token or secret keys (or any unknown
+/// key) is refused with [`Error::StateInvalid`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudsSettings {
+    #[serde(default = "default_clouds_format")]
+    pub format: u32,
+    pub primary: ConsoleCloud,
+    pub dropbox: bool,
+    pub gdrive: bool,
+}
+
+impl Default for CloudsSettings {
+    fn default() -> Self {
+        Self {
+            format: CLOUDS_FORMAT,
+            primary: ConsoleCloud::Dropbox,
+            dropbox: true,
+            gdrive: false,
+        }
+    }
+}
+
+impl CloudsSettings {
+    /// Enable only `primary`.
+    pub fn single(primary: ConsoleCloud) -> Self {
+        Self {
+            format: CLOUDS_FORMAT,
+            primary,
+            dropbox: primary == ConsoleCloud::Dropbox,
+            gdrive: primary == ConsoleCloud::GoogleDrive,
+        }
+    }
+
+    /// Enable both Dropbox and Google Drive with `primary` first.
+    pub fn both(primary: ConsoleCloud) -> Self {
+        Self {
+            format: CLOUDS_FORMAT,
+            primary,
+            dropbox: true,
+            gdrive: true,
+        }
+    }
+
+    /// Whether `cloud` is enabled in these settings.
+    pub fn is_enabled(&self, cloud: ConsoleCloud) -> bool {
+        match cloud {
+            ConsoleCloud::Dropbox => self.dropbox,
+            ConsoleCloud::GoogleDrive => self.gdrive,
+        }
+    }
+
+    /// The secondary cloud when both Dropbox and Google Drive are enabled, else `None`.
+    pub fn secondary(&self) -> Option<ConsoleCloud> {
+        (self.dropbox && self.gdrive).then(|| self.primary.other())
+    }
+
+    /// Validate format and primary/enabled consistency.
+    pub fn validate(&self) -> save_relay::Result<()> {
+        if self.format != CLOUDS_FORMAT {
+            return Err(Error::StateInvalid(format!(
+                "clouds.json format {} is not {CLOUDS_FORMAT}",
+                self.format
+            )));
+        }
+        if (self.dropbox || self.gdrive) && !self.is_enabled(self.primary) {
+            return Err(Error::StateInvalid(format!(
+                "clouds.json: primary cloud '{}' is not enabled",
+                self.primary.key()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Serialize validated settings to pretty JSON with a trailing newline.
+    pub fn to_json(&self) -> save_relay::Result<String> {
+        self.validate()?;
+        let mut text =
+            serde_json::to_string_pretty(self).map_err(|e| Error::StateInvalid(e.to_string()))?;
+        text.push('\n');
+        Ok(text)
+    }
+
+    /// Parse and validate `clouds.json` text, refusing any secret/token fields or unknown keys.
+    pub fn from_json(text: &str) -> save_relay::Result<Self> {
+        let value: serde_json::Value =
+            serde_json::from_str(text).map_err(|e| Error::StateInvalid(e.to_string()))?;
+        reject_tokens_and_unknown_keys(&value)?;
+        let settings: CloudsSettings =
+            serde_json::from_value(value).map_err(|e| Error::StateInvalid(e.to_string()))?;
+        settings.validate()?;
+        Ok(settings)
+    }
+
+    /// Read `clouds.json` from `path`, returning `Ok(None)` when the file does not exist.
+    pub fn load_optional(path: &Path) -> save_relay::Result<Option<Self>> {
+        let mut file = match File::open(path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(Error::Io(err.to_string())),
+        };
+        let len = file.metadata().map_err(|e| Error::Io(e.to_string()))?.len();
+        if len > MAX_CLOUDS_FILE_BYTES {
+            return Err(Error::StateInvalid("clouds.json is too large".into()));
+        }
+        let mut text = String::with_capacity(len as usize);
+        file.read_to_string(&mut text)
+            .map_err(|e| Error::StateInvalid(e.to_string()))?;
+        Self::from_json(&text).map(Some)
+    }
+
+    /// Read `clouds.json` from `path`, returning [`CloudsSettings::default`] when absent.
+    pub fn load(path: &Path) -> save_relay::Result<Self> {
+        Ok(Self::load_optional(path)?.unwrap_or_default())
+    }
+
+    /// Atomically write validated settings to `path` via a sibling temporary file, sync and rename.
+    pub fn save(&self, path: &Path) -> save_relay::Result<()> {
+        let json = self.to_json()?;
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let name = path
+            .file_name()
+            .ok_or_else(|| Error::Usage("clouds.json path has no file name".into()))?;
+        fs::create_dir_all(parent).map_err(|e| Error::Io(e.to_string()))?;
+
+        let mut tmp_name = OsString::from(".");
+        tmp_name.push(name);
+        tmp_name.push(format!(
+            ".{}.{}.tmp",
+            std::process::id(),
+            CLOUDS_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let tmp = parent.join(tmp_name);
+
+        let write_res = (|| -> io::Result<()> {
+            let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+            file.write_all(json.as_bytes())?;
+            file.flush()?;
+            match file.sync_all() {
+                Ok(()) => {}
+                Err(err) if err.kind() == ErrorKind::Unsupported => {}
+                Err(err) => return Err(err),
+            }
+            drop(file);
+            rename_atomic(&tmp, path)
+        })();
+
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(Error::Io(err.to_string()));
+        }
+        Ok(())
+    }
+}
+
+fn reject_tokens_and_unknown_keys(value: &serde_json::Value) -> save_relay::Result<()> {
+    fn contains_secret_word(key: &str) -> bool {
+        let lower = key.to_ascii_lowercase();
+        [
+            "token", "secret", "password", "refresh", "access", "code", "verifier",
+        ]
+        .iter()
+        .any(|word| lower.contains(word))
+    }
+
+    fn scan_nested_keys(v: &serde_json::Value) -> save_relay::Result<()> {
+        match v {
+            serde_json::Value::Object(map) => {
+                for (k, child) in map {
+                    if contains_secret_word(k) {
+                        return Err(Error::StateInvalid(
+                            "clouds.json must never hold tokens or secrets".into(),
+                        ));
+                    }
+                    scan_nested_keys(child)?;
+                }
+                Ok(())
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    scan_nested_keys(item)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    scan_nested_keys(value)?;
+    let Some(map) = value.as_object() else {
+        return Err(Error::StateInvalid(
+            "clouds.json must be a JSON object".into(),
+        ));
+    };
+    for key in map.keys() {
+        if !matches!(key.as_str(), "format" | "primary" | "dropbox" | "gdrive") {
+            return Err(Error::StateInvalid(format!(
+                "clouds.json: unexpected field '{key}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn rename_atomic(tmp: &Path, target: &Path) -> io::Result<()> {
+    match fs::rename(tmp, target) {
+        Ok(()) => Ok(()),
+        #[cfg(target_os = "horizon")]
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+            fs::remove_file(target)?;
+            fs::rename(tmp, target)
+        }
+        Err(err) => Err(err),
+    }
+}
 
 /// Which of a title's archives to open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,7 +414,8 @@ pub trait Console {
     fn open(&self, kind: ArchiveKind) -> io::Result<Box<dyn SaveArchive>>;
 }
 
-/// One title's open archives for [`pull_title`] and [`push_title`].
+/// One title's open archives for [`pull_title`], [`push_title`], [`pull_title_mirrored`] and
+/// [`push_title_mirrored`].
 pub struct TitleArchives<'a> {
     pub title: layout::TitleId,
     pub name: String,
@@ -273,13 +631,17 @@ fn add_archive(
     Ok(())
 }
 
-/// Pull one title before play. A skip-listed title is `Error::Usage(<its reason>)` before any
-/// archive is read, any staging folder is created or any remote request is sent. Otherwise the
-/// staging folder starts empty and `save_relay::sync::pull` runs; when the report's action is
-/// `Pulled`, the staged files are written into `title`'s archives (adding or replacing each file,
-/// deleting archive files absent from a pulled archive, leaving open extdata archives untouched
-/// when the pulled set carries no files for them, and committing each modified archive once). Any
-/// other action touches no archive. The staging folder is removed before returning.
+/// Pull one title before play. A skip-listed title (or any id outside the 3DS contract) is
+/// `Error::Usage` before any archive is read, any staging folder is created or any remote request
+/// is sent. Otherwise the staging folder starts empty and `save_relay::sync::pull` runs; when the
+/// report's action is `Pulled`, every archive that will change is snapshotted in memory before the
+/// first write, the staged files are written into `title`'s archives (adding or replacing each
+/// file, deleting archive files absent from a pulled archive, leaving open extdata archives
+/// untouched when the pulled set carries no files for them, and committing each modified archive
+/// once). On any write, delete or commit error every archive is restored to its pre-pull snapshot
+/// with no further commit, the local sync records and newly written mark are rolled back, and the
+/// error is returned. Any other action touches no archive. The staging folder is removed before
+/// returning.
 pub fn pull_title(
     s: &Session,
     store: &LocalStore,
@@ -287,12 +649,19 @@ pub fn pull_title(
     staging: &Path,
     anyway: bool,
 ) -> save_relay::Result<SyncReport> {
-    check_not_skipped(title.title)?;
+    check_title_allowed(title)?;
     let _guard = fresh_staging(staging)?;
     let game = title_game(title, staging);
+    let local_snap = LocalPullSnapshot::capture(store, &game.manifest.id)?;
     let report = pull(s, &game, store, None, anyway)?;
     if report.sync.action == Action::Pulled {
-        write_staged_to_archives(staging, title)?;
+        if let Err(err) = write_staged_to_archives(staging, title) {
+            local_snap.restore();
+            if !local_snap.had_session && !anyway {
+                clear_own_mark_best_effort(s.remote, &s.layout, &s.device, &game.manifest.id);
+            }
+            return Err(err);
+        }
     }
     Ok(report)
 }
@@ -301,7 +670,8 @@ pub fn pull_title(
 /// Unix epoch); every staged file gets that modified time, so the engine's local side time is it.
 /// A skip-listed title is `Error::Usage(<its reason>)` before any read or request. A conflict is
 /// settled by `threeds::tie::resolve_conflict`; when the service's copy wins it is written back
-/// into the archives (one `commit` per archive) and the report's action is `Pulled`, `backup` set.
+/// into the archives (one `commit` per archive, restored on failure) and the report's action is
+/// `Pulled`, `backup` set.
 pub fn push_title(
     s: &Session,
     store: &LocalStore,
@@ -309,7 +679,7 @@ pub fn push_title(
     staging: &Path,
     saved_at: u64,
 ) -> save_relay::Result<SyncReport> {
-    check_not_skipped(title.title)?;
+    check_title_allowed(title)?;
     let _guard = fresh_staging(staging)?;
     stage_archives(title, staging, saved_at)?;
     let game = title_game(title, staging);
@@ -325,11 +695,302 @@ pub fn push_title(
     Ok(report)
 }
 
-fn check_not_skipped(title: layout::TitleId) -> save_relay::Result<()> {
-    if let Some(skipped) = skip::skipped(title.value()) {
-        return Err(Error::Usage(skipped.reason.to_string()));
+/// Pull one title across both clouds (X22, #730): reconciles the two clouds best-effort, pulls
+/// from `p.primary` or falls back to `p.secondary` when the primary is unreachable
+/// (`Mirrored::served_by`), stages first, commits each modified archive once, and restores every
+/// archive, local sync record and newly placed mark on any write, delete or commit failure.
+#[allow(clippy::too_many_arguments)]
+pub fn pull_title_mirrored(
+    p: &Pair,
+    layout: &Layout,
+    device: &str,
+    now: u64,
+    store: &LocalStore,
+    title: &TitleArchives,
+    staging: &Path,
+    anyway: bool,
+) -> save_relay::Result<Mirrored> {
+    check_title_allowed(title)?;
+    let _staging_guard = fresh_staging(staging)?;
+    let mirror_scratch = store.dirs().data.join("mirror-scratch");
+    let _scratch_guard = fresh_staging(&mirror_scratch)?;
+    let game = title_game(title, staging);
+    let local_snap = LocalPullSnapshot::capture(store, &game.manifest.id)?;
+    let ctx = Ctx {
+        layout,
+        device,
+        now,
+        game: &game,
+        store,
+        scratch: &mirror_scratch,
+    };
+    let out = pull_mirrored(p, &ctx, None, anyway)?;
+    if out.report.sync.action == Action::Pulled {
+        if let Err(err) = write_staged_to_archives(staging, title) {
+            local_snap.restore();
+            if !local_snap.had_session && !anyway {
+                clear_own_mark_best_effort(p.primary, layout, device, &game.manifest.id);
+                clear_own_mark_best_effort(p.secondary, layout, device, &game.manifest.id);
+            }
+            return Err(err);
+        }
+    }
+    Ok(out)
+}
+
+/// Push one title across both clouds (X22, #730): stages the title's archives dated `saved_at`,
+/// runs [`push_mirrored`], settles any both-changed conflict through
+/// [`threeds::tie::resolve_conflict`], replicates both the winning state and any conflict-loser
+/// backup entry across both clouds (marking `store.mirror_pending()` if the other cloud cannot be
+/// reached), and writes the winning copy back into the console's archives when the service wins.
+#[allow(clippy::too_many_arguments)]
+pub fn push_title_mirrored(
+    p: &Pair,
+    layout: &Layout,
+    device: &str,
+    now: u64,
+    store: &LocalStore,
+    title: &TitleArchives,
+    staging: &Path,
+    saved_at: u64,
+) -> save_relay::Result<Mirrored> {
+    check_title_allowed(title)?;
+    let _staging_guard = fresh_staging(staging)?;
+    let mirror_scratch = store.dirs().data.join("mirror-scratch");
+    let _scratch_guard = fresh_staging(&mirror_scratch)?;
+    stage_archives(title, staging, saved_at)?;
+    let game = title_game(title, staging);
+    let ctx = Ctx {
+        layout,
+        device,
+        now,
+        game: &game,
+        store,
+        scratch: &mirror_scratch,
+    };
+    let mut out = push_mirrored(p, &ctx, None)?;
+    if out.report.sync.action == Action::Conflict {
+        if let Some(resolve) = tie::resolve_conflict(&out.report.sync) {
+            out = push_mirrored(p, &ctx, Some(resolve))?;
+        }
+    }
+    if let Some(backup) = out.report.sync.backup.as_deref() {
+        replicate_backup_entry(p, &ctx, out.served_by, backup, &mut out.pending);
+    }
+    if out.report.sync.action == Action::Pulled {
+        write_staged_to_archives(staging, title)?;
+    }
+    Ok(out)
+}
+
+/// Catch up every 3DS title recorded in `store.mirror_pending()` once both clouds are reachable
+/// again (X22, #730), reconciling `state.json`, current entries, marks and any non-current history
+/// backup entries across `p.primary` and `p.secondary`.
+pub fn retry_title_pending(
+    p: &Pair,
+    layout: &Layout,
+    device: &str,
+    now: u64,
+    store: &LocalStore,
+    scratch: &Path,
+) -> save_relay::Result<Vec<MirrorReport>> {
+    if store.mirror_pending()?.is_empty() {
+        return Ok(Vec::new());
+    }
+    let _guard = fresh_staging(scratch)?;
+    let placeholder =
+        layout::TitleId::new((u64::from(layout::APPLICATION_HIGH) << 32) | (0x00E0_0000 << 8))
+            .map_err(|r| Error::StateInvalid(r.to_string()))?;
+    let game = Game {
+        manifest: layout::manifest(placeholder, "pending"),
+        saves_dir: scratch.to_path_buf(),
+    };
+    let ctx = Ctx {
+        layout,
+        device,
+        now,
+        game: &game,
+        store,
+        scratch,
+    };
+    let done = retry_pending(p, &ctx)?;
+    for report in &done {
+        if sync_history_entries_both_ways(p.primary, p.secondary, layout, &report.game, scratch)
+            .is_err()
+        {
+            let _ = store.mark_mirror_pending(&report.game);
+        }
+    }
+    Ok(done)
+}
+
+fn replicate_backup_entry(
+    p: &Pair,
+    ctx: &Ctx,
+    served_by: Which,
+    backup: &str,
+    pending: &mut Vec<Which>,
+) {
+    let (from_remote, to_remote, other) = match served_by {
+        Which::Primary => (p.primary, p.secondary, Which::Secondary),
+        Which::Secondary => (p.secondary, p.primary, Which::Primary),
+    };
+    let id = &ctx.game.manifest.id;
+    let res = copy_entry(from_remote, to_remote, ctx.layout, id, backup, ctx.scratch).and_then(
+        |copied| {
+            if copied.skipped {
+                copy_conflict_loser_marker(from_remote, to_remote, ctx.layout, id, backup)?;
+            }
+            Ok(())
+        },
+    );
+    if res.is_err() {
+        let _ = ctx.store.mark_mirror_pending(id);
+        if !pending.contains(&other) {
+            pending.push(other);
+        }
+    }
+}
+
+fn copy_conflict_loser_marker(
+    from_remote: &dyn Remote,
+    to_remote: &dyn Remote,
+    layout: &Layout,
+    game: &str,
+    entry: &str,
+) -> save_relay::Result<()> {
+    let marker = format!("{}/{CONFLICT_LOSER_MARKER}", layout.entry_dir(game, entry));
+    match from_remote.get(&marker) {
+        Ok((bytes, _)) => {
+            if matches!(to_remote.get(&marker), Err(Error::NotFound(_))) {
+                to_remote.put(&marker, &bytes, &Precondition::Any)?;
+            }
+            Ok(())
+        }
+        Err(Error::NotFound(_)) => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn sync_history_entries_both_ways(
+    primary: &dyn Remote,
+    secondary: &dyn Remote,
+    layout: &Layout,
+    game: &str,
+    scratch: &Path,
+) -> save_relay::Result<()> {
+    sync_history_one_way(primary, secondary, layout, game, scratch)?;
+    sync_history_one_way(secondary, primary, layout, game, scratch)?;
+    Ok(())
+}
+
+fn sync_history_one_way(
+    from_remote: &dyn Remote,
+    to_remote: &dyn Remote,
+    layout: &Layout,
+    game: &str,
+    scratch: &Path,
+) -> save_relay::Result<()> {
+    let history_dir = layout.history_dir(game);
+    let entries = match from_remote.list(&history_dir) {
+        Ok(entries) => entries,
+        Err(Error::NotFound(_)) => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    for item in entries {
+        if !item.is_dir {
+            continue;
+        }
+        let copied = copy_entry(from_remote, to_remote, layout, game, &item.name, scratch)?;
+        if copied.skipped {
+            copy_conflict_loser_marker(from_remote, to_remote, layout, game, &item.name)?;
+        }
     }
     Ok(())
+}
+
+fn check_title_allowed(title: &TitleArchives) -> save_relay::Result<()> {
+    if let Some(skipped) = skip::skipped(title.title.value()) {
+        return Err(Error::Usage(skipped.reason.to_string()));
+    }
+    layout::TitleId::new(title.title.value()).map_err(|r| Error::Usage(r.to_string()))?;
+    for &(id, _) in &title.extdata {
+        layout::ExtdataId::new(u64::from(id.value())).map_err(|r| Error::Usage(r.to_string()))?;
+    }
+    Ok(())
+}
+
+/// Snapshot of the local store files `pull` updates, so an archive failure after `pull` staged its
+/// download leaves `LocalStore` unchanged for the next attempt.
+struct LocalPullSnapshot {
+    files: Vec<(PathBuf, Option<Vec<u8>>)>,
+    had_session: bool,
+}
+
+impl LocalPullSnapshot {
+    fn capture(store: &LocalStore, game_id: &str) -> save_relay::Result<Self> {
+        let data = &store.dirs().data;
+        let last_path = data.join("last").join(format!("{game_id}.json"));
+        let session_path = data.join("session").join(format!("{game_id}.json"));
+        let push_waiting_path = data.join("push-waiting").join(format!("{game_id}.json"));
+        let mirror_pending_path = data.join("mirror-pending.json");
+
+        let session_bytes = read_optional_bytes(&session_path)?;
+        let had_session = session_bytes.is_some();
+        let files = vec![
+            (last_path.clone(), read_optional_bytes(&last_path)?),
+            (session_path, session_bytes),
+            (
+                push_waiting_path.clone(),
+                read_optional_bytes(&push_waiting_path)?,
+            ),
+            (
+                mirror_pending_path.clone(),
+                read_optional_bytes(&mirror_pending_path)?,
+            ),
+        ];
+        Ok(Self { files, had_session })
+    }
+
+    fn restore(&self) {
+        for (path, content) in &self.files {
+            match content {
+                Some(bytes) => {
+                    if let Some(parent) = path.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    let _ = fs::write(path, bytes);
+                }
+                None => {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+    }
+}
+
+fn read_optional_bytes(path: &Path) -> save_relay::Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(Error::Io(err.to_string())),
+    }
+}
+
+fn clear_own_mark_best_effort(remote: &dyn Remote, layout: &Layout, device: &str, game_id: &str) {
+    let path = layout.playing_path(game_id);
+    let Ok((bytes, _)) = remote.get(&path) else {
+        return;
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return;
+    };
+    let Ok(mark) = Mark::from_json(text) else {
+        return;
+    };
+    if presence::check(Some(&mark), device) == Hold::Mine {
+        let _ = remote.delete(&path);
+    }
 }
 
 struct StagingGuard<'a>(&'a Path);
@@ -417,36 +1078,88 @@ fn write_staged_to_archives(staging: &Path, title: &TitleArchives) -> save_relay
         }
     }
 
-    apply_archive(title.save, &save_files)?;
+    let mut targets: Vec<(&dyn SaveArchive, &MemFiles)> = Vec::with_capacity(1 + ext_files.len());
+    targets.push((title.save, &save_files));
     for &(id, archive) in &title.extdata {
         if let Some(wanted) = ext_files.get(&id) {
-            apply_archive(archive, wanted)?;
+            targets.push((archive, wanted));
         }
     }
+
+    let mut snapshots: Vec<MemFiles> = Vec::with_capacity(targets.len());
+    for &(archive, _) in &targets {
+        snapshots.push(snapshot_archive(archive)?);
+    }
+
+    let apply_result = (|| -> save_relay::Result<()> {
+        let mut modified: Vec<&dyn SaveArchive> = Vec::with_capacity(targets.len());
+        for (&(archive, wanted), existing) in targets.iter().zip(snapshots.iter()) {
+            let mut touched = false;
+            for path in existing.keys() {
+                if !wanted.contains_key(path) {
+                    archive
+                        .delete_file(path)
+                        .map_err(|e| Error::Io(e.to_string()))?;
+                    touched = true;
+                }
+            }
+            for (rel, data) in wanted {
+                archive
+                    .write_file(rel, data)
+                    .map_err(|e| Error::Io(e.to_string()))?;
+                touched = true;
+            }
+            if touched {
+                modified.push(archive);
+            }
+        }
+        for archive in modified {
+            archive.commit().map_err(|e| Error::Io(e.to_string()))?;
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = apply_result {
+        for (&(archive, _), snap) in targets.iter().zip(snapshots.iter()) {
+            restore_archive(archive, snap);
+        }
+        return Err(err);
+    }
+
     Ok(())
 }
 
-fn apply_archive(archive: &dyn SaveArchive, wanted: &MemFiles) -> save_relay::Result<()> {
-    let existing = archive.list_files().map_err(|e| Error::Io(e.to_string()))?;
-    let mut touched = false;
-    for info in existing {
-        if !wanted.contains_key(&info.path) {
-            archive
-                .delete_file(&info.path)
-                .map_err(|e| Error::Io(e.to_string()))?;
-            touched = true;
+fn snapshot_archive(archive: &dyn SaveArchive) -> save_relay::Result<MemFiles> {
+    let mut snap = MemFiles::new();
+    for info in archive.list_files().map_err(|e| Error::Io(e.to_string()))? {
+        let bytes = archive
+            .read_file(&info.path)
+            .map_err(|e| Error::Io(e.to_string()))?;
+        snap.insert(info.path, bytes);
+    }
+    Ok(snap)
+}
+
+fn restore_archive(archive: &dyn SaveArchive, snapshot: &MemFiles) {
+    let mut present = BTreeSet::new();
+    if let Ok(current) = archive.list_files() {
+        for info in current {
+            if snapshot.contains_key(&info.path) {
+                present.insert(info.path);
+            } else {
+                let _ = archive.delete_file(&info.path);
+            }
         }
     }
-    for (rel, data) in wanted {
-        archive
-            .write_file(rel, data)
-            .map_err(|e| Error::Io(e.to_string()))?;
-        touched = true;
+    for (rel, orig_bytes) in snapshot {
+        let unchanged = present.contains(rel)
+            && archive
+                .read_file(rel)
+                .is_ok_and(|cur| cur.as_slice() == orig_bytes.as_slice());
+        if !unchanged {
+            let _ = archive.write_file(rel, orig_bytes);
+        }
     }
-    if touched {
-        archive.commit().map_err(|e| Error::Io(e.to_string()))?;
-    }
-    Ok(())
 }
 
 fn read_staged_files(staging: &Path) -> save_relay::Result<Vec<(String, Vec<u8>)>> {
@@ -485,4 +1198,94 @@ fn read_staged_files(staging: &Path) -> save_relay::Result<Vec<(String, Vec<u8>)
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "save-relay-3ds-clouds-{name}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Scratch(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn clouds_settings_default_and_round_trip_without_tokens() {
+        assert_eq!(SDMC_CLOUDS_PATH, "sdmc:/3ds/save-relay/clouds.json");
+        let dir = Scratch::new("roundtrip");
+        let path = dir.0.join("clouds.json");
+
+        assert_eq!(CloudsSettings::load_optional(&path).unwrap(), None);
+        assert_eq!(
+            CloudsSettings::load(&path).unwrap(),
+            CloudsSettings::default()
+        );
+        assert_eq!(CloudsSettings::default().secondary(), None);
+
+        let both = CloudsSettings::both(ConsoleCloud::GoogleDrive);
+        assert_eq!(both.secondary(), Some(ConsoleCloud::Dropbox));
+        assert_eq!(both.primary.service(), Service::Gdrive);
+        both.save(&path).unwrap();
+
+        let loaded = CloudsSettings::load(&path).unwrap();
+        assert_eq!(loaded, both);
+
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("token"), "{raw}");
+        assert!(!raw.contains("secret"), "{raw}");
+        assert!(!raw.contains("refresh"), "{raw}");
+
+        // Accepts the "google-drive" spelling on read and canonicalizes to "gdrive" on write.
+        let alias = CloudsSettings::from_json(
+            r#"{"format":1,"primary":"google-drive","dropbox":true,"gdrive":true}"#,
+        )
+        .unwrap();
+        assert_eq!(alias, both);
+    }
+
+    #[test]
+    fn clouds_settings_refuses_tokens_unknown_fields_unknown_services_and_disabled_primary() {
+        for forbidden in [
+            r#"{"format":1,"primary":"dropbox","dropbox":true,"gdrive":false,"token":"abc"}"#,
+            r#"{"format":1,"primary":"dropbox","dropbox":true,"gdrive":false,"refresh_token":"abc"}"#,
+            r#"{"format":1,"primary":"dropbox","dropbox":true,"gdrive":false,"access_token":"abc"}"#,
+            r#"{"format":1,"primary":"dropbox","dropbox":true,"gdrive":false,"client_secret":"abc"}"#,
+            r#"{"format":1,"primary":"dropbox","dropbox":true,"gdrive":false,"password":"abc"}"#,
+            r#"{"format":1,"primary":"dropbox","dropbox":true,"gdrive":false,"device_code":"abc"}"#,
+            r#"{"format":1,"primary":"dropbox","dropbox":true,"gdrive":false,"code_verifier":"abc"}"#,
+            r#"{"format":1,"primary":"dropbox","dropbox":true,"gdrive":false,"extra":1}"#,
+            r#"{"format":1,"primary":"nextcloud","dropbox":true,"gdrive":true}"#,
+            r#"{"format":2,"primary":"dropbox","dropbox":true,"gdrive":true}"#,
+            r#"{"format":1,"primary":"gdrive","dropbox":true,"gdrive":false}"#,
+        ] {
+            assert!(
+                matches!(
+                    CloudsSettings::from_json(forbidden),
+                    Err(Error::StateInvalid(_))
+                ),
+                "expected StateInvalid for {forbidden}"
+            );
+        }
+        assert!(matches!(
+            ConsoleCloud::from_service(Service::Nextcloud),
+            Err(Error::Usage(_))
+        ));
+    }
 }

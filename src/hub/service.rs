@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Adapted from iannitram/ACNH-Universal at d088071a (MIT): crates/core/src/hub/service.rs lines
-// 1-87 (`ROUTE`, `REQUEST_TIMEOUT`, `Operation`, `name_ok`, `write_route`, `read_route`) and
-// 196-287 (`serve_request`, `serve_request_reported`, `connect`), leaving out the Bundle and
-// Report (fleet) operations and game-specific logic (routing originally adapted there from
-// iannitram/totk-universal at 80148e16). See NOTICE. Changes here: the 8-byte route magic comes
+// 1-87 (`ROUTE`, `REQUEST_TIMEOUT`, `Operation`, `name_ok`, `write_route`, `read_route`),
+// 88-195 (`pair_context`, `serve_pair`, `DevicePairing`, `pair_hub`), and 196-287
+// (`serve_request`, `serve_request_reported`, `connect`), plus the transcript-binding test at
+// 522-558, leaving out the Bundle and Report (fleet) operations and game-specific logic (routing
+// originally adapted there from iannitram/totk-universal at 80148e16). See NOTICE. Changes here:
+// the 8-byte route magic comes
 // from a per-app `RouteWire`, targets map to `gamefiles::HostOs`, dispatch goes through the
 // `RequestHandler` trait, the request timeout is a parameter defaulting to `REQUEST_TIMEOUT`, and
 // errors are plain `Error::Hub` (or `Error::Pairing`) values.
@@ -29,13 +31,16 @@
 
 use super::channel::transfer_error;
 use super::host::{RequestHook, RequestRecord};
-use super::peers::{find_peer, HubPeers};
+use super::pair::{DeviceAttempt, PairWire};
+use super::peers::{find_peer, remember_hub, HubPeers, Peer};
+use super::session::{Clock, PairingSession, SystemClock};
 use super::stream::{Stream, TcpHubStream};
 use crate::error::{Error, Result};
 use crate::gamefiles::HostOs;
 use sha2_hub::{Digest, Sha256};
 use std::io::{self, Read, Write};
 use std::net::SocketAddr;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// Default timeout for reading a connection's routing header before a transfer begins.
@@ -423,8 +428,8 @@ pub fn serve_request_hooked(
 
 /// Connect to a hub on the home network at `addr` and write the routing header.
 ///
-/// Refuses an invalid device name or a non-home-network address before opening a socket. Any
-/// failure is returned as a plain `Error::Hub`.
+/// Refuses port `0`, an invalid device name, an unsupported target, or a non-home-network address
+/// before opening a socket. Any failure is returned as a plain `Error::Hub`.
 pub fn connect(
     addr: SocketAddr,
     wire: &RouteWire,
@@ -432,6 +437,9 @@ pub fn connect(
     name: &str,
     target: HostOs,
 ) -> Result<TcpHubStream> {
+    if addr.port() == 0 {
+        return Err(hub_error("invalid hub port"));
+    }
     if !name_ok(name) {
         return Err(hub_error("invalid device name"));
     }
@@ -439,6 +447,180 @@ pub fn connect(
     let mut stream = TcpHubStream::connect(addr).map_err(route_error)?;
     write_route(&mut stream, wire, op, name, target)?;
     Ok(stream)
+}
+
+fn peer_record_name_ok(name: &str) -> bool {
+    name_ok(name)
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && !name.contains('\0')
+}
+
+/// Build the pairing transcript context binding `wire`, the claimed `device` name, and `target`.
+///
+/// Both sides pass this byte slice into the pairing exchange so an attacker who alters the
+/// unauthenticated routing header (`device` or `target`) causes the two screens to show different
+/// digits and the confirmation MACs to reject without recording a peer on either side (#520).
+pub fn pair_context(wire: &PairWire, device: &str, target: HostOs) -> Vec<u8> {
+    let label = wire.context();
+    let target_bytes = target.token().as_bytes();
+    let device_bytes = device.as_bytes();
+    let mut out = Vec::with_capacity(12 + label.len() + target_bytes.len() + device_bytes.len());
+    out.extend_from_slice(&(label.len() as u32).to_be_bytes());
+    out.extend_from_slice(label);
+    out.extend_from_slice(&(target_bytes.len() as u32).to_be_bytes());
+    out.extend_from_slice(target_bytes);
+    out.extend_from_slice(&(device_bytes.len() as u32).to_be_bytes());
+    out.extend_from_slice(device_bytes);
+    out
+}
+
+/// Run the hub's side of an already-routed [`Operation::Pair`] request from `device` for `target`,
+/// binding the pairing transcript to [`pair_context`].
+///
+/// When `pairing` is `None`, answers with the closed-window status and returns
+/// `Error::Pairing(PairFailure::Closed)` without recording anything.
+pub fn serve_pair<C: Clock>(
+    stream: &mut dyn Stream,
+    wire: &PairWire,
+    pairing: Option<&Mutex<PairingSession<C>>>,
+    device: &str,
+    target: HostOs,
+    peers: &HubPeers<'_>,
+) -> Result<Peer> {
+    if !name_ok(device) {
+        return Err(hub_error("invalid device name"));
+    }
+    let _ = target_to_byte(target)?;
+    let context = pair_context(wire, device, target);
+    super::pair::hub_side(stream, wire, pairing, device, peers, &context).map_err(route_error)
+}
+
+/// The device side of an in-progress hub pairing over a routed stream (#520).
+///
+/// Holds the connected stream and [`DeviceAttempt`] after key exchange so the caller can show
+/// [`DevicePairing::digits`] and then call [`DevicePairing::finish`] with the person's answer.
+pub struct DevicePairing<S: Stream = TcpHubStream, C: Clock = SystemClock> {
+    stream: S,
+    attempt: DeviceAttempt<C>,
+    addr: Option<SocketAddr>,
+}
+
+impl<S: Stream, C: Clock> std::fmt::Debug for DevicePairing<S, C> {
+    /// Names nothing of the exchange: no key, digits or transcript.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DevicePairing")
+            .field("addr", &self.addr)
+            .field("attempt", &self.attempt)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DevicePairing<TcpHubStream, SystemClock> {
+    /// Connect to `addr` on the home network, write the [`Operation::Pair`] routing header for
+    /// `(device, target)` under `route_wire`, and run the pairing key exchange under `pair_wire`
+    /// bound to [`pair_context`].
+    pub fn connect(
+        addr: SocketAddr,
+        route_wire: &RouteWire,
+        pair_wire: &PairWire,
+        device: &str,
+        target: HostOs,
+    ) -> Result<Self> {
+        let mut stream = connect(addr, route_wire, Operation::Pair, device, target)?;
+        let context = pair_context(pair_wire, device, target);
+        let attempt = DeviceAttempt::begin_with(&mut stream, pair_wire, &context, SystemClock)
+            .map_err(route_error)?;
+        Ok(DevicePairing {
+            stream,
+            attempt,
+            addr: Some(addr),
+        })
+    }
+}
+
+impl<S: Stream> DevicePairing<S, SystemClock> {
+    /// Write the [`Operation::Pair`] routing header for `(device, target)` under `route_wire` to
+    /// `stream` and run the pairing key exchange under `pair_wire` bound to [`pair_context`].
+    pub fn begin_in(
+        mut stream: S,
+        route_wire: &RouteWire,
+        pair_wire: &PairWire,
+        device: &str,
+        target: HostOs,
+    ) -> Result<Self> {
+        write_route(&mut stream, route_wire, Operation::Pair, device, target)?;
+        let context = pair_context(pair_wire, device, target);
+        let attempt = DeviceAttempt::begin_with(&mut stream, pair_wire, &context, SystemClock)
+            .map_err(route_error)?;
+        Ok(DevicePairing {
+            stream,
+            attempt,
+            addr: None,
+        })
+    }
+}
+
+impl<S: Stream, C: Clock> DevicePairing<S, C> {
+    /// The six digits to show on this device for comparison against the hub's screen.
+    pub fn digits(&self) -> &str {
+        self.attempt.digits()
+    }
+
+    /// Finish the pairing exchange with the person's `accepted` answer.
+    ///
+    /// When `accepted` is `false` or the exchange fails, sends the refusal on the stream, writes
+    /// nothing to `peers.json`, the credential store, or `hub.json`, and returns an error. When
+    /// both sides accept, records `hub_name` and its pairing key in `peers` and, if connected over
+    /// TCP via [`DevicePairing::connect`], remembers `(hub_name, addr)` in `hub.json`.
+    pub fn finish(mut self, accepted: bool, hub_name: &str, peers: &HubPeers<'_>) -> Result<()> {
+        if accepted && !peer_record_name_ok(hub_name) {
+            let _ = self
+                .attempt
+                .finish(&mut self.stream, false, hub_name, peers, &|| false);
+            return Err(hub_error("invalid hub name"));
+        }
+        let _peer = self
+            .attempt
+            .finish(&mut self.stream, accepted, hub_name, peers, &|| false)
+            .map_err(route_error)?;
+        if let Some(addr) = self.addr {
+            remember_hub(peers.hub_dir, hub_name, &addr.to_string()).map_err(route_error)?;
+        }
+        Ok(())
+    }
+}
+
+/// Connect to a hub at `addr`, run [`DevicePairing`], ask `confirm` with the six digits, and
+/// complete the exchange (#520).
+///
+/// Validates `hub_name`, `device`, `target`, non-zero port, and the home-network IP rule before
+/// opening any socket. Writes both the paired peer key/record and `hub.json` when pairing
+/// succeeds, and writes neither when refused or failed.
+#[allow(clippy::too_many_arguments)]
+pub fn pair_hub(
+    addr: SocketAddr,
+    route_wire: &RouteWire,
+    pair_wire: &PairWire,
+    device: &str,
+    target: HostOs,
+    hub_name: &str,
+    peers: &HubPeers<'_>,
+    confirm: impl FnOnce(&str) -> Result<bool>,
+) -> Result<()> {
+    if !peer_record_name_ok(hub_name) {
+        return Err(hub_error("invalid hub name"));
+    }
+    let pairing = DevicePairing::connect(addr, route_wire, pair_wire, device, target)?;
+    let accepted = match confirm(pairing.digits()) {
+        Ok(accepted) => accepted,
+        Err(error) => {
+            let _ = pairing.finish(false, hub_name, peers);
+            return Err(error);
+        }
+    };
+    pairing.finish(accepted, hub_name, peers)
 }
 
 #[cfg(test)]

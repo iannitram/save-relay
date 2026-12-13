@@ -716,18 +716,6 @@ pub unsafe extern "C" fn save_relay_remark(game: *const c_char) -> *mut c_char {
     })
 }
 
-/// Set while a `save_relay_push_bounded` push runs, so a second one does not queue behind it.
-static FINAL_PUSH: AtomicBool = AtomicBool::new(false);
-
-/// Clears `FINAL_PUSH` whenever a claimed bounded push fails to start, panics or finishes.
-struct FinalPushGuard;
-
-impl Drop for FinalPushGuard {
-    fn drop(&mut self) {
-        FINAL_PUSH.store(false, Ordering::SeqCst);
-    }
-}
-
 /// Adds `"state":"done"` to a `push` success envelope's `data` object while leaving error
 /// envelopes (`ok: false`) unchanged.
 fn with_done_state(line: String) -> Result<String> {
@@ -753,7 +741,7 @@ fn with_done_state(line: String) -> Result<String> {
 /// - `late`: still running past the bound; it goes on while the process lives, and its
 ///   push-waiting flag (raised before spawning) stays up until it finishes, so the next start
 ///   (`status`'s `push_waiting`) sees it and its `pull` sends the saves first.
-/// - `taken`: another final push already owns `FINAL_PUSH` (a new one is allowed once it
+/// - `taken`: another final push already holds the final-push claim (a new one is allowed once it
 ///   finishes).
 ///
 /// Inner push failures within the bound and invalid arguments return the normal `push` error
@@ -798,52 +786,37 @@ pub unsafe extern "C" fn save_relay_push_bounded(
         }
         args.push("--json".into());
         cli::parse(&args)?;
-        if FINAL_PUSH.swap(true, Ordering::SeqCst) {
-            return Ok(api::success(
-                "push",
-                &serde_json::json!({
-                    "state": "taken",
-                    "message": "a final push is already running",
-                }),
-            ));
-        }
-        let slot_guard = FinalPushGuard;
-        stage_manifest(&host, manifest_json)?;
-        // Raise push-waiting synchronously before spawning so a short timeout or immediate
-        // process termination never returns without the flag durably on disk.
-        let store = LocalStore::new(AppDirs::from_vars(&host.vars));
-        if store.load_config().ok().flatten().is_some() {
-            let _ = store.mark_push_waiting(&manifest.id, stamp::now());
-        }
-        let (done, finished) = std::sync::mpsc::channel();
-        let spawned = std::thread::Builder::new()
-            .name("save-relay final push".into())
-            .spawn(move || {
-                let line = catch_unwind(AssertUnwindSafe(|| {
-                    run_json_with_host("push", host, args, None)
-                }))
-                .unwrap_or_else(|_| Err(Error::Io("internal error".into())));
-                drop(slot_guard);
-                let _ = done.send(line);
-            });
-        if spawned.is_err() {
-            return Err(Error::Io(
-                "the final push could not start its thread".into(),
-            ));
-        }
-        match finished.recv_timeout(std::time::Duration::from_millis(timeout_ms.into())) {
-            Ok(Ok(line)) => with_done_state(line),
-            Ok(Err(error)) => Err(error),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                Err(Error::Io("internal error".into()))
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(api::success(
+        let prepare_host = host.clone();
+        let game_id = manifest.id;
+        match crate::session::run_bounded(
+            std::time::Duration::from_millis(timeout_ms.into()),
+            || {
+                stage_manifest(&prepare_host, manifest_json)?;
+                // Raise push-waiting synchronously before spawning so a short timeout or immediate
+                // process termination never returns without the flag durably on disk.
+                let store = LocalStore::new(AppDirs::from_vars(&prepare_host.vars));
+                if store.load_config().ok().flatten().is_some() {
+                    let _ = store.mark_push_waiting(&game_id, stamp::now());
+                }
+                Ok(())
+            },
+            move || run_json_with_host("push", host, args, None),
+        )? {
+            crate::session::Bounded::Done(line) => with_done_state(line),
+            crate::session::Bounded::Late => Ok(api::success(
                 "push",
                 &serde_json::json!({
                     "state": "late",
                     "message": format!(
                         "the push did not finish within {timeout_ms} ms; it goes on while the app runs, and the saves stay marked waiting for the next start"
                     ),
+                }),
+            )),
+            crate::session::Bounded::Taken => Ok(api::success(
+                "push",
+                &serde_json::json!({
+                    "state": "taken",
+                    "message": "a final push is already running",
                 }),
             )),
         }

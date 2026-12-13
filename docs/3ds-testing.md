@@ -58,7 +58,7 @@ The same tree is written under each user folder the layouts doc lists (`azahar-e
 
 ### The console app's host tests
 
-`3ds/tests/sync_core.rs` (#677, the sync core's first slice: one title's save set over `MemConsole`) and `3ds/tests/sync_push.rs` (#671, pushing and pulling one title through the engine over `MemArchive`). Run by `cargo test --manifest-path 3ds/Cargo.toml` (step 4), in CI's `threeds-host` job.
+`3ds/tests/sync_core.rs` (#677, the sync core's first slice: one title's save set over `MemConsole`), `3ds/tests/sync_push.rs` (#671, #730, pushing and pulling one title through the engine and across both clouds over `MemArchive`, `FakeDropbox` and `FakeDrive`), and `3ds/tests/pull_staging.rs` (#666, #620, #730, staged pull on one or two clouds with one commit per modified archive and full archive rollback on failure). Run by `cargo test --manifest-path 3ds/Cargo.toml` (step 4), in CI's `threeds-host` job.
 
 | Case | Test | What it shows |
 |---|---|---|
@@ -72,6 +72,17 @@ The same tree is written under each user folder the layouts doc lists (`azahar-e
 | Open-elsewhere mark | `the_open_elsewhere_mark_is_written_on_pull_and_cleared_on_push` | `pull_title` writes this console's `playing.json` mark and `push_title` clears it |
 | Skip-listed title refused | `a_skip_listed_title_is_refused_with_its_reason_before_anything_is_read_or_sent` | a skip-listed title returns `Error::Usage` with its reason before any archive is read, any staging folder is created or any remote request is sent |
 | Pull without extdata | `a_pull_without_extdata_leaves_local_extdata_untouched` | pulling a save set that carries `savedata/` only updates and commits the save archive while leaving open local extdata archives untouched and uncommitted (`docs/3ds-layouts.md`) |
+| Staged pull, one commit per archive | `a_pull_writes_the_saved_files_commits_each_archive_once_and_stages_nothing_behind` | `pull_title` stages first, writes save data and extdata into the open archives, commits each modified archive once, and leaves no staged or `.part` files behind |
+| Pull write byte-offset sweep | `a_write_that_fails_at_any_byte_leaves_every_archive_as_it_was` | injecting an archive write error at every byte offset `0..total` restores every archive to its pre-pull state, leaves nothing staged or changed on the service/store, and lets a clean pull succeed afterwards |
+| Pull commit failure | `a_commit_that_fails_leaves_every_archive_as_it_was` | a failing `commit` restores every archive to its pre-pull snapshot with no further commit and removes staging |
+| Pull offline | `an_unreachable_service_touches_nothing` | an unreachable service returns `Action::Offline`, touches no archive, and leaves nothing staged |
+| Pull skip-list refusal | `a_skip_listed_title_is_refused_before_any_archive_is_read_or_any_request_made` | `pull_title` refuses a skip-listed title with `Error::Usage` before reading any archive, creating staging or making any remote request |
+| Pre-existing archive rollback | `preexisting_archive_files_are_restored_byte_for_byte_when_write_or_commit_fails` | pre-existing save and extdata files (both overwritten and deleted by the incoming save set) are restored byte for byte on any mid-write or commit failure |
+| Two-cloud push & `clouds.json` | `mirrored_push_lands_the_same_save_on_fake_dropbox_and_fake_drive` | `push_title_mirrored` lands the same save byte for byte (`verify_tree`) on `FakeDropbox` and `FakeDrive`, and `CloudsSettings` (`sdmc:/3ds/save-relay/clouds.json`) round-trips without storing tokens |
+| Secondary down & pending catch-up | `secondary_down_on_push_succeeds_via_primary_leaves_pending_and_retry_catches_up` | a push while the second cloud is unreachable succeeds via the primary, records the title in `LocalStore::mirror_pending`, and `retry_title_pending` brings both clouds byte for byte identical once the second cloud returns |
+| Two-cloud conflict loser on both | `loser_backup_exists_on_both_clouds_after_a_both_changed_mirrored_push` | on a both-changed mirrored push (console newer, service newer, and tie), the winning save and the timestamped conflict-loser backup entry both exist on `FakeDropbox` and `FakeDrive` (`verify_tree`) |
+| Primary down on two-cloud pull | `primary_down_on_mirrored_pull_is_served_by_secondary` | `pull_title_mirrored` serves the title from `FakeDrive` (`Mirrored::served_by == Which::Secondary`) when `FakeDropbox` is down, committing each archive once |
+| Two-cloud pull byte sweep & commit failure | `mirrored_pull_write_byte_sweep_and_commit_failure_leave_no_partial_save` | injecting a failure at every archive write byte offset `0..total` (even during secondary fallback) or at commit leaves no partial save, nothing staged, and lets a clean mirrored pull succeed |
 
 ### What the host cases do not cover
 
