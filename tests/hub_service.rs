@@ -97,13 +97,14 @@ struct RecordedCall {
     write_timeout: Option<Duration>,
 }
 
-type HandlerHook = Box<dyn FnMut(&mut dyn Stream, &str, HostOs) -> Result<()>>;
+type PairHandlerHook = Box<dyn FnMut(&mut dyn Stream, &str, HostOs) -> Result<()>>;
+type FilesHandlerHook = Box<dyn FnMut(&mut dyn Stream, &Peer, HostOs) -> Result<()>>;
 
 #[derive(Default)]
 struct StubHandler {
     calls: Vec<RecordedCall>,
-    on_pair: Option<HandlerHook>,
-    on_files: Option<HandlerHook>,
+    on_pair: Option<PairHandlerHook>,
+    on_files: Option<FilesHandlerHook>,
 }
 
 impl StubHandler {
@@ -121,7 +122,7 @@ impl StubHandler {
 
     fn with_files(
         mut self,
-        hook: impl FnMut(&mut dyn Stream, &str, HostOs) -> Result<()> + 'static,
+        hook: impl FnMut(&mut dyn Stream, &Peer, HostOs) -> Result<()> + 'static,
     ) -> Self {
         self.on_files = Some(Box::new(hook));
         self
@@ -144,16 +145,16 @@ impl RequestHandler for StubHandler {
         }
     }
 
-    fn files(&mut self, stream: &mut dyn Stream, device: &str, target: HostOs) -> Result<()> {
+    fn files(&mut self, stream: &mut dyn Stream, peer: &Peer, target: HostOs) -> Result<()> {
         self.calls.push(RecordedCall {
             op: Operation::Files,
-            device: device.to_owned(),
+            device: peer.device.clone(),
             target,
             read_timeout: stream.read_timeout()?,
             write_timeout: stream.write_timeout()?,
         });
         if let Some(hook) = self.on_files.as_mut() {
-            hook(stream, device, target)
+            hook(stream, peer, target)
         } else {
             Ok(())
         }
@@ -950,7 +951,7 @@ mod pair_client {
         fn files(
             &mut self,
             _stream: &mut dyn Stream,
-            _device: &str,
+            _peer: &save_relay::hub::Peer,
             _target: HostOs,
         ) -> Result<()> {
             unreachable!("pairing tests do not serve files")
@@ -1538,5 +1539,2183 @@ mod pair_client {
             assert_nothing_recorded(&device_dir, &device_store, &["studio-hub"]);
             assert_nothing_recorded(&hub_dir, &hub_store, &[client_device, tampered_device]);
         }
+    }
+}
+
+mod files_serve {
+    // SPDX-License-Identifier: MIT
+    // Adapted from iannitram/ACNH-Universal at d088071a0c69674ad3d38ca55c1cb2a9a44c6b2e (MIT),
+    // crates/core/tests/hub_prepared.rs: paired serving over MemoryHubStream, refusal reasons,
+    // have-list bounds, mid-serve link/size swaps, Windows reparse points, and zero leakage to
+    // unpaired or miskeyed callers (#521).
+
+    use save_relay::creds::MemoryStore;
+    use save_relay::gamefiles::manifest;
+    use save_relay::gamefiles::{HostOs, MANIFEST_MAX_BYTES};
+    use save_relay::hub::publish::publish;
+    use save_relay::hub::{
+        chunk_aad, handshake_peer, refusal_reason, remember_peer, serve_files, serve_files_in,
+        serve_request_reported, write_route, FilesWire, HubPeers, MemoryHubStream, Operation, Peer,
+        RequestHandler, RequestReport, RouteWire, Stream, CHUNK_SIZE, REQUEST_TIMEOUT,
+        SAVE_RELAY_FILES_TAG,
+    };
+    use save_relay::{Error, Result};
+    use std::fs;
+    use std::io::{self, Read, Write};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread;
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    const APP: &str = "demo-game";
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "save-relay-hub-files-serve-{label}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct CountingStream<S> {
+        inner: S,
+        written: usize,
+    }
+
+    impl<S> CountingStream<S> {
+        fn new(inner: S) -> Self {
+            Self { inner, written: 0 }
+        }
+    }
+
+    impl<S: Read> Read for CountingStream<S> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.inner.read(buf)
+        }
+    }
+
+    impl<S: Write> Write for CountingStream<S> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let n = self.inner.write(buf)?;
+            self.written += n;
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    impl<S: Stream> Stream for CountingStream<S> {}
+
+    fn test_key(seed: u8) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        for (i, b) in out.iter_mut().enumerate() {
+            *b = seed.wrapping_add((i as u8).wrapping_mul(13));
+        }
+        out
+    }
+
+    struct FilesOnlyHandler {
+        files_wire: FilesWire,
+        builds_root: PathBuf,
+        app_id: String,
+    }
+
+    impl RequestHandler for FilesOnlyHandler {
+        fn pair(&mut self, _stream: &mut dyn Stream, _device: &str, _target: HostOs) -> Result<()> {
+            unreachable!("files tests do not pair")
+        }
+
+        fn files(&mut self, stream: &mut dyn Stream, peer: &Peer, target: HostOs) -> Result<()> {
+            serve_files(
+                stream,
+                &self.files_wire,
+                peer,
+                &self.builds_root,
+                &self.app_id,
+                target,
+            )
+        }
+    }
+
+    fn publish_sample(root: &Path, os: HostOs, files: &[(&str, &[u8])]) -> PathBuf {
+        let src = root.join("prepared-src");
+        let _ = fs::remove_dir_all(&src);
+        fs::create_dir_all(&src).unwrap();
+        for (rel, body) in files {
+            let dst = src.join(rel);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(dst, body).unwrap();
+        }
+        let builds_root = root.join("hub-store");
+        let published = publish(&builds_root, APP, os, &src, Some("build-1")).unwrap();
+        published.build_dir
+    }
+
+    #[test]
+    fn scope_521_peer_device_a_claiming_paired_device_b_fails_handshake_before_any_file_data() {
+        let temp = TempDir::new("spoof-peer-b");
+        let peers_dir = temp.path().join("peers");
+        let hub_store = MemoryStore::new();
+        let key_a = test_key(0x11);
+        let key_b = test_key(0x22);
+        remember_peer(&peers_dir, &hub_store, APP, "device-a", &key_a).unwrap();
+        remember_peer(&peers_dir, &hub_store, APP, "device-b", &key_b).unwrap();
+
+        let _build_dir = publish_sample(
+            temp.path(),
+            HostOs::Linux,
+            &[("secret/data.pak", b"top-secret-game-payload")],
+        );
+        let builds_root = temp.path().join("hub-store");
+        let route_wire = RouteWire::for_app(APP);
+        let files_wire = FilesWire::for_app(APP);
+
+        let (server_raw, mut client) = MemoryHubStream::pair();
+        let (server_report, server_res, bytes_sent_by_hub, client_res) = thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                let mut counted = CountingStream::new(server_raw);
+                let peers = HubPeers {
+                    hub_dir: &peers_dir,
+                    store: &hub_store,
+                    app: APP,
+                };
+                let mut handler = FilesOnlyHandler {
+                    files_wire: files_wire.clone(),
+                    builds_root: builds_root.clone(),
+                    app_id: APP.into(),
+                };
+                let (report, res) = serve_request_reported(
+                    &mut counted,
+                    &route_wire,
+                    &peers,
+                    REQUEST_TIMEOUT,
+                    &mut handler,
+                );
+                (report, res, counted.written)
+            });
+
+            // Device A claims paired device B's name in the routing header, then authenticates
+            // with device A's own pairing key.
+            write_route(
+                &mut client,
+                &route_wire,
+                Operation::Files,
+                "device-b",
+                HostOs::Linux,
+            )
+            .unwrap();
+            let device_a_view_of_hub = Peer::new("hub", &key_a);
+            let client_res = handshake_peer(
+                &mut client,
+                files_wire.channel(),
+                &device_a_view_of_hub,
+                "linux",
+                false,
+            );
+            drop(client);
+            let (report, res, written) = server.join().unwrap();
+            (report, res, written, client_res)
+        });
+
+        assert_eq!(
+            server_report,
+            Some(RequestReport {
+                operation: Operation::Files,
+                device: "device-b".into(),
+            })
+        );
+        assert_eq!(
+            server_res.unwrap_err(),
+            Error::Hub("this device is not paired for this target".into())
+        );
+        assert!(client_res.is_err());
+        // Only the 8-byte wire tag + 32-byte server challenge (40 bytes) ever left the hub:
+        // no server proof, no manifest, no refusal frame, and zero file bytes.
+        assert_eq!(bytes_sent_by_hub, 40);
+    }
+
+    #[test]
+    fn unremembered_peer_gets_nothing_and_unknown_key_gets_only_challenge() {
+        let temp = TempDir::new("unpaired-and-unknown");
+        let peers_dir = temp.path().join("peers");
+        let hub_store = MemoryStore::new();
+        let real_key = test_key(0x31);
+        let wrong_key = test_key(0x99);
+        remember_peer(&peers_dir, &hub_store, APP, "paired-deck", &real_key).unwrap();
+
+        let _build_dir = publish_sample(
+            temp.path(),
+            HostOs::Linux,
+            &[("romfs.pak", b"payload-never-leaked")],
+        );
+        let builds_root = temp.path().join("hub-store");
+        let wire = FilesWire::for_app(APP);
+        let make_peers = || HubPeers {
+            hub_dir: &peers_dir,
+            store: &hub_store,
+            app: APP,
+        };
+
+        // 1. Unremembered peer (and unsupported 3DS target): 0 bytes written.
+        for (device, target) in [
+            ("unknown-phone", HostOs::Linux),
+            ("paired-deck", HostOs::Threeds),
+        ] {
+            let (mut server, mut client) = MemoryHubStream::pair();
+            let err = serve_files_in(
+                &mut server,
+                &wire,
+                &make_peers(),
+                device,
+                &builds_root,
+                target,
+            )
+            .unwrap_err();
+            assert!(matches!(err, Error::Hub(_)), "{err:?}");
+            drop(server);
+            let mut got = Vec::new();
+            client.read_to_end(&mut got).unwrap();
+            assert!(got.is_empty(), "{device}/{target:?} leaked bytes");
+        }
+
+        // 2. Known peer name with unknown key: receives only 40-byte challenge (8-byte tag + 32-byte salt).
+        let (server_raw, mut client) = MemoryHubStream::pair();
+        let written = thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                let mut counted = CountingStream::new(server_raw);
+                let err = serve_files_in(
+                    &mut counted,
+                    &wire,
+                    &make_peers(),
+                    "paired-deck",
+                    &builds_root,
+                    HostOs::Linux,
+                )
+                .unwrap_err();
+                assert_eq!(
+                    err,
+                    Error::Hub("this device is not paired for this target".into())
+                );
+                counted.written
+            });
+
+            let attacker_peer = Peer::new("hub", &wrong_key);
+            assert!(
+                handshake_peer(&mut client, wire.channel(), &attacker_peer, "linux", false)
+                    .is_err()
+            );
+            drop(client);
+            server.join().unwrap()
+        });
+        assert_eq!(written, SAVE_RELAY_FILES_TAG.len() + 32);
+    }
+
+    #[test]
+    fn refusal_reason_reaches_device_under_120_chars_without_leaking_paths() {
+        let temp = TempDir::new("refusal-reason");
+        let peers_dir = temp.path().join("peers");
+        let hub_store = MemoryStore::new();
+        let shared = test_key(0x44);
+        remember_peer(&peers_dir, &hub_store, APP, "handheld", &shared).unwrap();
+
+        let builds_root = temp.path().join("hub-store");
+        fs::create_dir_all(&builds_root).unwrap();
+        let wire = FilesWire::for_app(APP);
+        let make_peers = || HubPeers {
+            hub_dir: &peers_dir,
+            store: &hub_store,
+            app: APP,
+        };
+
+        // No published build for Linux: hub sends a short refusal frame instead of a manifest.
+        let (server, mut client) = MemoryHubStream::pair();
+        let reason = thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let mut server = server;
+                serve_files_in(
+                    &mut server,
+                    &wire,
+                    &make_peers(),
+                    "handheld",
+                    &builds_root,
+                    HostOs::Linux,
+                )
+            });
+
+            let hub_peer = Peer::new("hub", &shared);
+            let mut channel =
+                handshake_peer(&mut client, wire.channel(), &hub_peer, "linux", false).unwrap();
+            let frame = channel
+                .receive(&mut client, wire.manifest_aad(), MANIFEST_MAX_BYTES)
+                .unwrap();
+            let reason = refusal_reason(&frame).expect("expected a refusal frame");
+            drop(client);
+            assert!(worker.join().unwrap().is_err());
+            reason
+        });
+
+        assert!(reason.chars().count() < 120, "too long: {reason}");
+        assert!(
+            reason.contains("no published build"),
+            "unexpected refusal reason: {reason}"
+        );
+        assert!(
+            !reason.contains(&temp.path().display().to_string()),
+            "local path leaked: {reason}"
+        );
+    }
+
+    #[test]
+    fn only_published_tree_files_are_served_and_out_of_range_have_list_is_refused() {
+        let temp = TempDir::new("tree-and-have");
+        let peers_dir = temp.path().join("peers");
+        let hub_store = MemoryStore::new();
+        let shared = test_key(0x52);
+        remember_peer(&peers_dir, &hub_store, APP, "deck", &shared).unwrap();
+
+        let big: Vec<u8> = (0..(CHUNK_SIZE * 2 + 37))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let small = b"small-asset-bytes".to_vec();
+        let build_dir = publish_sample(
+            temp.path(),
+            HostOs::Linux,
+            &[("assets/big.pak", &big), ("boot/small.bin", &small)],
+        );
+        let builds_root = temp.path().join("hub-store");
+
+        // Place sibling secret files outside and beside the published tree, plus an unlisted file
+        // inside the build directory itself. None of these may ever be read or sent.
+        fs::write(temp.path().join("outside-secret.key"), b"OUTSIDE_SECRET").unwrap();
+        fs::write(builds_root.join("hub-secret.key"), b"HUB_ROOT_SECRET").unwrap();
+        fs::write(
+            builds_root.join(APP).join("app-secret.key"),
+            b"APP_DIR_SECRET",
+        )
+        .unwrap();
+        fs::write(
+            builds_root.join(APP).join("linux").join("os-secret.key"),
+            b"OS_DIR_SECRET",
+        )
+        .unwrap();
+        fs::write(build_dir.join("unlisted.secret"), b"UNLISTED_BUILD_SECRET").unwrap();
+
+        let wire = FilesWire::for_app(APP);
+        let make_peers = || HubPeers {
+            hub_dir: &peers_dir,
+            store: &hub_store,
+            app: APP,
+        };
+
+        // 1. Out-of-range have-list index (2 for a 2-file manifest) is refused before any chunk.
+        for bad_have in [&b"[2]"[..], b"[99]", b"[0,0]", b"[0,1,2]", b"\"bad\""] {
+            let (server, mut client) = MemoryHubStream::pair();
+            thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    let mut server = server;
+                    serve_files_in(
+                        &mut server,
+                        &wire,
+                        &make_peers(),
+                        "deck",
+                        &builds_root,
+                        HostOs::Linux,
+                    )
+                });
+                let hub_peer = Peer::new("hub", &shared);
+                let mut channel =
+                    handshake_peer(&mut client, wire.channel(), &hub_peer, "linux", false).unwrap();
+                let manifest_bytes = channel
+                    .receive(&mut client, wire.manifest_aad(), MANIFEST_MAX_BYTES)
+                    .unwrap();
+                let parsed = manifest::parse(&manifest_bytes, APP).unwrap();
+                assert_eq!(parsed.files.len(), 2);
+                channel
+                    .send(&mut client, wire.have_aad(), bad_have.to_vec())
+                    .unwrap();
+                let next =
+                    channel.receive(&mut client, &chunk_aad(&parsed.digest, 0, 0), CHUNK_SIZE);
+                assert!(
+                    next.is_err(),
+                    "bad have-list {bad_have:?} must send no chunks"
+                );
+                drop(client);
+                let server_err = worker.join().unwrap().unwrap_err();
+                assert_eq!(server_err, Error::Hub("invalid file have-list".into()));
+            });
+        }
+
+        // 2. Valid have-list `[1]` skips `boot/small.bin` and sends only `assets/big.pak` in 3
+        //    CHUNK_SIZE-bounded frames, with no secret bytes anywhere on the wire.
+        let (server, mut client) = MemoryHubStream::pair();
+        let assembled = thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let mut server = server;
+                serve_files_in(
+                    &mut server,
+                    &wire,
+                    &make_peers(),
+                    "deck",
+                    &builds_root,
+                    HostOs::Linux,
+                )
+            });
+
+            let hub_peer = Peer::new("hub", &shared);
+            let mut channel =
+                handshake_peer(&mut client, wire.channel(), &hub_peer, "linux", false).unwrap();
+            let manifest_bytes = channel
+                .receive(&mut client, wire.manifest_aad(), MANIFEST_MAX_BYTES)
+                .unwrap();
+            let parsed = manifest::parse(&manifest_bytes, APP).unwrap();
+            assert_eq!(parsed.files.len(), 2);
+            assert_eq!(parsed.files[0].path, "assets/big.pak");
+            assert_eq!(parsed.files[1].path, "boot/small.bin");
+
+            let raw_manifest_str = String::from_utf8_lossy(&manifest_bytes);
+            for secret in [
+                "OUTSIDE_SECRET",
+                "HUB_ROOT_SECRET",
+                "APP_DIR_SECRET",
+                "OS_DIR_SECRET",
+                "UNLISTED_BUILD_SECRET",
+                "unlisted.secret",
+            ] {
+                assert!(!raw_manifest_str.contains(secret), "{secret}");
+            }
+
+            channel
+                .send(&mut client, wire.have_aad(), b"[1]".to_vec())
+                .unwrap();
+
+            let mut out = Vec::new();
+            for (idx, expected_len) in [(0u64, CHUNK_SIZE), (1, CHUNK_SIZE), (2, 37)] {
+                let chunk = channel
+                    .receive(
+                        &mut client,
+                        &chunk_aad(&parsed.digest, 0, idx),
+                        expected_len,
+                    )
+                    .unwrap();
+                assert_eq!(chunk.len(), expected_len);
+                out.extend_from_slice(&chunk);
+            }
+            channel
+                .send(&mut client, parsed.digest.as_bytes(), vec![1])
+                .unwrap();
+            assert_eq!(
+                channel
+                    .receive(&mut client, parsed.digest.as_bytes(), 1)
+                    .unwrap(),
+                [1]
+            );
+            worker.join().unwrap().unwrap();
+            out
+        });
+        assert_eq!(assembled, big);
+    }
+
+    #[test]
+    fn file_replaced_by_link_dir_or_different_size_after_manifest_is_refused_mid_serve() {
+        #[derive(Clone, Copy)]
+        enum Tamper {
+            SmallerSize,
+            LargerSize,
+            Directory,
+            #[cfg(unix)]
+            FileSymlink,
+            #[cfg(unix)]
+            ParentDirSymlink,
+        }
+
+        let cases = [
+            Tamper::SmallerSize,
+            Tamper::LargerSize,
+            Tamper::Directory,
+            #[cfg(unix)]
+            Tamper::FileSymlink,
+            #[cfg(unix)]
+            Tamper::ParentDirSymlink,
+        ];
+
+        for (n, tamper) in cases.into_iter().enumerate() {
+            let temp = TempDir::new(&format!("mid-serve-{n}"));
+            let peers_dir = temp.path().join("peers");
+            let hub_store = MemoryStore::new();
+            let shared = test_key(0x60 + n as u8);
+            remember_peer(&peers_dir, &hub_store, APP, "deck", &shared).unwrap();
+
+            let secret = temp.path().join("sibling-secret.bin");
+            // Same 16-byte length as the original payload so size alone wouldn't catch a link swap!
+            fs::write(&secret, b"16_SECRET_BYTES!").unwrap();
+            let build_dir = publish_sample(
+                temp.path(),
+                HostOs::Linux,
+                &[("sub/payload.bin", b"16_HONEST_BYTES!")],
+            );
+            let builds_root = temp.path().join("hub-store");
+            let wire = FilesWire::for_app(APP);
+            let make_peers = || HubPeers {
+                hub_dir: &peers_dir,
+                store: &hub_store,
+                app: APP,
+            };
+
+            let (server, mut client) = MemoryHubStream::pair();
+            thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    let mut server = server;
+                    serve_files_in(
+                        &mut server,
+                        &wire,
+                        &make_peers(),
+                        "deck",
+                        &builds_root,
+                        HostOs::Linux,
+                    )
+                });
+
+                let hub_peer = Peer::new("hub", &shared);
+                let mut channel =
+                    handshake_peer(&mut client, wire.channel(), &hub_peer, "linux", false).unwrap();
+                // Wait until the hub has already validated and sent the manifest.
+                let manifest_bytes = channel
+                    .receive(&mut client, wire.manifest_aad(), MANIFEST_MAX_BYTES)
+                    .unwrap();
+                let parsed = manifest::parse(&manifest_bytes, APP).unwrap();
+
+                // Mutate the file inside the published build folder while the hub is waiting for
+                // the device's have-list.
+                let target_file = build_dir.join("sub/payload.bin");
+                match tamper {
+                    Tamper::SmallerSize => {
+                        fs::write(&target_file, b"short").unwrap();
+                    }
+                    Tamper::LargerSize => {
+                        fs::write(&target_file, b"16_HONEST_BYTES!_EXTRA").unwrap();
+                    }
+                    Tamper::Directory => {
+                        fs::remove_file(&target_file).unwrap();
+                        fs::create_dir(&target_file).unwrap();
+                    }
+                    #[cfg(unix)]
+                    Tamper::FileSymlink => {
+                        fs::remove_file(&target_file).unwrap();
+                        std::os::unix::fs::symlink(&secret, &target_file).unwrap();
+                    }
+                    #[cfg(unix)]
+                    Tamper::ParentDirSymlink => {
+                        let fake_sub = temp.path().join("fake-sub");
+                        fs::create_dir_all(&fake_sub).unwrap();
+                        fs::write(fake_sub.join("payload.bin"), b"16_SECRET_BYTES!").unwrap();
+                        fs::remove_dir_all(build_dir.join("sub")).unwrap();
+                        std::os::unix::fs::symlink(&fake_sub, build_dir.join("sub")).unwrap();
+                    }
+                }
+
+                // Now send an empty have-list asking for file 0.
+                channel
+                    .send(&mut client, wire.have_aad(), b"[]".to_vec())
+                    .unwrap();
+                let chunk_res =
+                    channel.receive(&mut client, &chunk_aad(&parsed.digest, 0, 0), CHUNK_SIZE);
+                assert!(
+                    chunk_res.is_err(),
+                    "tampered build file must never be sent as a chunk"
+                );
+                drop(client);
+
+                let server_err = worker.join().unwrap().unwrap_err();
+                assert_eq!(
+                    server_err,
+                    Error::Hub("a build file changed while serving".into())
+                );
+            });
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_reparse_points_and_symlinks_are_refused_before_and_during_serve() {
+        let temp = TempDir::new("win-reparse");
+        let peers_dir = temp.path().join("peers");
+        let hub_store = MemoryStore::new();
+        let shared = test_key(0x77);
+        remember_peer(&peers_dir, &hub_store, APP, "deck", &shared).unwrap();
+
+        let outside = temp.path().join("outside-dir");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("payload.bin"), b"16_SECRET_BYTES!").unwrap();
+
+        let build_dir = publish_sample(
+            temp.path(),
+            HostOs::Windows,
+            &[("sub/payload.bin", b"16_HONEST_BYTES!")],
+        );
+        let builds_root = temp.path().join("hub-store");
+        let wire = FilesWire::for_app(APP);
+        let make_peers = || HubPeers {
+            hub_dir: &peers_dir,
+            store: &hub_store,
+            app: APP,
+        };
+
+        // 1. Mid-serve swap of `sub` to a Windows directory junction (`mklink /J`, no elevation
+        //    needed) after the manifest was sent is refused before any chunk leaves the hub.
+        let (server, mut client) = MemoryHubStream::pair();
+        let junction_created = thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let mut server = server;
+                serve_files_in(
+                    &mut server,
+                    &wire,
+                    &make_peers(),
+                    "deck",
+                    &builds_root,
+                    HostOs::Windows,
+                )
+            });
+
+            let hub_peer = Peer::new("hub", &shared);
+            let mut channel =
+                handshake_peer(&mut client, wire.channel(), &hub_peer, "windows", false).unwrap();
+            let manifest_bytes = channel
+                .receive(&mut client, wire.manifest_aad(), MANIFEST_MAX_BYTES)
+                .unwrap();
+            let parsed = manifest::parse(&manifest_bytes, APP).unwrap();
+
+            fs::remove_dir_all(build_dir.join("sub")).unwrap();
+            let made = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(build_dir.join("sub"))
+                .arg(&outside)
+                .output()
+                .unwrap();
+            if !made.status.success() {
+                drop(client);
+                let _ = worker.join();
+                return false;
+            }
+
+            channel
+                .send(&mut client, wire.have_aad(), b"[]".to_vec())
+                .unwrap();
+            assert!(channel
+                .receive(&mut client, &chunk_aad(&parsed.digest, 0, 0), CHUNK_SIZE)
+                .is_err());
+            drop(client);
+            assert!(worker.join().unwrap().is_err());
+            true
+        });
+
+        if !junction_created {
+            return;
+        }
+
+        // 2. Subsequent request while the junction is already in place sends a short refusal frame
+        //    (`< 120` chars) instead of the manifest.
+        let (server, mut client) = MemoryHubStream::pair();
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let mut server = server;
+                serve_files_in(
+                    &mut server,
+                    &wire,
+                    &make_peers(),
+                    "deck",
+                    &builds_root,
+                    HostOs::Windows,
+                )
+            });
+            let hub_peer = Peer::new("hub", &shared);
+            let mut channel =
+                handshake_peer(&mut client, wire.channel(), &hub_peer, "windows", false).unwrap();
+            let frame = channel
+                .receive(&mut client, wire.manifest_aad(), MANIFEST_MAX_BYTES)
+                .unwrap();
+            let reason = refusal_reason(&frame).expect("expected refusal for Windows junction");
+            assert!(reason.chars().count() < 120);
+            drop(client);
+            assert!(worker.join().unwrap().is_err());
+        });
+
+        // 3. Also exercise file symlink refusal when Developer Mode / privileges permit creating one.
+        let _ = fs::remove_dir(build_dir.join("sub"));
+        fs::create_dir_all(build_dir.join("sub")).unwrap();
+        let secret_file = outside.join("payload.bin");
+        let link_file = build_dir.join("sub/payload.bin");
+        if std::os::windows::fs::symlink_file(&secret_file, &link_file).is_ok() {
+            let (server, mut client) = MemoryHubStream::pair();
+            thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    let mut server = server;
+                    serve_files_in(
+                        &mut server,
+                        &wire,
+                        &make_peers(),
+                        "deck",
+                        &builds_root,
+                        HostOs::Windows,
+                    )
+                });
+                let hub_peer = Peer::new("hub", &shared);
+                let mut channel =
+                    handshake_peer(&mut client, wire.channel(), &hub_peer, "windows", false)
+                        .unwrap();
+                let frame = channel
+                    .receive(&mut client, wire.manifest_aad(), MANIFEST_MAX_BYTES)
+                    .unwrap();
+                let reason =
+                    refusal_reason(&frame).expect("expected refusal for Windows file symlink");
+                assert!(reason.chars().count() < 120);
+                drop(client);
+                assert!(worker.join().unwrap().is_err());
+            });
+        }
+    }
+}
+
+mod files_pull {
+    // SPDX-License-Identifier: MIT
+    // Adapted from iannitram/ACNH-Universal at d088071a0c69674ad3d38ca55c1cb2a9a44c6b2e (MIT),
+    // crates/core/tests/hub_prepared.rs: paired device pulls into gamefiles::engine::external
+    // (#483), resume from staged .part files, wrong-hash re-fetch, cancellation, free-space guard,
+    // monotonic progress, unowned destination conflict refusal, and symlink-safe .hub-stage sweep
+    // (#523).
+
+    use save_relay::creds::{FileStore, MemoryStore};
+    use save_relay::gamefiles::engine::external::External;
+    use save_relay::gamefiles::engine::Options;
+    use save_relay::gamefiles::{manifest, HostOs, State};
+    use save_relay::hub::publish::publish;
+    use save_relay::hub::{
+        pull_files, pull_files_in, pull_from_stream, pull_hub, remember_hub, remember_peer,
+        serve_files, serve_files_in, serve_request, sweep_hub_stage, FilesWire, HubPeers,
+        MemoryHubStream, Peer, PullOptions, RequestHandler, RouteWire, Stream, TcpHubStream,
+        CHUNK_SIZE, HUB_STAGE_DIR,
+    };
+    use save_relay::{Error, Result};
+    use std::fs;
+    use std::io::{self, Read, Write};
+    use std::net::{SocketAddr, TcpListener};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    const APP: &str = "demo-game";
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "save-relay-hub-files-pull-{label}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct CountingStream<S> {
+        inner: S,
+        written: usize,
+    }
+
+    impl<S> CountingStream<S> {
+        fn new(inner: S) -> Self {
+            Self { inner, written: 0 }
+        }
+    }
+
+    impl<S: Read> Read for CountingStream<S> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.inner.read(buf)
+        }
+    }
+
+    impl<S: Write> Write for CountingStream<S> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let n = self.inner.write(buf)?;
+            self.written += n;
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    impl<S: Stream> Stream for CountingStream<S> {}
+
+    struct LimitedWriteStream<S> {
+        inner: S,
+        remaining: usize,
+    }
+
+    impl<S> LimitedWriteStream<S> {
+        fn new(inner: S, limit: usize) -> Self {
+            Self {
+                inner,
+                remaining: limit,
+            }
+        }
+    }
+
+    impl<S: Read> Read for LimitedWriteStream<S> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.inner.read(buf)
+        }
+    }
+
+    impl<S: Write> Write for LimitedWriteStream<S> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.remaining == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "simulated mid-transfer drop",
+                ));
+            }
+            let allowed = buf.len().min(self.remaining);
+            let n = self.inner.write(&buf[..allowed])?;
+            self.remaining -= n;
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    impl<S: Stream> Stream for LimitedWriteStream<S> {}
+
+    fn test_key(seed: u8) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        for (i, b) in out.iter_mut().enumerate() {
+            *b = seed.wrapping_add((i as u8).wrapping_mul(17));
+        }
+        out
+    }
+
+    struct FilesOnlyHandler {
+        files_wire: FilesWire,
+        builds_root: PathBuf,
+        app_id: String,
+    }
+
+    impl RequestHandler for FilesOnlyHandler {
+        fn pair(&mut self, _stream: &mut dyn Stream, _device: &str, _target: HostOs) -> Result<()> {
+            unreachable!("pull tests do not pair")
+        }
+
+        fn files(&mut self, stream: &mut dyn Stream, peer: &Peer, target: HostOs) -> Result<()> {
+            serve_files(
+                stream,
+                &self.files_wire,
+                peer,
+                &self.builds_root,
+                &self.app_id,
+                target,
+            )
+        }
+    }
+
+    fn target_os() -> HostOs {
+        HostOs::current().unwrap_or(HostOs::Linux)
+    }
+
+    fn publish_tree(
+        root: &Path,
+        os: HostOs,
+        build_id: Option<&str>,
+        files: &[(&str, &[u8])],
+    ) -> (PathBuf, PathBuf) {
+        let src = root.join("prepared-src");
+        let _ = fs::remove_dir_all(&src);
+        fs::create_dir_all(&src).unwrap();
+        for (rel, body) in files {
+            let dst = src.join(rel);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(&dst, body).unwrap();
+        }
+        let builds_root = root.join("hub-store");
+        let published = publish(&builds_root, APP, os, &src, build_id).unwrap();
+        (builds_root, published.build_dir)
+    }
+
+    #[test]
+    fn full_pull_over_loopback_tcp_publishes_through_external_and_matches_manifest() {
+        let temp = TempDir::new("full-loopback");
+        let os = target_os();
+        let hub_peers_dir = temp.path().join("hub-peers");
+        let device_peers_dir = temp.path().join("device-peers");
+        let hub_store = FileStore::new(temp.path().join("hub-creds.json"));
+        let device_store = FileStore::new(temp.path().join("device-creds.json"));
+        let shared = test_key(0x12);
+
+        remember_peer(&hub_peers_dir, &hub_store, APP, "steam-deck", &shared).unwrap();
+        // Record two peers on the device and point `hub.json` at `studio-hub` so `pull_hub`
+        // resolves `hub.json` cleanly when `hub_name` is `None`.
+        remember_peer(
+            &device_peers_dir,
+            &device_store,
+            APP,
+            "old-hub",
+            &test_key(0x99),
+        )
+        .unwrap();
+        remember_peer(&device_peers_dir, &device_store, APP, "studio-hub", &shared).unwrap();
+
+        let big: Vec<u8> = (0..(CHUNK_SIZE * 2 + 513))
+            .map(|i| (i % 253) as u8)
+            .collect();
+        let boot = b"boot-table-v1".to_vec();
+        let src = temp.path().join("src-with-exec");
+        fs::create_dir_all(src.join("assets/packs")).unwrap();
+        fs::create_dir_all(src.join("bin")).unwrap();
+        fs::write(src.join("assets/packs/world.pak"), &big).unwrap();
+        fs::write(src.join("boot.cfg"), &boot).unwrap();
+        let launcher_bytes = b"#!/bin/sh\necho launch\n".to_vec();
+        let launcher_src = src.join("bin/launcher");
+        fs::write(&launcher_src, &launcher_bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&launcher_src, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let builds_root = temp.path().join("hub-store");
+        let published = publish(&builds_root, APP, os, &src, Some("build-523")).unwrap();
+        let expected_manifest = manifest::parse(
+            &fs::read(published.build_dir.join("manifest.json")).unwrap(),
+            APP,
+        )
+        .unwrap();
+
+        let route_wire = RouteWire::for_app(APP);
+        let files_wire = FilesWire::for_app(APP);
+        let dest = temp.path().join("install");
+        let state = temp.path().join("state");
+
+        // Refuses non-home-network addresses and port 0 before opening any connection.
+        let device_peers = HubPeers {
+            hub_dir: &device_peers_dir,
+            store: &device_store,
+            app: APP,
+        };
+        for bad in ["8.8.8.8:41234", "127.0.0.1:0"] {
+            let addr: SocketAddr = bad.parse().unwrap();
+            let cancel = AtomicBool::new(false);
+            let mut progress_noop = |_, _| {};
+            let mut opts = PullOptions::new(&cancel, &mut progress_noop);
+            let err = pull_hub(
+                addr,
+                &route_wire,
+                &files_wire,
+                "steam-deck",
+                os,
+                None,
+                &device_peers,
+                &dest,
+                &state,
+                &mut opts,
+            )
+            .unwrap_err();
+            assert!(matches!(err, Error::Hub(_)), "{bad}: {err:?}");
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        remember_hub(&device_peers_dir, "studio-hub", &addr.to_string()).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let mut ticks = Vec::new();
+        let (hub_name, outcome) = thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                let (accepted, _) = listener.accept().unwrap();
+                let mut stream = TcpHubStream::from_stream(accepted).unwrap();
+                let peers = HubPeers {
+                    hub_dir: &hub_peers_dir,
+                    store: &hub_store,
+                    app: APP,
+                };
+                let mut handler = FilesOnlyHandler {
+                    files_wire: files_wire.clone(),
+                    builds_root: builds_root.clone(),
+                    app_id: APP.into(),
+                };
+                serve_request(&mut stream, &route_wire, &peers, &mut handler)
+            });
+
+            let peers = HubPeers {
+                hub_dir: &device_peers_dir,
+                store: &device_store,
+                app: APP,
+            };
+            let mut record = |done, total| ticks.push((done, total));
+            let mut opts = PullOptions::new(&cancel, &mut record);
+            let res = pull_hub(
+                addr,
+                &route_wire,
+                &files_wire,
+                "steam-deck",
+                os,
+                None,
+                &peers,
+                &dest,
+                &state,
+                &mut opts,
+            )
+            .unwrap();
+            server.join().unwrap().unwrap();
+            res
+        });
+
+        assert_eq!(hub_name, "studio-hub");
+        assert!(outcome.is_complete());
+        let report = outcome.into_report();
+        assert_eq!(report.progress.state, State::Complete);
+        assert_eq!(report.build_id.as_deref(), Some("build-523"));
+        assert_eq!(report.downloaded_files, 3);
+        assert_eq!(report.skipped_files, 0);
+        assert_eq!(report.bytes_fetched, expected_manifest.total_bytes);
+        assert_eq!(report.progress.bytes_done, expected_manifest.total_bytes);
+        assert_eq!(report.progress.files_done, 3);
+
+        assert_eq!(fs::read(dest.join("assets/packs/world.pak")).unwrap(), big);
+        assert_eq!(fs::read(dest.join("boot.cfg")).unwrap(), boot);
+        assert_eq!(fs::read(dest.join("bin/launcher")).unwrap(), launcher_bytes);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dest.join("bin/launcher"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_ne!(mode & 0o111, 0, "exec file must be executable: {mode:#o}");
+        }
+        assert!(
+            state.join("installed.json").is_file(),
+            "External::publish must record installed.json"
+        );
+        let session: serde_json::Value =
+            serde_json::from_slice(&fs::read(state.join("session.json")).unwrap()).unwrap();
+        assert_eq!(session["service"], "external");
+        assert_eq!(session["ready"], true);
+    }
+
+    #[test]
+    fn pull_cut_halfway_resumes_and_requests_only_incomplete_files() {
+        let temp = TempDir::new("resume-halfway");
+        let os = target_os();
+        let hub_peers_dir = temp.path().join("hub-peers");
+        let device_peers_dir = temp.path().join("device-peers");
+        let hub_store = MemoryStore::new();
+        let device_store = MemoryStore::new();
+        let shared = test_key(0x23);
+        remember_peer(&hub_peers_dir, &hub_store, APP, "deck", &shared).unwrap();
+        remember_peer(&device_peers_dir, &device_store, APP, "hub", &shared).unwrap();
+
+        let file_a: Vec<u8> = (0..(CHUNK_SIZE + 700)).map(|i| (i % 199) as u8).collect();
+        let file_b: Vec<u8> = (0..(CHUNK_SIZE * 2 + 300))
+            .map(|i| ((i + 7) % 211) as u8)
+            .collect();
+        let file_c = b"tail-config-file".to_vec();
+        let (builds_root, _) = publish_tree(
+            temp.path(),
+            os,
+            Some("build-resume"),
+            &[
+                ("a_first.pak", &file_a),
+                ("b_second.pak", &file_b),
+                ("c_third.cfg", &file_c),
+            ],
+        );
+
+        let wire = FilesWire::for_app(APP);
+        let dest = temp.path().join("dest");
+        let state = temp.path().join("state");
+
+        // Cut the first transfer after `a_first.pak` (2 chunks) and the first chunk of
+        // `b_second.pak` have been sent, before `b_second.pak`'s second chunk completes.
+        let byte_limit = CHUNK_SIZE + 700 + CHUNK_SIZE + 1024;
+        let (server, mut client) = MemoryHubStream::pair();
+        let first_err = thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let mut limited = LimitedWriteStream::new(server, byte_limit);
+                let peers = HubPeers {
+                    hub_dir: &hub_peers_dir,
+                    store: &hub_store,
+                    app: APP,
+                };
+                serve_files_in(&mut limited, &wire, &peers, "deck", &builds_root, os)
+            });
+
+            let peers = HubPeers {
+                hub_dir: &device_peers_dir,
+                store: &device_store,
+                app: APP,
+            };
+            let cancel = AtomicBool::new(false);
+            let mut noop = |_, _| {};
+            let mut opts = PullOptions::new(&cancel, &mut noop);
+            let res = pull_files_in(
+                &mut client,
+                &wire,
+                &peers,
+                "hub",
+                os,
+                &dest,
+                &state,
+                &mut opts,
+            );
+            drop(client);
+            assert!(worker.join().unwrap().is_err());
+            res.unwrap_err()
+        });
+        assert!(matches!(first_err, Error::Hub(_)), "{first_err:?}");
+        assert!(!dest.join("a_first.pak").exists());
+
+        // Second run must keep `a_first.pak` from `state/parts`, discard the half-written
+        // `b_second.pak` part, and ask the hub ONLY for `b_second.pak` and `c_third.cfg`.
+        let (server_raw, mut client) = MemoryHubStream::pair();
+        let (outcome, second_hub_written) = thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let mut counted = CountingStream::new(server_raw);
+                let peers = HubPeers {
+                    hub_dir: &hub_peers_dir,
+                    store: &hub_store,
+                    app: APP,
+                };
+                serve_files_in(&mut counted, &wire, &peers, "deck", &builds_root, os).unwrap();
+                counted.written
+            });
+
+            let hub_peer = Peer::new("hub", &shared);
+            let cancel = AtomicBool::new(false);
+            let mut noop = |_, _| {};
+            let mut opts = PullOptions::new(&cancel, &mut noop);
+            let out = pull_from_stream(
+                &mut client,
+                &wire,
+                &hub_peer,
+                APP,
+                os,
+                &dest,
+                &state,
+                &mut opts,
+            )
+            .unwrap();
+            let written = worker.join().unwrap();
+            (out, written)
+        });
+
+        let report = outcome.into_report();
+        assert_eq!(report.progress.state, State::Complete);
+        assert_eq!(
+            report.skipped_files, 1,
+            "a_first.pak must resume from stage"
+        );
+        assert_eq!(report.downloaded_files, 2);
+        let remaining_payload = (file_b.len() + file_c.len()) as u64;
+        assert_eq!(report.bytes_fetched, remaining_payload);
+        // Wire overhead (handshake + manifest + AEAD tags) is < 4 KiB, well below `file_a.len()`
+        // (> 64 KiB), proving `a_first.pak` was not sent again.
+        assert!(
+            (second_hub_written as u64) < remaining_payload + 4096,
+            "hub sent {second_hub_written} bytes, expected < {}",
+            remaining_payload + 4096
+        );
+        assert_eq!(fs::read(dest.join("a_first.pak")).unwrap(), file_a);
+        assert_eq!(fs::read(dest.join("b_second.pak")).unwrap(), file_b);
+        assert_eq!(fs::read(dest.join("c_third.cfg")).unwrap(), file_c);
+    }
+
+    #[test]
+    fn staged_file_with_wrong_hash_is_fetched_again_and_succeeds() {
+        let temp = TempDir::new("bad-staged-hash");
+        let os = target_os();
+        let shared = test_key(0x34);
+        let peer = Peer::new("paired", &shared);
+
+        let honest = b"honest-payload-exact-32-bytes!!!".to_vec();
+        let corrupt = b"CORRUPT-PAYLOAD-EXACT-32-BYTES!!".to_vec();
+        assert_eq!(honest.len(), corrupt.len());
+
+        let (builds_root, build_dir) =
+            publish_tree(temp.path(), os, None, &[("data/core.bin", &honest)]);
+        let parsed =
+            manifest::parse(&fs::read(build_dir.join("manifest.json")).unwrap(), APP).unwrap();
+
+        let dest = temp.path().join("dest");
+        let state = temp.path().join("state");
+
+        // Seed a full-length `.part` file with the wrong SHA-256 in the engine's stage.
+        {
+            let opts = Options {
+                os: Some(os),
+                ..Options::default()
+            };
+            let ext = External::begin(&parsed, &dest, &state, &opts).unwrap();
+            let part = ext.part(&parsed.files[0]).unwrap();
+            fs::write(&part.path, &corrupt).unwrap();
+        }
+
+        let wire = FilesWire::for_app(APP);
+        let (server, mut client) = MemoryHubStream::pair();
+        let outcome = thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let mut server = server;
+                serve_files(&mut server, &wire, &peer, &builds_root, APP, os)
+            });
+            let cancel = AtomicBool::new(false);
+            let mut noop = |_, _| {};
+            let mut opts = PullOptions::new(&cancel, &mut noop);
+            let res =
+                pull_files(&mut client, &wire, &peer, APP, os, &dest, &state, &mut opts).unwrap();
+            worker.join().unwrap().unwrap();
+            res
+        });
+
+        let report = outcome.into_report();
+        assert_eq!(report.progress.state, State::Complete);
+        assert_eq!(report.skipped_files, 0);
+        assert_eq!(report.downloaded_files, 1);
+        assert_eq!(report.bytes_fetched, honest.len() as u64);
+        assert_eq!(fs::read(dest.join("data/core.bin")).unwrap(), honest);
+    }
+
+    #[test]
+    fn cancel_mid_pull_returns_cancelled_and_keeps_old_install_and_staged_files() {
+        let temp = TempDir::new("cancel-mid-pull");
+        let os = target_os();
+        let shared = test_key(0x45);
+        let peer = Peer::new("paired", &shared);
+        let wire = FilesWire::for_app(APP);
+        let dest = temp.path().join("dest");
+        let state = temp.path().join("state");
+
+        // 1. Install v1 first so `dest` has an active installation to preserve on cancel.
+        let (builds_v1, _) = publish_tree(
+            &temp.path().join("v1"),
+            os,
+            Some("v1"),
+            &[("old.txt", b"keep-v1-old"), ("shared.bin", b"v1-shared")],
+        );
+        {
+            let (server, mut client) = MemoryHubStream::pair();
+            thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    let mut server = server;
+                    serve_files(&mut server, &wire, &peer, &builds_v1, APP, os)
+                });
+                let cancel = AtomicBool::new(false);
+                let mut noop = |_, _| {};
+                let mut opts = PullOptions::new(&cancel, &mut noop);
+                let out = pull_files(&mut client, &wire, &peer, APP, os, &dest, &state, &mut opts)
+                    .unwrap();
+                assert!(out.is_complete());
+                worker.join().unwrap().unwrap();
+            });
+        }
+
+        // 2. Publish v2 with two multi-chunk files and trigger `cancel` after file 0 finishes and
+        //    chunk 0 of file 1 is written to stage.
+        let v2_first = vec![0xA1u8; CHUNK_SIZE + 200];
+        let v2_second = vec![0xB2u8; CHUNK_SIZE * 2 + 200];
+        let (builds_v2, _) = publish_tree(
+            &temp.path().join("v2"),
+            os,
+            Some("v2"),
+            &[("a_stage.pak", &v2_first), ("b_stage.pak", &v2_second)],
+        );
+
+        let cancel = AtomicBool::new(false);
+        let (server, mut client) = MemoryHubStream::pair();
+        let cancelled = thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let mut server = server;
+                serve_files(&mut server, &wire, &peer, &builds_v2, APP, os)
+            });
+            let threshold = (v2_first.len() + CHUNK_SIZE) as u64;
+            let mut on_progress = |done: u64, _total: u64| {
+                if done >= threshold {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+            };
+            let mut opts = PullOptions::new(&cancel, &mut on_progress);
+            let out =
+                pull_files(&mut client, &wire, &peer, APP, os, &dest, &state, &mut opts).unwrap();
+            drop(client);
+            let _ = worker.join().unwrap();
+            out
+        });
+
+        assert!(cancelled.is_cancelled());
+        let report = cancelled.into_report();
+        assert_eq!(report.progress.state, State::Cancelled);
+        assert_eq!(report.downloaded_files, 1);
+
+        // Old v1 install is untouched.
+        assert_eq!(fs::read(dest.join("old.txt")).unwrap(), b"keep-v1-old");
+        assert_eq!(fs::read(dest.join("shared.bin")).unwrap(), b"v1-shared");
+        assert!(!dest.join("a_stage.pak").exists());
+        assert!(!dest.join("b_stage.pak").exists());
+
+        // Staged `.part` files remain in `state/parts` for resume.
+        let part_files: Vec<_> = fs::read_dir(state.join("parts"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("part"))
+            .collect();
+        assert!(
+            !part_files.is_empty(),
+            "expected staged .part files to be kept on cancel"
+        );
+
+        // 3. Clearing `cancel` and pulling again resumes `a_stage.pak` from stage and finishes v2.
+        cancel.store(false, Ordering::SeqCst);
+        let (server, mut client) = MemoryHubStream::pair();
+        let resumed = thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let mut server = server;
+                serve_files(&mut server, &wire, &peer, &builds_v2, APP, os)
+            });
+            let mut noop = |_, _| {};
+            let mut opts = PullOptions::new(&cancel, &mut noop);
+            let out =
+                pull_files(&mut client, &wire, &peer, APP, os, &dest, &state, &mut opts).unwrap();
+            worker.join().unwrap().unwrap();
+            out
+        });
+        let resumed_report = resumed.into_report();
+        assert_eq!(resumed_report.progress.state, State::Complete);
+        assert_eq!(resumed_report.skipped_files, 1);
+        assert_eq!(resumed_report.downloaded_files, 1);
+        assert_eq!(resumed_report.bytes_fetched, v2_second.len() as u64);
+        assert!(!dest.join("old.txt").exists());
+        assert_eq!(fs::read(dest.join("a_stage.pak")).unwrap(), v2_first);
+        assert_eq!(fs::read(dest.join("b_stage.pak")).unwrap(), v2_second);
+    }
+
+    #[test]
+    fn insufficient_free_space_stops_before_first_payload_byte_with_storage_full() {
+        let temp = TempDir::new("low-space");
+        let os = target_os();
+        let shared = test_key(0x56);
+        let peer = Peer::new("paired", &shared);
+        let wire = FilesWire::for_app(APP);
+
+        let payload = vec![0x7Cu8; CHUNK_SIZE + 512];
+        let (builds_root, _) = publish_tree(temp.path(), os, None, &[("big/world.pak", &payload)]);
+
+        let dest = temp.path().join("dest");
+        let state = temp.path().join("state");
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(dest.join("keep.sav"), b"player-save").unwrap();
+
+        let (server_raw, mut client) = MemoryHubStream::pair();
+        let (err, hub_written) = thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let mut counted = CountingStream::new(server_raw);
+                let _ = serve_files(&mut counted, &wire, &peer, &builds_root, APP, os);
+                counted.written
+            });
+            let cancel = AtomicBool::new(false);
+            let mut ticks = Vec::new();
+            let mut record = |done, total| ticks.push((done, total));
+            let mut opts = PullOptions::new(&cancel, &mut record);
+            opts.engine.free_space = Some(Arc::new(|| Some(64)));
+            let err = pull_files(&mut client, &wire, &peer, APP, os, &dest, &state, &mut opts)
+                .unwrap_err();
+            drop(client);
+            assert!(
+                ticks.is_empty(),
+                "must fail before starting payload progress"
+            );
+            let written = worker.join().unwrap();
+            (err, written)
+        });
+
+        assert!(matches!(err, Error::StorageFull(_)), "{err:?}");
+        assert_eq!(err.code(), "storage_full");
+        // Hub wrote only handshake + manifest (< 2 KiB), zero payload chunks.
+        assert!(
+            hub_written < 2048,
+            "hub wrote {hub_written} bytes despite storage_full before have-list"
+        );
+        assert!(!dest.join("big/world.pak").exists());
+        assert_eq!(fs::read(dest.join("keep.sav")).unwrap(), b"player-save");
+        if let Ok(entries) = fs::read_dir(state.join("parts")) {
+            assert_eq!(
+                entries.count(),
+                0,
+                "no .part files may be created when free space fails up front"
+            );
+        }
+    }
+
+    #[test]
+    fn progress_rises_to_total_and_unowned_player_file_is_never_overwritten() {
+        let temp = TempDir::new("progress-and-conflict");
+        let os = target_os();
+        let shared = test_key(0x67);
+        let peer = Peer::new("paired", &shared);
+        let wire = FilesWire::for_app(APP);
+
+        let f1 = vec![0x33u8; CHUNK_SIZE * 2 + 19];
+        let f2 = vec![0x44u8; CHUNK_SIZE + 9];
+        let (builds_root, build_dir) = publish_tree(
+            temp.path(),
+            os,
+            None,
+            &[("packs/one.pak", &f1), ("packs/two.pak", &f2)],
+        );
+        let parsed =
+            manifest::parse(&fs::read(build_dir.join("manifest.json")).unwrap(), APP).unwrap();
+
+        // 1. Clean pull: progress callback sees `bytes_done` rise monotonically to `total_bytes`.
+        let dest_ok = temp.path().join("dest-ok");
+        let state_ok = temp.path().join("state-ok");
+        let mut seen = Vec::new();
+        {
+            let (server, mut client) = MemoryHubStream::pair();
+            thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    let mut server = server;
+                    serve_files(&mut server, &wire, &peer, &builds_root, APP, os)
+                });
+                let cancel = AtomicBool::new(false);
+                let mut on_progress = |done, total| seen.push((done, total));
+                let mut opts = PullOptions::new(&cancel, &mut on_progress);
+                let out = pull_files(
+                    &mut client,
+                    &wire,
+                    &peer,
+                    APP,
+                    os,
+                    &dest_ok,
+                    &state_ok,
+                    &mut opts,
+                )
+                .unwrap();
+                assert!(out.is_complete());
+                worker.join().unwrap().unwrap();
+            });
+        }
+        assert!(seen.len() >= 5, "expected per-chunk progress: {seen:?}");
+        assert_eq!(seen.first().copied(), Some((0, parsed.total_bytes)));
+        assert_eq!(
+            seen.last().copied(),
+            Some((parsed.total_bytes, parsed.total_bytes))
+        );
+        for pair in seen.windows(2) {
+            assert_eq!(pair[0].1, parsed.total_bytes);
+            assert_eq!(pair[1].1, parsed.total_bytes);
+            assert!(pair[0].0 <= pair[1].0, "progress went backwards: {pair:?}");
+        }
+
+        // 2. Unowned player file standing at a manifest path fails with `destination_conflict` and
+        //    leaves the player's bytes intact.
+        let dest_conflict = temp.path().join("dest-conflict");
+        let state_conflict = temp.path().join("state-conflict");
+        fs::create_dir_all(dest_conflict.join("packs")).unwrap();
+        let player_bytes = b"unowned-player-mod-never-overwrite";
+        fs::write(dest_conflict.join("packs/two.pak"), player_bytes).unwrap();
+
+        let (server, mut client) = MemoryHubStream::pair();
+        let err = thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let mut server = server;
+                serve_files(&mut server, &wire, &peer, &builds_root, APP, os)
+            });
+            let cancel = AtomicBool::new(false);
+            let mut noop = |_, _| {};
+            let mut opts = PullOptions::new(&cancel, &mut noop);
+            let err = pull_files(
+                &mut client,
+                &wire,
+                &peer,
+                APP,
+                os,
+                &dest_conflict,
+                &state_conflict,
+                &mut opts,
+            )
+            .unwrap_err();
+            worker.join().unwrap().unwrap();
+            err
+        });
+
+        assert!(matches!(err, Error::DestinationConflict(_)), "{err:?}");
+        assert_eq!(err.code(), "destination_conflict");
+        assert_eq!(
+            fs::read(dest_conflict.join("packs/two.pak")).unwrap(),
+            player_bytes
+        );
+        assert!(!state_conflict.join("installed.json").exists());
+    }
+
+    #[test]
+    fn leftover_stage_sweep_removes_only_own_stage_and_never_follows_links() {
+        let temp = TempDir::new("sweep-stage");
+        let state = temp.path().join("state");
+        let outside = temp.path().join("outside-target");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("precious.txt"), b"never-delete-me").unwrap();
+
+        // 1. `.hub-stage` containing nested files and a link to `outside` is removed cleanly while
+        //    sibling files/folders and `outside/precious.txt` remain untouched.
+        let stage = state.join(HUB_STAGE_DIR);
+        fs::create_dir_all(stage.join("nested")).unwrap();
+        fs::write(stage.join("nested/stale.part"), b"stale").unwrap();
+        fs::create_dir_all(state.join("parts")).unwrap();
+        fs::write(state.join("parts/keep.part"), b"keep-part").unwrap();
+        fs::create_dir_all(state.join(".other-stage")).unwrap();
+        fs::write(state.join(".other-stage/keep.txt"), b"keep-other").unwrap();
+        fs::write(state.join("keep-root.json"), b"{}").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, stage.join("escape-dir")).unwrap();
+            std::os::unix::fs::symlink(outside.join("precious.txt"), stage.join("escape-file"))
+                .unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let _ = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(stage.join("escape-dir"))
+                .arg(&outside)
+                .output();
+        }
+
+        assert!(sweep_hub_stage(&state).unwrap());
+        assert!(!stage.exists());
+        assert!(!sweep_hub_stage(&state).unwrap());
+        assert_eq!(
+            fs::read(outside.join("precious.txt")).unwrap(),
+            b"never-delete-me"
+        );
+        assert_eq!(
+            fs::read(state.join("parts/keep.part")).unwrap(),
+            b"keep-part"
+        );
+        assert_eq!(
+            fs::read(state.join(".other-stage/keep.txt")).unwrap(),
+            b"keep-other"
+        );
+        assert_eq!(fs::read(state.join("keep-root.json")).unwrap(), b"{}");
+
+        // 2. When `.hub-stage` itself is a symlink / Windows junction pointing at `outside`,
+        //    `sweep_hub_stage` refuses to follow it and leaves `outside` untouched.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, &stage).unwrap();
+            assert!(!sweep_hub_stage(&state).unwrap());
+            assert_eq!(
+                fs::read(outside.join("precious.txt")).unwrap(),
+                b"never-delete-me"
+            );
+        }
+        #[cfg(windows)]
+        {
+            let made = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&stage)
+                .arg(&outside)
+                .output()
+                .unwrap();
+            if made.status.success() {
+                assert!(!sweep_hub_stage(&state).unwrap());
+                assert_eq!(
+                    fs::read(outside.join("precious.txt")).unwrap(),
+                    b"never-delete-me"
+                );
+            }
+        }
+    }
+}
+
+mod files_installed_have {
+    // SPDX-License-Identifier: MIT
+    // Integration tests for #525: a pull inspects `dest` read-only via `fsx::Dir` and includes
+    // already-installed matching manifest entries in the have-list sent to the hub, so unchanged
+    // trees transfer zero file bytes, updates transfer only changed files, same-size wrong-hash
+    // files are never skipped, and cancelling after the have-list leaves `dest` completely
+    // untouched.
+
+    use save_relay::gamefiles::{HostOs, State};
+    use save_relay::hub::publish::publish;
+    use save_relay::hub::{
+        pull_files, serve_files, FilesWire, MemoryHubStream, Peer, PullOptions, Stream, CHUNK_SIZE,
+    };
+    use save_relay::Error;
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::io::{self, Read, Write};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    const APP: &str = "demo-game";
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "save-relay-hub-files-have-{label}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct CountingStream<S> {
+        inner: S,
+        written: usize,
+    }
+
+    impl<S> CountingStream<S> {
+        fn new(inner: S) -> Self {
+            Self { inner, written: 0 }
+        }
+    }
+
+    impl<S: Read> Read for CountingStream<S> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.inner.read(buf)
+        }
+    }
+
+    impl<S: Write> Write for CountingStream<S> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let n = self.inner.write(buf)?;
+            self.written += n;
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    impl<S: Stream> Stream for CountingStream<S> {}
+
+    fn target_os() -> HostOs {
+        HostOs::current().unwrap_or(HostOs::Linux)
+    }
+
+    fn test_key(seed: u8) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        for (i, b) in out.iter_mut().enumerate() {
+            *b = seed.wrapping_add((i as u8).wrapping_mul(19));
+        }
+        out
+    }
+
+    fn publish_build(
+        builds_root: &Path,
+        src_root: &Path,
+        os: HostOs,
+        build_id: Option<&str>,
+        files: &[(&str, &[u8])],
+    ) {
+        let _ = fs::remove_dir_all(src_root);
+        fs::create_dir_all(src_root).unwrap();
+        for (rel, body) in files {
+            let dst = src_root.join(rel);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(dst, body).unwrap();
+        }
+        publish(builds_root, APP, os, src_root, build_id).unwrap();
+    }
+
+    fn snapshot_tree(root: &Path) -> BTreeMap<String, (Vec<u8>, u64)> {
+        fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<String, (Vec<u8>, u64)>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let meta = fs::symlink_metadata(&path).unwrap();
+                let rel = path
+                    .strip_prefix(base)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if meta.is_dir() {
+                    walk(base, &path, out);
+                } else {
+                    #[cfg(unix)]
+                    let id = {
+                        use std::os::unix::fs::MetadataExt;
+                        meta.ino()
+                    };
+                    #[cfg(not(unix))]
+                    let id = meta.len();
+                    out.insert(rel, (fs::read(&path).unwrap(), id));
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        if root.exists() {
+            walk(root, root, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn second_pull_of_unchanged_tree_sends_zero_file_bytes() {
+        let temp = TempDir::new("unchanged-zero");
+        let os = target_os();
+        let peer = Peer::new("paired", &test_key(0x81));
+        let wire = FilesWire::for_app(APP);
+        let builds_root = temp.path().join("hub-store");
+        let src_dir = temp.path().join("src");
+
+        let big: Vec<u8> = (0..(CHUNK_SIZE * 2 + 411))
+            .map(|i| (i % 241) as u8)
+            .collect();
+        publish_build(
+            &builds_root,
+            &src_dir,
+            os,
+            Some("v1"),
+            &[
+                ("assets/world.pak", &big),
+                ("boot/init.cfg", b"boot=1\n"),
+                ("shaders/main.spv", &[0x55; 4096]),
+            ],
+        );
+
+        let dest = temp.path().join("dest");
+        let state = temp.path().join("state");
+
+        // First pull downloads all three files.
+        {
+            let (server, mut client) = MemoryHubStream::pair();
+            thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    let mut server = server;
+                    serve_files(&mut server, &wire, &peer, &builds_root, APP, os)
+                });
+                let cancel = AtomicBool::new(false);
+                let mut noop = |_, _| {};
+                let mut opts = PullOptions::new(&cancel, &mut noop);
+                let out = pull_files(&mut client, &wire, &peer, APP, os, &dest, &state, &mut opts)
+                    .unwrap()
+                    .into_report();
+                assert_eq!(out.downloaded_files, 3);
+                assert_eq!(out.skipped_files, 0);
+                worker.join().unwrap().unwrap();
+            });
+        }
+
+        let before = snapshot_tree(&dest);
+
+        // Second pull of the unchanged tree sends 0 file bytes (< 4096 wire bytes total) and needs
+        // 0 bytes of free space.
+        let (server_raw, mut client) = MemoryHubStream::pair();
+        let (report, hub_written) = thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let mut counted = CountingStream::new(server_raw);
+                serve_files(&mut counted, &wire, &peer, &builds_root, APP, os).unwrap();
+                counted.written
+            });
+            let cancel = AtomicBool::new(false);
+            let mut ticks = Vec::new();
+            let mut record = |done, total| ticks.push((done, total));
+            let mut opts = PullOptions::new(&cancel, &mut record);
+            opts.engine.free_space = Some(Arc::new(|| Some(0)));
+            let out = pull_files(&mut client, &wire, &peer, APP, os, &dest, &state, &mut opts)
+                .unwrap()
+                .into_report();
+            assert_eq!(ticks.len(), 1);
+            assert_eq!(ticks[0].0, ticks[0].1);
+            let written = worker.join().unwrap();
+            (out, written)
+        });
+
+        assert_eq!(report.progress.state, State::Complete);
+        assert_eq!(report.downloaded_files, 0);
+        assert_eq!(report.skipped_files, 3);
+        assert_eq!(report.bytes_fetched, 0);
+        assert!(
+            hub_written < 4096,
+            "unchanged second pull sent {hub_written} bytes, expected < 4096"
+        );
+        assert_eq!(snapshot_tree(&dest), before);
+    }
+
+    #[test]
+    fn when_one_file_changes_on_hub_only_changed_file_is_sent_and_updated_via_353() {
+        let temp = TempDir::new("one-changed");
+        let os = target_os();
+        let peer = Peer::new("paired", &test_key(0x82));
+        let wire = FilesWire::for_app(APP);
+        let builds_root = temp.path().join("hub-store");
+        let src_dir = temp.path().join("src");
+
+        let keep_big: Vec<u8> = (0..(CHUNK_SIZE * 2 + 900))
+            .map(|i| (i % 239) as u8)
+            .collect();
+        let keep_small = b"unchanged-table".to_vec();
+        let old_patch = vec![0x10u8; 1500];
+        let new_patch = vec![0x20u8; 2400];
+
+        publish_build(
+            &builds_root,
+            &src_dir,
+            os,
+            Some("v1"),
+            &[
+                ("assets/huge.pak", &keep_big),
+                ("cfg/table.bin", &keep_small),
+                ("packs/patch.pak", &old_patch),
+                ("packs/obsolete.old", b"retire-in-v2"),
+            ],
+        );
+
+        let dest = temp.path().join("dest");
+        let state = temp.path().join("state");
+
+        {
+            let (server, mut client) = MemoryHubStream::pair();
+            thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    let mut server = server;
+                    serve_files(&mut server, &wire, &peer, &builds_root, APP, os)
+                });
+                let cancel = AtomicBool::new(false);
+                let mut noop = |_, _| {};
+                let mut opts = PullOptions::new(&cancel, &mut noop);
+                pull_files(&mut client, &wire, &peer, APP, os, &dest, &state, &mut opts).unwrap();
+                worker.join().unwrap().unwrap();
+            });
+        }
+
+        let before_v2 = snapshot_tree(&dest);
+
+        // Publish v2: `assets/huge.pak` and `cfg/table.bin` are unchanged, `packs/patch.pak`
+        // changed, and `packs/obsolete.old` is retired.
+        publish_build(
+            &builds_root,
+            &src_dir,
+            os,
+            Some("v2"),
+            &[
+                ("assets/huge.pak", &keep_big),
+                ("cfg/table.bin", &keep_small),
+                ("packs/patch.pak", &new_patch),
+            ],
+        );
+
+        let (server_raw, mut client) = MemoryHubStream::pair();
+        let (report, hub_written) = thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let mut counted = CountingStream::new(server_raw);
+                serve_files(&mut counted, &wire, &peer, &builds_root, APP, os).unwrap();
+                counted.written
+            });
+            let cancel = AtomicBool::new(false);
+            let mut noop = |_, _| {};
+            let mut opts = PullOptions::new(&cancel, &mut noop);
+            let out = pull_files(&mut client, &wire, &peer, APP, os, &dest, &state, &mut opts)
+                .unwrap()
+                .into_report();
+            let written = worker.join().unwrap();
+            (out, written)
+        });
+
+        assert_eq!(report.progress.state, State::Complete);
+        assert_eq!(report.build_id.as_deref(), Some("v2"));
+        assert_eq!(report.skipped_files, 2);
+        assert_eq!(report.downloaded_files, 1);
+        assert_eq!(report.bytes_fetched, new_patch.len() as u64);
+        assert!(
+            hub_written < new_patch.len() + 4096,
+            "hub sent {hub_written} bytes, expected only changed file (< {})",
+            new_patch.len() + 4096
+        );
+
+        let after_v2 = snapshot_tree(&dest);
+        assert_eq!(after_v2["assets/huge.pak"], before_v2["assets/huge.pak"]);
+        assert_eq!(after_v2["cfg/table.bin"], before_v2["cfg/table.bin"]);
+        assert_eq!(after_v2["packs/patch.pak"].0, new_patch);
+        assert!(!dest.join("packs/obsolete.old").exists());
+    }
+
+    #[test]
+    fn same_size_installed_file_with_wrong_sha256_is_never_marked_have() {
+        let temp = TempDir::new("same-size-wrong-sha");
+        let os = target_os();
+        let peer = Peer::new("paired", &test_key(0x83));
+        let wire = FilesWire::for_app(APP);
+
+        let v1_bytes = b"SAME_LEN_32_BYTES_VERSION_ONE!!!";
+        let v2_bytes = b"SAME_LEN_32_BYTES_VERSION_TWO!!!";
+        let player_bytes = b"SAME_LEN_32_BYTES_PLAYER_EDIT!!!";
+        assert_eq!(v1_bytes.len(), v2_bytes.len());
+        assert_eq!(v1_bytes.len(), player_bytes.len());
+
+        // 1. Recorded unmodified v1 file at the same size as v2: NOT in have-list, fetched and
+        //    cleanly replaced via #353.
+        let builds_root = temp.path().join("hub-store");
+        let src_dir = temp.path().join("src");
+        publish_build(
+            &builds_root,
+            &src_dir,
+            os,
+            Some("v1"),
+            &[("core/data.bin", v1_bytes)],
+        );
+
+        let dest = temp.path().join("dest");
+        let state = temp.path().join("state");
+        {
+            let (server, mut client) = MemoryHubStream::pair();
+            thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    let mut server = server;
+                    serve_files(&mut server, &wire, &peer, &builds_root, APP, os)
+                });
+                let cancel = AtomicBool::new(false);
+                let mut noop = |_, _| {};
+                let mut opts = PullOptions::new(&cancel, &mut noop);
+                pull_files(&mut client, &wire, &peer, APP, os, &dest, &state, &mut opts).unwrap();
+                worker.join().unwrap().unwrap();
+            });
+        }
+
+        publish_build(
+            &builds_root,
+            &src_dir,
+            os,
+            Some("v2"),
+            &[("core/data.bin", v2_bytes)],
+        );
+        {
+            let (server, mut client) = MemoryHubStream::pair();
+            let report = thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    let mut server = server;
+                    serve_files(&mut server, &wire, &peer, &builds_root, APP, os)
+                });
+                let cancel = AtomicBool::new(false);
+                let mut noop = |_, _| {};
+                let mut opts = PullOptions::new(&cancel, &mut noop);
+                let out = pull_files(&mut client, &wire, &peer, APP, os, &dest, &state, &mut opts)
+                    .unwrap()
+                    .into_report();
+                worker.join().unwrap().unwrap();
+                out
+            });
+            assert_eq!(report.skipped_files, 0);
+            assert_eq!(report.downloaded_files, 1);
+            assert_eq!(report.bytes_fetched, v2_bytes.len() as u64);
+            assert_eq!(fs::read(dest.join("core/data.bin")).unwrap(), v2_bytes);
+        }
+
+        // 2. Player edits the installed file in place to another 32-byte payload and hub publishes
+        //    v3 (or re-serves v2): NOT in have-list, fails with `destination_conflict`, and leaves
+        //    the player's edited bytes untouched!
+        fs::write(dest.join("core/data.bin"), player_bytes).unwrap();
+        let v3_bytes = b"SAME_LEN_32_BYTES_VERSION_THREE!";
+        publish_build(
+            &builds_root,
+            &src_dir,
+            os,
+            Some("v3"),
+            &[("core/data.bin", v3_bytes)],
+        );
+        {
+            let (server, mut client) = MemoryHubStream::pair();
+            let err = thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    let mut server = server;
+                    serve_files(&mut server, &wire, &peer, &builds_root, APP, os)
+                });
+                let cancel = AtomicBool::new(false);
+                let mut noop = |_, _| {};
+                let mut opts = PullOptions::new(&cancel, &mut noop);
+                let err = pull_files(&mut client, &wire, &peer, APP, os, &dest, &state, &mut opts)
+                    .unwrap_err();
+                worker.join().unwrap().unwrap();
+                err
+            });
+            assert!(matches!(err, Error::DestinationConflict(_)), "{err:?}");
+            assert_eq!(err.code(), "destination_conflict");
+            assert_eq!(fs::read(dest.join("core/data.bin")).unwrap(), player_bytes);
+        }
+
+        // 3. Fresh unowned destination holding a same-size wrong-SHA-256 file (and no
+        //    `installed.json`) also never marks it have and fails with `destination_conflict`.
+        let unowned_dest = temp.path().join("unowned-dest");
+        let unowned_state = temp.path().join("unowned-state");
+        fs::create_dir_all(unowned_dest.join("core")).unwrap();
+        fs::write(unowned_dest.join("core/data.bin"), player_bytes).unwrap();
+        {
+            let (server, mut client) = MemoryHubStream::pair();
+            let err = thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    let mut server = server;
+                    serve_files(&mut server, &wire, &peer, &builds_root, APP, os)
+                });
+                let cancel = AtomicBool::new(false);
+                let mut noop = |_, _| {};
+                let mut opts = PullOptions::new(&cancel, &mut noop);
+                let err = pull_files(
+                    &mut client,
+                    &wire,
+                    &peer,
+                    APP,
+                    os,
+                    &unowned_dest,
+                    &unowned_state,
+                    &mut opts,
+                )
+                .unwrap_err();
+                worker.join().unwrap().unwrap();
+                err
+            });
+            assert!(matches!(err, Error::DestinationConflict(_)), "{err:?}");
+            assert_eq!(err.code(), "destination_conflict");
+            assert_eq!(
+                fs::read(unowned_dest.join("core/data.bin")).unwrap(),
+                player_bytes
+            );
+        }
+    }
+
+    #[test]
+    fn cancel_right_after_have_list_leaves_dest_untouched() {
+        let temp = TempDir::new("cancel-after-have");
+        let os = target_os();
+        let peer = Peer::new("paired", &test_key(0x84));
+        let wire = FilesWire::for_app(APP);
+        let builds_root = temp.path().join("hub-store");
+        let src_dir = temp.path().join("src");
+
+        publish_build(
+            &builds_root,
+            &src_dir,
+            os,
+            Some("v1"),
+            &[
+                ("keep/same.pak", &[0xAA; 2048]),
+                ("change/mod.pak", b"old-v1-bytes"),
+            ],
+        );
+
+        let dest = temp.path().join("dest");
+        let state = temp.path().join("state");
+        {
+            let (server, mut client) = MemoryHubStream::pair();
+            thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    let mut server = server;
+                    serve_files(&mut server, &wire, &peer, &builds_root, APP, os)
+                });
+                let cancel = AtomicBool::new(false);
+                let mut noop = |_, _| {};
+                let mut opts = PullOptions::new(&cancel, &mut noop);
+                pull_files(&mut client, &wire, &peer, APP, os, &dest, &state, &mut opts).unwrap();
+                worker.join().unwrap().unwrap();
+            });
+        }
+
+        publish_build(
+            &builds_root,
+            &src_dir,
+            os,
+            Some("v2"),
+            &[
+                ("keep/same.pak", &[0xAA; 2048]),
+                ("change/mod.pak", &[0xBB; CHUNK_SIZE + 100]),
+                ("added/new.pak", b"brand-new"),
+            ],
+        );
+
+        let snapshot_before = snapshot_tree(&dest);
+        let cancel = AtomicBool::new(false);
+        let (server, mut client) = MemoryHubStream::pair();
+        let outcome = thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let mut server = server;
+                serve_files(&mut server, &wire, &peer, &builds_root, APP, os)
+            });
+            // The initial progress callback runs immediately after `have_aad` is sent to the hub
+            // and before any missing file `.part` is opened or any chunk is read.
+            let mut on_progress = |_done: u64, _total: u64| {
+                cancel.store(true, Ordering::SeqCst);
+            };
+            let mut opts = PullOptions::new(&cancel, &mut on_progress);
+            let out =
+                pull_files(&mut client, &wire, &peer, APP, os, &dest, &state, &mut opts).unwrap();
+            drop(client);
+            let _ = worker.join().unwrap();
+            out
+        });
+
+        assert!(outcome.is_cancelled());
+        let report = outcome.into_report();
+        assert_eq!(report.progress.state, State::Cancelled);
+        assert_eq!(report.skipped_files, 1);
+        assert_eq!(report.downloaded_files, 0);
+        assert_eq!(report.bytes_fetched, 0);
+        assert_eq!(snapshot_tree(&dest), snapshot_before);
     }
 }
