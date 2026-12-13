@@ -522,7 +522,7 @@ pub(super) fn refuse_foreign_state(state: &Path) -> Result<()> {
         Err(e) => return Err(Error::Io(format!("cannot read --state: {e}"))),
     };
     for entry in entries {
-        let entry = entry.map_err(|e| Error::Io(format!("cannot read --state: {e}"))))?;
+        let entry = entry.map_err(|e| Error::Io(format!("cannot read --state: {e}")))?;
         let name = entry.file_name();
         let name = name.to_str().ok_or_else(foreign_state)?;
         let kind = std::fs::symlink_metadata(entry.path())
