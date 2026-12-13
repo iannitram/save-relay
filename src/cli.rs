@@ -39,6 +39,9 @@
 //!                    (cut a CIA into pieces for the console and write install.json; no sign-in, no setup)
 //! save-relay hub publish --app <id> --os <os> --from <dir> [--build-id <id>] [--json]
 //! save-relay hub find --app <id> [--wait-ms <n>] [--os <os>] [--json]
+//! save-relay hub pair --app <id> --address <ip:port> --hub <name> [--json]
+//! save-relay hub peers --app <id> [--json]
+//! save-relay hub forget --app <id> <name> [--json]
 //! save-relay help | --help | -h
 //! save-relay version | --version | -V
 //! ```
@@ -82,7 +85,7 @@ mod threeds;
 
 pub use game_files::{install_interrupt, request_interrupt, GameFilesCommand, EXIT_CANCELLED};
 #[cfg(feature = "hub")]
-pub use hub::HubCommand;
+pub use hub::{ask_yes_no, HubCommand};
 pub use threeds::ThreeDsCommand;
 
 /// The default server folder that holds every game.
@@ -1232,7 +1235,7 @@ pub fn command_name(command: &Command) -> &'static str {
 /// The help text printed by `help`.
 pub fn usage() -> &'static str {
     #[cfg(feature = "hub")]
-    const HUB: &str = "  hub publish --app <id> --os <os> --from <dir> [--build-id <id>]\n  hub find --app <id> [--wait-ms <n>] [--os <os>]\n          (default --wait-ms 2000; plain text is one line per hub, `<name> <addr>:<port> <targets comma-joined>`, or `no hubs found`)\n";
+    const HUB: &str = "  hub publish --app <id> --os <os> --from <dir> [--build-id <id>]\n  hub find --app <id> [--wait-ms <n>] [--os <os>]\n          (default --wait-ms 2000; plain text is one line per hub, `<name> <addr>:<port> <targets comma-joined>`, or `no hubs found`)\n  hub pair --app <id> --address <ip:port> --hub <name>\n  hub peers --app <id>\n  hub forget --app <id> <name>\n";
     #[cfg(not(feature = "hub"))]
     const HUB: &str = "";
     static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -1603,7 +1606,7 @@ pub fn run_with_net(
     }
     #[cfg(feature = "hub")]
     if let Command::Hub(hub_command) = &command {
-        return match hub::execute(hub_command, json, stdout, &context) {
+        return match hub::execute(hub_command, json, stdin, stdout, &context) {
             Ok(done) => {
                 let shown = if json { &done.json } else { &done.text };
                 let _ = writeln!(stdout, "{}", shown.trim_end());
