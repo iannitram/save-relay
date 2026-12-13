@@ -23,18 +23,24 @@ use crate::error::{Error, Result};
 use crate::game_files::{self, GameFilesManifest};
 use crate::gamefiles::{self, engine, GameSource, Progress, State};
 use crate::http::{Request, Response, Transport};
-use crate::local::LocalStore;
+use crate::local::{Config, GameRecord, LocalStore, MirrorConfig};
 use crate::manifest::Manifest;
 use crate::oauth::{self, PlatformSignIn};
 use crate::platform::{AppDirs, PathVars, Platform};
-use crate::remote::{MemoryRemote, Remote};
+use crate::remote::{MemoryRemote, Precondition, ReadSeek, Remote, RemoteEntry};
 use crate::service::{self, Service};
+use crate::session::{
+    self, Blocked, BlockedAnswer, Conflict, Connector, Controller, HeldAnswer, PlayState, Prompt,
+    SignInAnswer, SignInForm, Start, SyncNow, SyncNowSlot, SyncReady, TransportConnector,
+};
 use crate::stamp;
+use crate::sync::{Game, Resolve};
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use zeroize::Zeroizing;
 
@@ -47,6 +53,16 @@ type CredSet = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -
 type CredDelete = unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int;
 type HttpSend =
     unsafe extern "C" fn(*mut c_void, *const SaveRelayHttpRequest, *mut SaveRelayHttpSink) -> c_int;
+
+/// Host prompt callback for `save_relay_session_before_game`: receives a NUL-terminated UTF-8 JSON
+/// prompt request (valid only during the call), blocks until the player answers, and returns a
+/// `malloc`-allocated NUL-terminated UTF-8 JSON reply (`{"answer":"..."}`) that save-relay wipes
+/// and frees with `free`, or null when the UI cannot be reached.
+pub type SaveRelayAskFn = Option<unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char>;
+
+extern "C" {
+    fn free(pointer: *mut c_void);
+}
 
 /// What the app supplies (`save_relay_init`). Text pointers are copied during the call.
 #[repr(C)]
@@ -106,6 +122,8 @@ struct Host {
     transport: Option<Arc<dyn Transport + Send + Sync>>,
     /// The build's app registrations; tests may pass their own.
     clients: ClientSet,
+    /// Per-game play session state for `save_relay_session_*` (#514).
+    sessions: Mutex<BTreeMap<String, Arc<GameSession>>>,
 }
 
 /// A platform browser sign-in (`save_relay_sign_in_start`) waiting for the app's redirect.
@@ -429,6 +447,7 @@ fn build_host(
         remote,
         transport,
         clients,
+        sessions: Mutex::new(BTreeMap::new()),
     })
 }
 
@@ -1279,6 +1298,929 @@ pub unsafe extern "C" fn save_relay_setup(
     })
 }
 
+// ---------------------------------------------------------------------------------------------
+// Phone save-sync session controller (#514): C interface over `crate::session::Controller` with
+// ACNH-Universal's `BridgePrompt` JSON prompt protocol.
+// Adapted from iannitram/ACNH-Universal at d088071a (MIT): crates/runtime/src/relay_android_parts.rs
+// (`BridgePrompt`) and crates/runtime/src/relay_android.rs (`before_game`, `after_game`,
+// `terminate`, `background`, `resume`, `sync_now`, `sync_status`). See NOTICE.
+// ---------------------------------------------------------------------------------------------
+
+/// One background "Sync now" at a time (`save_relay_session_sync_now`), polled via
+/// `save_relay_session_status`.
+static SYNC_NOW: SyncNowSlot = SyncNowSlot::new();
+
+struct GameSession {
+    play: Mutex<Arc<PlayState>>,
+    last_synced: AtomicU64,
+    active_syncs: AtomicUsize,
+    final_push_in_flight: AtomicBool,
+    seen_sync_now: AtomicBool,
+}
+
+impl GameSession {
+    fn new() -> Self {
+        Self {
+            play: Mutex::new(Arc::new(PlayState::new())),
+            last_synced: AtomicU64::new(0),
+            active_syncs: AtomicUsize::new(0),
+            final_push_in_flight: AtomicBool::new(false),
+            seen_sync_now: AtomicBool::new(false),
+        }
+    }
+
+    fn current_play(&self) -> Arc<PlayState> {
+        lock(&self.play).clone()
+    }
+
+    fn record_start(&self, start: Start, now: u64) {
+        let fresh = PlayState::new();
+        fresh.record(start);
+        *lock(&self.play) = Arc::new(fresh);
+        if start == Start::Synced {
+            self.last_synced.store(now, Ordering::SeqCst);
+        }
+    }
+
+    fn reset_play(&self) {
+        *lock(&self.play) = Arc::new(PlayState::new());
+    }
+}
+
+impl Host {
+    fn session_for(&self, game_id: &str) -> Arc<GameSession> {
+        let mut map = lock(&self.sessions);
+        map.entry(game_id.to_string())
+            .or_insert_with(|| Arc::new(GameSession::new()))
+            .clone()
+    }
+}
+
+struct ActiveSyncGuard<'a>(&'a GameSession);
+
+impl<'a> ActiveSyncGuard<'a> {
+    fn enter(session: &'a GameSession) -> Self {
+        session.active_syncs.fetch_add(1, Ordering::SeqCst);
+        Self(session)
+    }
+}
+
+impl Drop for ActiveSyncGuard<'_> {
+    fn drop(&mut self) {
+        self.0.active_syncs.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct FinalPushInFlightGuard(Arc<GameSession>);
+
+impl Drop for FinalPushInFlightGuard {
+    fn drop(&mut self) {
+        self.0.final_push_in_flight.store(false, Ordering::SeqCst);
+    }
+}
+
+struct SharedRemote(Arc<dyn Remote + Send + Sync>);
+
+impl Remote for SharedRemote {
+    fn list(&self, dir: &str) -> Result<Vec<RemoteEntry>> {
+        self.0.list(dir)
+    }
+
+    fn get(&self, path: &str) -> Result<(Vec<u8>, String)> {
+        self.0.get(path)
+    }
+
+    fn put(&self, path: &str, bytes: &[u8], pre: &Precondition) -> Result<String> {
+        self.0.put(path, bytes, pre)
+    }
+
+    fn get_to(&self, path: &str, out: &mut dyn std::io::Write, max: u64) -> Result<String> {
+        self.0.get_to(path, out, max)
+    }
+
+    fn put_file(
+        &self,
+        path: &str,
+        source: &mut dyn ReadSeek,
+        len: u64,
+        pre: &Precondition,
+    ) -> Result<String> {
+        self.0.put_file(path, source, len, pre)
+    }
+
+    fn mkcol(&self, dir: &str) -> Result<()> {
+        self.0.mkcol(dir)
+    }
+
+    fn copy(&self, from: &str, to: &str) -> Result<()> {
+        self.0.copy(from, to)
+    }
+
+    fn move_to(&self, from: &str, to: &str) -> Result<()> {
+        self.0.move_to(path_str(from), path_str(to))
+    }
+
+    fn delete(&self, path: &str) -> Result<()> {
+        self.0.delete(path)
+    }
+
+    fn needs_rev_marker(&self) -> bool {
+        self.0.needs_rev_marker()
+    }
+
+    fn repair_missing_state_claim(
+        &self,
+        path: &str,
+        evidence: Option<&crate::local::DriveClaimEvidence>,
+        apply: bool,
+    ) -> Result<Option<String>> {
+        self.0.repair_missing_state_claim(path, evidence, apply)
+    }
+}
+
+#[inline]
+fn path_str(s: &str) -> &str {
+    s
+}
+
+/// Connector over the host's configured transport (or an injected test `Remote` from
+/// `init_with_remote`).
+struct HostConnector {
+    remote: Option<Arc<dyn Remote + Send + Sync>>,
+    inner: TransportConnector,
+}
+
+impl HostConnector {
+    fn new(host: &Arc<Host>) -> Self {
+        Self {
+            remote: host.remote.clone(),
+            inner: TransportConnector::new(transport_for(host), host.clients, stamp::now),
+        }
+    }
+}
+
+impl Connector for HostConnector {
+    fn open(&self, config: &Config, creds: &dyn CredentialStore) -> Result<service::Opened> {
+        if let Some(remote) = &self.remote {
+            let service = Service::from_server(&config.server)?;
+            let account = match service {
+                Service::Nextcloud => crate::creds::account(&config.server, &config.user)?,
+                _ => service::token_account(service, &config.user)?,
+            };
+            let _ = creds.get(&account)?.ok_or(Error::NotSetUp)?;
+            return Ok(service::Opened {
+                remote: Box::new(SharedRemote(remote.clone())),
+                tokens: None,
+            });
+        }
+        self.inner.open(config, creds)
+    }
+
+    fn open_mirror(
+        &self,
+        primary: &Config,
+        mirror: &MirrorConfig,
+        creds: &dyn CredentialStore,
+    ) -> Result<service::Opened> {
+        if self.remote.is_some() {
+            let synthetic = Config {
+                format: crate::local::FORMAT,
+                server: mirror.server.clone(),
+                user: mirror.user.clone(),
+                root: primary.root.clone(),
+                device: primary.device.clone(),
+            };
+            return self.open(&synthetic, creds);
+        }
+        self.inner.open_mirror(primary, mirror, creds)
+    }
+}
+
+/// JSON prompt bridge speaking ACNH-Universal's `BridgePrompt` protocol over a C callback.
+struct BridgePrompt {
+    ask: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char,
+    user_data: *mut c_void,
+    pause: std::time::Duration,
+}
+
+impl BridgePrompt {
+    fn new(
+        ask: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char,
+        user_data: *mut c_void,
+    ) -> Self {
+        Self {
+            ask,
+            user_data,
+            pause: std::time::Duration::from_millis(20),
+        }
+    }
+
+    fn answer(&self, request: &serde_json::Value) -> Option<Zeroizing<String>> {
+        let encoded = CString::new(request.to_string().replace('\0', "")).ok()?;
+        // SAFETY: `encoded` is NUL-terminated and valid for the duration of the call. Any non-null
+        // pointer returned by `self.ask` was allocated by the host with `malloc`/`strdup`; we read
+        // it, wipe its bytes through a volatile write (K8), and release it with `free`.
+        let raw = unsafe { (self.ask)(self.user_data, encoded.as_ptr()) };
+        if raw.is_null() {
+            return None;
+        }
+        let reply = unsafe {
+            let bytes = CStr::from_ptr(raw).to_bytes();
+            let text = Zeroizing::new(String::from_utf8_lossy(bytes).into_owned());
+            for i in 0..bytes.len() {
+                std::ptr::write_volatile(raw.add(i), 0);
+            }
+            free(raw.cast::<c_void>());
+            text
+        };
+        if reply.trim().is_empty() {
+            return None;
+        }
+        let parsed: serde_json::Value = serde_json::from_str(&reply).ok()?;
+        parsed
+            .get("answer")
+            .and_then(serde_json::Value::as_str)
+            .map(|value| Zeroizing::new(value.to_string()))
+    }
+
+    fn pause_once(&self) {
+        if !self.pause.is_zero() {
+            std::thread::sleep(self.pause);
+        }
+    }
+}
+
+/// `2026-11-18 07:15 UTC` from Unix seconds (civil-from-days, matching ACNH `describe_card`).
+fn utc_minutes(unix: u64) -> String {
+    let days = (unix / 86_400) as i64;
+    let rest = unix % 86_400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02} UTC",
+        rest / 3_600,
+        rest % 3_600 / 60
+    )
+}
+
+/// Format one conflict side as ACNH `describe_card` shows it: `<device>, saved <UTC>, <played>`.
+fn describe_side(side: Option<&api::Side>, card: Option<&crate::card::Card>) -> String {
+    let device = side
+        .map(|s| s.device.as_str())
+        .filter(|d| !d.is_empty())
+        .or_else(|| card.map(|c| c.device.as_str()).filter(|d| !d.is_empty()))
+        .unwrap_or("unknown device");
+    let raw_time = side
+        .map(|s| s.time.as_str())
+        .filter(|t| !t.is_empty())
+        .or_else(|| card.map(|c| c.time.as_str()).filter(|t| !t.is_empty()));
+    let saved = raw_time
+        .and_then(crate::stamp::parse_rfc3339)
+        .map(utc_minutes)
+        .unwrap_or_else(|| utc_minutes(0));
+    let play_seconds = card.and_then(|c| c.playtime_secs).unwrap_or(0);
+    let played = if play_seconds == 0 {
+        "play time unknown".to_string()
+    } else {
+        let hours = play_seconds / 3_600;
+        let minutes = (play_seconds % 3_600) / 60;
+        format!("played {hours} h {minutes} min")
+    };
+    format!("{device}, saved {saved}, {played}")
+}
+
+impl Prompt for BridgePrompt {
+    fn sign_in(&self, form: &SignInForm) -> SignInAnswer {
+        // Requests never hold a secret, the account's user name, or a path (#514).
+        let request = serde_json::json!({
+            "kind": "sign_in",
+            "again": !form.allow_not_now,
+            "allow_not_now": form.allow_not_now,
+            "message": form.message,
+        });
+        match self.answer(&request).as_deref().map(String::as_str) {
+            Some("signed_in") => SignInAnswer::SignedIn,
+            Some("not_now") if form.allow_not_now => SignInAnswer::NotNow,
+            Some("cancel") => SignInAnswer::Cancel,
+            _ => {
+                self.pause_once();
+                SignInAnswer::Cancel
+            }
+        }
+    }
+
+    fn conflict(&self, conflict: &Conflict) -> Resolve {
+        let request = serde_json::json!({
+            "kind": "conflict",
+            "server": describe_side(conflict.server.as_ref(), conflict.server_card.as_ref()),
+            "local": describe_side(conflict.local.as_ref(), conflict.local_card.as_ref()),
+        });
+        let mut delay = self.pause;
+        let max_delay = std::time::Duration::from_millis(250);
+        // Which save to keep is the player's choice alone: ask again until one is picked.
+        loop {
+            match self.answer(&request).as_deref().map(String::as_str) {
+                Some("server") => return Resolve::KeepServer,
+                Some("local") => return Resolve::KeepLocal,
+                _ => {
+                    if !delay.is_zero() {
+                        std::thread::sleep(delay);
+                        delay = (delay * 2).min(max_delay);
+                    }
+                }
+            }
+        }
+    }
+
+    fn held(&self, device: &str, since: &str) -> HeldAnswer {
+        let request = serde_json::json!({
+            "kind": "held",
+            "device": device,
+            "since": since,
+        });
+        match self.answer(&request).as_deref().map(String::as_str) {
+            Some("play_anyway") => HeldAnswer::PlayAnyway,
+            Some("check_again") => HeldAnswer::CheckAgain,
+            _ => {
+                self.pause_once();
+                HeldAnswer::CheckAgain
+            }
+        }
+    }
+
+    fn blocked(&self, why: &Blocked) -> BlockedAnswer {
+        let (why_key, message, can_turn_off) = match why {
+            Blocked::Offline => ("offline", None, false),
+            Blocked::Error(message) => ("error", Some(message.as_str()), true),
+            Blocked::SignInCancelled => ("sign_in_cancelled", None, true),
+        };
+        let request = serde_json::json!({
+            "kind": "blocked",
+            "why": why_key,
+            "message": message,
+            "can_turn_off": can_turn_off,
+        });
+        match self.answer(&request).as_deref().map(String::as_str) {
+            Some("retry") => BlockedAnswer::Retry,
+            Some("sign_in_again") if *why == Blocked::SignInCancelled => BlockedAnswer::SignInAgain,
+            Some("turn_off") if can_turn_off => BlockedAnswer::TurnOff,
+            _ => {
+                self.pause_once();
+                BlockedAnswer::Retry
+            }
+        }
+    }
+}
+
+/// Prompt used by non-interactive in-game session calls (`background`, `resume`, `sync_now`,
+/// `status`), which never open a modal prompt.
+struct SilentPrompt;
+
+impl Prompt for SilentPrompt {
+    fn sign_in(&self, _: &SignInForm) -> SignInAnswer {
+        SignInAnswer::Cancel
+    }
+
+    fn conflict(&self, _: &Conflict) -> Resolve {
+        Resolve::KeepLocal
+    }
+
+    fn held(&self, _: &str, _: &str) -> HeldAnswer {
+        HeldAnswer::CheckAgain
+    }
+
+    fn blocked(&self, _: &Blocked) -> BlockedAnswer {
+        BlockedAnswer::Retry
+    }
+}
+
+fn parse_session_game(
+    host: &Host,
+    store: &LocalStore,
+    manifest_json: &str,
+    saves_dir: &str,
+    remember: bool,
+) -> Result<Game> {
+    if saves_dir.trim().is_empty() {
+        return Err(Error::Usage("saves_dir must not be empty".into()));
+    }
+    let manifest = Manifest::from_json(manifest_json)?;
+    let base_id = manifest
+        .id
+        .rsplit_once("-slot-")
+        .filter(|(_, slot)| (1..=10).any(|n| *slot == n.to_string()))
+        .map(|(base, _)| base)
+        .unwrap_or(&manifest.id);
+    if base_id != manifest.id && crate::threeds::layout::is_title_game(base_id) {
+        return Err(Error::Usage(format!(
+            "a 3DS game has no slots: '{base_id}' is one title and one relay game"
+        )));
+    }
+    let saves_path = PathBuf::from(saves_dir);
+    if remember {
+        stage_manifest(host, manifest_json)?;
+        store.save_game(&GameRecord {
+            manifest: manifest.clone(),
+            saves_dir: Some(saves_path.clone()),
+        })?;
+    }
+    Ok(Game {
+        manifest,
+        saves_dir: saves_path,
+    })
+}
+
+fn sync_now_name(outcome: SyncNow) -> &'static str {
+    match outcome {
+        SyncNow::Synced => "synced",
+        SyncNow::NothingNew => "nothing_new",
+        SyncNow::Newer => "newer",
+        SyncNow::TakenOver => "taken_over",
+        SyncNow::Off => "off",
+        SyncNow::SignedOut => "signed_out",
+        SyncNow::Offline => "offline",
+        SyncNow::Error => "error",
+    }
+}
+
+fn sync_now_name_from_code(code: i32) -> &'static str {
+    match code {
+        -1 => "running",
+        0 => "none",
+        1 => "synced",
+        2 => "nothing_new",
+        3 => "newer",
+        4 => "taken_over",
+        5 => "off",
+        6 => "signed_out",
+        7 => "offline",
+        _ => "error",
+    }
+}
+
+fn sync_ready_name(ready: SyncReady) -> &'static str {
+    match ready {
+        SyncReady::Ready => "ready",
+        SyncReady::Off => "off",
+        SyncReady::StartedOff => "started_off",
+        SyncReady::Busy => "busy",
+        SyncReady::SignedOut => "signed_out",
+        SyncReady::NotBooted => "not_booted",
+    }
+}
+
+fn rewrite_after_game_envelope(line: String) -> Result<(String, bool)> {
+    let mut envelope: serde_json::Value =
+        serde_json::from_str(&line).map_err(|_| Error::Io("push returned invalid JSON".into()))?;
+    if let Some(obj) = envelope.as_object_mut() {
+        obj.insert(
+            "command".into(),
+            serde_json::Value::String("session-after-game".into()),
+        );
+    }
+    let mut synced = false;
+    if envelope.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
+        let data = envelope
+            .get_mut("data")
+            .and_then(serde_json::Value::as_object_mut)
+            .ok_or_else(|| Error::Io("push envelope data is not an object".into()))?;
+        synced = matches!(
+            data.get("action").and_then(serde_json::Value::as_str),
+            Some("pushed" | "noop" | "adopted")
+        );
+        data.insert("state".into(), serde_json::Value::String("done".into()));
+    }
+    let out = serde_json::to_string(&envelope)
+        .map_err(|_| Error::Io("cannot serialize session-after-game envelope".into()))?;
+    Ok((out, synced))
+}
+
+/// Run the before-Play session controller (`session::Controller::before_play`, #514) for
+/// `manifest_json`'s game in `saves_dir`, driving all user prompts (`sign_in`, `conflict`,
+/// `held`, `blocked`) through `ask(user_data, request_json)`.
+///
+/// Blocks on the caller's worker thread until the game may start (`data.start` is `"synced"` or
+/// `"sync_off"`). `ask` must allocate its returned UTF-8 JSON string (`{"answer":"..."}`) with
+/// `malloc`/`strdup` (or return null); save-relay wipes and frees it with `free`.
+///
+/// # Safety
+/// `manifest_json` and `saves_dir` must be NUL-terminated UTF-8 strings; `ask` must be non-null
+/// and follow the header's `CALLBACKS RETURN NORMALLY` rule.
+#[no_mangle]
+pub unsafe extern "C" fn save_relay_session_before_game(
+    manifest_json: *const c_char,
+    saves_dir: *const c_char,
+    ask: SaveRelayAskFn,
+    user_data: *mut c_void,
+) -> *mut c_char {
+    guard("session-before-game", || {
+        let host = host()?;
+        let manifest_json = text(manifest_json, "manifest_json")?;
+        let saves_dir = text(saves_dir, "saves_dir")?;
+        let ask_fn = ask.ok_or_else(|| Error::Usage("ask callback is null".into()))?;
+        let store = LocalStore::new(AppDirs::from_vars(&host.vars));
+        let game = parse_session_game(&host, &store, manifest_json, saves_dir, true)?;
+        let session = host.session_for(&game.manifest.id);
+        let _active = ActiveSyncGuard::enter(&session);
+        let creds = HostCreds(host.clone());
+        let connector = HostConnector::new(&host);
+        let prompt = BridgePrompt::new(ask_fn, user_data);
+        let controller = Controller {
+            game: &game,
+            store: &store,
+            creds: &creds,
+            connector: &connector,
+            prompt: &prompt,
+            clock: stamp::now,
+            log: Box::new(|_| {}),
+        };
+        let start = controller.before_play();
+        session.record_start(start, stamp::now());
+        let start_name = match start {
+            Start::Synced => "synced",
+            Start::SyncOff => "sync_off",
+        };
+        Ok(api::success(
+            "session-before-game",
+            &serde_json::json!({
+                "game": game.manifest.id,
+                "start": start_name,
+                "synced": start == Start::Synced,
+            }),
+        ))
+    })
+}
+
+/// Run the session's final push when the game quits or the activity is destroyed (#514), reusing
+/// `session::run_bounded` (no second competing `Bounded` slot).
+///
+/// - Before `save_relay_session_before_game` has run (and with no final push in flight): does
+///   nothing and answers `data.state = "not_booted"`.
+/// - When the session started with save sync off: resets the play state without pushing and
+///   answers `data.state = "sync_off"`.
+/// - Otherwise raises `push_waiting` synchronously before spawning the final-push worker, resets
+///   the play state, clears `mark_waiting`, and waits up to `timeout_ms` (when `timeout_ms == 0`,
+///   waits until the push completes; on Android `onDestroy`, pass ~`3000`). Answers `data.state`
+///   of `"done"` (with the `SyncReport` fields), `"late"`, or `"taken"`.
+///
+/// # Safety
+/// `manifest_json` and `saves_dir` must be NUL-terminated UTF-8 strings.
+#[no_mangle]
+pub unsafe extern "C" fn save_relay_session_after_game(
+    manifest_json: *const c_char,
+    saves_dir: *const c_char,
+    timeout_ms: u32,
+) -> *mut c_char {
+    guard("session-after-game", || {
+        let host = host()?;
+        let manifest_json = text(manifest_json, "manifest_json")?;
+        let saves_dir = text(saves_dir, "saves_dir")?;
+        let store = LocalStore::new(AppDirs::from_vars(&host.vars));
+        let game = parse_session_game(&host, &store, manifest_json, saves_dir, false)?;
+        let game_id = game.manifest.id.clone();
+        let session = host.session_for(&game_id);
+        let play = session.current_play();
+        if !play.booted() && !session.final_push_in_flight.load(Ordering::SeqCst) {
+            return Ok(api::success(
+                "session-after-game",
+                &serde_json::json!({
+                    "game": game_id,
+                    "state": "not_booted",
+                    "message": "the game has not started yet",
+                }),
+            ));
+        }
+        if play.booted() && !play.pulled() {
+            session.reset_play();
+            return Ok(api::success(
+                "session-after-game",
+                &serde_json::json!({
+                    "game": game_id,
+                    "state": "sync_off",
+                    "message": "this game started with save sync off",
+                }),
+            ));
+        }
+        let staged_path = AppDirs::from_vars(&host.vars)
+            .data
+            .join("ffi")
+            .join(format!("{game_id}.manifest.json"));
+        let args = vec![
+            "push".to_string(),
+            game_id.clone(),
+            "--manifest".into(),
+            staged_path.to_string_lossy().into_owned(),
+            "--saves-dir".into(),
+            saves_dir.to_string(),
+            "--json".into(),
+        ];
+        cli::parse(&args)?;
+        let bound = if timeout_ms == 0 {
+            std::time::Duration::from_secs(86_400)
+        } else {
+            std::time::Duration::from_millis(timeout_ms.into())
+        };
+        let prepare_host = host.clone();
+        let prepare_game_id = game_id.clone();
+        let prepare_session = session.clone();
+        let work_host = host.clone();
+        let work_session = session.clone();
+        match session::run_bounded(
+            bound,
+            || {
+                stage_manifest(&prepare_host, manifest_json)?;
+                let prepare_store = LocalStore::new(AppDirs::from_vars(&prepare_host.vars));
+                prepare_store.save_game(&GameRecord {
+                    manifest: game.manifest.clone(),
+                    saves_dir: Some(game.saves_dir.clone()),
+                })?;
+                let _ = prepare_store.clear_mark_waiting(&prepare_game_id);
+                if prepare_store.load_config().ok().flatten().is_some() {
+                    let _ = prepare_store.mark_push_waiting(&prepare_game_id, stamp::now());
+                }
+                prepare_session
+                    .final_push_in_flight
+                    .store(true, Ordering::SeqCst);
+                prepare_session.reset_play();
+                Ok(())
+            },
+            move || {
+                let _flight = FinalPushInFlightGuard(work_session.clone());
+                let _active = ActiveSyncGuard::enter(&work_session);
+                let line = run_json_with_host("push", work_host, args, None)?;
+                let (rewritten, synced) = rewrite_after_game_envelope(line)?;
+                if synced {
+                    work_session
+                        .last_synced
+                        .store(stamp::now(), Ordering::SeqCst);
+                }
+                Ok(rewritten)
+            },
+        )? {
+            session::Bounded::Done(line) => Ok(line),
+            session::Bounded::Late => Ok(api::success(
+                "session-after-game",
+                &serde_json::json!({
+                    "game": game_id,
+                    "state": "late",
+                    "message": format!(
+                        "the push did not finish within {timeout_ms} ms; it goes on while the app runs, and the saves stay marked waiting for the next start"
+                    ),
+                }),
+            )),
+            session::Bounded::Taken => Ok(api::success(
+                "session-after-game",
+                &serde_json::json!({
+                    "game": game_id,
+                    "state": "taken",
+                    "message": "a final push is already running",
+                }),
+            )),
+        }
+    })
+}
+
+/// Checkpoint push when the app moves to the background (`onPause`), keeping this device's
+/// open-elsewhere mark and play session (#514). Runs synchronously on the calling worker thread
+/// with no second timeout bound, never pulls under a running game, and does nothing before
+/// `save_relay_session_before_game` or when the session started with save sync off.
+///
+/// # Safety
+/// `manifest_json` and `saves_dir` must be NUL-terminated UTF-8 strings.
+#[no_mangle]
+pub unsafe extern "C" fn save_relay_session_background(
+    manifest_json: *const c_char,
+    saves_dir: *const c_char,
+) -> *mut c_char {
+    guard("session-background", || {
+        let host = host()?;
+        let manifest_json = text(manifest_json, "manifest_json")?;
+        let saves_dir = text(saves_dir, "saves_dir")?;
+        let store = LocalStore::new(AppDirs::from_vars(&host.vars));
+        let game = parse_session_game(&host, &store, manifest_json, saves_dir, false)?;
+        let session = host.session_for(&game.manifest.id);
+        let play = session.current_play();
+        let _active = ActiveSyncGuard::enter(&session);
+        let creds = HostCreds(host.clone());
+        let connector = HostConnector::new(&host);
+        let prompt = SilentPrompt;
+        let controller = Controller {
+            game: &game,
+            store: &store,
+            creds: &creds,
+            connector: &connector,
+            prompt: &prompt,
+            clock: stamp::now,
+            log: Box::new(|_| {}),
+        };
+        let outcome = controller.sync_now(&play);
+        if matches!(
+            outcome,
+            SyncNow::Synced | SyncNow::NothingNew | SyncNow::TakenOver
+        ) && play.booted()
+            && play.pulled()
+        {
+            session.last_synced.store(stamp::now(), Ordering::SeqCst);
+        }
+        Ok(api::success(
+            "session-background",
+            &serde_json::json!({
+                "game": game.manifest.id,
+                "outcome": sync_now_name(outcome),
+                "code": outcome.code(),
+            }),
+        ))
+    })
+}
+
+/// Retry writing this device's open-elsewhere mark when the app returns to the foreground
+/// (`onResume`), if a prior background checkpoint left `mark_waiting` set (#514). Touches no
+/// network when `mark_waiting` is false or when the game started with save sync off.
+///
+/// # Safety
+/// `manifest_json` and `saves_dir` must be NUL-terminated UTF-8 strings.
+#[no_mangle]
+pub unsafe extern "C" fn save_relay_session_resume(
+    manifest_json: *const c_char,
+    saves_dir: *const c_char,
+) -> *mut c_char {
+    guard("session-resume", || {
+        let host = host()?;
+        let manifest_json = text(manifest_json, "manifest_json")?;
+        let saves_dir = text(saves_dir, "saves_dir")?;
+        let store = LocalStore::new(AppDirs::from_vars(&host.vars));
+        let game = parse_session_game(&host, &store, manifest_json, saves_dir, false)?;
+        let session = host.session_for(&game.manifest.id);
+        let play = session.current_play();
+        let was_waiting = store.mark_waiting(&game.manifest.id);
+        let attempted = play.booted() && play.pulled() && was_waiting;
+        let _active = ActiveSyncGuard::enter(&session);
+        let creds = HostCreds(host.clone());
+        let connector = HostConnector::new(&host);
+        let prompt = SilentPrompt;
+        let controller = Controller {
+            game: &game,
+            store: &store,
+            creds: &creds,
+            connector: &connector,
+            prompt: &prompt,
+            clock: stamp::now,
+            log: Box::new(|_| {}),
+        };
+        controller.resume(&play);
+        Ok(api::success(
+            "session-resume",
+            &serde_json::json!({
+                "game": game.manifest.id,
+                "booted": play.booted(),
+                "attempted": attempted,
+                "mark_waiting": store.mark_waiting(&game.manifest.id),
+            }),
+        ))
+    })
+}
+
+/// Start an on-demand in-game checkpoint push ("Sync now", #514) on `SyncNowSlot`'s worker thread
+/// and return at once. `data.started` is `false` when one is already running (never queued); poll
+/// `save_relay_session_status` for `data.outcome` / `data.outcome_code`.
+///
+/// # Safety
+/// `manifest_json` and `saves_dir` must be NUL-terminated UTF-8 strings.
+#[no_mangle]
+pub unsafe extern "C" fn save_relay_session_sync_now(
+    manifest_json: *const c_char,
+    saves_dir: *const c_char,
+) -> *mut c_char {
+    guard("session-sync-now", || {
+        let host = host()?;
+        let manifest_json = text(manifest_json, "manifest_json")?;
+        let saves_dir = text(saves_dir, "saves_dir")?;
+        let store = LocalStore::new(AppDirs::from_vars(&host.vars));
+        let game = parse_session_game(&host, &store, manifest_json, saves_dir, false)?;
+        let game_id = game.manifest.id.clone();
+        let session = host.session_for(&game_id);
+        let play = session.current_play();
+        let worker_host = host.clone();
+        let worker_session = session.clone();
+        let started = SYNC_NOW.start(move || {
+            let _active = ActiveSyncGuard::enter(&worker_session);
+            let worker_store = LocalStore::new(AppDirs::from_vars(&worker_host.vars));
+            let creds = HostCreds(worker_host.clone());
+            let connector = HostConnector::new(&worker_host);
+            let prompt = SilentPrompt;
+            let controller = Controller {
+                game: &game,
+                store: &worker_store,
+                creds: &creds,
+                connector: &connector,
+                prompt: &prompt,
+                clock: stamp::now,
+                log: Box::new(|_| {}),
+            };
+            let outcome = controller.sync_now(&play);
+            if matches!(
+                outcome,
+                SyncNow::Synced | SyncNow::NothingNew | SyncNow::TakenOver
+            ) && play.booted()
+                && play.pulled()
+            {
+                worker_session
+                    .last_synced
+                    .store(stamp::now(), Ordering::SeqCst);
+            }
+            outcome
+        });
+        if started {
+            session.seen_sync_now.store(true, Ordering::SeqCst);
+        }
+        Ok(api::success(
+            "session-sync-now",
+            &serde_json::json!({
+                "game": game_id,
+                "started": started,
+            }),
+        ))
+    })
+}
+
+/// Offline session status for a game (#514): reads only the local config and credential store
+/// (never the network), returning Sync now readiness (`ready`, `ready_code`), the last Sync now
+/// result (`outcome`, `outcome_code`), `booted`, `pulled`, `restored_ready`, `push_waiting`,
+/// `mark_waiting`, `last_synced`, and the configured `service` / `service_label`.
+///
+/// # Safety
+/// `manifest_json` and `saves_dir` must be NUL-terminated UTF-8 strings.
+#[no_mangle]
+pub unsafe extern "C" fn save_relay_session_status(
+    manifest_json: *const c_char,
+    saves_dir: *const c_char,
+) -> *mut c_char {
+    guard("session-status", || {
+        let host = host()?;
+        let manifest_json = text(manifest_json, "manifest_json")?;
+        let saves_dir = text(saves_dir, "saves_dir")?;
+        let store = LocalStore::new(AppDirs::from_vars(&host.vars));
+        let game = parse_session_game(&host, &store, manifest_json, saves_dir, false)?;
+        let session = host.session_for(&game.manifest.id);
+        let play = session.current_play();
+        let busy = SYNC_NOW.running()
+            || session.active_syncs.load(Ordering::SeqCst) > 0
+            || session.final_push_in_flight.load(Ordering::SeqCst);
+        let creds = HostCreds(host.clone());
+        let connector = HostConnector::new(&host);
+        let prompt = SilentPrompt;
+        let controller = Controller {
+            game: &game,
+            store: &store,
+            creds: &creds,
+            connector: &connector,
+            prompt: &prompt,
+            clock: stamp::now,
+            log: Box::new(|_| {}),
+        };
+        let ready = controller.sync_now_ready(&play, busy);
+        let restored_ready = controller.restored_into_game(&play);
+        let outcome_code = if SYNC_NOW.running() {
+            -1
+        } else if session.seen_sync_now.load(Ordering::SeqCst) {
+            SYNC_NOW.poll()
+        } else {
+            0
+        };
+        let configured_service = store
+            .load_config()
+            .ok()
+            .flatten()
+            .and_then(|cfg| Service::from_server(&cfg.server).ok());
+        Ok(api::success(
+            "session-status",
+            &serde_json::json!({
+                "game": game.manifest.id,
+                "ready": sync_ready_name(ready),
+                "ready_code": ready.code(),
+                "outcome": sync_now_name_from_code(outcome_code),
+                "outcome_code": outcome_code,
+                "booted": play.booted(),
+                "pulled": play.pulled(),
+                "final_push_running": session.final_push_in_flight.load(Ordering::SeqCst),
+                "restored_ready": restored_ready,
+                "push_waiting": store.push_waiting(&game.manifest.id),
+                "mark_waiting": store.mark_waiting(&game.manifest.id),
+                "last_synced": session.last_synced.load(Ordering::SeqCst),
+                "service": configured_service.map(Service::key),
+                "service_label": configured_service.map(Service::label),
+            }),
+        ))
+    })
+}
+
 /// What the one-download-at-a-time slot holds. Claiming, cancelling, cleaning up and replacing
 /// the host all happen under this one lock, so none of them can interleave with another.
 struct DownloadSlot {
@@ -2065,6 +3007,7 @@ mod range_sink_tests {
             remote: None,
             transport: None,
             clients: ClientSet::shipped(),
+            sessions: Mutex::new(BTreeMap::new()),
         });
         crate::webdav::WebDav::new(
             "https://cloud.example.test/remote.php/dav/files/player",
@@ -2111,5 +3054,126 @@ mod range_sink_tests {
             lines.as_str(),
             format!("Authorization: {token}\nContent-Type: application/json\n\0")
         );
+    }
+}
+
+#[cfg(test)]
+mod bridge_prompt_tests {
+    use super::*;
+
+    extern "C" {
+        fn malloc(size: usize) -> *mut c_void;
+    }
+
+    struct ScriptedAsk {
+        requests: Vec<serde_json::Value>,
+        replies: std::collections::VecDeque<Option<String>>,
+    }
+
+    unsafe extern "C" fn scripted_ask_cb(
+        user_data: *mut c_void,
+        request_json: *const c_char,
+    ) -> *mut c_char {
+        let state = &mut *(user_data as *mut ScriptedAsk);
+        let req_str = CStr::from_ptr(request_json).to_str().unwrap();
+        state
+            .requests
+            .push(serde_json::from_str(req_str).expect("valid prompt JSON"));
+        let Some(Some(reply)) = state.replies.pop_front() else {
+            return std::ptr::null_mut();
+        };
+        let bytes = reply.as_bytes();
+        let buf = malloc(bytes.len() + 1).cast::<u8>();
+        assert!(!buf.is_null());
+        if !bytes.is_empty() {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len());
+        }
+        *buf.add(bytes.len()) = 0;
+        buf.cast::<c_char>()
+    }
+
+    #[test]
+    fn bridge_prompt_round_trips_all_four_kinds_and_frees_malloc_replies() {
+        let mut state = ScriptedAsk {
+            requests: Vec::new(),
+            replies: std::collections::VecDeque::from([
+                Some(r#"{"answer":"signed_in"}"#.to_string()),
+                None,
+                Some(String::new()),
+                Some("not-json".to_string()),
+                Some(r#"{"answer":"unknown"}"#.to_string()),
+                Some(r#"{"answer":"server"}"#.to_string()),
+                Some(r#"{"answer":"play_anyway"}"#.to_string()),
+                Some(r#"{"answer":"turn_off"}"#.to_string()),
+                Some(r#"{"answer":"turn_off"}"#.to_string()),
+            ]),
+        };
+        let prompt = BridgePrompt {
+            ask: scripted_ask_cb,
+            user_data: (&mut state as *mut ScriptedAsk).cast::<c_void>(),
+            pause: std::time::Duration::ZERO,
+        };
+
+        let form = SignInForm {
+            service: Some(Service::Dropbox),
+            server: "dropbox".into(),
+            user: "alice".into(),
+            allow_not_now: false,
+            message: Some("Dropbox refused this device's sign-in.".into()),
+        };
+        assert_eq!(prompt.sign_in(&form), SignInAnswer::SignedIn);
+
+        let conflict = Conflict {
+            server: Some(api::Side {
+                device: "deck".into(),
+                time: "2026-12-12T01:00:00Z".into(),
+                revision: Some(2),
+            }),
+            local: Some(api::Side {
+                device: "phone".into(),
+                time: "2026-12-12T02:00:00Z".into(),
+                revision: Some(1),
+            }),
+            server_card: None,
+            local_card: None,
+        };
+        // Four invalid/missing replies re-ask until `"server"` is picked.
+        assert_eq!(prompt.conflict(&conflict), Resolve::KeepServer);
+
+        assert_eq!(
+            prompt.held("deck", "2026-12-12T01:00:00Z"),
+            HeldAnswer::PlayAnyway
+        );
+
+        // Offline never permits turn_off, even if the host replies `"turn_off"`.
+        assert_eq!(prompt.blocked(&Blocked::Offline), BlockedAnswer::Retry);
+        assert_eq!(
+            prompt.blocked(&Blocked::Error("boom".into())),
+            BlockedAnswer::TurnOff
+        );
+
+        assert_eq!(state.requests.len(), 9);
+        assert_eq!(state.requests[0]["kind"], "sign_in");
+        assert_eq!(state.requests[0]["again"], true);
+        assert_eq!(state.requests[0]["allow_not_now"], false);
+        assert_eq!(state.requests[0].as_object().unwrap().len(), 4);
+        assert!(!state.requests[0].to_string().contains("alice"));
+        assert_eq!(state.requests[1]["kind"], "conflict");
+        assert_eq!(state.requests[1].as_object().unwrap().len(), 3);
+        assert_eq!(
+            state.requests[1]["server"],
+            "deck, saved 2026-12-12 01:00 UTC, play time unknown"
+        );
+        assert_eq!(
+            state.requests[1]["local"],
+            "phone, saved 2026-12-12 02:00 UTC, play time unknown"
+        );
+        assert_eq!(state.requests[6]["kind"], "held");
+        assert_eq!(state.requests[6]["device"], "deck");
+        assert_eq!(state.requests[7]["kind"], "blocked");
+        assert_eq!(state.requests[7]["why"], "offline");
+        assert_eq!(state.requests[7]["can_turn_off"], false);
+        assert_eq!(state.requests[8]["why"], "error");
+        assert_eq!(state.requests[8]["can_turn_off"], true);
     }
 }
