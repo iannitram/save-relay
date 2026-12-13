@@ -61,24 +61,45 @@ fn camel(snake: &str) -> String {
         .collect()
 }
 
+/// Phone save-sync session controller C exports (#514): wrapped on Android by
+/// `SaveRelaySession.kt` and `save_relay_jni.c` (#519); the iOS Swift session lifecycle wrapper
+/// is tracked under #494 (after 1.0).
+const SWIFT_SESSION_EXEMPTIONS: &[&str] = &[
+    "save_relay_session_after_game",
+    "save_relay_session_background",
+    "save_relay_session_before_game",
+    "save_relay_session_resume",
+    "save_relay_session_status",
+    "save_relay_session_sync_now",
+];
+
 #[test]
 fn every_exported_function_is_called_by_the_jni_shim_and_the_swift_wrapper() {
     let jni = read("bindings/android/src/main/cpp/save_relay_jni.c");
     let swift = read("bindings/ios/SaveRelay.swift");
     let names = header_functions();
-    assert!(names.len() >= 19, "{names:?}");
+    assert!(names.len() >= 25, "{names:?}");
+    for exempted in SWIFT_SESSION_EXEMPTIONS {
+        assert!(
+            names.iter().any(|n| n == exempted),
+            "stale Swift exemption {exempted}"
+        );
+    }
     // The sink function is used inside the http callbacks; `free` inside `take`.
     for name in &names {
         let call = format!("{name}(");
         assert!(jni.contains(&call), "save_relay_jni.c never calls {name}");
+        if SWIFT_SESSION_EXEMPTIONS.contains(&name.as_str()) {
+            continue;
+        }
         assert!(swift.contains(&call), "SaveRelay.swift never calls {name}");
     }
 }
 
-/// `Java_org_saverelay_SaveRelay_<name>` -> number of Java parameters (those after env, thiz).
-fn jni_natives(jni: &str) -> BTreeMap<String, usize> {
+/// `<prefix><name>` -> number of Java parameters (those after env, thiz/clazz).
+fn jni_natives_for(jni: &str, prefix: &str) -> BTreeMap<String, usize> {
     let mut found = BTreeMap::new();
-    for part in jni.split("Java_org_saverelay_SaveRelay_").skip(1) {
+    for part in jni.split(prefix).skip(1) {
         let name: String = part
             .chars()
             .take_while(|c| c.is_ascii_alphanumeric())
@@ -103,11 +124,19 @@ fn kotlin_externals(kotlin: &str) -> BTreeMap<String, usize> {
 
 #[test]
 fn the_jni_shim_and_the_kotlin_externals_declare_the_same_natives() {
-    let jni = jni_natives(&read("bindings/android/src/main/cpp/save_relay_jni.c"));
+    let raw_jni = read("bindings/android/src/main/cpp/save_relay_jni.c");
+    let jni = jni_natives_for(&raw_jni, "Java_org_saverelay_SaveRelay_");
     let kotlin = kotlin_externals(&read(
         "bindings/android/src/main/kotlin/org/saverelay/SaveRelay.kt",
     ));
     assert_eq!(jni, kotlin);
+
+    let session_jni = jni_natives_for(&raw_jni, "Java_org_saverelay_SaveRelaySession_");
+    let session_kotlin = kotlin_externals(&read(
+        "bindings/android/src/main/kotlin/org/saverelay/SaveRelaySession.kt",
+    ));
+    assert_eq!(session_jni.len(), 6, "{session_jni:?}");
+    assert_eq!(session_jni, session_kotlin);
 }
 
 #[test]
@@ -411,8 +440,12 @@ fn every_exported_function_has_a_native_a_kotlin_wrapper_and_a_swift_wrapper() {
     let kotlin = without_comments(&read(
         "bindings/android/src/main/kotlin/org/saverelay/SaveRelay.kt",
     ));
+    let session_kotlin = without_comments(&read(
+        "bindings/android/src/main/kotlin/org/saverelay/SaveRelaySession.kt",
+    ));
     let swift = without_comments(&read("bindings/ios/SaveRelay.swift"));
     let natives = kotlin_externals(&kotlin);
+    let session_natives = kotlin_externals(&session_kotlin);
     let names = header_functions();
     assert!(names.len() >= 17, "{names:?}");
     let swift_class = swift
@@ -434,6 +467,33 @@ fn every_exported_function_has_a_native_a_kotlin_wrapper_and_a_swift_wrapper() {
             let c = camel(wrapped);
             format!("native{}{}", c[..1].to_uppercase(), &c[1..])
         };
+        if wrapped.starts_with("session_") {
+            assert!(
+                SWIFT_SESSION_EXEMPTIONS.contains(&name.as_str()),
+                "unexpected session export {name} missing from SWIFT_SESSION_EXEMPTIONS"
+            );
+            assert!(
+                session_natives.contains_key(&native),
+                "SaveRelaySession.kt lacks {native} for {name}"
+            );
+            let jni_name = format!("Java_org_saverelay_SaveRelaySession_{native}(");
+            let body = jni
+                .split(&jni_name)
+                .nth(1)
+                .unwrap_or_else(|| panic!("save_relay_jni.c lacks {jni_name}"))
+                .split("JNIEXPORT")
+                .next()
+                .unwrap();
+            assert!(
+                body.contains(&format!("{name}(")),
+                "{jni_name} never calls {name}"
+            );
+            assert!(
+                kotlin_calls_native(&session_kotlin, &native),
+                "SaveRelaySession.kt never calls {native} for {name}"
+            );
+            continue;
+        }
         assert!(
             natives.contains_key(&native),
             "Kotlin lacks {native} for {name}"
@@ -497,6 +557,29 @@ fn every_exported_function_has_a_native_a_kotlin_wrapper_and_a_swift_wrapper() {
             "Swift {swift_method} never calls {name}"
         );
     }
+
+    // SaveRelaySession (#519) exposes the documented Android lifecycle surface and ask bridge.
+    for method in [
+        "beforeGame",
+        "afterGame",
+        "onPause",
+        "onResume",
+        "onDestroy",
+        "syncNow",
+        "status",
+        "background",
+        "resume",
+        "answer",
+    ] {
+        assert!(
+            session_kotlin.contains(&format!("fun {method}(")),
+            "SaveRelaySession.kt lacks lifecycle/prompt method {method}"
+        );
+    }
+    assert!(
+        jni.contains(r#"GetMethodID(env, cls, "ask", "([B)[B")"#),
+        "save_relay_jni.c must look up JniSessionAskBridge.ask([B)[B"
+    );
 }
 
 #[test]
@@ -695,13 +778,20 @@ fn the_kotlin_wrapper_loads_the_default_library_lazily() {
         .trim_matches('"');
     assert_eq!(default_name, aar_lib);
 
+    let session_kt = without_comments(&read(
+        "bindings/android/src/main/kotlin/org/saverelay/SaveRelaySession.kt",
+    ));
     assert!(
-        !relay_kt.contains("loadLibrary"),
-        "SaveRelay.kt must not call loadLibrary directly"
+        !relay_kt.contains("loadLibrary") && !session_kt.contains("loadLibrary"),
+        "Kotlin wrappers must not call loadLibrary directly"
     );
     assert!(
         relay_kt.matches("SaveRelayLibrary.ensureLoaded()").count() >= 2,
         "SaveRelay.kt must call SaveRelayLibrary.ensureLoaded() in both init and interfaceVersion()"
+    );
+    assert!(
+        session_kt.contains("SaveRelayLibrary.ensureLoaded()"),
+        "SaveRelaySession.kt must call SaveRelayLibrary.ensureLoaded()"
     );
 }
 
@@ -753,23 +843,33 @@ fn the_jni_shim_uses_standard_utf8_byte_arrays_and_wipes_buffers_before_free() {
         "save_relay_jni.c must wipe envelope text before save_relay_free/free"
     );
 
-    // Every `private external fun` in SaveRelay.kt must marshal strings as ByteArray, not String.
-    for decl in relay_kt.split("private external fun ").skip(1) {
-        let signature = decl.split('\n').take(12).collect::<Vec<_>>().join(" ");
-        let sig_head = signature.split_once(')').unwrap().0;
+    let session_kt = without_comments(&read(
+        "bindings/android/src/main/kotlin/org/saverelay/SaveRelaySession.kt",
+    ));
+
+    // Every `private external fun` in SaveRelay.kt and SaveRelaySession.kt must marshal strings
+    // as ByteArray, not String.
+    for (file, kt) in [
+        ("SaveRelay.kt", &relay_kt),
+        ("SaveRelaySession.kt", &session_kt),
+    ] {
+        for decl in kt.split("private external fun ").skip(1) {
+            let signature = decl.split('\n').take(12).collect::<Vec<_>>().join(" ");
+            let sig_head = signature.split_once(')').unwrap().0;
+            assert!(
+                !contains_ident(sig_head, "String"),
+                "{file} external fun still passes String over JNI: {sig_head}"
+            );
+            let after_params = signature.split_once(')').unwrap().1;
+            let ret_line = after_params.lines().next().unwrap_or(after_params);
+            assert!(
+                !ret_line.trim_start().starts_with(": String"),
+                "{file} external fun still returns String over JNI: {signature}"
+            );
+        }
         assert!(
-            !contains_ident(sig_head, "String"),
-            "SaveRelay.kt external fun still passes String over JNI: {sig_head}"
-        );
-        let after_params = signature.split_once(')').unwrap().1;
-        let ret_line = after_params.lines().next().unwrap_or(after_params);
-        assert!(
-            !ret_line.trim_start().starts_with(": String"),
-            "SaveRelay.kt external fun still returns String over JNI: {signature}"
+            kt.contains("encodeToByteArray()") && kt.contains("decodeToString()"),
+            "{file} must encode/decode UTF-8 byte arrays across JNI"
         );
     }
-    assert!(
-        relay_kt.contains("encodeToByteArray()") && relay_kt.contains("decodeToString()"),
-        "SaveRelay.kt must encode/decode UTF-8 byte arrays across JNI"
-    );
 }

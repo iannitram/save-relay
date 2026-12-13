@@ -130,11 +130,11 @@ pub trait RequestHandler {
     /// Called whether or not `device` is already in `peers.json`, so an unpaired device can pair.
     fn pair(&mut self, stream: &mut dyn Stream, device: &str, target: HostOs) -> Result<()>;
 
-    /// Handle an [`Operation::Files`] request from paired `device` for `target`.
+    /// Handle an [`Operation::Files`] request from paired `peer` for `target`.
     ///
-    /// Only called after `device` is found in `peers.json` and the stream has been switched to
-    /// [`IO_TIMEOUT`](super::stream::IO_TIMEOUT).
-    fn files(&mut self, stream: &mut dyn Stream, device: &str, target: HostOs) -> Result<()>;
+    /// Only called after `peer` is found in `peers.json` with its key in the credential store and
+    /// the stream has been switched to [`IO_TIMEOUT`](super::stream::IO_TIMEOUT).
+    fn files(&mut self, stream: &mut dyn Stream, peer: &Peer, target: HostOs) -> Result<()>;
 }
 
 /// What a served connection asked for, returned by [`serve_request_reported`] once a valid routing
@@ -310,12 +310,11 @@ pub fn serve_request_reported(
                 handler.pair(stream, &device, target)?;
             }
             Operation::Files => {
-                let paired = find_peer(peers.hub_dir, peers.store, peers.app, &device)?.is_some();
-                if !paired {
+                let Some(peer) = find_peer(peers.hub_dir, peers.store, peers.app, &device)? else {
                     return Err(hub_error("this device is not paired"));
-                }
+                };
                 stream.configure_transfer()?;
-                handler.files(stream, &device, target)?;
+                handler.files(stream, &peer, target)?;
             }
         }
         Ok(())
@@ -824,7 +823,7 @@ mod tests {
             Ok(())
         }
 
-        fn files(&mut self, stream: &mut dyn Stream, _device: &str, _target: HostOs) -> Result<()> {
+        fn files(&mut self, stream: &mut dyn Stream, _peer: &Peer, _target: HostOs) -> Result<()> {
             for chunk in &self.chunks {
                 stream.write_all(chunk)?;
             }
@@ -850,12 +849,7 @@ mod tests {
             Ok(())
         }
 
-        fn files(
-            &mut self,
-            _stream: &mut dyn Stream,
-            _device: &str,
-            _target: HostOs,
-        ) -> Result<()> {
+        fn files(&mut self, _stream: &mut dyn Stream, _peer: &Peer, _target: HostOs) -> Result<()> {
             unreachable!("this test only pairs")
         }
     }
