@@ -58,6 +58,14 @@ The console signs in to Google Drive with no browser too, through the device-cod
 
 To revoke: remove save-relay's access at [myaccount.google.com](https://myaccount.google.com/) under Third-party access, or delete the token file on the SD card.
 
+### Syncing saves across both clouds (X22)
+
+When both Dropbox and Google Drive are signed in on the console, `3ds/src/sync.rs` (X22, #730) mirrors each title's saves across both clouds through `save_relay::mirror::run`:
+
+- **Cloud selection (`sdmc:/3ds/save-relay/clouds.json`, `sync::SDMC_CLOUDS_PATH`):** `CloudsSettings` (`format: 1`, `primary`: `"dropbox"` or `"gdrive"`, `dropbox: bool`, `gdrive: bool`) records which of the two clouds are enabled and which is primary (`ConsoleCloud::pair` orders the two `Remote` backends into a `mirror::run::Pair`). It is written atomically via a sibling temp file, sync, and rename, and **never** stores a token or secret: any JSON carrying token/secret keys (`token`, `refresh`, `access`, `secret`, `password`, `code`, `verifier`) or unknown fields is refused with `Error::StateInvalid`. Refresh tokens stay alone in `sdmc:/3ds/save-relay/dropbox.token` and `sdmc:/3ds/save-relay/gdrive.token`.
+- **Push to both (`sync::push_title_mirrored`):** stages the title's save data and extdata dated `saved_at`, runs `mirror::run::push_mirrored`, settles any both-changed conflict through `threeds::tie::resolve_conflict`, replicates both the winning state and any conflict-loser backup entry across both clouds, and writes the winning copy back into the console's archives when the service wins. If the second cloud is unreachable, the push succeeds via the reachable cloud and marks the title in `LocalStore::mirror_pending` so `sync::retry_title_pending` catches the second cloud up once it returns.
+- **Pull from either (`sync::pull_title_mirrored`):** reconciles best-effort first, pulls from the primary or falls back to the secondary when the primary is unreachable (`Mirrored::served_by`), stages first, commits each modified archive once, and restores every archive in memory (along with local sync records and any newly written mark) if any write, delete, or commit fails (#666).
+
 ### What was not run on a real console
 
 - Only host unit tests have been run (`cargo test --manifest-path 3ds/Cargo.toml signin`), using `save_relay::fake::FakeDropbox` and local temporary folders.
@@ -65,6 +73,7 @@ To revoke: remove save-relay's access at [myaccount.google.com](https://myaccoun
 - Not exercised over `CurlTransport` with a real TLS handshake to `api.dropboxapi.com`, nor against a live Dropbox account or the live Dropbox app registration's no-redirect code flow.
 - Not connected to a console QR rendering screen or on-screen keyboard UI (those are separate issues).
 - The Google Drive device-code flow (`3ds/src/drive_signin.rs`, X19) has only been host unit tested (`cargo test --manifest-path 3ds/Cargo.toml drive_signin`), against `save_relay::fake::FakeDrive` with invented tokens: not built for the console, not exercised over `CurlTransport` with a real TLS handshake to `oauth2.googleapis.com`, nor run against a live Google account or the live device flow.
+- Two-cloud save sync and `clouds.json` (`3ds/src/sync.rs`, X22, #730) have only been host tested (`cargo test --manifest-path 3ds/Cargo.toml`) against `save_relay::fake::FakeDropbox` and `save_relay::fake::FakeDrive` with synthetic saves: not yet run on a real console.
 
 ## Publishing a game for the console
 
