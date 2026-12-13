@@ -358,8 +358,17 @@ fn ios_build_floor_and_worker_match_the_release_and_ffi() {
         .split_once("#[no_mangle]")
         .unwrap()
         .0;
-    assert!(bounded.contains("std::thread::Builder::new()"));
-    assert!(bounded.contains(".spawn(move ||"));
+    assert!(bounded.contains("session::run_bounded("));
+    let session = read("src/session.rs");
+    let run_bounded = session
+        .split_once("pub fn run_bounded<")
+        .unwrap()
+        .1
+        .split_once("\npub fn ")
+        .unwrap()
+        .0;
+    assert!(run_bounded.contains("thread::Builder::new()"));
+    assert!(run_bounded.contains(".spawn(move ||"));
     assert!(doc.contains("`pushBounded` starts a worker thread"));
     assert!(!doc.contains("library creates no threads"));
 }
