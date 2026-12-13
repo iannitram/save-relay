@@ -42,6 +42,7 @@
 //! save-relay hub pair --app <id> --address <ip:port> --hub <name> [--json]
 //! save-relay hub peers --app <id> [--json]
 //! save-relay hub forget --app <id> <name> [--json]
+//! save-relay hub pull --app <id> --address <ip:port> --dest <dir> --state <dir> [--json]
 //! save-relay help | --help | -h
 //! save-relay version | --version | -V
 //! ```
@@ -1235,7 +1236,7 @@ pub fn command_name(command: &Command) -> &'static str {
 /// The help text printed by `help`.
 pub fn usage() -> &'static str {
     #[cfg(feature = "hub")]
-    const HUB: &str = "  hub publish --app <id> --os <os> --from <dir> [--build-id <id>]\n  hub find --app <id> [--wait-ms <n>] [--os <os>]\n          (default --wait-ms 2000; plain text is one line per hub, `<name> <addr>:<port> <targets comma-joined>`, or `no hubs found`)\n  hub pair --app <id> --address <ip:port> --hub <name>\n  hub peers --app <id>\n  hub forget --app <id> <name>\n";
+    const HUB: &str = "  hub publish --app <id> --os <os> --from <dir> [--build-id <id>]\n  hub find --app <id> [--wait-ms <n>] [--os <os>]\n          (default --wait-ms 2000; plain text is one line per hub, `<name> <addr>:<port> <targets comma-joined>`, or `no hubs found`)\n  hub pair --app <id> --address <ip:port> --hub <name>\n  hub paired --app <id> [--wait-ms <n>]\n  hub peers --app <id>\n  hub forget --app <id> <name>\n  hub pull --app <id> [--address <ip:port>] [--wait-ms <n>] --dest <dir> --state <dir>\n";
     #[cfg(not(feature = "hub"))]
     const HUB: &str = "";
     static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -1433,13 +1434,19 @@ fn run_with_paths(
     // that is never asked. Google Drive and Dropbox connect inside the command (`with_remote`).
     let parsed = parse(args);
     // Ctrl-C stops a game-file download after its next durable chunk (`game_files`).
-    if matches!(
-        &parsed,
+    let needs_interrupt = match &parsed {
         Ok(Args {
             command: Command::GameFiles(GameFilesCommand::Download { .. }),
             ..
-        })
-    ) {
+        }) => true,
+        #[cfg(feature = "hub")]
+        Ok(Args {
+            command: Command::Hub(HubCommand::Pull { .. }),
+            ..
+        }) => true,
+        _ => false,
+    };
+    if needs_interrupt {
         install_interrupt();
     }
     let connected: Result<(Box<dyn Remote>, Option<Secret>)> = match &parsed {
