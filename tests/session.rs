@@ -202,8 +202,7 @@ impl Connector for TestConnector {
             Some(Error::ReauthNeeded(service.label().into()))
         } else {
             Some(Error::AuthFailed)
-        }
-        ;
+        };
         Ok(service::Opened {
             remote: Box::new(TestRemote {
                 inner: self.remote.clone(),
