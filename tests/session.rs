@@ -12,8 +12,9 @@ use save_relay::platform::AppDirs;
 use save_relay::remote::{MemoryRemote, Precondition, Remote, RemoteEntry};
 use save_relay::service::{self, Service};
 use save_relay::session::{
-    decide, ready_without_prompt, sign_in_again_message, Action, Blocked, BlockedAnswer, Conflict,
-    Connector, Controller, HeldAnswer, Prompt, SignInAnswer, SignInForm, Start,
+    decide, ready_without_prompt, run_bounded, sign_in_again_message, Action, Blocked,
+    BlockedAnswer, Bounded, Conflict, Connector, Controller, HeldAnswer, PlayState, Prompt,
+    SignInAnswer, SignInForm, Start, SyncNow, SyncNowSlot, SyncReady,
 };
 use save_relay::sync::{self, Game, Resolve};
 use save_relay::transfer::Counts;
@@ -23,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const GAME_ID: &str = "demo-game";
 const SERVER: &str = "https://cloud.example.test";
@@ -201,7 +202,8 @@ impl Connector for TestConnector {
             Some(Error::ReauthNeeded(service.label().into()))
         } else {
             Some(Error::AuthFailed)
-        };
+        }
+        ;
         Ok(service::Opened {
             remote: Box::new(TestRemote {
                 inner: self.remote.clone(),
@@ -1424,4 +1426,613 @@ fn transport_connector_before_play_fails_over_to_second_cloud_over_fake_services
     .before_play();
     assert_eq!(start, Start::Synced);
     assert_eq!(read_save(&fx.game.saves_dir), "from-fake-drive");
+}
+
+// ---- bounded final push (#665) ---------------------------------------------------------------
+
+static LOCK: Mutex<()> = Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Waits until a new push can claim the slot again (the previous worker has ended).
+fn wait_until_free() {
+    let start = Instant::now();
+    loop {
+        match run_bounded(Duration::from_secs(5), || Ok(()), || Ok("free".to_string())) {
+            Ok(Bounded::Done(line)) => {
+                assert_eq!(line, "free");
+                return;
+            }
+            Ok(Bounded::Taken) => {
+                assert!(
+                    start.elapsed() < Duration::from_secs(10),
+                    "claim never released"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_push_inside_the_bound_is_done_with_its_line() {
+    let _serial = serial();
+    let got = run_bounded(
+        Duration::from_secs(5),
+        || Ok(()),
+        || Ok("{\"ok\":true}".to_string()),
+    )
+    .unwrap();
+    assert_eq!(got, Bounded::Done("{\"ok\":true}".to_string()));
+    wait_until_free();
+}
+
+#[test]
+fn a_push_over_the_bound_is_late_and_keeps_the_claim_until_it_ends() {
+    let _serial = serial();
+    let (release, hold) = mpsc::channel::<()>();
+    let (ended, ended_rx) = mpsc::channel::<()>();
+    let started = Instant::now();
+    let got = run_bounded(
+        Duration::from_millis(100),
+        || Ok(()),
+        move || {
+            let _ = hold.recv_timeout(Duration::from_secs(20));
+            let _ = ended.send(());
+            Ok("late line".to_string())
+        },
+    )
+    .unwrap();
+    assert_eq!(got, Bounded::Late);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "must not wait for the push"
+    );
+
+    // While the late push still runs, a second one is taken and neither closure runs.
+    let ran = Arc::new(AtomicBool::new(false));
+    let (prepared, worked) = (ran.clone(), ran.clone());
+    let second = run_bounded(
+        Duration::from_secs(1),
+        move || {
+            prepared.store(true, Ordering::SeqCst);
+            Ok(())
+        },
+        move || {
+            worked.store(true, Ordering::SeqCst);
+            Ok(String::new())
+        },
+    )
+    .unwrap();
+    assert_eq!(second, Bounded::Taken);
+    assert!(!ran.load(Ordering::SeqCst));
+
+    release.send(()).unwrap();
+    ended_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    wait_until_free();
+}
+
+#[test]
+fn a_second_push_while_one_runs_is_taken_not_queued() {
+    let _serial = serial();
+    let (release, hold) = mpsc::channel::<()>();
+    let (began, began_rx) = mpsc::channel::<()>();
+    let first = std::thread::spawn(move || {
+        run_bounded(
+            Duration::from_secs(20),
+            || Ok(()),
+            move || {
+                let _ = began.send(());
+                let _ = hold.recv_timeout(Duration::from_secs(20));
+                Ok("first".to_string())
+            },
+        )
+    });
+    began_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let started = Instant::now();
+    let second = run_bounded(
+        Duration::from_secs(5),
+        || Ok(()),
+        || Ok("second".to_string()),
+    )
+    .unwrap();
+    assert_eq!(second, Bounded::Taken);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "taken must answer at once"
+    );
+    release.send(()).unwrap();
+    assert_eq!(
+        first.join().unwrap().unwrap(),
+        Bounded::Done("first".to_string())
+    );
+    wait_until_free();
+}
+
+#[test]
+fn a_failed_prepare_returns_its_error_releases_the_claim_and_skips_work() {
+    let _serial = serial();
+    let worked = Arc::new(AtomicBool::new(false));
+    let flag = worked.clone();
+    let got = run_bounded(
+        Duration::from_secs(5),
+        || Err(Error::Io("cannot stage".into())),
+        move || {
+            flag.store(true, Ordering::SeqCst);
+            Ok(String::new())
+        },
+    );
+    match got {
+        Err(Error::Io(text)) => assert_eq!(text, "cannot stage"),
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(!worked.load(Ordering::SeqCst));
+    wait_until_free();
+}
+
+#[test]
+fn a_panicking_push_is_an_internal_error_and_releases_the_claim() {
+    let _serial = serial();
+    let got = run_bounded(
+        Duration::from_secs(5),
+        || Ok(()),
+        || -> save_relay::error::Result<String> { panic!("boom") },
+    );
+    match got {
+        Err(Error::Io(text)) => assert_eq!(text, "internal error"),
+        other => panic!("unexpected {other:?}"),
+    }
+    wait_until_free();
+}
+
+#[test]
+fn a_push_that_fails_inside_the_bound_returns_its_error_and_releases_the_claim() {
+    let _serial = serial();
+    let got = run_bounded(
+        Duration::from_secs(5),
+        || Ok(()),
+        || Err(Error::Io("remote down".into())),
+    );
+    match got {
+        Err(Error::Io(text)) => assert_eq!(text, "remote down"),
+        other => panic!("unexpected {other:?}"),
+    }
+    wait_until_free();
+}
+
+// ---- in-game side: Sync now, resume, restored check (#505b) -----------------------------------
+
+/// A prompt for calls that must never draw a screen.
+struct NoPrompt;
+
+impl Prompt for NoPrompt {
+    fn sign_in(&self, _: &SignInForm) -> SignInAnswer {
+        panic!("no screen expected")
+    }
+    fn conflict(&self, _: &Conflict) -> Resolve {
+        panic!("no screen expected")
+    }
+    fn held(&self, _: &str, _: &str) -> HeldAnswer {
+        panic!("no screen expected")
+    }
+    fn blocked(&self, _: &Blocked) -> BlockedAnswer {
+        panic!("no screen expected")
+    }
+}
+
+fn in_game<'a>(fx: &'a Fx, prompt: &'a NoPrompt) -> Controller<'a> {
+    Controller {
+        game: &fx.game,
+        store: &fx.store,
+        creds: &fx.creds,
+        connector: &fx.connector,
+        prompt,
+        clock: || NOW + 20,
+        log: Box::new(|line| fx.logs.lock().unwrap().push(line.to_string())),
+    }
+}
+
+/// Runs the before-Play pull and returns the state of a process that started synced.
+fn booted(fx: &Fx) -> PlayState {
+    assert_eq!(run_controller(fx, |_| {}), Start::Synced);
+    let state = PlayState::new();
+    state.record(Start::Synced);
+    state
+}
+
+#[test]
+fn sync_now_codes_are_the_c_interface_codes() {
+    assert_eq!(SyncNow::Synced.code(), 1);
+    assert_eq!(SyncNow::NothingNew.code(), 2);
+    assert_eq!(SyncNow::Newer.code(), 3);
+    assert_eq!(SyncNow::TakenOver.code(), 4);
+    assert_eq!(SyncNow::Off.code(), 5);
+    assert_eq!(SyncNow::SignedOut.code(), 6);
+    assert_eq!(SyncNow::Offline.code(), 7);
+    assert_eq!(SyncNow::Error.code(), 8);
+    assert_eq!(SyncReady::Ready.code(), 0);
+    assert_eq!(SyncReady::Off.code(), 1);
+    assert_eq!(SyncReady::StartedOff.code(), 2);
+    assert_eq!(SyncReady::Busy.code(), 3);
+    assert_eq!(SyncReady::SignedOut.code(), 4);
+    assert_eq!(SyncReady::NotBooted.code(), 5);
+}
+
+#[test]
+fn sync_now_pushes_a_changed_save_and_then_finds_nothing_new() {
+    let fx = Fx::new("syncnow-push");
+    fx.set_up();
+    write_save(&fx.game.saves_dir, "v1");
+    let state = booted(&fx);
+    let before = fx.history().len();
+
+    write_save(&fx.game.saves_dir, "v2");
+    let prompt = NoPrompt;
+    let controller = in_game(&fx, &prompt);
+    assert_eq!(controller.sync_now(&state), SyncNow::Synced);
+    assert_eq!(fx.history().len(), before + 1);
+    assert!(!fx.store.push_waiting(GAME_ID));
+
+    assert_eq!(controller.sync_now(&state), SyncNow::NothingNew);
+    assert_eq!(fx.history().len(), before + 1);
+}
+
+#[test]
+fn sync_now_before_boot_or_after_a_sync_off_start_sends_nothing() {
+    let fx = Fx::new("syncnow-off");
+    fx.set_up();
+    write_save(&fx.game.saves_dir, "v1");
+    let prompt = NoPrompt;
+    let controller = in_game(&fx, &prompt);
+
+    let fresh = PlayState::new();
+    assert_eq!(controller.sync_now(&fresh), SyncNow::Off);
+
+    let started_off = PlayState::new();
+    started_off.record(Start::SyncOff);
+    assert_eq!(controller.sync_now(&started_off), SyncNow::Off);
+    // Nothing went up: a pull on a second device finds an empty server.
+    assert!(fx.history().is_empty());
+}
+
+#[test]
+fn sync_now_with_no_save_files_yet_pulls_nothing_under_the_running_game() {
+    let fx = Fx::new("syncnow-no-saves");
+    fx.set_up();
+    // The game starts fresh: no saves here, none on the server.
+    let state = booted(&fx);
+
+    // Meanwhile another device puts a save on the server.
+    let (other_game, other_store) = fx.other("tablet");
+    write_save(&other_game.saves_dir, "from-the-tablet");
+    sync::push(
+        &fx.session("tablet", NOW + 5),
+        &other_game,
+        &other_store,
+        None,
+    )
+    .unwrap();
+
+    let prompt = NoPrompt;
+    let controller = in_game(&fx, &prompt);
+    assert_eq!(controller.sync_now(&state), SyncNow::NothingNew);
+    assert!(
+        !fx.game.saves_dir.join("slot1.sav").exists(),
+        "Sync now must never pull the server's save under the running game"
+    );
+}
+
+#[test]
+fn sync_now_names_why_it_could_not_go_and_leaves_the_push_waiting() {
+    let fx = Fx::new("syncnow-failures");
+    fx.set_up();
+    write_save(&fx.game.saves_dir, "v1");
+    let state = booted(&fx);
+    write_save(&fx.game.saves_dir, "v2");
+    let prompt = NoPrompt;
+    let controller = in_game(&fx, &prompt);
+
+    // The sign-in is refused.
+    *fx.connector.accepted.lock().unwrap() = SECOND_PASSWORD.into();
+    assert_eq!(controller.sync_now(&state), SyncNow::SignedOut);
+    assert!(fx.store.push_waiting(GAME_ID));
+    *fx.connector.accepted.lock().unwrap() = PASSWORD.into();
+
+    // The server falls over.
+    fx.connector.broken.store(true, Ordering::SeqCst);
+    assert_eq!(controller.sync_now(&state), SyncNow::Error);
+    assert!(fx.store.push_waiting(GAME_ID));
+    fx.connector.broken.store(false, Ordering::SeqCst);
+
+    // It comes back: the waiting push goes and the flag drops.
+    assert_eq!(controller.sync_now(&state), SyncNow::Synced);
+    assert!(!fx.store.push_waiting(GAME_ID));
+}
+
+#[test]
+fn sync_now_leaves_a_newer_server_save_alone() {
+    let fx = Fx::new("syncnow-newer");
+    fx.set_up();
+    write_save(&fx.game.saves_dir, "v1");
+    let state = booted(&fx);
+
+    // Another device pushes on top while this one plays, and this one changes too.
+    let (other_game, other_store) = fx.other("tablet");
+    write_save(&other_game.saves_dir, "v1");
+    sync::pull(
+        &fx.session("tablet", NOW + 5),
+        &other_game,
+        &other_store,
+        None,
+        true,
+    )
+    .unwrap();
+    write_save(&other_game.saves_dir, "tablet-change");
+    sync::push(
+        &fx.session("tablet", NOW + 6),
+        &other_game,
+        &other_store,
+        None,
+    )
+    .unwrap();
+    write_save(&fx.game.saves_dir, "phone-change");
+
+    let prompt = NoPrompt;
+    let controller = in_game(&fx, &prompt);
+    assert_eq!(controller.sync_now(&state), SyncNow::Newer);
+    assert_eq!(read_save(&fx.game.saves_dir), "phone-change");
+}
+
+#[test]
+fn sync_now_ready_answers_each_reason_without_the_network() {
+    let fx = Fx::new("syncnow-ready");
+    let prompt = NoPrompt;
+    let controller = in_game(&fx, &prompt);
+
+    let state = PlayState::new();
+    assert_eq!(
+        controller.sync_now_ready(&state, false),
+        SyncReady::NotBooted
+    );
+
+    state.record(Start::SyncOff);
+    assert_eq!(
+        controller.sync_now_ready(&state, false),
+        SyncReady::StartedOff
+    );
+
+    let state = PlayState::new();
+    state.record(Start::Synced);
+    assert_eq!(controller.sync_now_ready(&state, true), SyncReady::Busy);
+    // Synced start but no config: save sync was turned off meanwhile.
+    assert_eq!(controller.sync_now_ready(&state, false), SyncReady::Off);
+
+    fx.set_up();
+    assert_eq!(controller.sync_now_ready(&state, false), SyncReady::Ready);
+    assert_eq!(controller.sync_now_ready(&state, true), SyncReady::Busy);
+    assert_eq!(fx.connector.open_calls.load(Ordering::SeqCst), 0);
+
+    fx.creds.delete(&account_key()).unwrap();
+    assert_eq!(
+        controller.sync_now_ready(&state, false),
+        SyncReady::SignedOut
+    );
+}
+
+static SLOT: SyncNowSlot = SyncNowSlot::new();
+
+#[test]
+fn a_second_sync_now_while_one_runs_is_refused_and_never_queued() {
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    assert_eq!(SLOT.poll(), 0);
+    assert!(SLOT.start(move || {
+        entered_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+        SyncNow::Synced
+    }));
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(SLOT.running());
+    assert_eq!(SLOT.poll(), -1);
+
+    let second_ran = Arc::new(AtomicBool::new(false));
+    let flag = second_ran.clone();
+    assert!(!SLOT.start(move || {
+        flag.store(true, Ordering::SeqCst);
+        SyncNow::Synced
+    }));
+
+    release_tx.send(()).unwrap();
+    for _ in 0..500 {
+        if !SLOT.running() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!SLOT.running());
+    assert_eq!(SLOT.poll(), SyncNow::Synced.code());
+    assert!(
+        !second_ran.load(Ordering::SeqCst),
+        "a refused Sync now must not run later"
+    );
+}
+
+static PANIC_SLOT: SyncNowSlot = SyncNowSlot::new();
+
+#[test]
+fn a_panic_in_sync_now_is_an_error_outcome_and_frees_the_slot() {
+    assert!(PANIC_SLOT.start(|| panic!("simulated Sync now panic")));
+    for _ in 0..500 {
+        if !PANIC_SLOT.running() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!PANIC_SLOT.running());
+    assert_eq!(PANIC_SLOT.poll(), SyncNow::Error.code());
+    assert!(PANIC_SLOT.start(|| SyncNow::NothingNew));
+}
+
+#[test]
+fn resume_writes_back_a_mark_a_checkpoint_could_not_write() {
+    let fx = Fx::new("resume-remark");
+    fx.set_up();
+    write_save(&fx.game.saves_dir, "v1");
+    let state = booted(&fx);
+    let playing = Layout::new("save-relay").unwrap().playing_path(GAME_ID);
+    // The start wrote this device's mark; a checkpoint lost it and left the flag up.
+    fx.remote.get(&playing).unwrap();
+    fx.remote.delete(&playing).unwrap();
+    fx.store.mark_mark_waiting(GAME_ID, NOW).unwrap();
+
+    let prompt = NoPrompt;
+    let controller = in_game(&fx, &prompt);
+    controller.resume(&state);
+    assert!(!fx.store.mark_waiting(GAME_ID));
+    fx.remote
+        .get(&playing)
+        .expect("resume writes the mark back");
+}
+
+#[test]
+fn resume_does_nothing_without_the_flag_or_after_a_sync_off_start() {
+    let fx = Fx::new("resume-idle");
+    fx.set_up();
+    write_save(&fx.game.saves_dir, "v1");
+    let state = booted(&fx);
+    let playing = Layout::new("save-relay").unwrap().playing_path(GAME_ID);
+    fx.remote.delete(&playing).unwrap();
+    let prompt = NoPrompt;
+    let controller = in_game(&fx, &prompt);
+
+    // No flag: the missing mark stays missing.
+    controller.resume(&state);
+    assert!(fx.remote.get(&playing).is_err());
+
+    // Flag up, but the game started with sync off: no network, flag untouched.
+    fx.store.mark_mark_waiting(GAME_ID, NOW).unwrap();
+    let off = PlayState::new();
+    off.record(Start::SyncOff);
+    let opens = fx.connector.open_calls.load(Ordering::SeqCst);
+    controller.resume(&off);
+    assert!(fx.store.mark_waiting(GAME_ID));
+    assert_eq!(fx.connector.open_calls.load(Ordering::SeqCst), opens);
+}
+
+#[test]
+fn a_restored_game_screen_starts_only_when_handled_or_plainly_off() {
+    let fx = Fx::new("restored");
+    let prompt = NoPrompt;
+    let controller = in_game(&fx, &prompt);
+
+    // New process, nothing set up, the offer not yet answered: go back through before_play.
+    let fresh = PlayState::new();
+    assert!(!controller.restored_into_game(&fresh));
+
+    // Nothing set up and the player already said Not now: boot straight in.
+    fx.store.remember_not_now().unwrap();
+    assert!(controller.restored_into_game(&fresh));
+
+    // Set up in a new process: the pull has not run, so no.
+    fx.set_up();
+    assert!(!controller.restored_into_game(&fresh));
+
+    // The before-Play controller ran in this process.
+    let ran = PlayState::new();
+    ran.record(Start::Synced);
+    assert!(controller.restored_into_game(&ran));
+}
+
+#[test]
+fn a_final_push_meeting_busy_behind_a_running_checkpoint_stays_push_waiting_and_is_not_lost() {
+    let _serial = serial();
+    let _wait = WaitOverride::set(Duration::from_millis(50));
+    let fx = Fx::new("final-push-busy");
+    fx.set_up();
+    write_save(&fx.game.saves_dir, "v1");
+    let state = booted(&fx);
+
+    // Start a background checkpoint paused mid-upload while holding the game's OS lock (#438).
+    write_save(&fx.game.saves_dir, "v2-checkpoint");
+    let (gate, entered_rx, release_tx) = PutGate::new();
+    let checkpoint_remote = TestRemote {
+        inner: fx.remote.clone(),
+        auth_error: None,
+        broken: Arc::new(AtomicBool::new(false)),
+        put_gate: Some(gate),
+    };
+    let checkpoint_game = fx.game.clone();
+    let checkpoint_store = fx.store.clone();
+    let checkpoint_thread = thread::spawn(move || {
+        let session = sync::Session {
+            remote: &checkpoint_remote,
+            layout: Layout::new("save-relay").unwrap(),
+            device: DEVICE.into(),
+            now: NOW + 10,
+        };
+        sync::checkpoint(&session, &checkpoint_game, &checkpoint_store, None).unwrap()
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("checkpoint should enter remote put while holding the game lock");
+
+    let prompt = NoPrompt;
+    let controller = in_game(&fx, &prompt);
+    assert_eq!(controller.sync_now_ready(&state, true), SyncReady::Busy);
+
+    // The game writes a newer save and runs its bounded final push while the checkpoint still
+    // holds the per-game lock: `prepare` marks push-waiting, `work` meets `Error::Busy`, and the
+    // push-waiting flag stays up on disk.
+    write_save(&fx.game.saves_dir, "v3-final");
+    let push_remote = fx.remote.clone();
+    let push_game = fx.game.clone();
+    let push_store = fx.store.clone();
+    let got = run_bounded(
+        Duration::from_secs(5),
+        || fx.store.mark_push_waiting(GAME_ID, NOW + 20),
+        move || {
+            let session = sync::Session {
+                remote: push_remote.as_ref(),
+                layout: Layout::new("save-relay").unwrap(),
+                device: DEVICE.into(),
+                now: NOW + 20,
+            };
+            sync::push(&session, &push_game, &push_store, None).map(|r| r.sync.message)
+        },
+    );
+    match got {
+        Err(Error::Busy(message)) => {
+            assert!(
+                message.contains("already running") && message.contains(GAME_ID),
+                "{message}"
+            );
+        }
+        other => panic!("expected Error::Busy behind running checkpoint, got {other:?}"),
+    }
+    assert!(
+        fx.store.push_waiting(GAME_ID),
+        "a final push meeting busy must stay push-waiting"
+    );
+    wait_until_free();
+
+    // Even after the earlier checkpoint finishes, the newer local save (`v3-final`) is uploaded
+    // by the next before-Play start and is never lost.
+    release_tx.send(()).unwrap();
+    let report = checkpoint_thread.join().unwrap();
+    assert_eq!(report.sync.action, api::Action::Pushed);
+
+    assert_eq!(run_controller(&fx, |_| {}), Start::Synced);
+    let (other_game, other_store) = fx.other("tablet");
+    sync::pull(
+        &fx.session("tablet", NOW + 40),
+        &other_game,
+        &other_store,
+        None,
+        true,
+    )
+    .unwrap();
+    assert_eq!(read_save(&other_game.saves_dir), "v3-final");
 }
