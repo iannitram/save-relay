@@ -69,9 +69,10 @@ pub use peers::{
 };
 pub use publish::{is_build_name, newest, Published};
 pub use service::{
-    connect, name_ok, read_route, serve_request, serve_request_hooked, serve_request_reported,
-    write_route, Operation, RequestHandler, RequestReport, RouteWire, MAX_DEVICE_NAME_LEN,
-    REQUEST_TIMEOUT, SAVE_RELAY_ROUTE_PREFIX, UNPAIRED_DEVICE,
+    connect, name_ok, pair_context, pair_hub, read_route, serve_pair, serve_request,
+    serve_request_hooked, serve_request_reported, write_route, DevicePairing, Operation,
+    RequestHandler, RequestReport, RouteWire, MAX_DEVICE_NAME_LEN, REQUEST_TIMEOUT,
+    SAVE_RELAY_ROUTE_PREFIX, UNPAIRED_DEVICE,
 };
 pub use session::{
     Clock, PairingSession, Refused, SystemClock, WaitingDevice, CODE_LIFETIME, MAX_FAILED_ATTEMPTS,

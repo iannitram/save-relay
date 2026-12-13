@@ -479,6 +479,44 @@ pub struct HubFound {
     pub targets: Vec<String>,
 }
 
+/// `data` of `hub peers` (#516): the paired devices remembered for one app (names only, never a
+/// pairing key).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubPeersData {
+    pub peers: Vec<HubPeerEntry>,
+}
+
+/// One paired device in `hub peers` (#516): its name only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubPeerEntry {
+    pub name: String,
+}
+
+/// `data` of `hub forget` (#516): the app and the forgotten peer name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubForgetData {
+    pub app_id: String,
+    pub forgotten: String,
+}
+
+/// `data` of `hub pair`'s interactive challenge line (#520): the six comparison digits to check on
+/// the hub screen before answering `y` or `n`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubPairPromptData {
+    pub app_id: String,
+    pub hub: String,
+    pub address: String,
+    pub digits: String,
+}
+
+/// `data` of `hub pair` once paired and remembered (#520).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubPairData {
+    pub app_id: String,
+    pub hub: String,
+    pub address: String,
+}
+
 /// `{"ok":true,"command":<command>,"data":<data>}` on one line, no trailing newline.
 pub fn success<T: Serialize>(command: &str, data: &T) -> String {
     #[derive(Serialize)]
