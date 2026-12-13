@@ -248,6 +248,76 @@ char *save_relay_mirror_sign_in_start(const char *service, const char *redirect_
 char *save_relay_mirror_sign_in_finish(const char *redirect_url);
 
 /* ---------------------------------------------------------------------------------------------
+ * Phone save-sync session controller (#514): drives the pre-launch sync loop, background
+ * checkpoint, foreground mark retry, on-demand Sync now, and bounded final push over the host
+ * installed by save_relay_init. Adding these functions does not change
+ * save_relay_interface_version() (still 1; docs/adr/0007-compatibility-rule.md).
+ *
+ * PROMPT BRIDGE (`SaveRelayAskFn`). save_relay_session_before_game blocks on the caller's worker
+ * thread and invokes `ask(user_data, request_json)` whenever a screen must be shown. `request_json`
+ * is a NUL-terminated UTF-8 JSON object valid only during the callback (requests never hold a
+ * secret, the account's user name, or a local path):
+ *   - sign_in:  {"kind":"sign_in","again":<bool>,"allow_not_now":<bool>,"message":<string|null>}
+ *               Reply: {"answer":"signed_in"|"not_now"|"cancel"}
+ *               (run save_relay_setup or save_relay_sign_in_start/_finish before answering
+ *               "signed_in"; "not_now" is accepted only when allow_not_now is true).
+ *   - conflict: {"kind":"conflict","server":<string>,"local":<string>}
+ *               (`"<device>, saved <YYYY-MM-DD HH:MM UTC>, <play time>"` summary strings)
+ *               Reply: {"answer":"server"|"local"} (asked again until one is picked).
+ *   - held:     {"kind":"held","device":<string>,"since":<string>}
+ *               Reply: {"answer":"play_anyway"|"check_again"}
+ *   - blocked:  {"kind":"blocked","why":"offline"|"error"|"sign_in_cancelled",
+ *                "message":<string|null>,"can_turn_off":<bool>}
+ *               Reply: {"answer":"retry"|"sign_in_again"|"turn_off"}
+ *               (can_turn_off is false when offline and true on error or sign_in_cancelled).
+ *
+ * MEMORY AND EXCEPTIONS. The host allocates the NUL-terminated UTF-8 string returned from `ask`
+ * with `malloc` or `strdup` (or returns NULL when the UI cannot be reached); save-relay wipes its
+ * bytes and frees it with `free`. A NULL, empty or unparseable reply takes the harmless default
+ * ("cancel", "check_again", "retry") after a brief pause, or re-asks on a conflict. `ask` follows
+ * CALLBACKS RETURN NORMALLY above: never let a C++ exception, Objective-C exception or longjmp
+ * leave the callback.
+ * ------------------------------------------------------------------------------------------- */
+typedef char *(*SaveRelayAskFn)(void *user_data, const char *request_json);
+
+/* Run the before-Play controller (command "session-before-game"): returns once the game may start,
+ * with data.start set to "synced" (a pull, upload of waiting offline saves, or Play anyway
+ * succeeded) or "sync_off" (save sync is off). */
+char *save_relay_session_before_game(const char *manifest_json, const char *saves_dir,
+                                     SaveRelayAskFn ask, void *user_data);
+
+/* Final push on game quit or activity destroy (command "session-after-game"): reuses the
+ * process-wide bounded final-push slot (`session::run_bounded`, no second bound). Does nothing
+ * before save_relay_session_before_game (data.state "not_booted") or after a sync-off start
+ * (data.state "sync_off"); otherwise raises push_waiting synchronously, clears the open-elsewhere
+ * mark on a completed push, and waits up to `timeout_ms` (pass ~3000 on Android onDestroy, or 0 to
+ * wait until finished on a quit worker), answering data.state "done", "late" or "taken". */
+char *save_relay_session_after_game(const char *manifest_json, const char *saves_dir,
+                                    uint32_t timeout_ms);
+
+/* Background checkpoint on pause (command "session-background"): uploads changed saves while
+ * keeping this device's open-elsewhere mark and play session (no second bound; call on a worker
+ * thread). Never pulls under a running game. data.outcome names the SyncNow result and data.code
+ * carries its integer code (1..8). */
+char *save_relay_session_background(const char *manifest_json, const char *saves_dir);
+
+/* Foreground resume check (command "session-resume"): retries writing this device's
+ * open-elsewhere mark when a background checkpoint left mark_waiting set, and touches no network
+ * otherwise. Call on a worker thread. */
+char *save_relay_session_resume(const char *manifest_json, const char *saves_dir);
+
+/* On-demand in-game checkpoint ("Sync now", command "session-sync-now"): starts a checkpoint on
+ * the SyncNowSlot worker thread unless one is already running (never queued) and returns at once
+ * with data.started (bool); poll save_relay_session_status for data.outcome / data.outcome_code. */
+char *save_relay_session_sync_now(const char *manifest_json, const char *saves_dir);
+
+/* Offline session status (command "session-status"): reads local config and credentials only
+ * (no network), returning ready/ready_code (0..5), outcome/outcome_code (-1 running, 0 none,
+ * 1..8 SyncNow), booted, pulled, restored_ready, push_waiting, mark_waiting, last_synced,
+ * service and service_label. */
+char *save_relay_session_status(const char *manifest_json, const char *saves_dir);
+
+/* ---------------------------------------------------------------------------------------------
  * Game files (docs/assets.md, #305, #309, #310): resumable download of an app's files.
  *
  * VERSION. save_relay_game_files_version() returns the version of this part of the interface
