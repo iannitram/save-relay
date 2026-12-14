@@ -1257,6 +1257,11 @@ typedef struct SessionAskContext {
   jmethodID ask;
 } SessionAskContext;
 
+/*
+ * C prompt callback passed to the Rust session controller: forwards `request_json` to
+ * `JniSessionAskBridge.ask([B)[B` as standard UTF-8 bytes, wipes transient JNI arrays, and
+ * returns a `malloc`-allocated UTF-8 reply string (or NULL on exception/teardown).
+ */
 static char *session_ask(void *user_data, const char *request_json) {
   SessionAskContext *ctx = (SessionAskContext *)user_data;
   if (ctx == NULL || ctx->bridge == NULL || ctx->ask == NULL ||
@@ -1291,12 +1296,21 @@ static char *session_ask(void *user_data, const char *request_json) {
   return reply_text;
 }
 
+/*
+ * Copy a boxed Rust JSON envelope handle into a freshly allocated UTF-8 `jbyteArray` and
+ * immediately wipe and free the native envelope box.
+ */
 static jbyteArray finish_line_bytes(JNIEnv *env, jlong pointer) {
   jbyteArray out = Java_org_saverelay_SaveRelay_nativeRead(env, NULL, pointer);
   Java_org_saverelay_SaveRelay_nativeFree(env, NULL, pointer);
   return out;
 }
 
+/*
+ * JNI entry point for `SaveRelaySession.beforeGame`: validates UTF-8 `manifest` and `saves` byte
+ * arrays, pins `ask_bridge` in a global ref when non-null, runs the before-game controller, and
+ * returns its UTF-8 JSON envelope bytes.
+ */
 JNIEXPORT jbyteArray JNICALL
 Java_org_saverelay_SaveRelaySession_nativeSessionBeforeGame(
     JNIEnv *env, jobject thiz, jbyteArray manifest, jbyteArray saves,
@@ -1345,6 +1359,10 @@ Java_org_saverelay_SaveRelaySession_nativeSessionBeforeGame(
   return finish_line_bytes(env, line);
 }
 
+/*
+ * JNI entry point for `SaveRelaySession.afterGame`: validates UTF-8 `manifest` and `saves` plus
+ * non-negative `timeout_ms`, runs the bounded final push, and returns its UTF-8 JSON envelope.
+ */
 JNIEXPORT jbyteArray JNICALL
 Java_org_saverelay_SaveRelaySession_nativeSessionAfterGame(
     JNIEnv *env, jobject thiz, jbyteArray manifest, jbyteArray saves,
@@ -1370,6 +1388,10 @@ Java_org_saverelay_SaveRelaySession_nativeSessionAfterGame(
   return finish_line_bytes(env, line);
 }
 
+/*
+ * JNI entry point for `SaveRelaySession.background`: runs a silent pause-time checkpoint push
+ * keeping this device's open-elsewhere mark and returns its UTF-8 JSON envelope.
+ */
 JNIEXPORT jbyteArray JNICALL
 Java_org_saverelay_SaveRelaySession_nativeSessionBackground(
     JNIEnv *env, jobject thiz, jbyteArray manifest, jbyteArray saves) {
@@ -1389,6 +1411,10 @@ Java_org_saverelay_SaveRelaySession_nativeSessionBackground(
   return finish_line_bytes(env, line);
 }
 
+/*
+ * JNI entry point for `SaveRelaySession.resume`: re-asserts this device's open-elsewhere mark and
+ * retries pending mirror catch-up on foreground resume, returning its UTF-8 JSON envelope.
+ */
 JNIEXPORT jbyteArray JNICALL
 Java_org_saverelay_SaveRelaySession_nativeSessionResume(
     JNIEnv *env, jobject thiz, jbyteArray manifest, jbyteArray saves) {
@@ -1408,6 +1434,10 @@ Java_org_saverelay_SaveRelaySession_nativeSessionResume(
   return finish_line_bytes(env, line);
 }
 
+/*
+ * JNI entry point for `SaveRelaySession.syncNow`: runs an in-game manual sync check/push and
+ * returns its UTF-8 JSON envelope.
+ */
 JNIEXPORT jbyteArray JNICALL
 Java_org_saverelay_SaveRelaySession_nativeSessionSyncNow(
     JNIEnv *env, jobject thiz, jbyteArray manifest, jbyteArray saves) {
@@ -1427,6 +1457,10 @@ Java_org_saverelay_SaveRelaySession_nativeSessionSyncNow(
   return finish_line_bytes(env, line);
 }
 
+/*
+ * JNI entry point for `SaveRelaySession.status`: reads non-blocking local session readiness,
+ * `push_waiting`, and last `Sync now` outcome, returning its UTF-8 JSON envelope.
+ */
 JNIEXPORT jbyteArray JNICALL
 Java_org_saverelay_SaveRelaySession_nativeSessionStatus(
     JNIEnv *env, jobject thiz, jbyteArray manifest, jbyteArray saves) {

@@ -1866,7 +1866,7 @@ pub fn local_status(manifest: &Manifest, dest: &Path, state_dir: &Path) -> Resul
 /// reparse point) with the exact manifest `size` and `sha256` that [`external::External::publish`]
 /// will keep or adopt in place without a staged `.part` copy (#525).
 ///
-/// Purely read-only: inspects `dest` and `state_dir` via [`fsx::Dir`] and never creates, links,
+/// Purely read-only: inspects `dest` and `state_dir` via `fsx::Dir` and never creates, links,
 /// copies, moves, or modifies anything.
 pub fn matching_in_dest(manifest: &Manifest, dest: &Path, state_dir: &Path) -> Result<Vec<usize>> {
     let Some(dest_dir) = open_existing(dest) else {
