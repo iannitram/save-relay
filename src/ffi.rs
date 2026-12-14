@@ -385,7 +385,7 @@ pub unsafe extern "C" fn save_relay_http_respond(
         );
         if let Some(headers) = headers {
             for line in headers.lines() {
-                if let Some((name, value) ) = line.split_once(':') {
+                if let Some((name, value)) = line.split_once(':') {
                     response = response.header(name.trim(), value.trim());
                 }
             }
