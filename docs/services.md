@@ -18,23 +18,49 @@ save-relay setup --service dropbox
 
 Nextcloud takes an address and user name as flags and reads an app password from standard input. Google Drive and Dropbox open a browser so you can sign in and approve access. Their sign-in uses PKCE and returns to save-relay through a small local web page. The browser page is on this machine; it passes the sign-in result back to the app.
 
-## A second cloud
+## Using two clouds
 
-You can keep a second copy of prepared game files on another service and let the installer read from either. Set up the primary service as above, then add the second with `setup --service <gdrive|dropbox> --mirror` and finish the sign-in the same way; it must be a different service from the primary. `sign-out --mirror` removes only the second cloud, while plain `sign-out` removes both, and `status` names the second cloud. The second cloud's service and account are kept in `<config>/mirror.json`, beside the primary's config, with no password or token in it.
+Status: **implemented on `main`** (roadmap X3–X16, X19–X23, X26; [ADR 0012](adr/0012-saves-and-installs-on-two-clouds.md)), **awaiting the owner's SPEC M22 confirmation (#710) and live device verification (#735, #736)**.
 
-`save-relay game-files plan` and `download` then read the primary and fall back to the second whenever the primary cannot answer: a dropped connection, a missing file, a service error, a busy service, or an expired sign-in. A download that started on one cloud finishes on the other, and the engine's own final size and SHA-256 check still decides what is installed. When only one of the two is signed in, that one is used alone. The C interface (`save_relay_game_files_plan` and `_download`) and the Kotlin and Swift wrappers do the same.
-
-Save sync uses both clouds too. With a second cloud set up, `pull`, `push` and `checkpoint` run through the mirror: a push goes to both clouds, a pull comes from whichever is reachable, and a cloud that was down is recorded and caught up later. Their `--json` envelope's `data.mirror` names the cloud that served the command (`served_by`), the reconcile verdict (`verdict`) and whether the other cloud is behind (`pending`); the text form adds a `Mirror:` line. `save-relay mirror status` is the display: it reads both clouds for every game this machine knows and reports each one's verdict (`games[]`) and the games still behind (`pending[]`). `save-relay mirror sync [<game>]` retries those and reconciles the named game, or every known game, leaving `synced[]` and `pending[]`. Both mirror commands are a usage error (exit 2) naming `--mirror` when no second cloud is set up.
-
-To check that both clouds hold identical bytes or to seed an existing library onto the second cloud without removing or overwriting anything, use `mirror verify` and `mirror copy`. By default both commands inspect the configured save root and `game-files`; `--root <folder>` restricts a run to one folder. `mirror verify` streams and hashes every file on both clouds (`data`: `ok`, `files`, `bytes`, `only_primary`, `only_secondary`, `differ`), exiting 0 when all three difference lists are empty and 1 otherwise. `mirror copy` copies only files absent on the destination cloud (`--from primary` by default, or `--from secondary`), keeps any differing files untouched (`kept_different`), reads every copied file back to verify its SHA-256 (`verified`), and writes nothing under `--dry-run`. It has no `--delete`, `--force` or `--overwrite` flag.
+You can mirror both game saves and prepared game-file libraries across Dropbox and Google Drive so save-relay pushes saves to both and pulls saves or installs prepared game files from either when one cloud cannot be reached. Set up your primary service first (`config.json`), then add the second cloud (`<config>/mirror.json`, holding only the service and account name — never a password or token) with `setup --service <gdrive|dropbox> --mirror` and finish sign-in the same way (`--no-browser` and `--finish` work with `--mirror` too). The second cloud must be a different service from the primary (Dropbox and Google Drive in 1.0; Nextcloud on the 3DS console is after 1.0, #398). Each cloud keeps its own refresh token in the credential store under `service::token_account`, and `save-relay status` names both clouds.
 
 ```text
+save-relay setup --service gdrive --mirror
+save-relay status
+```
+
+**What each cloud holds.** Both private folders — Dropbox's `Apps/<app name>/` App folder and Google Drive's app-created `save-relay` folder under `drive.file` — carry the same save layout (`<root>/<game>/state.json`, `playing.json`, and `history/<entry>/` with save files, `.save-relay-files.json`, `.save-relay-card.json`, and any card picture) and the same `game-files/<app-id>/<os>/` trees. Because Google Drive's `drive.file` scope hides files dragged into Drive's web page by hand, libraries enter Google Drive through `save-relay mirror copy` or `save-relay game-files publish ... --mirror`.
+
+**What happens when one cloud is down.** With a second cloud configured, `pull`, `push`, `checkpoint`, and `restore` run through `mirror::run`: a push writes to the primary first (or the secondary if the primary cannot be reached) and reconciles both clouds; a pull reconciles when both answer and reads whichever cloud is reachable; and the open-elsewhere mark (`playing.json`) is written on both clouds after a pull and cleared from both when a quit push clears this machine's mark. A down cloud never fails a push or pull served by the other cloud: the game id is recorded locally in `<data>/save-relay/mirror-pending.json`, the `--json` envelope carries `data.mirror` (`served_by`, `verdict`, and `pending: true`), and text output prints a `Mirror:` notice. If both clouds changed independently while split (`diverged`), the newer `state.json` timestamp wins (ties go to the primary) and the older save set is copied into `history/` on **both** clouds so nothing is lost.
+
+`save-relay game-files plan` and `download` (plus the C `save_relay_game_files_*` interface, Kotlin/Swift wrappers, and the 3DS console installer) wrap both signed-in services in `MirrorSource`: each request tries the primary first and falls back to the second on a dropped connection, missing file, service error, rate limit, or expired sign-in. A download started on one cloud finishes on the other, verified by final size and SHA-256 before publication. When only one cloud is signed in, that one is used alone.
+
+**Bringing both clouds level (`mirror status`, `mirror sync`, `mirror verify`, `mirror copy`).**
+
+- `save-relay mirror status` reads both clouds for every remembered game and reports each game's reconcile verdict (`empty`, `in_sync`, `seed`, `fast_forward`, or `diverged` in `games[]`) alongside the games queued in `mirror-pending.json` (`pending[]`).
+- `save-relay mirror sync [<game>]` (or `Sync now` in the panel) catches up queued games and reconciles the named game or every known game, reporting `synced[]` and any remaining `pending[]`.
+- `save-relay mirror verify [--root <folder>]` streams and SHA-256-hashes every file under the save root and `game-files` on both clouds (`data`: `ok`, `files`, `bytes`, `only_primary`, `only_secondary`, `differ`), exiting `0` when all three difference lists are empty and `1` otherwise.
+- `save-relay mirror copy [--from primary|secondary] [--root <folder>] [--dry-run]` copies only files absent on the destination cloud, leaves any differing files untouched (`kept_different`), reads every copied file back to verify its SHA-256 (`verified`), never deletes anything (there is no `--delete`, `--force`, or `--overwrite` flag), and writes nothing under `--dry-run`.
+
+```text
+save-relay mirror status
+save-relay mirror sync
 save-relay mirror copy --dry-run
 save-relay mirror copy
 save-relay mirror verify
 ```
 
-`save-relay game-files publish <app-id> <os> --folder <dir> --mirror` writes the same prepared folder to the primary and then the second cloud, each with its `manifest.json` written last, so either cloud alone holds a complete, installable game. The primary is published first: its failure stops before anything goes to the second, while a failed second cloud leaves the primary complete and a re-run skips what each cloud already has. `--mirror` without a second cloud is a usage error naming the flag; without it, `publish` writes only the primary as before. The `--json` envelope's `data` gains `secondary`, the second cloud's result. See [game-file downloads](assets.md#command-line-310-485).
+**Publishing game files to both clouds (`game-files publish --mirror`).** `save-relay game-files publish <app-id> <os> --folder <dir> --mirror` uploads the prepared folder to the primary cloud first (writing `manifest.json` last) and then to the second cloud (`manifest.json` last), so either cloud alone holds a complete, installable tree. If the primary fails, nothing is written to the second; if the second fails, the primary stays complete and re-running uploads only what the second cloud still lacks (`data.secondary` carries the second cloud's report). Without `--mirror`, `publish` writes only the primary. `--mirror` without a configured second cloud is a usage error (exit 2). See [game-file downloads](assets.md#command-line-310-485).
+
+```text
+save-relay game-files publish example-game android --folder ./prepared --mirror
+```
+
+**Turning the second cloud off (`sign-out --mirror`).** `save-relay sign-out --mirror` deletes only the second cloud's stored credential and removes `<config>/mirror.json`, leaving the primary cloud, local saves, and cloud folders intact. Plain `save-relay sign-out` signs out of both clouds.
+
+```text
+save-relay sign-out --mirror
+```
 
 ## Nextcloud
 
@@ -121,10 +147,11 @@ A launcher can query `save-relay status --json` without a network request. Its `
 For Nextcloud, run `setup nextcloud --url <url> --user <name> --password-stdin --json` and write the app password followed by a newline to standard input. For Google Drive or Dropbox, run `setup gdrive --json` or `setup dropbox --json`; `data.verification_url` and `data.user_code` mirror the existing `url` and `code` fields. Nothing is configured until the launcher completes the challenge with `setup <service> --finish --json`. Dropbox's code from the web page goes on standard input; Google completes the device flow without a typed stdin code. A failed transient exchange can be retried with `--finish`. The existing `--service` forms remain available.
 
 `sign-out --json` deletes the current service's stored credentials and pending Google and Dropbox sign-ins before removing configuration. It leaves game records and save history in place. If deletion fails, configuration remains so the operation can be retried.
+
 ## Game-file downloads
 
-Prepared game-file downloads are implemented for Dropbox, Nextcloud over WebDAV and Google Drive in `src/gamefiles/`, exposed by `save-relay game-files plan`, `save-relay game-files download`, `save-relay game-files cleanup` and the C interface in `src/ffi.rs` with Kotlin and Swift wrappers. They use the same service and sign-in as save sync. When a [second cloud](#a-second-cloud) is set up and signed in, they read from either: the primary first, then the second whenever the primary cannot answer. The standard source is `game-files/<app-id>/<os>/manifest.json` with payloads under `files/`; the host chooses `<os>`. The flat rc.3 layout is read in place as a fallback, and explicitly configured legacy roots are supported. Assets remain separate from save data.
+Prepared game-file downloads are implemented for Dropbox, Nextcloud over WebDAV and Google Drive in `src/gamefiles/`, exposed by `save-relay game-files plan`, `save-relay game-files download`, `save-relay game-files cleanup` and the C interface in `src/ffi.rs` with Kotlin and Swift wrappers. They use the same service and sign-in as save sync. When a [second cloud](#using-two-clouds) is set up and signed in, they read from either: the primary first, then the second whenever the primary cannot answer. The standard source is `game-files/<app-id>/<os>/manifest.json` with payloads under `files/`; the host chooses `<os>`. The flat rc.3 layout is read in place as a fallback, and explicitly configured legacy roots are supported. Assets remain separate from save data.
 
 Downloads resume from durable checkpoints, check exact size and SHA-256 before publication, and refuse to overwrite a different existing file. Cancel keeps the checkpoint; calling download again resumes. The current installer contract is game-files interface version 3 (#502 adds the offline installed check); version 2 introduced the OS layout and legacy calls. Use a release containing the interface your host requires. Code and fake/local-server tests are not evidence of a real-account or phone run.
 
-Google Drive's `drive.file` scope limits downloads to already accessible files: placing existing files in a folder alone does not make each descendant accessible. No picker or ingestion/upload flow is implemented here. The installer reads prepared files; it does not publish them. See [game-file downloads](assets.md) for layout, bounded transfers, C calls, tests and current limits.
+Google Drive's `drive.file` scope limits downloads to already accessible files: placing existing files in a folder alone does not make each descendant accessible. Use `save-relay game-files publish` (with `--mirror` when mirroring) or `save-relay mirror copy` so files on Google Drive are created under save-relay's `drive.file` grant; no interactive Drive file picker is implemented here. See [game-file downloads](assets.md) for layout, bounded transfers, C calls, tests and current limits.

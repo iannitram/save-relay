@@ -1,6 +1,6 @@
 # Android integration notes
 
-Android apps call save-relay through `org.saverelay.SaveRelay`, `org.saverelay.SaveRelaySession`, and `org.saverelay.SaveRelayHost` (`bindings/android/src/main/kotlin/org/saverelay/`) over the JNI file `bindings/android/src/main/cpp/save_relay_jni.c` and the C interface (`--no-default-features --features ffi`). Take them from a release's `.aar` (below), or build them from source: link `libsave_relay.a` and compile the JNI file.
+Android apps call save-relay through `org.saverelay.SaveRelay`, `org.saverelay.SaveRelaySession`, and `org.saverelay.SaveRelayHost` (`bindings/android/src/main/kotlin/org/saverelay/`) over the JNI file `bindings/android/src/main/cpp/save_relay_jni.c` and the C interface (`--no-default-features --features ffi,hub`). Take them from a release's `.aar` (below), or build them from source: link `libsave_relay.a` and compile the JNI file.
 
 ## The release asset
 
@@ -10,8 +10,8 @@ Each release tag carries `save-relay-<version>-aarch64-linux-android.aar` (#375)
 
 | Entry | What |
 |---|---|
-| `AndroidManifest.xml` | package `org.saverelay`, `minSdkVersion` 29, the `INTERNET` permission |
-| `classes.jar` | the Kotlin wrapper: `SaveRelay`, `SaveRelaySession`, `SaveRelayLibrary`, `SaveRelayHost`, `HttpUrlConnectionHost`, `FileCredentialStore`, `LoopbackSignIn`, `GameFilesWorker`, `GameFilesNetwork`, `GameFilesDownloadJob`, `GameFilesDownloadService` |
+| `AndroidManifest.xml` | package `org.saverelay`, `minSdkVersion` 29, `android.permission.INTERNET` and `android.permission.CHANGE_WIFI_MULTICAST_STATE` (#535) |
+| `classes.jar` | the Kotlin wrapper: `SaveRelay`, `SaveRelaySession`, `SaveRelayLibrary`, `SaveRelayHost`, `HubMulticastLock`, `MulticastLockProvider`, `HttpUrlConnectionHost`, `FileCredentialStore`, `LoopbackSignIn`, `GameFilesWorker`, `GameFilesNetwork`, `GameFilesDownloadJob`, `GameFilesDownloadService` |
 | `jni/arm64-v8a/libsave_relay.so` | the JNI file and the C interface in one library, the name `System.loadLibrary("save_relay")` loads; 16 KB page aligned; only `JNI_OnLoad`, `Java_org_saverelay_SaveRelay_*`, and `Java_org_saverelay_SaveRelaySession_*` entries are exported |
 | `R.txt` | empty: no resources |
 | `LICENSE`, `NOTICE` | save-relay's licence and the projects it uses |
@@ -28,16 +28,16 @@ dependencies {
 
 Restrict the app's ABIs to `arm64-v8a` (`ndk { abiFilters += "arm64-v8a" }`), or the other ABIs install without the library and `SaveRelay` fails to load. Without Gradle's `.aar` support, unzip it: put `classes.jar` on the compile classpath and `libsave_relay.so` in the APK's `lib/arm64-v8a/`. An app that calls the C interface from its own native code builds from source instead: the `.so` keeps the `save_relay_*` symbols to itself.
 
-This note records host-integration guidance for Android 15 (API 35), including lessons from the linked ACNH-Universal work. There is no recorded Android device run in this repo; builds and automated tests do not establish device verification.
+This note records host-integration guidance for Android 10 through Android 17 (including Android 15, API 35, and the Galaxy Tab S12+ target), including lessons from the linked ACNH-Universal work. There is no recorded Android device run in this repo; builds and automated tests do not establish device verification.
 
 ## Embed in your own `.so`
 
 A native game port that links save-relay's C interface into its own shared library (for example `lib<yourlib>.so`) can still use the Kotlin wrapper (`classes.jar` or `sources/kotlin/org/saverelay/*.kt`) by compiling `save_relay_jni.c` directly into that library and telling `SaveRelay` which library to load.
 
-1. **Build the Rust static library** with no default features and the `ffi` feature:
+1. **Build the Rust static library** with no default features and the `ffi,hub` features (or `ffi` alone if your app does not use the home-network hub):
 
    ```sh
-   cargo build --release --target aarch64-linux-android --no-default-features --features ffi
+   cargo build --release --target aarch64-linux-android --no-default-features --features ffi,hub
    ```
 
 2. **Compile `save_relay_jni.c` into your `.so` and link `libsave_relay.a`** (take `sources/cpp/save_relay_jni.c` and `sources/include/` from the `.aar`, or from `bindings/android/src/main/cpp/` and `include/` in this repo):
@@ -90,7 +90,7 @@ Keep everything in the app's private files folder (`Context.getFilesDir()`), apa
 - on Android 14 and later (API 34+), `GameFilesDownloadJob` is a **user-initiated data transfer job** (`setUserInitiated(true)`, `NETWORK_TYPE_UNMETERED`, `setPersisted(true)`), whose `onStopJob` cancels and reschedules; a timeout (`JobParameters.STOP_REASON_TIMEOUT`) stops with the host's `pauseMessage` on a separate notification and is not rescheduled. It attaches its progress notification with `JobService.setNotification(params, id, notification, JOB_END_NOTIFICATION_POLICY_REMOVE)` (Android 14+ requires this for user-initiated jobs) and leaves `onNetworkChanged` empty: JobScheduler calls it while the network still meets the constraints, and the unmetered constraint stops the job through `onStopJob` when the network really leaves it. It is not held to the daily time limit Android 15 puts on `dataSync` foreground services;
 - before that, `GameFilesDownloadService` is a **foreground service** of type `dataSync` with the host's progress notification and a partial wake lock, ended exactly once. A `ConnectivityManager.NetworkCallback` cancels the run when the network becomes metered and relaunches it, for the same sink, after the unmetered wait (Wi-Fi or Ethernet, VPN-aware, as ACNH's `awaitUnmetered`), so gigabytes never go over mobile data. The metered cancel does not end the service (the cancelled run's interrupted finish is suppressed) and an interrupt during the wait ends it quietly; Android 15's daily `dataSync` limit arrives in `onTimeout`, which stops with the host's `pauseMessage`, releases the wake lock and ends once. `GameFilesDownload.start(context)` picks the job on 14+ and otherwise the service.
 
-The host app declares the job, the service and these seven permissions. The `.aar` manifest is not changed; `scripts/android-aar.sh check` confirms that.
+The host app declares the job, the service and these seven permissions. The `.aar` manifest carries only `INTERNET` and `CHANGE_WIFI_MULTICAST_STATE` (below); `scripts/android-aar.sh check` confirms that.
 
 ```xml
 <uses-permission android:name="android.permission.RUN_USER_INITIATED_JOBS"/>
@@ -263,6 +263,32 @@ refuses (error code `usage`) when there is no primary or the chosen service is t
   through `SaveRelayHost.credentialDelete` and `mirror.json` is forgotten; the primary, its
   token and its pending sign-in stay, and the saves stay.
 
+## Home-network hub (`hubVersion` / `hubDiscover` / `hubPaired` / `hubPairStart` / `hubPairFinish` / `hubPull`)
+
+An Android app can discover a build computer running `save-relay hub serve` on the home network, pair once by 6-digit numeric comparison, and pull prepared game files over the sealed ChaCha20-Poly1305 channel without cloud credentials ([`docs/hub.md`](hub.md), [ADR 0013](adr/0013-home-network-hub.md), #532, #534, #535). The hub path is **not yet device-verified**; the Android hardware check is tracked on [#536](https://github.com/iannitram/save-relay/issues/536).
+
+### Permissions and local-network mDNS on Android 10–17
+
+- **Manifest permissions in the `.aar`.** The `.aar` manifest declares two normal install-time permissions:
+  - `android.permission.INTERNET` — outbound TCP sockets to the hub's LAN or tailnet `ip:port` (`100.64.0.0/10`, `fc00::/7`, RFC 1918, link-local), UDP 5353 mDNS sockets, cloud HTTPS, and loopback OAuth.
+  - `android.permission.CHANGE_WIFI_MULTICAST_STATE` — allows holding a `WifiManager.MulticastLock` while browsing `_save-relay._tcp.local.` so Android's Wi-Fi hardware filter delivers incoming multicast DNS packets instead of dropping them to save power.
+- **No runtime local-network permission prompt.** On Android 10 through Android 17 (API 29+, including Android 15–17 on the Galaxy Tab S12+), both `INTERNET` and `CHANGE_WIFI_MULTICAST_STATE` are normal (`PROTECTION_NORMAL`) install-time permissions granted automatically without a runtime dialog. Unlike iOS (`NSLocalNetworkUsageDescription`), Android has no OS local-network permission prompt for LAN sockets or mDNS. Android 12+'s `NEARBY_WIFI_DEVICES` runtime permission (and `ACCESS_FINE_LOCATION` before it) governs Wi-Fi Direct, Wi-Fi Aware, and SSID/BSSID scan results — **not** standard UDP multicast DNS or TCP connections on the active Wi-Fi interface — so host apps do not request location or nearby-devices permissions for the hub.
+- **`WifiManager.MulticastLock` lifecycle and clean fallback.** The Android `Context` extensions in `HubMulticastLock.kt` (`relay.hubDiscover(context, appId, timeoutMs)` and `relay.hubPull(context, appId, address, destDir, stateDir)` when `address` is `null` or blank; `hubPaired(appId)` is an offline disk read and needs no lock) acquire a non-reference-counted `WifiManager.MulticastLock` around the native call and release it in `finally`. If `Context` was not passed (`MulticastLockProvider.NOOP`), `WifiManager` is absent, Wi-Fi is off (for example USB Ethernet or cellular + tailnet), or a host stripped `CHANGE_WIFI_MULTICAST_STATE` (`SecurityException`), lock acquisition catches the exception and proceeds cleanly: direct TCP connections to a remembered `hub.json` address or explicit `ip:port` (including over a tailnet) still work without multicast.
+
+### Kotlin and C calls
+
+Run every blocking or network call (`hubDiscover`, `hubPaired`, `hubPairStart`, `hubPairFinish`, `hubPull`) off the UI thread:
+
+| Kotlin (`org.saverelay.SaveRelay` & `HubMulticastLock.kt`) | Native C entry (`include/save_relay.h`) | Behavior |
+|---|---|---|
+| `SaveRelay.HUB_VERSION` / `relay.hubVersion()` | `save_relay_hub_version()` | Returns `1` when built with `hub` (`0` without), callable before `save_relay_init`; `save_relay_interface_version()` stays `1`. |
+| `relay.hubDiscover(context, appId, timeoutMs)` (or `relay.hubDiscover(appId, timeoutMs, multicastLock)`) | `save_relay_hub_discover(app_id, timeout_ms)` | Browses `_save-relay._tcp.local.` for `timeoutMs` (holding `WifiManager.MulticastLock` when `context` is supplied; `timeoutMs == 0` starts no mDNS) and returns hubs serving `appId` whose `targets` include `android`. |
+| `relay.hubPaired(appId)` | `save_relay_hub_paired(app_id)` | Offline disk read (`hub::read_paired_state`) returning `data.hub_name`, `data.hub_address` from `hub.json`, and paired `data.peers` from `peers.json` without running mDNS. |
+| `relay.hubPairStart(appId, address, hubName)` | `save_relay_hub_pair_start(app_id, address, hub_name)` | Connects to `address` (`<ip:port>` on the home network or tailnet) using this device's persisted hub identity (`<config>/save-relay/hub/device-id.txt`), declines any earlier unanswered attempt, runs the commitment-first X25519 exchange, and returns `data.digits` (6 digits) to show on screen while keeping the attempt open in memory. |
+| `relay.hubPairFinish(accept)` | `save_relay_hub_pair_finish(accept)` | Sends the MAC'd Accept (`accept = true`) or refusal (`false`); once the hub owner also confirms, saves the 32-byte pairing key through `SaveRelayHost.credentialSet` (`hub/<appId>/<hubName>`, excluded from cloud backup via `FileCredentialStore`) and writes `peers.json` and `hub.json`. |
+| `relay.hubPull(context, appId, address, destDir, stateDir)` (or `relay.hubPull(appId, address, destDir, stateDir, multicastLock)`) | `save_relay_hub_pull(app_id, address, dest_dir, state_dir)` | Claims the single process-wide download slot, connects to `address` (or, when `address` is `null` or blank, holds `WifiManager.MulticastLock` while `hub::find_paired` checks live mDNS before falling back to `hub.json`), streams missing files over ChaCha20-Poly1305 into `stateDir/parts/`, verifies SHA-256, and publishes into `destDir` through `gamefiles::engine::external`. |
+| `relay.hubProgress()` / `relay.hubCancel()` | `save_relay_game_files_progress()` / `save_relay_game_files_cancel()` | Reads live progress or cancels after the current 64 KiB chunk is durable, sharing the exact same download slot as `gameFilesDownload` (`gameFilesProgress` / `gameFilesCancel`); starting a cloud download and a hub pull at once answers `busy`. |
+
 ## `SaveRelayHost.http` with `HttpURLConnection`
 
 - **Dropbox bodyless `POST` requests:** Android's `HttpURLConnection` sets `Content-Type: application/x-www-form-urlencoded` on a `POST` that has no `Content-Type` header, which Dropbox's download and list RPCs reject with HTTP 400 (their arguments travel in `Dropbox-API-Arg`). When `method` is `POST` and the caller did not supply `Content-Type`, set `Content-Type: application/octet-stream`.
@@ -289,7 +315,7 @@ val relay = SaveRelay(files.path, "$files/relay-data", "$files/relay-config", nu
 
 ### Credentials: `FileCredentialStore`
 
-The same file holds `FileCredentialStore`: the refresh token and any app password in one file in the app's private files folder, readable by the app's user only, replaced through a flushed temporary file so a crash never leaves half of it. A file it cannot read is a credential store failure, not "signed out". Keep it out of cloud backup and device transfer, because a refresh token belongs to one device (`android:dataExtractionRules`, Android 12 and later; `android:fullBackupContent` before):
+The same file holds `FileCredentialStore`: the refresh token, any app password, and any 32-byte hub pairing keys (`hub/<app>/<hub>`) in one file in the app's private files folder, readable by the app's user only, replaced through a flushed temporary file so a crash never leaves half of it. A file it cannot read is a credential store failure, not "signed out". Keep it out of cloud backup and device transfer, because refresh tokens and hub pairing keys belong to one device (`android:dataExtractionRules`, Android 12 and later; `android:fullBackupContent` before):
 
 ```xml
 <data-extraction-rules>

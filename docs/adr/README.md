@@ -15,3 +15,5 @@ One file per decision, numbered: `0001-<short-name>.md`. `/grill-with-docs` writ
 - [0009: Save slots use slot-suffixed game ids (`<game id>-slot-<n>`)](0009-slot-suffixed-game-ids.md)
 - [0010: Strict manifest scope (format 2) for shared saves folders](0010-strict-manifest-scope.md)
 - [0011: The launcher contract (CLI, `wrap`, and C interface)](0011-launcher-contract.md)
+- [0012: Saves and installs on two clouds](0012-saves-and-installs-on-two-clouds.md)
+- [0013: Home-network build hub for prepared game files](0013-home-network-hub.md)
