@@ -560,7 +560,7 @@ impl HubHost {
                                 let addr = stream.peer_addr().ok();
                                 if let Ok(mut transport) = TcpHubStream::from_stream(stream)
                                     .and_then(|t| {
-                                         StoppableStream::new(t, &worker.stop).map_err(Into::into)
+                                        StoppableStream::new(t, &worker.stop).map_err(Into::into)
                                     })
                                 {
                                     let peers = HubPeers {
