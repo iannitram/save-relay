@@ -1,18 +1,19 @@
 name: release
 
-# Release binaries (#24, M8, M15). A `v*` tag builds the binaries, writes SHA256SUMS and attaches
-# them, with the Decky plugin zip, the panel zip, the iOS library zip and the Android .aar, to a
-# GitHub release. A workflow_dispatch run does the same builds and uploads the files as run
-# artifacts only: the dry run, and it makes no release. Every pull request and every push to
-# `main` gets the same dry run (#376, #615), so the release configuration (musl, `--release`,
-# `panel-dist` on all three desktops, the Decky, panel and iOS zips, the Android .aar) is built
-# before a change reaches `main`, and every `main` commit has a release-shaped artifact set.
+# Release binaries (#24, M8, M15, #667). A `v*` tag builds the binaries, writes SHA256SUMS and attaches
+# them, with the Decky plugin zip, the panel zip, the iOS library zip, the Android .aar and the
+# Nintendo 3DS console app zip, to a GitHub release. A workflow_dispatch run does the same builds
+# and uploads the files as run artifacts only: the dry run, and it makes no release. Every pull
+# request and every push to `main` gets the same dry run (#376, #615), so the release configuration
+# (musl, `--release`, `panel-dist` on all three desktops, the Decky, panel, iOS and 3DS zips, the
+# Android .aar) is built before a change reaches `main`, and every `main` commit has a
+# release-shaped artifact set.
 #
 # Gates (#374; ROADMAP P5, risks K2, K3, K14, K17), each a script in scripts/ with its tests in
 # scripts/test-release-gates.sh (run by check.yml):
 # - Secrets reach a job only on a `v*` tag push, and then only in the protected `release`
 #   environment: every secret is read as `startsWith(github.ref, 'refs/tags/') && secrets.X || ''`,
-#   and only the `build`, `ios` and `android` jobs read any. A pull-request, manual or `main` push
+#   and only the `build`, `ios`, `android` and `threeds` jobs read any. A pull-request, manual or `main` push
 #   run sees none, and its log says so (release-secret-guard.sh).
 # - A tag, or a dry tag, passes the `gates` job before anything with a secret runs: the tag equals
 #   the version in Cargo.toml, panel/package.json and decky/package.json (release-version-check.sh);
@@ -689,11 +690,141 @@ jobs:
           path: dist/save-relay-${{ needs.prepare.outputs.version }}-aarch64-linux-android.aar
           if-no-files-found: error
 
+  threeds:
+    # The Nintendo 3DS console app (#667, M21, ADR 0005, ADR 0012): `save-relay-3ds-<version>.zip`,
+    # carrying `save-relay-3ds/save-relay.3dsx`, `save-relay-3ds/LICENSE` and `save-relay-3ds/NOTICE`
+    # so the owner copies `save-relay.3dsx` into `3ds/save-relay/save-relay.3dsx` on the SD card and
+    # starts it from the Homebrew Launcher (`3ds/README.md`). Built in the same pinned devkitPro
+    # container, nightly and `cargo-3ds` version as check.yml's `threeds-console` job, with the
+    # cached portlibs (#764) and CA-bundle age check. Like `build`, `ios` and `android`, it embeds
+    # `ClientSet::shipped()` (`GOOGLE_DEVICE` for X19's console Drive sign-in), so a tag waits for
+    # the gates and runs in the protected environment (#374). Placed after `android` (never between
+    # `ios` and `verify`, which `tests/docs_dev.rs` splits on).
+    needs: [prepare, gates]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && (needs.gates.result == 'success' || !startsWith(github.ref, 'refs/tags/')) }}
+    environment: ${{ startsWith(github.ref, 'refs/tags/') && 'release' || '' }}
+    timeout-minutes: 45
+    runs-on: ubuntu-latest
+    container:
+      image: devkitpro/devkitarm:20260610
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      NIGHTLY: nightly-2026-10-19
+      CARGO_3DS_VERSION: 0.1.5
+      DEVKITARM_IMAGE: "20260610"
+      PORTLIBS: "3ds-curl 3ds-mbedtls 3ds-zlib"
+      PORTLIBS_KEY: "dkp-portlibs-20260610-3ds-curl-3ds-mbedtls-3ds-zlib-v1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Secrets this run can see
+        env:
+          SAVE_RELAY_GOOGLE_DESKTOP_SECRET: ${{ startsWith(github.ref, 'refs/tags/') && secrets.SAVE_RELAY_GOOGLE_DESKTOP_SECRET || '' }}
+          SAVE_RELAY_GOOGLE_DEVICE_SECRET: ${{ startsWith(github.ref, 'refs/tags/') && secrets.SAVE_RELAY_GOOGLE_DEVICE_SECRET || '' }}
+        run: bash scripts/release-secret-guard.sh SAVE_RELAY_GOOGLE_DESKTOP_SECRET SAVE_RELAY_GOOGLE_DEVICE_SECRET
+      - name: Install tools
+        run: |
+          set -euo pipefail
+          apt-get update && apt-get install -y --no-install-recommends curl ca-certificates clang pkg-config git python3 build-essential zip unzip
+      - name: Check the portlibs cache key matches the image and package list
+        run: |
+          set -euo pipefail
+          grep -q "^      image: devkitpro/devkitarm:${DEVKITARM_IMAGE}\$" .github/workflows/release.yml || { echo "::error::container.image is not devkitpro/devkitarm:${DEVKITARM_IMAGE} (DEVKITARM_IMAGE)"; exit 1; }
+          prefix="dkp-portlibs-${DEVKITARM_IMAGE}-$(echo "$PORTLIBS" | tr ' ' '-')-v"
+          case "$PORTLIBS_KEY" in
+            "$prefix"[0-9]*) ;;
+            *) echo "::error::PORTLIBS_KEY is $PORTLIBS_KEY, expected ${prefix}<n>"; exit 1 ;;
+          esac
+      - name: Restore the portlibs
+        id: portlibs
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: /opt/devkitpro/portlibs
+          key: ${{ env.PORTLIBS_KEY }}
+      - name: Install the portlibs (cache miss)
+        if: steps.portlibs.outputs.cache-hit != 'true'
+        run: |
+          echo "::warning::portlibs cache miss: syncing from pkg.devkitpro.org"
+          for attempt in 1 2 3 4; do
+            # shellcheck disable=SC2086
+            dkp-pacman -Sy --noconfirm $PORTLIBS && exit 0
+            echo "dkp-pacman failed (attempt $attempt of 4)"
+            if [ "$attempt" -lt 4 ]; then sleep 30; fi
+          done
+          echo "::error::could not install the portlibs from pkg.devkitpro.org and there is no cache (see docs/3ds.md, devkitPro down)"
+          exit 1
+      - name: Check the portlibs are there
+        run: |
+          for f in lib/libcurl.a lib/libmbedtls.a lib/libz.a bin/arm-none-eabi-pkg-config; do
+            test -e "/opt/devkitpro/portlibs/3ds/$f" || { echo "::error::missing /opt/devkitpro/portlibs/3ds/$f"; exit 1; }
+          done
+      - name: Save the portlibs
+        if: steps.portlibs.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: /opt/devkitpro/portlibs
+          key: ${{ env.PORTLIBS_KEY }}
+      - name: Install Rust
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain "$NIGHTLY" --profile minimal --component rust-src
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Install cargo-3ds
+        run: cargo install cargo-3ds --version "$CARGO_3DS_VERSION" --locked
+      - name: Check the CA bundle is not older than a year
+        run: python3 3ds/check_cacert.py
+      - name: Build the console app
+        working-directory: 3ds
+        env:
+          SAVE_RELAY_GOOGLE_DESKTOP_ID: ${{ vars.SAVE_RELAY_GOOGLE_DESKTOP_ID }}
+          SAVE_RELAY_GOOGLE_DESKTOP_SECRET: ${{ startsWith(github.ref, 'refs/tags/') && secrets.SAVE_RELAY_GOOGLE_DESKTOP_SECRET || '' }}
+          SAVE_RELAY_GOOGLE_DEVICE_ID: ${{ vars.SAVE_RELAY_GOOGLE_DEVICE_ID }}
+          SAVE_RELAY_GOOGLE_DEVICE_SECRET: ${{ startsWith(github.ref, 'refs/tags/') && secrets.SAVE_RELAY_GOOGLE_DEVICE_SECRET || '' }}
+          SAVE_RELAY_DROPBOX_APP_KEY: ${{ vars.SAVE_RELAY_DROPBOX_APP_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF:-}" == refs/tags/* ]]; then
+            for name in SAVE_RELAY_GOOGLE_DESKTOP_SECRET SAVE_RELAY_GOOGLE_DEVICE_SECRET; do
+              if [ -z "${!name:-}" ]; then
+                echo "::error::$name is not set: a release needs the Google app registration (#36)"
+                exit 1
+              fi
+            done
+          fi
+          for name in SAVE_RELAY_GOOGLE_DESKTOP_ID SAVE_RELAY_GOOGLE_DESKTOP_SECRET \
+                      SAVE_RELAY_GOOGLE_DEVICE_ID SAVE_RELAY_GOOGLE_DEVICE_SECRET \
+                      SAVE_RELAY_DROPBOX_APP_KEY; do
+            case "${!name:-}" in
+              *[[:space:]]*)
+                echo "::error::$name has whitespace: an app registration override must be one token (#36)"
+                exit 1 ;;
+            esac
+          done
+          cargo 3ds build --release --bin save-relay-3ds --config 'patch.crates-io.libz-sys.path="patches/libz-sys"'
+      - name: Zip the 3DS console app
+        run: |
+          set -euo pipefail
+          out="$PWD/dist"
+          rm -rf "$out" stage
+          mkdir -p "$out" stage/save-relay-3ds
+          cp 3ds/target/armv6k-nintendo-3ds/release/save-relay-3ds.3dsx stage/save-relay-3ds/save-relay.3dsx
+          cp LICENSE NOTICE stage/save-relay-3ds/
+          (cd stage && zip -r -X "$out/save-relay-3ds-${VERSION}.zip" save-relay-3ds)
+          unzip -l "$out/save-relay-3ds-${VERSION}.zip"
+          sha256sum "$out/save-relay-3ds-${VERSION}.zip"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: save-relay-3ds-${{ needs.prepare.outputs.version }}
+          path: dist/save-relay-3ds-${{ needs.prepare.outputs.version }}.zip
+          if-no-files-found: error
+
   publish:
     # Runs on a dry run too: the asset check, the SHA256SUMS file and the release notes are part
     # of what the dry run must produce. Only a tag attaches the files to a release, and only after
     # the gates passed (a failed gate skips this job).
-    needs: [prepare, gates, build, decky, ios, android, verify]
+    needs: [prepare, gates, build, decky, ios, android, threeds, verify]
     timeout-minutes: 15
     runs-on: ubuntu-latest
     permissions:
@@ -736,7 +867,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         with:
-          # The glob takes the Linux and Windows binaries, the Mac zip, the Decky plugin zip, the panel zip, the iOS library zip and the Android .aar (save-relay-decky-*, save-relay-panel-*, save-relay-*-aarch64-apple-ios.zip, save-relay-*-aarch64-linux-android.aar).
+          # The glob takes the Linux and Windows binaries, the Mac zip, the Decky plugin zip, the panel zip, the iOS library zip, the Android .aar and the 3DS console app zip (save-relay-decky-*, save-relay-panel-*, save-relay-*-aarch64-apple-ios.zip, save-relay-*-aarch64-linux-android.aar, save-relay-3ds-*.zip).
           files: |
             dist/save-relay-*
             dist/SHA256SUMS
