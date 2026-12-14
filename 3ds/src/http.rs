@@ -1,4 +1,4 @@
-//! save-relay's [`Transport`] over libcurl, for the 3DS console app (#341, #780).
+//! save-relay's [`Transport`] over libcurl, for the 3DS console app (#341, #623, #780).
 //!
 //! Adapted from dwalker109/cloudpoint (MIT licence, Copyright (c) 2026 dwalker109),
 //! `cloudpoint_lib/src/http.rs` at commit 51a71d61b107fa92ed014f0b05f8a7c006f7f851; the full
@@ -14,6 +14,9 @@
 //!   failed transfers so OAuth token replies leave no unwiped copies behind (K8);
 //! - certificate and host-name checks set on explicitly; nothing can turn them off, and a
 //!   missing CA bundle is an error, never a panic or an unchecked connection;
+//! - [`CurlTransport::probe_tls`] opens a fresh verified HTTPS connection and extracts only the
+//!   negotiated TLS version and leaf certificate subject (`CURLOPT_CERTINFO` + `CURLINFO_TEXT`
+//!   callback, wiping scratch lines and ignoring headers/bodies, #623);
 //! - the CA bundle is the one shipped in the app's romfs first, then `sdmc:/config/ssl/`;
 //! - no redirects followed (as save-relay's `UreqTransport`), an idle timeout instead of a
 //!   30-second total one (a large save on slow console Wi-Fi must not be cut off), and the
@@ -23,11 +26,12 @@
 //!   request with a body method has none (Dropbox's content calls reject a form type).
 
 use curl_sys::*;
-use libc::{c_char, c_long, c_void, size_t};
+use libc::{c_char, c_int, c_long, c_void, size_t};
 use save_relay::http::{Request, Response, Transport, ERROR_BODY_BYTES, MAX_REQUEST_BODY};
 use save_relay::{Error, Result};
 use std::ffi::{CStr, CString};
 use std::io::Write;
+use std::path::Path;
 use std::ptr;
 use std::sync::{Mutex, OnceLock};
 use zeroize::Zeroize;
@@ -55,6 +59,44 @@ pub const CA_BUNDLE_PATHS: &[&str] = &["romfs:/cacert.pem", "sdmc:/config/ssl/ca
 const CONNECT_TIMEOUT_SECS: c_long = 10;
 /// A transfer slower than one byte a second for this long is given up as unreachable.
 const IDLE_TIMEOUT_SECS: c_long = 60;
+
+/// Verified TLS handshake summary returned by [`CurlTransport::probe_tls`] (#623).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TlsProbe {
+    /// HTTP status code received over the verified TLS connection.
+    pub status: u16,
+    /// Negotiated TLS protocol version reported by libcurl (for example `"TLSv1.2"` or `"TLSv1.3"`).
+    pub tls_version: String,
+    /// Server leaf certificate subject distinguished name reported by libcurl.
+    pub cert_subject: String,
+}
+
+/// True when `err` came from libcurl rejecting a peer's TLS certificate, host name, or handshake,
+/// rather than a pre-TLS DNS, TCP connection, timeout, or local CA-file read error (#623).
+pub fn is_tls_refusal(err: &Error) -> bool {
+    let Error::Unreachable(msg) = err else {
+        return false;
+    };
+    let Some((_, after)) = msg.split_once("libcurl error ") else {
+        return false;
+    };
+    let Some((digits, _)) = after.split_once(':') else {
+        return false;
+    };
+    let Ok(code) = digits.trim().parse::<u32>() else {
+        return false;
+    };
+    // 35: CURLE_SSL_CONNECT_ERROR
+    // 51: legacy CURLE_PEER_FAILED_VERIFICATION (pre-7.62)
+    // 58: CURLE_SSL_CERTPROBLEM
+    // 59: CURLE_SSL_CIPHER
+    // 60: CURLE_PEER_FAILED_VERIFICATION / CURLE_SSL_CACERT
+    // 64: CURLE_USE_SSL_FAILED
+    // 83: CURLE_SSL_ISSUER_ERROR
+    // 90: CURLE_SSL_PINNEDPUBKEYNOTMATCH
+    // 91: CURLE_SSL_INVALIDCERTSTATUS
+    matches!(code, 35 | 51 | 58 | 59 | 60 | 64 | 83 | 90 | 91)
+}
 
 /// A growing byte buffer that wipes every outgrown heap allocation before freeing it and wipes any
 /// remaining bytes on drop (K8), so OAuth token JSON replies (`access_token`, `refresh_token`) do
@@ -185,6 +227,19 @@ impl CurlTransport {
         }
     }
 
+    /// A transport that trusts only the PEM CA bundle at `ca_pem_path`, keeping certificate
+    /// (`CURLOPT_SSL_VERIFYPEER = 1`) and host-name (`CURLOPT_SSL_VERIFYHOST = 2`) checks on.
+    pub fn with_ca_bundle(
+        user_agent: &str,
+        ca_pem_path: impl AsRef<Path>,
+    ) -> Result<CurlTransport> {
+        let path = ca_pem_path
+            .as_ref()
+            .to_str()
+            .ok_or_else(|| Error::Server("CA bundle path must be valid UTF-8".to_string()))?;
+        CurlTransport::with_ca_file(user_agent, Some(path))
+    }
+
     /// A transport that trusts the CA certificates in `ca_file` (PEM), or libcurl's default
     /// store when `None`. Certificate and host-name checks are on either way.
     pub fn with_ca_file(user_agent: &str, ca_file: Option<&str>) -> Result<CurlTransport> {
@@ -198,6 +253,10 @@ impl CurlTransport {
         if let Some(ca) = ca_file {
             let ca = cstring(ca)?;
             set_ptr(&handle, CURLOPT_CAINFO, ca.as_ptr() as *const c_void)?;
+            // Clear any default CA directory on backends that support CAPATH (such as OpenSSL) so
+            // `ca_file` is the sole trust root; backends without CAPATH (mbedTLS) return
+            // CURLE_NOT_BUILT_IN, which is harmless.
+            let _ = unsafe { curl_easy_setopt(handle.0, CURLOPT_CAPATH, ptr::null::<c_void>()) };
         }
         set_long(&handle, CURLOPT_SSL_VERIFYPEER, 1)?;
         set_long(&handle, CURLOPT_SSL_VERIFYHOST, 2)?;
@@ -231,7 +290,56 @@ impl CurlTransport {
         })
     }
 
+    /// Perform one fresh HTTPS request with certificate and host-name verification strictly on,
+    /// returning the HTTP status, negotiated TLS version, and leaf certificate subject (#623).
+    ///
+    /// Never captures headers, request bodies, or response bodies (any HTTP response bytes are
+    /// zeroized and discarded).
+    pub fn probe_tls(&self, request: &Request) -> Result<TlsProbe> {
+        let is_https = request
+            .url
+            .get(..8)
+            .is_some_and(|s| s.eq_ignore_ascii_case("https://"));
+        if !is_https {
+            return Err(Error::Server(
+                "TLS probe requires an https:// URL".to_string(),
+            ));
+        }
+        let mut capture = callbacks::TlsProbeCapture::default();
+        let limit = Some(request.max_response_bytes.unwrap_or(ERROR_BODY_BYTES));
+        let mut resp = self.exchange_inner(
+            request,
+            callbacks::BodyTarget::Buffer { limit },
+            Some(&mut capture),
+        )?;
+        resp.body.zeroize();
+
+        let tls_version = capture.tls_version.ok_or_else(|| {
+            Error::Server("libcurl did not report the negotiated TLS protocol version".to_string())
+        })?;
+        let cert_subject = capture.cert_subject.ok_or_else(|| {
+            Error::Server("libcurl did not report the server certificate subject".to_string())
+        })?;
+        Ok(TlsProbe {
+            status: resp.status,
+            tls_version,
+            cert_subject,
+        })
+    }
+
+    /// Run `request` without TLS probe metadata capture.
     fn exchange(&self, request: &Request, target: callbacks::BodyTarget<'_>) -> Result<Response> {
+        self.exchange_inner(request, target, None)
+    }
+
+    /// Execute one HTTP/HTTPS request on the locked libcurl handle, optionally capturing verified
+    /// TLS handshake metadata (`tls_capture`) on a fresh connection.
+    fn exchange_inner(
+        &self,
+        request: &Request,
+        target: callbacks::BodyTarget<'_>,
+        mut tls_capture: Option<&mut callbacks::TlsProbeCapture>,
+    ) -> Result<Response> {
         if request.body.len() > MAX_REQUEST_BODY {
             return Err(Error::Server(format!(
                 "request body exceeds the {MAX_REQUEST_BODY}-byte limit"
@@ -305,6 +413,23 @@ impl CurlTransport {
         headers.append("Expect:")?;
         set_ptr(&h, CURLOPT_HTTPHEADER, headers.as_ptr() as *const c_void)?;
 
+        if let Some(cap) = tls_capture.as_deref_mut() {
+            set_long(&h, CURLOPT_FRESH_CONNECT, 1)?;
+            set_long(&h, CURLOPT_FORBID_REUSE, 1)?;
+            let _ = unsafe { curl_easy_setopt(h.0, CURLOPT_CERTINFO, 1 as c_long) };
+            set_ptr(
+                &h,
+                CURLOPT_DEBUGFUNCTION,
+                callbacks::debug_cb as *const c_void,
+            )?;
+            set_ptr(
+                &h,
+                CURLOPT_DEBUGDATA,
+                cap as *mut callbacks::TlsProbeCapture as *mut c_void,
+            )?;
+            set_long(&h, CURLOPT_VERBOSE, 1)?;
+        }
+
         let streamed = matches!(target, callbacks::BodyTarget::Stream { .. });
         let mut state = callbacks::TransferState::new(Some(h.0), target);
         let state_ptr = &mut state as *mut callbacks::TransferState<'_> as *mut c_void;
@@ -312,8 +437,15 @@ impl CurlTransport {
         set_ptr(&h, CURLOPT_HEADERDATA, state_ptr)?;
 
         let code = unsafe { curl_easy_perform(h.0) };
-        // The pointers to `state`, `read`, `headers` and the strings are only valid for this
-        // call: clear them before the handle can be used again.
+        if code == CURLE_OK {
+            if let Some(cap) = tls_capture {
+                if let Some(subject) = read_leaf_certinfo_subject(&h) {
+                    cap.cert_subject = Some(subject);
+                }
+            }
+        }
+        // The pointers to `state`, `read`, `headers`, `tls_capture` and the strings are only valid
+        // for this call: clear them before the handle can be used again.
         guard.finish()?;
         if let Some(abort) = state.abort.take() {
             return Err(match abort {
@@ -435,6 +567,12 @@ fn reset_request(h: &Handle) -> Result<()> {
     set_long(h, CURLOPT_NOBODY, 0)?;
     set_long(h, CURLOPT_UPLOAD, 0)?;
     set_long(h, CURLOPT_POST, 0)?;
+    set_long(h, CURLOPT_VERBOSE, 0)?;
+    set_long(h, CURLOPT_FRESH_CONNECT, 0)?;
+    set_long(h, CURLOPT_FORBID_REUSE, 0)?;
+    let _ = unsafe { curl_easy_setopt(h.0, CURLOPT_CERTINFO, 0 as c_long) };
+    set_ptr(h, CURLOPT_DEBUGFUNCTION, ptr::null())?;
+    set_ptr(h, CURLOPT_DEBUGDATA, ptr::null())?;
     set_ptr(h, CURLOPT_URL, ptr::null())?;
     set_ptr(h, CURLOPT_CUSTOMREQUEST, ptr::null())?;
     set_ptr(h, CURLOPT_READFUNCTION, ptr::null())?;
@@ -444,6 +582,119 @@ fn reset_request(h: &Handle) -> Result<()> {
     set_ptr(h, CURLOPT_HEADERDATA, ptr::null())?;
     set_off_t(h, CURLOPT_INFILESIZE_LARGE, -1)?;
     Ok(())
+}
+
+/// Read the leaf certificate's `Subject:` line from `CURLINFO_CERTINFO` when supported by the
+/// active libcurl TLS backend (OpenSSL, LibreSSL, and mbedTLS).
+fn read_leaf_certinfo_subject(h: &Handle) -> Option<String> {
+    let mut certinfo_ptr: *const curl_certinfo = ptr::null();
+    let rc = unsafe { curl_easy_getinfo(h.0, CURLINFO_CERTINFO, &mut certinfo_ptr) };
+    if rc != CURLE_OK || certinfo_ptr.is_null() {
+        return None;
+    }
+    // SAFETY: libcurl owns the `curl_certinfo` struct until the next `perform` or handle cleanup.
+    let info = unsafe { &*certinfo_ptr };
+    if info.num_of_certs <= 0 || info.certinfo.is_null() {
+        return None;
+    }
+    // Index 0 is always the server's leaf certificate.
+    let mut slist = unsafe { *info.certinfo };
+    while !slist.is_null() {
+        let node = unsafe { &*slist };
+        if !node.data.is_null() {
+            let entry = unsafe { CStr::from_ptr(node.data) }.to_string_lossy();
+            if entry
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case("Subject:"))
+            {
+                let clean = collapse_one_line(&entry[8..]);
+                if !clean.is_empty() && clean != "[NONE]" {
+                    return Some(clean);
+                }
+            }
+        }
+        slist = node.next;
+    }
+    None
+}
+
+/// Trim and collapse control characters and repeated whitespace into single spaces.
+fn collapse_one_line(raw: &str) -> String {
+    let mut out = String::new();
+    for word in raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+    {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
+
+/// Extract the negotiated TLS version (such as `"TLSv1.2"` or `"TLSv1.3"`) from one libcurl
+/// `CURLINFO_TEXT` handshake summary line across OpenSSL, LibreSSL, SecureTransport, and mbedTLS.
+fn extract_tls_version(line: &str) -> Option<String> {
+    let trimmed = line.trim().trim_start_matches('*').trim();
+    if let Some(rest) = trimmed.strip_prefix("SSL connection using ") {
+        let raw_ver = rest.split('/').next().unwrap_or(rest).trim();
+        return normalize_tls_version(raw_ver);
+    }
+    if let Some(rest) = trimmed.strip_prefix("mbedTLS: ") {
+        if let Some((raw_ver, _)) = rest.split_once(" Handshake complete") {
+            return normalize_tls_version(raw_ver.trim());
+        }
+    }
+    None
+}
+
+/// Canonicalize `"TLS 1.2"` / `"TLSv1.2"` / `"TLS 1.3"` / `"TLSv1.3"` strings while rejecting
+/// non-TLS tokens.
+fn normalize_tls_version(raw: &str) -> Option<String> {
+    let clean = collapse_one_line(raw);
+    if let Some(ver) = clean.strip_prefix("TLS ") {
+        if !ver.is_empty() && ver.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            return Some(format!("TLSv{ver}"));
+        }
+    }
+    if clean.starts_with("TLSv")
+        && clean.len() > 4
+        && clean[4..].bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        return Some(clean);
+    }
+    None
+}
+
+/// Extract the server certificate subject DN from one libcurl `CURLINFO_TEXT` certificate dump
+/// line across OpenSSL/LibreSSL (`"subject: ..."`) and mbedTLS (`"subject name      : ..."`).
+fn extract_cert_subject(line: &str) -> Option<String> {
+    let trimmed = line.trim().trim_start_matches('*').trim();
+    if trimmed
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("subject:"))
+    {
+        let clean = collapse_one_line(&trimmed[8..]);
+        if !clean.is_empty() && clean != "[NONE]" {
+            return Some(clean);
+        }
+    }
+    if trimmed
+        .get(..12)
+        .is_some_and(|p| p.eq_ignore_ascii_case("subject name"))
+    {
+        let after = trimmed[12..].trim_start();
+        if let Some(rest) = after.strip_prefix(':') {
+            let clean = collapse_one_line(rest);
+            if !clean.is_empty() && clean != "[NONE]" {
+                return Some(clean);
+            }
+        }
+    }
+    None
 }
 
 fn set_long(h: &Handle, opt: CURLoption, val: c_long) -> Result<()> {
@@ -522,6 +773,46 @@ impl Drop for Slist {
 
 mod callbacks {
     use super::*;
+
+    /// Per-probe capture state storing only the negotiated TLS protocol version and leaf
+    /// certificate subject (#623).
+    #[derive(Default)]
+    pub(super) struct TlsProbeCapture {
+        pub(super) tls_version: Option<String>,
+        pub(super) cert_subject: Option<String>,
+    }
+
+    /// libcurl `CURLOPT_DEBUGFUNCTION` inspecting ONLY `CURLINFO_TEXT` handshake lines for TLS
+    /// version and leaf certificate subject while ignoring all header and body buffers and wiping
+    /// temporary text immediately.
+    pub(super) extern "C" fn debug_cb(
+        _handle: *mut CURL,
+        infotype: curl_infotype,
+        data: *mut c_char,
+        size: size_t,
+        userptr: *mut c_void,
+    ) -> c_int {
+        if infotype != CURLINFO_TEXT || data.is_null() || userptr.is_null() || size == 0 {
+            return 0;
+        }
+        let capture = unsafe { &mut *(userptr as *mut TlsProbeCapture) };
+        if capture.tls_version.is_some() && capture.cert_subject.is_some() {
+            return 0;
+        }
+        let capped = size.min(2048);
+        let raw = unsafe { std::slice::from_raw_parts(data as *const u8, capped) };
+        let mut scratch = String::from_utf8_lossy(raw).into_owned();
+        for line in scratch.lines() {
+            if capture.tls_version.is_none() {
+                capture.tls_version = extract_tls_version(line);
+            }
+            if capture.cert_subject.is_none() {
+                capture.cert_subject = extract_cert_subject(line);
+            }
+        }
+        scratch.zeroize();
+        0
+    }
 
     pub(super) enum BodyTarget<'a> {
         Buffer {
@@ -979,6 +1270,94 @@ mod tests {
             CURL_READFUNC_ABORT
         );
         assert_eq!(read_state.offset, 0);
+    }
+
+    /// Verify TLS version and subject extraction across OpenSSL, LibreSSL, SecureTransport, and mbedTLS while ignoring headers.
+    #[test]
+    fn tls_probe_parsers_cover_openssl_libressl_securetransport_and_mbedtls_without_capturing_headers(
+    ) {
+        // ClientHello record-layer framing must NOT be mistaken for the negotiated version.
+        assert_eq!(
+            extract_tls_version("TLSv1.2 (OUT), TLS handshake, Client hello (1):"),
+            None
+        );
+        assert_eq!(
+            extract_tls_version(
+                "SSL connection using TLSv1.3 / TLS_AES_256_GCM_SHA384 / x25519 / RSASSA-PSS"
+            )
+            .as_deref(),
+            Some("TLSv1.3")
+        );
+        assert_eq!(
+            extract_tls_version("SSL connection using TLS 1.2 / ECDHE-RSA-AES128-GCM-SHA256")
+                .as_deref(),
+            Some("TLSv1.2")
+        );
+        assert_eq!(
+            extract_tls_version(
+                "mbedTLS: TLSv1.2 Handshake complete, cipher is TLS-ECDHE-RSA-WITH-AES-128-GCM-SHA256"
+            )
+            .as_deref(),
+            Some("TLSv1.2")
+        );
+
+        assert_eq!(
+            extract_cert_subject("  subject: CN=api.dropboxapi.com\n").as_deref(),
+            Some("CN=api.dropboxapi.com")
+        );
+        assert_eq!(
+            extract_cert_subject(" subject name      : CN=api.dropboxapi.com, O=Dropbox")
+                .as_deref(),
+            Some("CN=api.dropboxapi.com, O=Dropbox")
+        );
+
+        // `debug_cb` ignores `CURLINFO_HEADER_OUT` and `CURLINFO_DATA_IN` completely.
+        let mut cap = callbacks::TlsProbeCapture::default();
+        let cap_ptr = &mut cap as *mut callbacks::TlsProbeCapture as *mut c_void;
+        let auth_hdr = b"Authorization: Bearer top-secret-token\r\nsubject: CN=evil\r\n";
+        callbacks::debug_cb(
+            ptr::null_mut(),
+            CURLINFO_HEADER_OUT,
+            auth_hdr.as_ptr() as *mut c_char,
+            auth_hdr.len(),
+            cap_ptr,
+        );
+        assert!(cap.cert_subject.is_none());
+        assert!(cap.tls_version.is_none());
+
+        let mbed_lines =
+            b"mbedTLS: TLSv1.2 Handshake complete, cipher is AES\n subject name : CN=localhost\n";
+        callbacks::debug_cb(
+            ptr::null_mut(),
+            CURLINFO_TEXT,
+            mbed_lines.as_ptr() as *mut c_char,
+            mbed_lines.len(),
+            cap_ptr,
+        );
+        assert_eq!(cap.tls_version.as_deref(), Some("TLSv1.2"));
+        assert_eq!(cap.cert_subject.as_deref(), Some("CN=localhost"));
+
+        // Plain `http://` is rejected by `probe_tls`.
+        let err = transport()
+            .probe_tls(&Request::new("GET", "http://127.0.0.1:1/plain"))
+            .unwrap_err();
+        assert!(matches!(err, Error::Server(_)), "{err:?}");
+
+        assert!(is_tls_refusal(&Error::Unreachable(
+            "bad: libcurl error 60: peer certificate could not be verified".into()
+        )));
+        assert!(is_tls_refusal(&Error::Unreachable(
+            "bad: libcurl error 35: SSL connect error".into()
+        )));
+        assert!(!is_tls_refusal(&Error::Unreachable(
+            "dns: libcurl error 6: Couldn't resolve host name".into()
+        )));
+        assert!(!is_tls_refusal(&Error::Unreachable(
+            "tcp: libcurl error 7: Couldn't connect to server".into()
+        )));
+        assert!(!is_tls_refusal(&Error::Unreachable(
+            "ca: libcurl error 77: error reading CA cert file".into()
+        )));
     }
 
     #[test]
