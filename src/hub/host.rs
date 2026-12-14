@@ -4,8 +4,8 @@
 // `HubHost`), and the display test at lines 395-435. See NOTICE. Changes here: per-app
 // `RouteWire` and `PairWire`, keys in `CredentialStore` with `peers.json` under
 // `<hub_dir>/<app_id>/`, pluggable `FilesHandler` (optional for pairing-only hubs), immediate
-// accept-and-close on the 33rd concurrent connection, and active-socket shutdown so `stop()`
-// wakes blocked reads promptly.
+// accept-and-close on the 33rd concurrent connection, and short-polled active-socket shutdown so
+// `stop()` wakes blocked reads promptly across Linux, macOS, and Windows.
 //! A running home-network hub (#526): announces itself over mDNS when asked, routes incoming
 //! pairing and file-transfer connections under a per-app wire header, reports each finished
 //! request without pairing digits, and shows the owner any device waiting to pair.
@@ -19,12 +19,13 @@ use super::service::{
     name_ok, serve_pair, serve_request_hooked, RequestHandler, RouteWire, REQUEST_TIMEOUT,
 };
 use super::session::{PairingSession, WaitingDevice};
-use super::stream::{Stream, TcpHubStream};
+use super::stream::{Stream, TcpHubStream, IO_TIMEOUT};
 use crate::creds::CredentialStore;
 use crate::error::{Error, Result};
 use crate::gamefiles::manifest::check_app_id;
 use crate::gamefiles::HostOs;
 use std::collections::HashMap;
+use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -35,6 +36,11 @@ use std::time::{Duration, Instant};
 /// Maximum concurrent connections served by a [`HubHost`]; a 33rd connection is accepted and
 /// immediately closed without an answer.
 pub const MAX_CONNECTIONS: usize = 32;
+
+/// Physical socket read poll slice used by [`StoppableStream`] so [`HubHost::stop`] wakes silent
+/// connections within ~50 ms even on Windows Winsock2, where `TcpStream::shutdown` on a cloned
+/// handle does not wake an in-progress blocking `recv`.
+const STOP_POLL: Duration = Duration::from_millis(50);
 
 /// Called with each finished request, for the hub's log.
 pub type RequestHook = Arc<dyn Fn(&RequestRecord) + Send + Sync>;
@@ -137,6 +143,119 @@ impl HostConfig {
         Arc::new(move |stream, peer, target| {
             serve_files(stream, &wire, peer, &hub_dir, &app_id, target)
         })
+    }
+}
+
+struct StoppableStream<'a> {
+    inner: TcpHubStream,
+    stop: &'a AtomicBool,
+    logical_read_timeout: Option<Duration>,
+}
+
+impl<'a> StoppableStream<'a> {
+    fn new(mut inner: TcpHubStream, stop: &'a AtomicBool) -> io::Result<Self> {
+        let logical_read_timeout = inner.read_timeout()?;
+        let slice = Self::poll_slice(logical_read_timeout);
+        inner.set_read_timeout(Some(slice))?;
+        Ok(Self {
+            inner,
+            stop,
+            logical_read_timeout,
+        })
+    }
+
+    fn poll_slice(timeout: Option<Duration>) -> Duration {
+        match timeout {
+            Some(d) if d < STOP_POLL => {
+                if d.is_zero() {
+                    Duration::from_millis(1)
+                } else {
+                    d
+                }
+            }
+            _ => STOP_POLL,
+        }
+    }
+}
+
+impl Read for StoppableStream<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let started = Instant::now();
+        loop {
+            if self.stop.load(Ordering::Acquire) {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "hub stopped",
+                ));
+            }
+            match self.inner.read(buf) {
+                Ok(n) => return Ok(n),
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    if self.stop.load(Ordering::Acquire) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::ConnectionAborted,
+                            "hub stopped",
+                        ));
+                    }
+                    if let Some(limit) = self.logical_read_timeout {
+                        if started.elapsed() >= limit {
+                            return Err(err);
+                        }
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
+
+impl Write for StoppableStream<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.stop.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "hub stopped",
+            ));
+        }
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl Stream for StoppableStream<'_> {
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        self.logical_read_timeout = timeout;
+        let slice = Self::poll_slice(timeout);
+        self.inner.set_read_timeout(Some(slice))
+    }
+
+    fn set_write_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        self.inner.set_write_timeout(timeout)
+    }
+
+    fn read_timeout(&self) -> io::Result<Option<Duration>> {
+        Ok(self.logical_read_timeout)
+    }
+
+    fn write_timeout(&self) -> io::Result<Option<Duration>> {
+        self.inner.write_timeout()
+    }
+
+    fn configure_transfer(&mut self) -> io::Result<()> {
+        self.inner.configure_transfer()?;
+        self.set_read_timeout(Some(IO_TIMEOUT))
     }
 }
 
@@ -439,7 +558,11 @@ impl HubHost {
                                     conn_id,
                                 };
                                 let addr = stream.peer_addr().ok();
-                                if let Ok(mut transport) = TcpHubStream::from_stream(stream) {
+                                if let Ok(mut transport) = TcpHubStream::from_stream(stream)
+                                    .and_then(|t| {
+                                         StoppableStream::new(t, &worker.stop).map_err(Into::into)
+                                    })
+                                {
                                     let peers = HubPeers {
                                         hub_dir: peers_dir,
                                         store: &*config.store,
@@ -640,5 +763,37 @@ mod tests {
         let (long_inst, long_host) = mdns_labels(&"a".repeat(100), 65535);
         assert!(long_inst.len() <= 63, "{}", long_inst.len());
         assert!(long_host.ends_with(".local."));
+    }
+
+    #[test]
+    fn stoppable_stream_wakes_blocked_read_on_stop_flag_without_socket_shutdown() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _silent_peer = TcpStream::connect(addr).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+
+        let stop = AtomicBool::new(false);
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                let mut stream =
+                    StoppableStream::new(TcpHubStream::from_stream(accepted).unwrap(), &stop)
+                        .unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                assert_eq!(
+                    stream.read_timeout().unwrap(),
+                    Some(Duration::from_secs(10))
+                );
+                let mut buf = [0u8; 11];
+                stream.read_exact(&mut buf).unwrap_err()
+            });
+            std::thread::sleep(Duration::from_millis(30));
+            stop.store(true, Ordering::Release);
+            let err = reader.join().unwrap();
+            assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+        });
+        assert!(started.elapsed() < Duration::from_millis(500));
     }
 }

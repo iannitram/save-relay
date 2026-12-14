@@ -1165,7 +1165,11 @@ mod hub_host_tests {
         let mut buf = [0u8; 1];
         match extra.read(&mut buf) {
             Ok(0) => {}
-            Err(err) if err.kind() == io::ErrorKind::ConnectionReset => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+                ) => {}
             other => panic!("expected immediate close on 33rd connection, got {other:?}"),
         }
 
