@@ -426,6 +426,7 @@ pub fn read_hub(hub_dir: &Path) -> Result<Option<RememberedHub>> {
     read_hub_unlocked(hub_dir)
 }
 
+/// Read and parse `hub_dir/hub.json` while the caller already holds the hub peers lock.
 fn read_hub_unlocked(hub_dir: &Path) -> Result<Option<RememberedHub>> {
     let Some(bytes) = read_whole(&hub_dir.join(HUB_FILE))? else {
         return Ok(None);
@@ -435,10 +436,12 @@ fn read_hub_unlocked(hub_dir: &Path) -> Result<Option<RememberedHub>> {
     Ok(Some(hub))
 }
 
+/// True when `addr` has a non-zero port, a concrete IP, and lies on the home network.
 fn valid_hub_socket_addr(addr: SocketAddr) -> bool {
     addr.port() != 0 && !addr.ip().is_unspecified() && is_home_network(addr.ip())
 }
 
+/// True when `addr` is in the tailnet ranges (`100.64.0.0/10` CGNAT IPv4 or `fc00::/7` ULA IPv6).
 fn is_tailnet_ip(addr: IpAddr) -> bool {
     match addr {
         IpAddr::V4(v4) => {

@@ -61,6 +61,7 @@ type HttpSend =
 pub type SaveRelayAskFn = Option<unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char>;
 
 extern "C" {
+    /// C allocator `free` used to release `malloc`-allocated prompt replies after zero-wiping them.
     fn free(pointer: *mut c_void);
 }
 
@@ -1310,6 +1311,7 @@ pub unsafe extern "C" fn save_relay_setup(
 /// `save_relay_session_status`.
 static SYNC_NOW: SyncNowSlot = SyncNowSlot::new();
 
+/// Per-game in-memory lifecycle state (`PlayState`, active sync count, and final-push guard) on `Host`.
 struct GameSession {
     play: Mutex<Arc<PlayState>>,
     last_synced: AtomicU64,
@@ -1319,6 +1321,7 @@ struct GameSession {
 }
 
 impl GameSession {
+    /// Create an idle per-game session state with no recorded play start or active syncs.
     fn new() -> Self {
         Self {
             play: Mutex::new(Arc::new(PlayState::new())),
@@ -1329,10 +1332,12 @@ impl GameSession {
         }
     }
 
+    /// Clone the current `PlayState` handle for this game.
     fn current_play(&self) -> Arc<PlayState> {
         lock(&self.play).clone()
     }
 
+    /// Install a fresh `PlayState` recording `start`, updating `last_synced` when `start` is `Start::Synced`.
     fn record_start(&self, start: Start, now: u64) {
         let fresh = PlayState::new();
         fresh.record(start);
@@ -1342,12 +1347,14 @@ impl GameSession {
         }
     }
 
+    /// Replace `play` with a fresh unbooted `PlayState` after `session_after_game` finishes.
     fn reset_play(&self) {
         *lock(&self.play) = Arc::new(PlayState::new());
     }
 }
 
 impl Host {
+    /// Look up or lazily create the `GameSession` tracking `game_id` on this initialized host.
     fn session_for(&self, game_id: &str) -> Arc<GameSession> {
         let mut map = lock(&self.sessions);
         map.entry(game_id.to_string())
@@ -1356,9 +1363,11 @@ impl Host {
     }
 }
 
+/// RAII counter incrementing `GameSession::active_syncs` while a foreground or background sync is running.
 struct ActiveSyncGuard<'a>(&'a GameSession);
 
 impl<'a> ActiveSyncGuard<'a> {
+    /// Increment `session.active_syncs` and return a guard that decrements it on drop.
     fn enter(session: &'a GameSession) -> Self {
         session.active_syncs.fetch_add(1, Ordering::SeqCst);
         Self(session)
@@ -1366,38 +1375,47 @@ impl<'a> ActiveSyncGuard<'a> {
 }
 
 impl Drop for ActiveSyncGuard<'_> {
+    /// Decrement `active_syncs` when the guarded sync scope exits.
     fn drop(&mut self) {
         self.0.active_syncs.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
+/// RAII guard clearing `final_push_in_flight` when a bounded quit-time push worker exits.
 struct FinalPushInFlightGuard(Arc<GameSession>);
 
 impl Drop for FinalPushInFlightGuard {
+    /// Mark the background final-push worker finished so a later session can push normally.
     fn drop(&mut self) {
         self.0.final_push_in_flight.store(false, Ordering::SeqCst);
     }
 }
 
+/// `Box<dyn Remote>` adapter forwarding all `Remote` operations to a shared `Arc<dyn Remote + Send + Sync>`.
 struct SharedRemote(Arc<dyn Remote + Send + Sync>);
 
 impl Remote for SharedRemote {
+    /// Forward directory listing to the shared `Remote`.
     fn list(&self, dir: &str) -> Result<Vec<RemoteEntry>> {
         self.0.list(dir)
     }
 
+    /// Forward whole-object download to the shared `Remote`.
     fn get(&self, path: &str) -> Result<(Vec<u8>, String)> {
         self.0.get(path)
     }
 
+    /// Forward conditional byte upload to the shared `Remote`.
     fn put(&self, path: &str, bytes: &[u8], pre: &Precondition) -> Result<String> {
         self.0.put(path, bytes, pre)
     }
 
+    /// Forward streaming download into `out` (bounded by `max` bytes) to the shared `Remote`.
     fn get_to(&self, path: &str, out: &mut dyn std::io::Write, max: u64) -> Result<String> {
         self.0.get_to(path, out, max)
     }
 
+    /// Forward streaming file upload to the shared `Remote`.
     fn put_file(
         &self,
         path: &str,
@@ -1408,26 +1426,32 @@ impl Remote for SharedRemote {
         self.0.put_file(path, source, len, pre)
     }
 
+    /// Forward remote directory creation to the shared `Remote`.
     fn mkcol(&self, dir: &str) -> Result<()> {
         self.0.mkcol(dir)
     }
 
+    /// Forward server-side object copy to the shared `Remote`.
     fn copy(&self, from: &str, to: &str) -> Result<()> {
         self.0.copy(from, to)
     }
 
+    /// Forward server-side object move/rename to the shared `Remote`.
     fn move_to(&self, from: &str, to: &str) -> Result<()> {
         self.0.move_to(path_str(from), path_str(to))
     }
 
+    /// Forward remote object deletion to the shared `Remote`.
     fn delete(&self, path: &str) -> Result<()> {
         self.0.delete(path)
     }
 
+    /// Report whether the underlying service uses WebDAV `rev/<n>` markers.
     fn needs_rev_marker(&self) -> bool {
         self.0.needs_rev_marker()
     }
 
+    /// Forward Google Drive missing-state claim inspection or repair to the shared `Remote`.
     fn repair_missing_state_claim(
         &self,
         path: &str,
@@ -1438,6 +1462,7 @@ impl Remote for SharedRemote {
     }
 }
 
+/// Identity helper tying `from`/`to` lifetimes cleanly when delegating `SharedRemote::move_to`.
 #[inline]
 fn path_str(s: &str) -> &str {
     s
@@ -1451,6 +1476,7 @@ struct HostConnector {
 }
 
 impl HostConnector {
+    /// Build a session `Connector` backed by `host`'s HTTP transport (or its injected test `Remote`).
     fn new(host: &Arc<Host>) -> Self {
         Self {
             remote: host.remote.clone(),
@@ -1460,6 +1486,7 @@ impl HostConnector {
 }
 
 impl Connector for HostConnector {
+    /// Open the primary cloud service configured in `config`, verifying credentials exist in `creds`.
     fn open(&self, config: &Config, creds: &dyn CredentialStore) -> Result<service::Opened> {
         if let Some(remote) = &self.remote {
             let service = Service::from_server(&config.server)?;
@@ -1476,6 +1503,7 @@ impl Connector for HostConnector {
         self.inner.open(config, creds)
     }
 
+    /// Open the secondary mirror cloud service configured alongside `primary`.
     fn open_mirror(
         &self,
         primary: &Config,
@@ -1504,6 +1532,7 @@ struct BridgePrompt {
 }
 
 impl BridgePrompt {
+    /// Wrap C callback `ask` and `user_data` with a 20 ms initial retry backoff for unrecognized replies.
     fn new(
         ask: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char,
         user_data: *mut c_void,
@@ -1515,6 +1544,7 @@ impl BridgePrompt {
         }
     }
 
+    /// Invoke `ask` with serialized `request`, zero-wipe and `free` the C reply buffer, and extract `"answer"`.
     fn answer(&self, request: &serde_json::Value) -> Option<Zeroizing<String>> {
         let encoded = CString::new(request.to_string().replace('\0', "")).ok()?;
         // SAFETY: `encoded` is NUL-terminated and valid for the duration of the call. Any non-null
@@ -1543,6 +1573,7 @@ impl BridgePrompt {
             .map(|value| Zeroizing::new(value.to_string()))
     }
 
+    /// Sleep briefly (`self.pause`) before falling back or re-prompting when the host returns no valid choice.
     fn pause_once(&self) {
         if !self.pause.is_zero() {
             std::thread::sleep(self.pause);
@@ -1597,6 +1628,7 @@ fn describe_side(side: Option<&api::Side>, card: Option<&crate::card::Card>) -> 
 }
 
 impl Prompt for BridgePrompt {
+    /// Ask the host UI to run or skip cloud sign-in (`"kind": "sign_in"`), defaulting to `Cancel`.
     fn sign_in(&self, form: &SignInForm) -> SignInAnswer {
         // Requests never hold a secret, the account's user name, or a path (#514).
         let request = serde_json::json!({
@@ -1616,6 +1648,7 @@ impl Prompt for BridgePrompt {
         }
     }
 
+    /// Ask the player whether to keep the `"server"` or `"local"` save set on a conflict, retrying until chosen.
     fn conflict(&self, conflict: &Conflict) -> Resolve {
         let request = serde_json::json!({
             "kind": "conflict",
@@ -1639,6 +1672,7 @@ impl Prompt for BridgePrompt {
         }
     }
 
+    /// Ask the player whether to check again or play anyway when another device's open-elsewhere mark is present.
     fn held(&self, device: &str, since: &str) -> HeldAnswer {
         let request = serde_json::json!({
             "kind": "held",
@@ -1655,6 +1689,7 @@ impl Prompt for BridgePrompt {
         }
     }
 
+    /// Ask the player how to proceed when launch sync is offline, errored, or had sign-in cancelled.
     fn blocked(&self, why: &Blocked) -> BlockedAnswer {
         let (why_key, message, can_turn_off) = match why {
             Blocked::Offline => ("offline", None, false),
@@ -1684,23 +1719,28 @@ impl Prompt for BridgePrompt {
 struct SilentPrompt;
 
 impl Prompt for SilentPrompt {
+    /// Decline interactive sign-in during silent background, resume, or status checks.
     fn sign_in(&self, _: &SignInForm) -> SignInAnswer {
         SignInAnswer::Cancel
     }
 
+    /// Preserve local files untouched if a non-interactive path ever queries conflict resolution.
     fn conflict(&self, _: &Conflict) -> Resolve {
         Resolve::KeepLocal
     }
 
+    /// Never override another device's open-elsewhere mark silently.
     fn held(&self, _: &str, _: &str) -> HeldAnswer {
         HeldAnswer::CheckAgain
     }
 
+    /// Never turn sync off silently when a non-interactive check is blocked.
     fn blocked(&self, _: &Blocked) -> BlockedAnswer {
         BlockedAnswer::Retry
     }
 }
 
+/// Validate `manifest_json` and `saves_dir` (rejecting 3DS slot suffixes) and optionally persist the game record.
 fn parse_session_game(
     host: &Host,
     store: &LocalStore,
@@ -1737,6 +1777,7 @@ fn parse_session_game(
     })
 }
 
+/// Map a `session::SyncNow` outcome to its JSON wire token (`"synced"`, `"nothing_new"`, etc.).
 fn sync_now_name(outcome: SyncNow) -> &'static str {
     match outcome {
         SyncNow::Synced => "synced",
@@ -1750,6 +1791,7 @@ fn sync_now_name(outcome: SyncNow) -> &'static str {
     }
 }
 
+/// Decode `SyncNowSlot`'s atomic status code (`-1` running, `0` none, `1..=8` finished) to its JSON token.
 fn sync_now_name_from_code(code: i32) -> &'static str {
     match code {
         -1 => "running",
@@ -1765,6 +1807,7 @@ fn sync_now_name_from_code(code: i32) -> &'static str {
     }
 }
 
+/// Map a `session::SyncReady` readiness state to its JSON wire token for `session-status`.
 fn sync_ready_name(ready: SyncReady) -> &'static str {
     match ready {
         SyncReady::Ready => "ready",
@@ -1776,6 +1819,7 @@ fn sync_ready_name(ready: SyncReady) -> &'static str {
     }
 }
 
+/// Rewrite a bounded-push JSON envelope as `command: "session-after-game"` with `data.state = "done"` and report whether saves synced.
 fn rewrite_after_game_envelope(line: String) -> Result<(String, bool)> {
     let mut envelope: serde_json::Value =
         serde_json::from_str(&line).map_err(|_| Error::Io("push returned invalid JSON".into()))?;
@@ -3033,6 +3077,7 @@ mod range_sink_tests {
         }
     }
 
+    /// Verify `format_header_lines` allocates exact capacity upfront and appends a trailing NUL byte (#778).
     #[test]
     fn host_transport_header_lines_are_pre_sized_and_nul_terminated() {
         let empty = format_header_lines(&[]);
@@ -3062,14 +3107,17 @@ mod bridge_prompt_tests {
     use super::*;
 
     extern "C" {
+        /// C allocator `malloc` matching `BridgePrompt::answer`'s `free` contract.
         fn malloc(size: usize) -> *mut c_void;
     }
 
+    /// Captures outgoing JSON prompt requests and pops scripted C reply strings.
     struct ScriptedAsk {
         requests: Vec<serde_json::Value>,
         replies: std::collections::VecDeque<Option<String>>,
     }
 
+    /// Test `SaveRelayAskFn` callback recording `request_json` and returning `malloc`-backed replies.
     unsafe extern "C" fn scripted_ask_cb(
         user_data: *mut c_void,
         request_json: *const c_char,
@@ -3092,6 +3140,7 @@ mod bridge_prompt_tests {
         buf.cast::<c_char>()
     }
 
+    /// Verify `BridgePrompt` serializes all four prompt kinds, retries invalid conflict answers, and frees C replies.
     #[test]
     fn bridge_prompt_round_trips_all_four_kinds_and_frees_malloc_replies() {
         let mut state = ScriptedAsk {

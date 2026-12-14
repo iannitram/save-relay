@@ -144,6 +144,7 @@ fn check_hub_address(text: &str) -> Result<SocketAddr> {
     Ok(address)
 }
 
+/// Require non-empty, NUL-free folder flag `name` (such as `--dest` or `--state`) and return it as a `PathBuf`.
 fn check_folder_flag(flags: &super::Flags<'_>, name: &str) -> Result<PathBuf> {
     match flags.flag(name) {
         None => super::missing(name),

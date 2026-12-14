@@ -5,6 +5,7 @@
 //! `cloudpoint_lib/build.rs` and `cloudpoint_app/build.rs` at commit
 //! 51a71d61b107fa92ed014f0b05f8a7c006f7f851; the full licence text is in `NOTICE`.
 
+/// Emit linker search paths, the `-u fchown` shim retention flag, and the static archive group on `armv6k-nintendo-3ds`.
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=DEVKITPRO");
