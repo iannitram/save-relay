@@ -5,8 +5,9 @@
 # Usage: scripts/release-assets-check.sh <dist-dir> <version> [repo-root]
 #
 # <dist-dir> holds the assets the release attaches (SHA256SUMS may be there too). Checks:
-#   - the seven assets are all there: the Linux musl binary, the Windows .exe, the Mac zip, the
-#     iOS library zip, the Android .aar (#375), the Decky plugin zip and the panel zip;
+#   - the eight assets are all there: the Linux musl binary, the Windows .exe, the Mac zip, the
+#     iOS library zip, the Android .aar (#375), the Decky plugin zip, the panel zip and the 3DS
+#     console app zip (#667);
 #   - the two bare binaries (Linux, Windows) hold every non-empty line of LICENSE and NOTICE
 #     (src/main.rs embeds them) and start with the ELF or PE magic;
 #   - every zip and the .aar hold LICENSE and NOTICE at the root or in the one top folder;
@@ -14,7 +15,9 @@
 #   - the Mac asset is save-relay-<version>-aarch64-apple-darwin.zip and nothing else for macOS
 #     (no library, no Intel or universal build: Q5); it holds exactly save-relay, LICENSE and
 #     NOTICE, and save-relay is a thin arm64 Mach-O that keeps its executable bit. The signature
-#     is checked on a Mac by scripts/release-mac-check.sh; a zip keeps it byte for byte.
+#     is checked on a Mac by scripts/release-mac-check.sh; a zip keeps it byte for byte;
+#   - the 3DS asset is save-relay-3ds-<version>.zip (#667); it holds save-relay-3ds/save-relay.3dsx,
+#     save-relay-3ds/LICENSE and save-relay-3ds/NOTICE only, and save-relay.3dsx starts with 3DSX.
 # Exits 1 on any failure (all are printed), 2 on a usage error. Needs unzip and od.
 # Tested by scripts/test-release-gates.sh.
 
@@ -39,6 +42,7 @@ ios="save-relay-$version-aarch64-apple-ios.zip"
 android="save-relay-$version-aarch64-linux-android.aar"
 decky="save-relay-decky-$version.zip"
 panel="save-relay-panel-$version.zip"
+threeds="save-relay-3ds-$version.zip"
 
 status=0
 fail() {
@@ -89,7 +93,7 @@ executable() {
   [ "${1:3:1}" = "x" ] || [ "${1:3:1}" = "s" ]
 }
 
-for required in "$linux" "$windows" "$mac" "$ios" "$android" "$decky" "$panel"; do
+for required in "$linux" "$windows" "$mac" "$ios" "$android" "$decky" "$panel" "$threeds"; do
   [ -f "$dist/$required" ] || fail "missing asset $required"
 done
 
@@ -165,6 +169,26 @@ for path in "$dist"/*; do
         cafebabe* | bebafeca*) fail "$name: $entry is universal; the Mac asset is arm64 only" ;;
         *) fail "$name: $entry is not a thin arm64 Mach-O (starts $head8)" ;;
       esac
+    fi
+  fi
+
+  if [ "$name" = "$threeds" ]; then
+    count="$(wc -l <<<"$listing" | tr -d ' ')"
+    app_line="$(awk '$2 == "save-relay-3ds/save-relay.3dsx"' <<<"$listing")"
+    if [ "$count" -ne 3 ]; then
+      fail "$name holds $count files; the 3DS asset is save-relay.3dsx, LICENSE and NOTICE only: $(awk '{ print $2 }' <<<"$listing" | tr '\n' ' ')"
+    fi
+    for file in LICENSE NOTICE; do
+      grep -Eq "^[^ ]+ save-relay-3ds/$file\$" <<<"$listing" \
+        || fail "$name lacks save-relay-3ds/$file"
+    done
+    if [ -z "$app_line" ]; then
+      fail "$name has no save-relay.3dsx"
+    else
+      head4="$({ unzip -p "$path" "save-relay-3ds/save-relay.3dsx" 2>/dev/null || true; } | od -An -tx1 -N4 | tr -d ' \n')"
+      if [ "$head4" != "33445358" ]; then
+        fail "$name: save-relay.3dsx is not a 3DSX file (starts $head4)"
+      fi
     fi
   fi
   echo "release-assets-check: $name checked"
