@@ -423,7 +423,7 @@ fn protected(store: &LocalStore, cx: &Context) -> Result<Vec<(String, PathBuf, b
 /// `dest` and `state` that overlap each other. An early refusal before any request: the engine
 /// judges the same folders again (`Options::protected`, returned here for it) with the same
 /// `destination_conflict` code.
-fn refuse_overlaps(
+pub(super) fn refuse_overlaps(
     dest: Option<&Path>,
     state: &Path,
     store: &LocalStore,
@@ -515,7 +515,7 @@ fn same_volume(a: &Path, b: &Path) -> bool {
 /// stricter only in kind: `parts` and `old` must be real folders (not links or junctions) and
 /// every other name a plain file. The engine judges ownership again (marker or adoption) with the
 /// same `destination_conflict` code. A missing folder is fine.
-fn refuse_foreign_state(state: &Path) -> Result<()> {
+pub(super) fn refuse_foreign_state(state: &Path) -> Result<()> {
     let entries = match std::fs::read_dir(state) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -537,11 +537,25 @@ fn refuse_foreign_state(state: &Path) -> Result<()> {
                 return Err(foreign_state());
             }
             refuse_foreign_old(&entry.path())?;
+        } else if is_hub_stage_dir(name) {
+            if !kind.is_dir() || is_link(&kind) {
+                return Err(foreign_state());
+            }
         } else if !engine::is_state_name(name) || !kind.is_file() || is_link(&kind) {
             return Err(foreign_state());
         }
     }
     Ok(())
+}
+
+#[cfg(feature = "hub")]
+fn is_hub_stage_dir(name: &str) -> bool {
+    name == crate::hub::HUB_STAGE_DIR
+}
+
+#[cfg(not(feature = "hub"))]
+fn is_hub_stage_dir(_name: &str) -> bool {
+    false
 }
 
 fn foreign_state() -> Error {
@@ -623,6 +637,15 @@ pub fn install_interrupt() {
 
 /// True once `install_interrupt` ran: from then on only Ctrl-C sets `INTERRUPT`.
 static HANDLER_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+/// Return the shared Ctrl-C flag, clearing any stale in-process stop when `install_interrupt` has
+/// not been installed (`run_with` / `run_with_net`).
+pub(super) fn prepare_interrupt() -> &'static AtomicBool {
+    if !HANDLER_INSTALLED.load(Ordering::SeqCst) {
+        INTERRUPT.store(false, Ordering::SeqCst);
+    }
+    &INTERRUPT
+}
 
 #[cfg(unix)]
 mod interrupt {
@@ -963,9 +986,7 @@ pub(super) fn execute(
             refuse_foreign_state(state)?;
             // The real binary cleared it before installing its handler (`install_interrupt`);
             // an early Ctrl-C must survive until here. Embedded runs start clean.
-            if !HANDLER_INSTALLED.load(Ordering::SeqCst) {
-                INTERRUPT.store(false, Ordering::SeqCst);
-            }
+            let interrupt = prepare_interrupt();
             let mut shown = Shown::default();
             let report = with_source(cx, |source| {
                 engine::run_report(
@@ -981,7 +1002,7 @@ pub(super) fn execute(
                         expect_abi.clone(),
                         protected,
                     ),
-                    &INTERRUPT,
+                    interrupt,
                     &mut |progress| {
                         if !json {
                             shown.line(progress, stdout);

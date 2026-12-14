@@ -30,9 +30,12 @@
 
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::path::{Component, Path, PathBuf};
+#[cfg(not(target_os = "horizon"))]
+use std::path::Component;
+use std::path::{Path, PathBuf};
 
 /// What a directory entry is, without following it.
+#[cfg_attr(target_os = "horizon", allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
     File,
@@ -56,6 +59,7 @@ pub(crate) struct FileId {
     index: u64,
 }
 
+#[cfg_attr(target_os = "horizon", allow(dead_code))]
 pub(crate) fn not_plain(what: &str) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
@@ -68,6 +72,7 @@ pub(crate) fn is_not_plain(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::InvalidData
 }
 
+#[cfg_attr(target_os = "horizon", allow(dead_code))]
 fn check_name(name: &str) -> io::Result<()> {
     if name.is_empty()
         || name == "."

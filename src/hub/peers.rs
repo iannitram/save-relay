@@ -4,8 +4,10 @@
 // from iannitram/totk-universal at 80148e16. Also adapted from iannitram/ACNH-Universal at
 // d088071a (the hub files there are identical to 5d403cb8): crates/core/src/hub/pair.rs
 // 387-400 (`remember`, as `remember_peer`), crates/core/src/hub.rs 427-434 and 479-496 (the
-// hex check and `pairing_key`), and crates/runtime/src/hub_android.rs 43-56
-// (`save_hub_config`, the remembered hub's idea only, as `remember_hub`). See NOTICE. Changes
+// hex check and `pairing_key`), crates/runtime/src/hub_android.rs 43-56 and 99-125
+// (`save_hub_config` as `remember_hub`; `acnh_hub_android_paired` fields for `PairedChoice`),
+// and app/src/build_actions.rs 236-260 (paired-hub selection as `find_paired_with` /
+// `find_paired`). See NOTICE. Changes
 // here: the file lives in a folder the app names (`peers_path`), not ACNH's own config folder;
 // it is written private (`0600`) and its bytes, and every key, are wiped from memory once used
 // (K8); since #510 a pairing key sits in the credential store (`remember_peer`, `pairing_key`,
@@ -23,10 +25,14 @@
 //! file whole, and the next call does the move again. A record whose name could not be filed
 //! (it holds `/`, `\`, `..` or NUL) is dropped: that device pairs again.
 
+use super::discover::Found;
+use super::net::is_home_network;
 use crate::creds::{hub_account, json_str, read_whole, to_json, CredentialStore, Secret};
 use crate::error::{Error, Result};
+use crate::gamefiles::HostOs;
 use serde_json::value::RawValue;
 use std::fmt;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -388,13 +394,13 @@ pub fn forget_peer(
     Ok(names.len() != before)
 }
 
-/// The remembered hub in `hub.json` (#510): this device's hub by name and its last address.
-#[derive(serde::Serialize)]
-struct Hub {
+/// The remembered hub in `hub.json` (#510, #529): this device's hub by name and its last address.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RememberedHub {
     /// The hub's name.
-    name: String,
-    /// The hub's last known address.
-    address: String,
+    pub name: String,
+    /// The hub's last known `<ip:port>` address.
+    pub address: String,
 }
 
 /// Remember the hub this device paired with (the idea of ACNH's `save_hub_config`, which keeps
@@ -402,7 +408,8 @@ struct Hub {
 /// `peers.json`, written private (`0600` on Unix) in one atomic step. The last address is the one
 /// kept.
 pub fn remember_hub(hub_dir: &Path, name: &str, address: &str) -> Result<()> {
-    let hub = Hub {
+    let _guard = lock()?;
+    let hub = RememberedHub {
         name: name.to_string(),
         address: address.to_string(),
     };
@@ -410,6 +417,172 @@ pub fn remember_hub(hub_dir: &Path, name: &str, address: &str) -> Result<()> {
     let bytes =
         to_json(&hub).map_err(|_| Error::Hub("the hub record could not be written".into()))?;
     write_private(&hub_dir.join(HUB_FILE), &bytes, hub_dir)
+}
+
+/// Read the remembered hub from `hub_dir/hub.json`, or `None` when the file does not exist
+/// (#529). Corrupt JSON returns `Error::Hub` without echoing the file's contents.
+pub fn read_hub(hub_dir: &Path) -> Result<Option<RememberedHub>> {
+    let _guard = lock()?;
+    read_hub_unlocked(hub_dir)
+}
+
+fn read_hub_unlocked(hub_dir: &Path) -> Result<Option<RememberedHub>> {
+    let Some(bytes) = read_whole(&hub_dir.join(HUB_FILE))? else {
+        return Ok(None);
+    };
+    let hub: RememberedHub = serde_json::from_slice(&bytes)
+        .map_err(|_| Error::Hub("the remembered-hub file is not valid".into()))?;
+    Ok(Some(hub))
+}
+
+fn valid_hub_socket_addr(addr: SocketAddr) -> bool {
+    addr.port() != 0 && !addr.ip().is_unspecified() && is_home_network(addr.ip())
+}
+
+fn is_tailnet_ip(addr: IpAddr) -> bool {
+    match addr {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            octets[0] == 100 && octets[1] & 0xc0 == 0x40
+        }
+        IpAddr::V6(v6) => v6.octets()[0] & 0xfe == 0xfc,
+    }
+}
+
+/// The paired hub chosen for a transfer or status check (#529, #532).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairedChoice {
+    /// The chosen paired hub's name.
+    pub hub_name: String,
+    /// The home-network `<ip:port>` address to connect to (discovered address if live, else
+    /// remembered address from `hub.json`).
+    pub hub_address: SocketAddr,
+    /// All paired device names currently recorded in `peers.json`.
+    pub peers: Vec<String>,
+}
+
+/// Stored paired-device names and the valid remembered hub (when its name is still in `peers`),
+/// without running mDNS discovery (#529, #532).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairedState {
+    /// The remembered hub `(name, address)` if `hub.json` names a current peer with a valid
+    /// home-network `SocketAddr`.
+    pub hub: Option<(String, SocketAddr)>,
+    /// All paired device names currently recorded in `peers.json`.
+    pub peers: Vec<String>,
+}
+
+/// Read `peers.json` and `hub.json` in `hub_dir`, keeping the remembered hub only when its name
+/// is still in `peers` and its address is a valid home-network `SocketAddr`.
+pub fn read_paired_state(
+    hub_dir: &Path,
+    store: &dyn CredentialStore,
+    app_id: &str,
+) -> Result<PairedState> {
+    checked(app_id, "")?;
+    let (peers, remembered) = {
+        let _guard = lock()?;
+        let peers = read_names_unlocked(hub_dir, store, app_id)?;
+        let remembered = read_hub_unlocked(hub_dir)?;
+        (peers, remembered)
+    };
+    let hub = remembered.and_then(|rem| {
+        if rem.name.is_empty() {
+            return None;
+        }
+        let canonical = peers.iter().find(|peer| same_peer(peer, &rem.name))?;
+        let addr = rem.address.parse::<SocketAddr>().ok()?;
+        valid_hub_socket_addr(addr).then(|| (canonical.clone(), addr))
+    });
+    Ok(PairedState { hub, peers })
+}
+
+/// Pick the paired hub to talk to for `app_id` and `os`, using `discover_fn(wait_ms)` for live
+/// mDNS discovery (#529).
+///
+/// Selection rules (ported from ACNH `build_actions.rs`):
+/// - A remembered hub in `hub.json` counts only when its name is still in `peers.json`.
+/// - Discovered hubs are kept only when they serve `os`, appear in `peers.json`, match the
+///   remembered hub's name whenever a remembered hub is still in `peers.json`, and carry a valid
+///   home-network `SocketAddr` (preferring LAN over tailnet when both are discovered).
+/// - A live discovered address wins over the remembered address; when discovery finds nothing (or
+///   fails), a valid remembered address is used as the fallback; with neither, returns
+///   `Error::Hub("No paired hub found")`.
+/// - Never rewrites `hub.json`.
+pub fn find_paired_with(
+    hub_dir: &Path,
+    store: &dyn CredentialStore,
+    app_id: &str,
+    os: HostOs,
+    wait_ms: u64,
+    discover_fn: &dyn Fn(u64) -> Result<Vec<Found>>,
+) -> Result<PairedChoice> {
+    checked(app_id, "")?;
+    let (peers, remembered) = {
+        let _guard = lock()?;
+        let peers = read_names_unlocked(hub_dir, store, app_id)?;
+        let remembered = read_hub_unlocked(hub_dir)?;
+        (peers, remembered)
+    };
+
+    let chosen_name: Option<&str> = remembered.as_ref().and_then(|rem| {
+        if rem.name.is_empty() {
+            return None;
+        }
+        peers
+            .iter()
+            .find(|peer| same_peer(peer, &rem.name))
+            .map(String::as_str)
+    });
+
+    let configured: Option<(String, SocketAddr)> = chosen_name.and_then(|name| {
+        let rem = remembered.as_ref()?;
+        let addr = rem.address.parse::<SocketAddr>().ok()?;
+        valid_hub_socket_addr(addr).then(|| (name.to_owned(), addr))
+    });
+
+    let candidates: Vec<(String, SocketAddr)> = discover_fn(wait_ms)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|found| {
+            let addr = SocketAddr::new(found.addr, found.port);
+            let canonical = peers.iter().find(|peer| same_peer(peer, &found.hub))?;
+            let qualifies = found.targets.contains(&os)
+                && chosen_name.is_none_or(|chosen| same_peer(canonical, chosen))
+                && valid_hub_socket_addr(addr);
+            qualifies.then(|| (canonical.clone(), addr))
+        })
+        .collect();
+
+    let discovered = candidates
+        .iter()
+        .find(|(_, addr)| !is_tailnet_ip(addr.ip()))
+        .or_else(|| candidates.first())
+        .cloned();
+
+    let (hub_name, hub_address) = discovered
+        .or(configured)
+        .ok_or_else(|| Error::Hub("No paired hub found".into()))?;
+
+    Ok(PairedChoice {
+        hub_name,
+        hub_address,
+        peers,
+    })
+}
+
+/// Pick the paired hub to talk to for `app_id` and `os`, discovering over mDNS for up to
+/// `wait_ms` milliseconds (#529).
+pub fn find_paired(
+    hub_dir: &Path,
+    store: &dyn CredentialStore,
+    app_id: &str,
+    os: HostOs,
+    wait_ms: u64,
+) -> Result<PairedChoice> {
+    find_paired_with(hub_dir, store, app_id, os, wait_ms, &|ms| {
+        super::discover::discover(app_id, ms)
+    })
 }
 
 fn lock() -> Result<std::sync::MutexGuard<'static, ()>> {

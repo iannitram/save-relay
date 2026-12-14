@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: MIT
 // Adapted from iannitram/ACNH-Universal at d088071a0c69674ad3d38ca55c1cb2a9a44c6b2e
 // (crates/core/tests/hub_publish.rs, MIT; see NOTICE): the copied-build layout, the newest-two
-// pruning, the folder-supplied manifest checks and the hub-log rule. Changes here: the store is
-// `<hub>/<app-id>/<os>/<build>/` with the gamefiles v1 `manifest.json` and `hub-build.json`.
+// pruning, the folder-supplied manifest checks, the hub-log rule, and the `HubHost` pairing,
+// request-record, multi-listener, off-network refusal and unarmed-pairing tests (lines 324-488,
+// 576-608), plus 33rd-connection cap, <1s stop with 32 silent connections and mDNS goodbye tests
+// (#526). Changes here: the store is `<hub>/<app-id>/<os>/<build>/` with the gamefiles v1
+// `manifest.json` and `hub-build.json`, keys sit in `CredentialStore`, and `HubHost` takes a
+// pluggable `FilesHandler`.
 #![cfg(feature = "hub")]
 
 use save_relay::gamefiles::manifest;
@@ -658,4 +662,618 @@ fn an_old_leftover_staging_folder_is_removed_and_a_fresh_one_is_kept() {
         "a fresh leftover may belong to a publish running now"
     );
     assert!(published.build_dir.join("manifest.json").is_file());
+}
+
+mod hub_host_tests {
+    use super::*;
+    use save_relay::creds::MemoryStore;
+    use save_relay::error::{Error, PairFailure};
+    use save_relay::hub::channel::{handshake_peer, ChannelWire};
+    use save_relay::hub::host::{
+        FilesHandler, HostConfig, HubHost, RequestHook, RequestRecord, MAX_CONNECTIONS,
+    };
+    use save_relay::hub::pair::PairWire;
+    use save_relay::hub::peers::{find_peer, read_hub, read_peers, HubPeers, Peer, RememberedHub};
+    use save_relay::hub::service::{connect, pair_hub, Operation, RouteWire};
+    use save_relay::hub::stream::Stream;
+    use std::io::{self, Read};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+
+    const FILES_TAG: &[u8] = b"test-files/v1";
+
+    /// A `FilesHandler` over the sealed transfer channel that serves the newest published build's
+    /// `lib/big.bin` bytes to the paired device.
+    fn published_files_handler(hub_root: PathBuf, app_id: &'static str) -> FilesHandler {
+        Arc::new(
+            move |stream: &mut dyn Stream, peer: &Peer, target: HostOs| {
+                let wire = ChannelWire::for_app(app_id);
+                let mut channel = handshake_peer(stream, &wire, peer, target.token(), true)?;
+                let req = channel.receive(stream, FILES_TAG, 64)?;
+                if req != b"pull" {
+                    return Err(Error::Hub("unexpected files request".into()));
+                }
+                let build_dir = newest(&hub_root, app_id, target)?
+                    .ok_or_else(|| Error::Hub("no published build".into()))?;
+                let payload = fs::read(build_dir.join("lib/big.bin"))
+                    .map_err(|_| Error::Hub("read failed".into()))?;
+                channel.send(stream, FILES_TAG, payload)
+            },
+        )
+    }
+
+    fn pull_published_big_bin(
+        addr: SocketAddr,
+        client_dir: &Path,
+        client_store: &MemoryStore,
+        device: &str,
+        hub_name: &str,
+        target: HostOs,
+    ) -> save_relay::Result<Vec<u8>> {
+        let route_wire = RouteWire::for_app(APP);
+        let channel_wire = ChannelWire::for_app(APP);
+        let peer = find_peer(client_dir, client_store, APP, hub_name)?
+            .ok_or_else(|| Error::Hub("hub is not paired".into()))?;
+        let mut stream = connect(addr, &route_wire, Operation::Files, device, target)?;
+        stream.configure_transfer()?;
+        let mut channel = handshake_peer(&mut stream, &channel_wire, &peer, target.token(), false)?;
+        channel.send(&mut stream, FILES_TAG, b"pull".to_vec())?;
+        channel.receive(&mut stream, FILES_TAG, 1024 * 1024)
+    }
+
+    /// One pairing attempt at `addr`: the device presses Codes match, the hub's owner answers
+    /// `owner_accepts`. Returns the device's outcome and the six digits both screens showed.
+    fn pair_attempt(
+        host: &HubHost,
+        addr: SocketAddr,
+        client_dir: &Path,
+        client_store: &MemoryStore,
+        device: &str,
+        target: HostOs,
+        owner_accepts: bool,
+    ) -> (save_relay::Result<()>, String) {
+        let route_wire = RouteWire::for_app(APP);
+        let pair_wire = PairWire::for_app(APP);
+        let peers = HubPeers {
+            hub_dir: client_dir,
+            store: client_store,
+            app: APP,
+        };
+        thread::scope(|s| {
+            let owner = s.spawn(|| {
+                let waiting = host
+                    .wait_for_pairing(Duration::from_secs(10))
+                    .expect("no device waited on the hub");
+                assert_eq!(waiting.device, device);
+                assert!(host.answer_pairing(waiting.id, owner_accepts));
+                waiting.digits
+            });
+            let mut shown = String::new();
+            let result = pair_hub(
+                addr,
+                &route_wire,
+                &pair_wire,
+                device,
+                target,
+                "hub",
+                &peers,
+                |digits| {
+                    shown = digits.to_owned();
+                    Ok(true)
+                },
+            );
+            assert_eq!(owner.join().unwrap(), shown, "the two screens differ");
+            (result, shown)
+        })
+    }
+
+    fn wait_for_records(records: &Arc<Mutex<Vec<String>>>, count: usize) -> Vec<String> {
+        let start = Instant::now();
+        loop {
+            let lines = records.lock().unwrap().clone();
+            if lines.len() >= count {
+                return lines;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "timed out waiting for {count} records; got {lines:?}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn wait_for_active(host: &HubHost, expected: usize) {
+        let start = Instant::now();
+        while host.active_connections() != expected {
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "expected {expected} active connections, got {}",
+                host.active_connections()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_hub_shows_the_waiting_device_refuses_not_mine_pairs_on_codes_match_and_serves_files() {
+        let folders = Folders::new();
+        let install = install_folder(&folders, "install", 200_000, 7);
+        let hub_dir = folders.path("hub");
+        publish(&hub_dir, APP, HostOs::Macos, &install, None).unwrap();
+
+        let host_store = Arc::new(MemoryStore::new());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = HubHost::start(
+            vec![listener],
+            HostConfig {
+                app_id: APP.into(),
+                name: "hub".into(),
+                targets: vec![HostOs::Macos],
+                hub_dir: hub_dir.clone(),
+                store: Arc::clone(&host_store) as _,
+                files: Some(published_files_handler(hub_dir.clone(), APP)),
+                pair: true,
+                announce: false,
+                on_request: None,
+            },
+        )
+        .unwrap();
+        assert!(host.status().pairing);
+        assert_eq!(host.status().waiting, None);
+        assert_eq!(host.status().served, 0);
+
+        let client_dir = folders.path("client");
+        let client_store = MemoryStore::new();
+
+        // Not mine on the hub refuses pairing with PairFailure::Mismatch and records nothing.
+        let (refused, digits) = pair_attempt(
+            &host,
+            host.address(),
+            &client_dir,
+            &client_store,
+            "phone",
+            HostOs::Macos,
+            false,
+        );
+        assert_eq!(refused.unwrap_err(), Error::Pairing(PairFailure::Mismatch));
+        assert_eq!(digits.len(), 6);
+        assert!(digits.bytes().all(|b| b.is_ascii_digit()));
+        assert!(read_peers(&client_dir, &client_store, APP)
+            .unwrap()
+            .is_empty());
+        assert!(read_peers(&hub_dir.join(APP), &*host_store, APP)
+            .unwrap()
+            .is_empty());
+
+        // Codes match pairs the device and remembers the hub.
+        pair_attempt(
+            &host,
+            host.address(),
+            &client_dir,
+            &client_store,
+            "phone",
+            HostOs::Macos,
+            true,
+        )
+        .0
+        .unwrap();
+        assert_eq!(
+            read_peers(&client_dir, &client_store, APP).unwrap(),
+            ["hub"]
+        );
+        assert_eq!(
+            read_hub(&client_dir).unwrap(),
+            Some(RememberedHub {
+                name: "hub".into(),
+                address: host.address().to_string(),
+            })
+        );
+        assert_eq!(host.status().waiting, None);
+        assert_eq!(
+            read_peers(&hub_dir.join(APP), &*host_store, APP).unwrap(),
+            ["phone"]
+        );
+
+        let served_after_pair = host.status().served;
+        assert_eq!(served_after_pair, 1);
+
+        let pulled = pull_published_big_bin(
+            host.address(),
+            &client_dir,
+            &client_store,
+            "phone",
+            "hub",
+            HostOs::Macos,
+        )
+        .unwrap();
+        assert_eq!(pulled, vec![7u8; 200_000]);
+
+        // Unserved target OS is refused cleanly and increments last_error instead of served.
+        let wrong_os = pull_published_big_bin(
+            host.address(),
+            &client_dir,
+            &client_store,
+            "phone",
+            "hub",
+            HostOs::Windows,
+        );
+        assert!(wrong_os.is_err());
+
+        let start = Instant::now();
+        while host.status().served < served_after_pair + 1 || host.status().last_error.is_none() {
+            assert!(start.elapsed() < Duration::from_secs(3));
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(host.status().served, 2);
+        assert_eq!(host.status().last_error.as_deref(), Some("hub"));
+        host.stop();
+    }
+
+    #[test]
+    fn a_hub_reports_each_request_as_one_line_without_the_pairing_digits() {
+        let folders = Folders::new();
+        let install = install_folder(&folders, "install", 200_000, 7);
+        let hub_dir = folders.path("hub");
+        publish(&hub_dir, APP, HostOs::Macos, &install, None).unwrap();
+
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let sink: RequestHook = {
+            let records = Arc::clone(&records);
+            Arc::new(move |record: &RequestRecord| {
+                records.lock().unwrap().push(record.to_string());
+            })
+        };
+        let host_store = Arc::new(MemoryStore::new());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = HubHost::start(
+            vec![listener],
+            HostConfig {
+                app_id: APP.into(),
+                name: "hub".into(),
+                targets: vec![HostOs::Macos],
+                hub_dir: hub_dir.clone(),
+                store: host_store,
+                files: Some(published_files_handler(hub_dir, APP)),
+                pair: true,
+                announce: false,
+                on_request: Some(sink),
+            },
+        )
+        .unwrap();
+
+        let client_dir = folders.path("client");
+        let client_store = MemoryStore::new();
+        let (refused, wrong) = pair_attempt(
+            &host,
+            host.address(),
+            &client_dir,
+            &client_store,
+            "phone",
+            HostOs::Macos,
+            false,
+        );
+        assert!(refused.is_err());
+        let (paired, code) = pair_attempt(
+            &host,
+            host.address(),
+            &client_dir,
+            &client_store,
+            "phone",
+            HostOs::Macos,
+            true,
+        );
+        paired.unwrap();
+        let pulled = pull_published_big_bin(
+            host.address(),
+            &client_dir,
+            &client_store,
+            "phone",
+            "hub",
+            HostOs::Macos,
+        )
+        .unwrap();
+        assert_eq!(pulled.len(), 200_000);
+
+        let lines = wait_for_records(&records, 3);
+        assert!(
+            lines.iter().any(|line| line.starts_with("hub: 127.0.0.1:")
+                && line.contains(" unpaired pair sent ")
+                && line.contains(" s: failed (hub: ")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.starts_with("hub: 127.0.0.1:")
+                && line.contains(" phone pair sent ")
+                && line.ends_with(" s: ok")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.starts_with("hub: 127.0.0.1:")
+                && line.contains(" phone files sent ")
+                && line.ends_with(" s: ok")),
+            "{lines:?}"
+        );
+        for line in &lines {
+            assert!(!line.contains(&code), "pairing digits leaked: {line}");
+            assert!(!line.contains(&wrong), "pairing digits leaked: {line}");
+        }
+        host.stop();
+    }
+
+    #[test]
+    fn a_hub_serves_a_pairing_on_the_second_listener_just_like_the_first() {
+        let folders = Folders::new();
+        let install = install_folder(&folders, "install", 100_000, 4);
+        let hub_dir = folders.path("hub");
+        publish(&hub_dir, APP, HostOs::Macos, &install, None).unwrap();
+
+        let lan = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tailnet = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tailnet_address = tailnet.local_addr().unwrap();
+        let host = HubHost::start(
+            vec![lan, tailnet],
+            HostConfig {
+                app_id: APP.into(),
+                name: "hub".into(),
+                targets: vec![HostOs::Macos],
+                hub_dir: hub_dir.clone(),
+                store: Arc::new(MemoryStore::new()),
+                files: Some(published_files_handler(hub_dir, APP)),
+                pair: true,
+                announce: false,
+                on_request: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(host.addresses().len(), 2);
+        assert_eq!(host.address(), host.addresses()[0]);
+        assert_eq!(host.addresses()[1], tailnet_address);
+
+        let client_dir = folders.path("client");
+        let client_store = MemoryStore::new();
+        pair_attempt(
+            &host,
+            tailnet_address,
+            &client_dir,
+            &client_store,
+            "phone",
+            HostOs::Macos,
+            true,
+        )
+        .0
+        .unwrap();
+        assert_eq!(
+            read_peers(&client_dir, &client_store, APP).unwrap(),
+            ["hub"]
+        );
+        let pulled = pull_published_big_bin(
+            host.address(),
+            &client_dir,
+            &client_store,
+            "phone",
+            "hub",
+            HostOs::Macos,
+        )
+        .unwrap();
+        assert_eq!(pulled, vec![4u8; 100_000]);
+        host.stop();
+    }
+
+    #[test]
+    fn a_hub_refuses_empty_or_off_network_listeners() {
+        let folders = Folders::new();
+        let make_config = || HostConfig {
+            app_id: APP.into(),
+            name: "hub".into(),
+            targets: vec![HostOs::Macos],
+            hub_dir: folders.path("hub"),
+            store: Arc::new(MemoryStore::new()),
+            files: None,
+            pair: true,
+            announce: false,
+            on_request: None,
+        };
+
+        let empty = HubHost::start(Vec::new(), make_config());
+        assert!(matches!(empty, Err(error) if error.code() == "hub"));
+
+        if let Ok(listener) = TcpListener::bind("0.0.0.0:0") {
+            let result = HubHost::start(vec![listener], make_config());
+            assert!(matches!(result, Err(error) if error.code() == "hub"));
+        }
+        if let Ok(listener) = TcpListener::bind("[::]:0") {
+            let result = HubHost::start(vec![listener], make_config());
+            assert!(matches!(result, Err(error) if error.code() == "hub"));
+        }
+    }
+
+    #[test]
+    fn a_hub_without_pairing_armed_tells_the_device_so() {
+        let folders = Folders::new();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = HubHost::start(
+            vec![listener],
+            HostConfig {
+                app_id: APP.into(),
+                name: "hub".into(),
+                targets: vec![HostOs::Macos],
+                hub_dir: folders.path("hub"),
+                store: Arc::new(MemoryStore::new()),
+                files: None,
+                pair: false,
+                announce: false,
+                on_request: None,
+            },
+        )
+        .unwrap();
+        assert!(!host.status().pairing);
+
+        let client_dir = folders.path("client");
+        let client_store = MemoryStore::new();
+        let peers = HubPeers {
+            hub_dir: &client_dir,
+            store: &client_store,
+            app: APP,
+        };
+        let result = pair_hub(
+            host.address(),
+            &RouteWire::for_app(APP),
+            &PairWire::for_app(APP),
+            "phone",
+            HostOs::Macos,
+            "hub",
+            &peers,
+            |_| panic!("no digits are shown when pairing is off"),
+        );
+        assert_eq!(result.unwrap_err(), Error::Pairing(PairFailure::Closed));
+        host.stop();
+    }
+
+    #[test]
+    fn the_33rd_concurrent_connection_is_accepted_and_closed_without_an_answer() {
+        let folders = Folders::new();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = HubHost::start(
+            vec![listener],
+            HostConfig {
+                app_id: APP.into(),
+                name: "hub".into(),
+                targets: vec![HostOs::Linux],
+                hub_dir: folders.path("hub"),
+                store: Arc::new(MemoryStore::new()),
+                files: None,
+                pair: true,
+                announce: false,
+                on_request: None,
+            },
+        )
+        .unwrap();
+
+        let mut held: Vec<TcpStream> = (0..MAX_CONNECTIONS)
+            .map(|_| TcpStream::connect(host.address()).unwrap())
+            .collect();
+        wait_for_active(&host, MAX_CONNECTIONS);
+        assert_eq!(host.status().served, 0);
+
+        // The 33rd connection is accepted and immediately shut down (EOF / reset).
+        let mut extra = TcpStream::connect(host.address()).unwrap();
+        extra
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut buf = [0u8; 1];
+        match extra.read(&mut buf) {
+            Ok(0) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+                ) => {}
+            other => panic!("expected immediate close on 33rd connection, got {other:?}"),
+        }
+
+        // All 32 held connections stay open and status().served is unchanged.
+        assert_eq!(host.active_connections(), MAX_CONNECTIONS);
+        assert_eq!(host.status().served, 0);
+        for stream in &mut held {
+            stream.set_nonblocking(true).unwrap();
+            let err = stream
+                .read(&mut buf)
+                .expect_err("held connection must remain open");
+            assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+            stream.set_nonblocking(false).unwrap();
+        }
+
+        host.stop();
+    }
+
+    #[test]
+    fn stop_with_32_silent_connections_open_finishes_within_one_second_and_joins_all_workers() {
+        let folders = Folders::new();
+        let finished = Arc::new(AtomicUsize::new(0));
+        let hook: RequestHook = {
+            let finished = Arc::clone(&finished);
+            Arc::new(move |_| {
+                finished.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = HubHost::start(
+            vec![listener],
+            HostConfig {
+                app_id: APP.into(),
+                name: "hub".into(),
+                targets: vec![HostOs::Linux],
+                hub_dir: folders.path("hub"),
+                store: Arc::new(MemoryStore::new()),
+                files: None,
+                pair: true,
+                announce: false,
+                on_request: Some(hook),
+            },
+        )
+        .unwrap();
+
+        let _held: Vec<TcpStream> = (0..MAX_CONNECTIONS)
+            .map(|_| TcpStream::connect(host.address()).unwrap())
+            .collect();
+        wait_for_active(&host, MAX_CONNECTIONS);
+
+        let started = Instant::now();
+        host.stop();
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "host.stop() took {elapsed:?} (>= 1s)"
+        );
+        assert_eq!(
+            finished.load(Ordering::SeqCst),
+            MAX_CONNECTIONS,
+            "every active worker thread must finish and join before stop() returns"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stop_withdraws_the_hubs_mdns_announcement() {
+        let folders = Folders::new();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app_id = format!("hub-host-mdns-{}-{port}", std::process::id());
+
+        let host = HubHost::start(
+            vec![listener],
+            HostConfig {
+                app_id: app_id.clone(),
+                name: "strix-halo".into(),
+                targets: vec![HostOs::Linux, HostOs::Android],
+                hub_dir: folders.path("hub"),
+                store: Arc::new(MemoryStore::new()),
+                files: None,
+                pair: true,
+                announce: true,
+                on_request: None,
+            },
+        )
+        .unwrap();
+
+        let addr = host.address();
+        let found = save_relay::hub::discover(&app_id, 5000).unwrap();
+        assert!(
+            found
+                .iter()
+                .any(|h| h.hub == "strix-halo" && (h.addr, h.port) == (addr.ip(), addr.port())),
+            "running hub was not discovered: {found:?}"
+        );
+
+        host.stop();
+
+        let after_stop = save_relay::hub::discover(&app_id, 400).unwrap();
+        assert!(
+            after_stop.is_empty(),
+            "announcement remained visible after stop(): {after_stop:?}"
+        );
+    }
 }

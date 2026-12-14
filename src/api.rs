@@ -517,6 +517,34 @@ pub struct HubPairData {
     pub address: String,
 }
 
+/// `data` of `hub paired` (#529): the chosen paired hub (discovered address first, remembered
+/// address second) and the paired device names recorded for this app (names only, never a key).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubPairedData {
+    pub app_id: String,
+    pub hub_name: String,
+    pub hub_address: String,
+    pub peers: Vec<String>,
+}
+
+/// `data` of `hub pull` (#524): the pulled app, hub name and address, final state (`"complete"` or
+/// `"cancelled"`), optional `build_id`, and file/byte counts (never an absolute local path or key).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubPullData {
+    pub app_id: String,
+    pub hub: String,
+    pub address: String,
+    pub state: String,
+    pub build_id: Option<String>,
+    pub files_done: u64,
+    pub files_total: u64,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub downloaded_files: u64,
+    pub skipped_files: u64,
+    pub bytes_fetched: u64,
+}
+
 /// `{"ok":true,"command":<command>,"data":<data>}` on one line, no trailing newline.
 pub fn success<T: Serialize>(command: &str, data: &T) -> String {
     #[derive(Serialize)]

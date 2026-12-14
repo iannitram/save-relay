@@ -14,6 +14,9 @@
 //!   -> Result<bool>`: the name is removed first, then the key is deleted.
 //! - `remember_hub(hub_dir: &Path, name: &str, address: &str) -> Result<()>`: `hub.json`
 //!   (hub name and last address) beside `peers.json`, written `0600` on Unix.
+//! - `read_hub(hub_dir: &Path) -> Result<Option<RememberedHub>>` and
+//!   `find_paired_with` / `find_paired` (#529): pick the paired hub (live discovered address
+//!   wins over remembered address, never rewriting `hub.json`).
 #![cfg(feature = "hub")]
 
 use save_relay::creds::{CredentialStore, FileStore, MemoryStore, Secret};
@@ -518,5 +521,314 @@ fn the_code_map_row_names_remember_peer_and_hub_json() {
         "hub.json",
     ] {
         assert!(row.contains(name), "the hub row does not name {name}");
+    }
+}
+
+mod paired_hub_tests {
+    use super::*;
+    use save_relay::gamefiles::HostOs;
+    use save_relay::hub::discover::Found;
+    use save_relay::hub::peers::{
+        find_paired, find_paired_with, read_hub, read_paired_state, PairedChoice, PairedState,
+        RememberedHub, HUB_FILE,
+    };
+
+    fn found_hub(name: &str, ip: &str, port: u16, targets: &[HostOs]) -> Found {
+        Found {
+            hub: name.into(),
+            addr: ip.parse().unwrap(),
+            port,
+            targets: targets.to_vec(),
+        }
+    }
+
+    #[test]
+    fn discovered_paired_hub_wins_over_remembered_address_without_rewriting_hub_json() {
+        let folders = Folders::new();
+        let hub = folders.dir("hub");
+        let store = MemoryStore::new();
+        remember_peer(&hub, &store, APP, "studio", &key(0x10)).unwrap();
+        remember_hub(&hub, "studio", "192.168.1.10:8420").unwrap();
+        let hub_json_before = fs::read(hub.join(HUB_FILE)).unwrap();
+
+        let choice = find_paired_with(&hub, &store, APP, HostOs::Linux, 500, &|ms| {
+            assert_eq!(ms, 500);
+            Ok(vec![found_hub(
+                "studio",
+                "192.168.1.99",
+                9000,
+                &[HostOs::Linux, HostOs::Android],
+            )])
+        })
+        .unwrap();
+
+        assert_eq!(
+            choice,
+            PairedChoice {
+                hub_name: "studio".into(),
+                hub_address: "192.168.1.99:9000".parse().unwrap(),
+                peers: vec!["studio".into()],
+            }
+        );
+        // Discovery must never rewrite hub.json on disk.
+        assert_eq!(fs::read(hub.join(HUB_FILE)).unwrap(), hub_json_before);
+        assert_eq!(
+            read_hub(&hub).unwrap(),
+            Some(RememberedHub {
+                name: "studio".into(),
+                address: "192.168.1.10:8420".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn unpaired_discovered_hub_is_ignored() {
+        let folders = Folders::new();
+        let hub = folders.dir("hub");
+        let store = MemoryStore::new();
+        remember_peer(&hub, &store, APP, "studio", &key(0x11)).unwrap();
+
+        let err = find_paired_with(&hub, &store, APP, HostOs::Linux, 500, &|_| {
+            Ok(vec![found_hub(
+                "stranger",
+                "192.168.1.50",
+                8420,
+                &[HostOs::Linux],
+            )])
+        })
+        .unwrap_err();
+        assert_eq!(err, Error::Hub("No paired hub found".into()));
+        assert_eq!(err.code(), "hub");
+    }
+
+    #[test]
+    fn nothing_discovered_uses_the_remembered_address() {
+        let folders = Folders::new();
+        let hub = folders.dir("hub");
+        let store = MemoryStore::new();
+        remember_peer(&hub, &store, APP, "studio", &key(0x12)).unwrap();
+        remember_hub(&hub, "studio", "192.168.1.10:8420").unwrap();
+
+        let expected = PairedChoice {
+            hub_name: "studio".into(),
+            hub_address: "192.168.1.10:8420".parse().unwrap(),
+            peers: vec!["studio".into()],
+        };
+
+        let empty =
+            find_paired_with(&hub, &store, APP, HostOs::Linux, 500, &|_| Ok(Vec::new())).unwrap();
+        assert_eq!(empty, expected);
+
+        // Even when mDNS returns an error, fallback to a valid remembered hub succeeds.
+        let mdns_err = find_paired_with(&hub, &store, APP, HostOs::Linux, 500, &|_| {
+            Err(Error::Hub("mDNS unavailable".into()))
+        })
+        .unwrap();
+        assert_eq!(mdns_err, expected);
+
+        // `find_paired` with wait_ms = 0 performs zero mDNS wait and falls back to remembered.
+        let zero_wait = find_paired(&hub, &store, APP, HostOs::Linux, 0).unwrap();
+        assert_eq!(zero_wait, expected);
+    }
+
+    #[test]
+    fn discovered_hub_serving_another_os_is_ignored() {
+        let folders = Folders::new();
+        let hub = folders.dir("hub");
+        let store = MemoryStore::new();
+        remember_peer(&hub, &store, APP, "studio", &key(0x13)).unwrap();
+
+        let err = find_paired_with(&hub, &store, APP, HostOs::Linux, 500, &|_| {
+            Ok(vec![found_hub(
+                "studio",
+                "192.168.1.50",
+                8420,
+                &[HostOs::Macos, HostOs::Ios],
+            )])
+        })
+        .unwrap_err();
+        assert_eq!(err, Error::Hub("No paired hub found".into()));
+
+        // With a remembered address present, wrong-OS discovery falls back to remembered.
+        remember_hub(&hub, "studio", "192.168.1.10:8420").unwrap();
+        let choice = find_paired_with(&hub, &store, APP, HostOs::Linux, 500, &|_| {
+            Ok(vec![found_hub(
+                "studio",
+                "192.168.1.50",
+                8420,
+                &[HostOs::Macos],
+            )])
+        })
+        .unwrap();
+        assert_eq!(
+            choice.hub_address,
+            "192.168.1.10:8420".parse::<std::net::SocketAddr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn remembered_address_is_ignored_when_its_hub_is_no_longer_a_peer() {
+        let folders = Folders::new();
+        let hub = folders.dir("hub");
+        let store = MemoryStore::new();
+        remember_peer(&hub, &store, APP, "studio", &key(0x14)).unwrap();
+        remember_hub(&hub, "studio", "192.168.1.10:8420").unwrap();
+
+        assert!(forget_peer(&hub, &store, APP, "studio").unwrap());
+        // hub.json still holds the forgotten name, but `studio` is no longer in peers.json.
+        assert!(read_hub(&hub).unwrap().is_some());
+        assert_eq!(
+            read_paired_state(&hub, &store, APP).unwrap(),
+            PairedState {
+                hub: None,
+                peers: Vec::new(),
+            }
+        );
+
+        let err = find_paired_with(&hub, &store, APP, HostOs::Linux, 500, &|_| Ok(Vec::new()))
+            .unwrap_err();
+        assert_eq!(err, Error::Hub("No paired hub found".into()));
+    }
+
+    #[test]
+    fn with_a_hub_chosen_a_discovered_hub_of_another_paired_name_is_ignored() {
+        let folders = Folders::new();
+        let hub = folders.dir("hub");
+        let store = MemoryStore::new();
+        remember_peer(&hub, &store, APP, "studio", &key(0x15)).unwrap();
+        remember_peer(&hub, &store, APP, "laptop", &key(0x16)).unwrap();
+        remember_hub(&hub, "studio", "192.168.1.10:8420").unwrap();
+
+        let choice = find_paired_with(&hub, &store, APP, HostOs::Linux, 500, &|_| {
+            Ok(vec![found_hub(
+                "laptop",
+                "192.168.1.77",
+                8420,
+                &[HostOs::Linux],
+            )])
+        })
+        .unwrap();
+        assert_eq!(choice.hub_name, "studio");
+        assert_eq!(choice.hub_address, "192.168.1.10:8420".parse().unwrap());
+        assert_eq!(choice.peers, vec!["studio", "laptop"]);
+
+        // Even when the chosen hub's remembered address is unusable, another paired hub name does
+        // not hijack the chosen hub.
+        remember_hub(&hub, "studio", "").unwrap();
+        let err = find_paired_with(&hub, &store, APP, HostOs::Linux, 500, &|_| {
+            Ok(vec![found_hub(
+                "laptop",
+                "192.168.1.77",
+                8420,
+                &[HostOs::Linux],
+            )])
+        })
+        .unwrap_err();
+        assert_eq!(err, Error::Hub("No paired hub found".into()));
+    }
+
+    #[test]
+    fn nothing_paired_and_nothing_discovered_returns_no_paired_hub_found() {
+        let folders = Folders::new();
+        let hub = folders.dir("empty-hub");
+        let store = MemoryStore::new();
+
+        assert_eq!(read_hub(&hub).unwrap(), None);
+        let err = find_paired_with(&hub, &store, APP, HostOs::Linux, 500, &|_| Ok(Vec::new()))
+            .unwrap_err();
+        assert_eq!(err, Error::Hub("No paired hub found".into()));
+        assert_eq!(err.code(), "hub");
+
+        // Non-home-network or zero-port addresses are refused for both discovered and remembered.
+        remember_peer(&hub, &store, APP, "studio", &key(0x17)).unwrap();
+        for bad_addr in ["8.8.8.8:8420", "0.0.0.0:8420", "192.168.1.10:0"] {
+            remember_hub(&hub, "studio", bad_addr).unwrap();
+            let err = find_paired_with(&hub, &store, APP, HostOs::Linux, 500, &|_| {
+                Ok(vec![
+                    found_hub("studio", "8.8.8.8", 8420, &[HostOs::Linux]),
+                    found_hub("studio", "192.168.1.10", 0, &[HostOs::Linux]),
+                ])
+            })
+            .unwrap_err();
+            assert_eq!(err, Error::Hub("No paired hub found".into()), "{bad_addr}");
+        }
+
+        // Corrupt hub.json returns Error::Hub without echoing its contents.
+        fs::write(hub.join(HUB_FILE), b"{not-json-secret-value").unwrap();
+        let corrupt = read_hub(&hub).unwrap_err();
+        assert_eq!(corrupt.code(), "hub");
+        assert!(!corrupt.to_string().contains("secret-value"));
+    }
+
+    #[test]
+    fn lan_address_is_preferred_over_tailnet_when_both_are_discovered() {
+        let folders = Folders::new();
+        let hub = folders.dir("hub");
+        let store = MemoryStore::new();
+        remember_peer(&hub, &store, APP, "studio", &key(0x18)).unwrap();
+
+        // Tailnet 100.80.1.2 sorts before 192.168.1.20 numerically, yet LAN wins; when LAN is
+        // absent, tailnet is accepted as fallback.
+        let both = find_paired_with(&hub, &store, APP, HostOs::Linux, 500, &|_| {
+            Ok(vec![
+                found_hub("studio", "100.80.1.2", 8420, &[HostOs::Linux]),
+                found_hub("studio", "192.168.1.20", 8420, &[HostOs::Linux]),
+            ])
+        })
+        .unwrap();
+        assert_eq!(both.hub_address, "192.168.1.20:8420".parse().unwrap());
+
+        let tailnet_only = find_paired_with(&hub, &store, APP, HostOs::Linux, 500, &|_| {
+            Ok(vec![found_hub(
+                "studio",
+                "100.80.1.2",
+                8420,
+                &[HostOs::Linux],
+            )])
+        })
+        .unwrap();
+        assert_eq!(tailnet_only.hub_address, "100.80.1.2:8420".parse().unwrap());
+    }
+
+    #[test]
+    fn canonical_peer_casing_from_peers_json_is_returned_so_find_peer_succeeds() {
+        let folders = Folders::new();
+        let hub = folders.dir("hub");
+        let store = MemoryStore::new();
+        remember_peer(&hub, &store, APP, "studio", &key(0x21)).unwrap();
+        remember_hub(&hub, "STUDIO", "192.168.1.50:8420").unwrap();
+
+        let state = read_paired_state(&hub, &store, APP).unwrap();
+        assert_eq!(
+            state.hub,
+            Some(("studio".into(), "192.168.1.50:8420".parse().unwrap()))
+        );
+
+        // Discovered mDNS hub with differing ASCII case still resolves to `"studio"` in peers.json.
+        let discovered = find_paired_with(&hub, &store, APP, HostOs::Linux, 500, &|_| {
+            Ok(vec![found_hub(
+                "Studio",
+                "192.168.1.77",
+                8420,
+                &[HostOs::Linux],
+            )])
+        })
+        .unwrap();
+        assert_eq!(discovered.hub_name, "studio");
+        assert!(
+            save_relay::hub::peers::find_peer(&hub, &store, APP, &discovered.hub_name)
+                .unwrap()
+                .is_some()
+        );
+
+        // Fallback to hub.json with differing ASCII case also resolves to `"studio"`.
+        let fallback =
+            find_paired_with(&hub, &store, APP, HostOs::Linux, 0, &|_| Ok(vec![])).unwrap();
+        assert_eq!(fallback.hub_name, "studio");
+        assert!(
+            save_relay::hub::peers::find_peer(&hub, &store, APP, &fallback.hub_name)
+                .unwrap()
+                .is_some()
+        );
     }
 }

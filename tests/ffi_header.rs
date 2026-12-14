@@ -22,6 +22,7 @@ fn c_type(rust: &str) -> String {
         "SaveRelayHost" => "SaveRelayHost",
         "SaveRelayHttpSink" => "SaveRelayHttpSink",
         "SaveRelayHttpRequest" => "SaveRelayHttpRequest",
+        "SaveRelayAskFn" => "SaveRelayAskFn",
         "" => "void",
         other => panic!("unhandled exported type: {other}"),
     }
@@ -398,4 +399,42 @@ fn repr_c_struct_sizes_and_offsets_match_the_header_layout() {
         rust_req_offsets, req_offsets,
         "SaveRelayHttpRequest field offsets"
     );
+}
+
+#[test]
+fn the_ask_callback_typedef_matches_between_rust_and_the_header_and_documents_malloc_free() {
+    let source = std::fs::read_to_string("src/ffi.rs").unwrap();
+    let header = std::fs::read_to_string("include/save_relay.h").unwrap();
+
+    let rust_def = source
+        .split("pub type SaveRelayAskFn =")
+        .nth(1)
+        .expect("src/ffi.rs lacks pub type SaveRelayAskFn")
+        .split(';')
+        .next()
+        .unwrap();
+    assert_eq!(
+        compact(rust_def),
+        compact(r#"Option<unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char>"#),
+        "SaveRelayAskFn Rust typedef changed: {rust_def}"
+    );
+    assert!(
+        compact(&header).contains(&compact(
+            "typedef char *(*SaveRelayAskFn)(void *user_data, const char *request_json);"
+        )),
+        "include/save_relay.h lacks matching SaveRelayAskFn typedef"
+    );
+    let ask_doc = header
+        .split("typedef char *(*SaveRelayAskFn)")
+        .next()
+        .unwrap()
+        .rsplit("PROMPT BRIDGE")
+        .next()
+        .expect("include/save_relay.h lacks PROMPT BRIDGE section before SaveRelayAskFn");
+    for required in ["malloc", "free", "NULL", "CALLBACKS RETURN NORMALLY"] {
+        assert!(
+            ask_doc.contains(required),
+            "SaveRelayAskFn header comment must document `{required}`"
+        );
+    }
 }

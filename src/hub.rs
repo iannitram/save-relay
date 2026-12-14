@@ -36,12 +36,17 @@
 //! - `publish`: a build computer offers a prepared game (`publish`: copy it into
 //!   `<hub>/<app-id>/<os>/<build>/` with the gamefiles v1 `manifest.json` written last, keep the
 //!   newest two, and `newest` to serve the newest valid one).
+//! - `files`: serving and pulling a published game-files tree over a sealed channel (`serve_files`,
+//!   `pull_files`, `pull_hub`, `FilesWire`: manifest or short refusal frame, device have-list,
+//!   64 KiB chunks opened through `gamefiles::fsx`, and installation through
+//!   `gamefiles::engine::external::External`).
 //!
 //! Failures are `Error::Hub`, or `Error::Pairing(PairFailure)` for a pairing that ended without
 //! a peer; both are code `hub`, and a message never carries a key or a file's bytes.
 
 pub mod channel;
 pub mod discover;
+pub mod files;
 pub mod host;
 pub mod net;
 pub mod pair;
@@ -57,15 +62,23 @@ pub use channel::{
     ChannelWire, CHUNK_SIZE, SAVE_RELAY_CHANNEL_TAG,
 };
 pub use discover::{announce, discover, Announcement, Found, SERVICE};
-pub use host::{HostStatus, RequestHook, RequestRecord};
+pub use files::{
+    chunk_aad, hub_peer, pull_files, pull_files_in, pull_from_stream, pull_hub, refusal_reason,
+    serve_files, serve_files_in, sweep_hub_stage, FilesWire, PullOptions, PullOutcome, PullReport,
+    HUB_STAGE_DIR, MAX_REFUSAL_CHARS, SAVE_RELAY_FILES_TAG,
+};
+pub use host::{
+    FilesHandler, HostConfig, HostStatus, HubHost, RequestHook, RequestRecord, MAX_CONNECTIONS,
+};
 pub use net::{is_home_network, local_home_address, local_tailnet_address, pick_listen_addresses};
 pub use pair::{
     pair_device_in, pair_failure, pair_hub_in, DeviceAttempt, PairWire, PAIR_VERSION,
     SAVE_RELAY_MAGIC,
 };
 pub use peers::{
-    find_peer, forget_peer, pairing_key, peers_path, read_peers, remember_hub, remember_peer,
-    remove_peer, HubPeers, Peer, HUB_FILE, PEERS_FILE,
+    find_paired, find_paired_with, find_peer, forget_peer, pairing_key, peers_path, read_hub,
+    read_paired_state, read_peers, remember_hub, remember_peer, remove_peer, HubPeers,
+    PairedChoice, PairedState, Peer, RememberedHub, HUB_FILE, PEERS_FILE,
 };
 pub use publish::{is_build_name, newest, Published};
 pub use service::{

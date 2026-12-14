@@ -1,17 +1,19 @@
 # 3DS test plan
 
-How every 3DS route is tested (#394): the console ↔ service app (#341), Azahar on Android through the Azahar-Universal fork (#396), Azahar on the desktop (#397) and the other forks (#395, both after 1.0), and the bridge fallback (#319). It builds on the save-set contract in `docs/3ds-layouts.md` (#393) and its code, `threeds::layout`.
+How every 3DS route is tested (#394): the console ↔ service app (#341, #624, #731), Azahar on Android through the Azahar-Universal fork (#396), Azahar on the desktop (#397) and the other forks (#395, both after 1.0), and the bridge fallback (#319). It builds on the save-set contract in `docs/3ds-layouts.md` (#393) and its code, `threeds::layout`.
 
 **No game data, ever.** No game files, ROMs, decrypted titles, saves from real games, `boot9.bin`, `movable.sed`, `seeddb.bin`, `aes_keys.txt`, seeds or any other keys or dumps go into this repo, a PR, CI, a release, a log or an issue. Every automated test runs on synthetic fixtures: invented title ids and random bytes. Real saves are used only in the owner's local device steps (below), and nothing from them is committed, pasted or uploaded to CI.
+
+**Status:** Every automated check below is host-tested and CI-compiled (`threeds-console`) only; **the console app has not been run on a real 3DS console.**
 
 ## The order
 
 1. **The contract** (#393, `tests/threeds_layout.rs`): title and extdata ids, path mapping, refusals, the manifest, the engine's `check_set`. Host, synthetic strings.
 2. **The fixture generator and the host cases** (#394, this plan): whole synthetic trees in every layout, round trips, the pull rules, and trips through the engine. Host, in CI.
 3. **The no-game-data check** (#394): in CI on every pull request, as a job of its own that builds one file with rustc and answers in seconds; the other jobs do not wait for it.
-4. **Each client's own tests**, on the same shapes: the fork's unit tests for its save map and pull (Azahar-Universal #22, #23; its own synthetic fixtures, under its own no-game-data rule), and the console app's host tests (`cargo test --manifest-path 3ds/Cargo.toml`, #341, #405).
+4. **Each client's own tests**, on the same shapes: the fork's unit tests for its save map and pull (Azahar-Universal #22, #23; its own synthetic fixtures, under its own no-game-data rule), and the console app's host tests (`cargo test --manifest-path 3ds/Cargo.toml`, #341, #405, #624, #731).
 5. **Owner, console only:** the TLS proof on the New 3DS XL (#341, Done when 1).
-6. **Owner, the device gate:** #399 here and Azahar-Universal #9: the New 3DS XL and Azahar on the Galaxy Tab S12+ round-trip one title through Dropbox, then the tablet through all three services, then two changed copies.
+6. **Owner, the device gate:** #399 here and Azahar-Universal #9: the New 3DS XL and Azahar on the Galaxy Tab S12+ round-trip one title through Dropbox and Google Drive, settle two changed copies, install a published game from each cloud, and resume an interrupted install.
 
 A later step starts only when the earlier ones pass. Steps 1 to 4 need no device and no game data.
 
@@ -58,7 +60,7 @@ The same tree is written under each user folder the layouts doc lists (`azahar-e
 
 ### The console app's host tests
 
-`3ds/tests/sync_core.rs` (#677, the sync core's first slice: one title's save set over `MemConsole`), `3ds/tests/sync_push.rs` (#671, #730, pushing and pulling one title through the engine and across both clouds over `MemArchive`, `FakeDropbox` and `FakeDrive`), and `3ds/tests/pull_staging.rs` (#666, #620, #730, staged pull on one or two clouds with one commit per modified archive and full archive rollback on failure). Run by `cargo test --manifest-path 3ds/Cargo.toml` (step 4), in CI's `threeds-host` job.
+`3ds/tests/sync_core.rs` (#677, one title's save set over `MemConsole`), `3ds/tests/sync_push.rs` (#671, #730, pushing and pulling one title through the engine and across both clouds over `MemArchive`, `FakeDropbox` and `FakeDrive`), `3ds/tests/pull_staging.rs` (#666, #620, #730, staged pull on one or two clouds with one commit per modified archive and full archive rollback on failure), `3ds/tests/install.rs` (#728, resumable piece download, SHA-256 verification and `InstallTarget` streaming), `3ds/tests/drive_signin.rs` (#727, Google Drive device-code sign-in), and `3ds/tests/app.rs` (#624, #731, the full console state machine and `50x30` / `40x30` screen renderer). Run by `cargo test --manifest-path 3ds/Cargo.toml` (step 4), in CI's `threeds-host` job.
 
 | Case | Test | What it shows |
 |---|---|---|
@@ -83,37 +85,43 @@ The same tree is written under each user folder the layouts doc lists (`azahar-e
 | Two-cloud conflict loser on both | `loser_backup_exists_on_both_clouds_after_a_both_changed_mirrored_push` | on a both-changed mirrored push (console newer, service newer, and tie), the winning save and the timestamped conflict-loser backup entry both exist on `FakeDropbox` and `FakeDrive` (`verify_tree`) |
 | Primary down on two-cloud pull | `primary_down_on_mirrored_pull_is_served_by_secondary` | `pull_title_mirrored` serves the title from `FakeDrive` (`Mirrored::served_by == Which::Secondary`) when `FakeDropbox` is down, committing each archive once |
 | Two-cloud pull byte sweep & commit failure | `mirrored_pull_write_byte_sweep_and_commit_failure_leave_no_partial_save` | injecting a failure at every archive write byte offset `0..total` (even during secondary fallback) or at commit leaves no partial save, nothing staged, and lets a clean mirrored pull succeed |
+| Console screens: Dropbox, titles, conflicts & cancel (#624) | `app_dropbox_signin_signout_title_list_skip_push_pull_conflict_cancel_and_offline` | `50x30` top and `40x30` bottom bounds on every frame, `*`-masked Dropbox PKCE code entry and sign-out, skip-listed title reason, per-title `last pushed` / `last pulled` / `device` / state, `"kept the older copy, restore it from <backup>"` notice on both push and pull conflicts, mid-pull `B` cancel leaving zero partial save, and offline notice |
+| Console screens: Drive, mirror status, library, source choice & resume (#731) | `app_two_clouds_drive_signin_mirror_status_library_source_choice_cancel_resume_and_errors` | Google Drive device-code sign-in and sign-out, `clouds.json` updates, `Dropbox + Google Drive: in sync` and `<cloud> behind (n)`, two-cloud game library (even when one cloud is down), `needs <n> MB free`, `either` / `Dropbox` / `Google Drive` source choice, piece progress, `B` cancel + `Resume (<bytes> on card)`, and every `InstallError` message |
+| Zero secrets or payload bytes on screen or logs (#624, #731) | `app_secrets_verifiers_codes_and_payload_bytes_never_appear_on_screen_logs_or_notices` | planted markers in refresh/access tokens, PKCE codes/verifiers, Drive device codes, HTTP error bodies, save files, and CIA game pieces never appear on any rendered screen, notice, or log line |
 
 ### What the host cases do not cover
 
-- **The real clients.** The pull rules above are checked against a reference model. The fork's Kotlin code (Azahar-Universal #22, #23) and the console app's FS code (#341, `3ds/`) each need their own tests on the same shapes.
+- **Running on real hardware.** `3ds/src/ui.rs`, `3ds/src/ctr_fs.rs`, and `3ds/src/ctr_am.rs` are compiled in CI's `threeds-console` job (`armv6k-nintendo-3ds`), and **have not been run on a real 3DS console.**
+- **The real clients.** The pull rules above are checked against a reference model. The fork's Kotlin code (Azahar-Universal #22, #23) and the console app's FS and AM code (#341, #729, `3ds/`) each need the owner's local hardware steps below.
 - **Emulator running.** Whether a title is running (`azahar_running`) is the fork's concern: it syncs at title start and stop (ADR 0006). Tested in the fork.
-- **Calling the conflict rule is client code.** The engine reports a `Conflict` with both sides' times; each client calls `threeds::tie::resolve_conflict` (first sync and ties to the service's copy, else newest wins; PM ruling on #428) and passes the answer back. The host tests call it the same way; its own cases are in `tests/threeds_tie.rs`. Whether the fork and the console app call it is checked in their repos.
-- **The console's FS and commit**, the secure value and cartridge saves (out of v1, #330), and the bridge fallback (#319).
+- **Calling the conflict rule is client code.** The engine reports a `Conflict` with both sides' times; each client calls `threeds::tie::resolve_conflict` (first sync and ties to the service's copy, else newest wins; PM ruling on #428) and passes the answer back.
+- **The console's FS and commit**, the secure value, AM CIA installs, cartridge saves (out of v1, #330), and the bridge fallback (#319).
 - **A real console snapshot's file shapes.** One title was mapped Checkpoint ↔ Azahar by hand on a device (#341). The generator's shapes follow that and the doc; other titles may differ.
 
 ## Needs a real console and Azahar (owner steps)
 
-The owner runs these locally. Record versions, steps and outcomes only: never save contents, file listings with real names, title ids, keys or credentials. Nothing from the dump or the devices goes into a repo, PR, CI run, release or issue.
+The owner runs these locally (none have been run on a real 3DS console yet). Record versions, steps and outcomes only: never save contents, file listings with real names, real title ids, keys or credentials. Nothing from the dump or the devices goes into a repo, PR, CI run, release or issue.
 
 **Before any step:** copy the owner's own 3DS dump (current saves, a copy of what is on the console) to a working folder, and run every test against the copy. Keep the original untouched and read-only.
 
-### A. The console app's TLS proof (#341)
+### A. The console app's TLS proof and two-cloud sign-in (#341, #624, #731)
 
-1. Install the console app's test build on the New 3DS XL.
-2. Run its TLS check against Dropbox's API, with certificate and hostname checks on.
-3. Record: the app's commit, the console's system version, pass or fail and the error text. On a failure, stop: #319 is the fallback.
+1. Copy CI's `save-relay-3ds.3dsx` artifact to `sdmc:/3ds/save-relay-3ds/save-relay-3ds.3dsx` on the New 3DS XL and launch it from the Homebrew Launcher over Wi-Fi.
+2. Open **Settings** (`L` / `R`), select **Dropbox**, press `A`, open the link on a phone, press `Y` to enter the authorization code on the console keyboard (confirming characters are masked with `*`), and press `A` to finish. Check that `sdmc:/3ds/save-relay/dropbox.token` exists and Settings shows `Dropbox: Signed in`. On a failure, stop and record the error text (#319 is the fallback if TLS cannot connect).
+3. Select **Google Drive** in **Settings**, press `A`, open `https://www.google.com/device` on a phone, enter the shown short code, approve `drive.file` access, and press `A` on the console. Check that `sdmc:/3ds/save-relay/gdrive.token` and `sdmc:/3ds/save-relay/clouds.json` exist (with no tokens inside `clouds.json`) and Settings shows `Dropbox + Google Drive: in sync`.
 
-### B. The device gate (#399; Azahar-Universal #9)
+### B. The device gate: save sync and game library install (#399, #624, #731; Azahar-Universal #9)
 
-With the gate release candidate (#387), the console app on the New 3DS XL and Azahar-Universal on the Galaxy Tab S12+:
+With the gate release candidate (#387), `save-relay-3ds.3dsx` on the New 3DS XL, and Azahar-Universal on the Galaxy Tab S12+:
 
-1. **Console → tablet.** Pick one title that has a save on both devices' copies. On the console, push its save. On the tablet, start the title through the fork so it pulls first. The game loads the save. Then play briefly, quit (the fork pushes), and pull on the console; the game loads it there.
-2. **Tablet ↔ another device, three services.** Round-trip the same title's save between the tablet and another device through Dropbox, then Google Drive, then Nextcloud. The console stays on Dropbox.
-3. **Two changed copies.** Change the save on both devices without syncing, then sync. The newer copy wins; the older one is in the history; restore it once and check the game loads it.
-4. Also note: a first sync on a device that already had a save (it should take the service's copy and keep the local one), and a pull for a title the tablet never started (refused: "start the game once").
+1. **Console → tablet → console (`Titles`).** Pick one title that has a save on both devices' working copies. On the New 3DS XL in **Titles**, select it and press `A` to **Push**; check that both Dropbox and Google Drive hold the new revision. On the tablet, start the title through Azahar-Universal so it pulls first and loads the save. Play briefly, quit (the fork pushes), then press `Y` on the New 3DS XL to **Pull** and launch the game on the console to confirm it loads the updated save.
+2. **Tablet ↔ another device, three services.** Round-trip the same title's save between the tablet and another device through Dropbox, then Google Drive, then Nextcloud.
+3. **Two changed copies.** Change the save on both the New 3DS XL and the tablet without syncing, then push or pull on the console. Confirm the newer copy wins, the screen shows `Both sides changed: kept the older copy, restore it from <backup entry>`, and the older copy remains restorable in history on both clouds.
+4. **First sync and missing-metadata checks.** Check a first sync on a device that already had a save (takes the service's copy and keeps the local one in history), and a pull for a title the tablet never started (refused with "start the game once").
+5. **Install a published game from each cloud (`Library`).** Pack and publish an owner-prepared homebrew or synthetic test CIA (`save-relay 3ds pack ...` and `save-relay game-files publish the-game 3ds --folder prepared --mirror`). Open **Library** (`L` / `R`) on the New 3DS XL, check SD free space and status, press `X` to select `Source: Dropbox` and press `A` to install; then test `Source: Google Drive` and `Source: either` (including with one cloud temporarily disconnected).
+6. **Cancel and resume an interrupted install.** Start an install of a multi-piece published game in **Library**, press `B` during `Downloading` to cancel at a piece boundary, confirm the **Library** screen shows `Resume (<bytes> on card)`, and press `A` to finish downloading only the remaining pieces and complete the install.
 
-Record in `docs/device-gate.md` of the fork and on #399: app and fork versions, the services, each step's outcome, and any error text.
+Record in `docs/device-gate.md` of the fork and on #399: app and fork versions, console system version, the services, each step's outcome, and any error text.
 
 ## The no-game-data check
 

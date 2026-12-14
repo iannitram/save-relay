@@ -1,6 +1,6 @@
 # Android integration notes
 
-Android apps call save-relay through `org.saverelay.SaveRelay` and `org.saverelay.SaveRelayHost` (`bindings/android/src/main/kotlin/org/saverelay/`) over the JNI file `bindings/android/src/main/cpp/save_relay_jni.c` and the C interface (`--no-default-features --features ffi`). Take them from a release's `.aar` (below), or build them from source: link `libsave_relay.a` and compile the JNI file.
+Android apps call save-relay through `org.saverelay.SaveRelay`, `org.saverelay.SaveRelaySession`, and `org.saverelay.SaveRelayHost` (`bindings/android/src/main/kotlin/org/saverelay/`) over the JNI file `bindings/android/src/main/cpp/save_relay_jni.c` and the C interface (`--no-default-features --features ffi`). Take them from a release's `.aar` (below), or build them from source: link `libsave_relay.a` and compile the JNI file.
 
 ## The release asset
 
@@ -11,8 +11,8 @@ Each release tag carries `save-relay-<version>-aarch64-linux-android.aar` (#375)
 | Entry | What |
 |---|---|
 | `AndroidManifest.xml` | package `org.saverelay`, `minSdkVersion` 29, the `INTERNET` permission |
-| `classes.jar` | the Kotlin wrapper: `SaveRelay`, `SaveRelayLibrary`, `SaveRelayHost`, `HttpUrlConnectionHost`, `FileCredentialStore`, `LoopbackSignIn`, `GameFilesWorker`, `GameFilesNetwork`, `GameFilesDownloadJob`, `GameFilesDownloadService` |
-| `jni/arm64-v8a/libsave_relay.so` | the JNI file and the C interface in one library, the name `System.loadLibrary("save_relay")` loads; 16 KB page aligned; only `JNI_OnLoad` and the `Java_org_saverelay_SaveRelay_*` entries are exported |
+| `classes.jar` | the Kotlin wrapper: `SaveRelay`, `SaveRelaySession`, `SaveRelayLibrary`, `SaveRelayHost`, `HttpUrlConnectionHost`, `FileCredentialStore`, `LoopbackSignIn`, `GameFilesWorker`, `GameFilesNetwork`, `GameFilesDownloadJob`, `GameFilesDownloadService` |
+| `jni/arm64-v8a/libsave_relay.so` | the JNI file and the C interface in one library, the name `System.loadLibrary("save_relay")` loads; 16 KB page aligned; only `JNI_OnLoad`, `Java_org_saverelay_SaveRelay_*`, and `Java_org_saverelay_SaveRelaySession_*` entries are exported |
 | `R.txt` | empty: no resources |
 | `LICENSE`, `NOTICE` | save-relay's licence and the projects it uses |
 | `sources/` | what the binary parts are built from: `kotlin/org/saverelay/*.kt`, `cpp/save_relay_jni.c`, `include/save_relay.h` |
@@ -129,6 +129,50 @@ GameFilesDownload.start(context) // the job on 14+, else the service
 - **Restart order.** A restart calls `gameFilesCancel`, waits for the old `gameFilesDownload` call to return, then launches the next one. It never calls download while the old call runs, so the engine never answers `busy`. Cancel stops after the current chunk is durable; a blocked read ends at the host's 60 s read timeout.
 
 The **`GameFilesWorkerHost`** supplies everything the user sees: `notificationTitle`, `notificationText`, `notificationIcon`, `tapScreen`, `pauseMessage`, and `sink()`, the `GameFilesProgressSink` that receives `onProgress(done, total)` and `onFinish(fail, interrupted)`. No notification wording lives in save-relay; `fail` comes from the library's error (or null) and the host chooses the message for an interrupted run.
+
+## SaveRelaySession
+
+`org.saverelay.SaveRelaySession` (`bindings/android/src/main/kotlin/org/saverelay/SaveRelaySession.kt`, #519) wraps the C session controller (`save_relay_session_*`, #514) over `save_relay_jni.c`. It owns the background worker threads and blocking prompt queue from ACNH-Universal's Android bridge while importing no Android UI or `Intent` classes: your app draws its own dialogs or screens on the main thread and hands the player's choice back through `session.answer(...)`.
+
+### Lifecycle methods
+
+| Lifecycle call | Native C entry | Threading & behavior |
+|---|---|---|
+| `beforeGame(onComplete)` / `beforeGame()` | `save_relay_session_before_game` | Runs `session::Controller::before_play` on a worker thread (`beforeGame(onComplete)` spawns `"save-relay-before-game"` and ignores duplicate taps while running; `beforeGame()` runs synchronously on the caller's worker thread). Blocks on the internal prompt queue whenever user input is needed, then delivers the `"session-before-game"` envelope (`data.start` is `"synced"` or `"sync_off"`). |
+| `onPause(onComplete)` / `background()` | `save_relay_session_background` | Schedules a checkpoint push on `"save-relay-session-bg"` and returns at once so `Activity.onPause()` never blocks the main thread. Uploads local changes while keeping this device's open-elsewhere mark (`playing.json`) and play session. Does nothing before `beforeGame` or when the session started with save sync off. |
+| `onResume(onComplete)` / `resume()` | `save_relay_session_resume` | Schedules `Controller::resume` on `"save-relay-session-bg"` (ordered after any queued `onPause`) and returns at once. Retries `playing.json` only when a prior checkpoint left `mark_waiting` set; otherwise makes no network call. |
+| `syncNow()` | `save_relay_session_sync_now` | Starts an on-demand in-game checkpoint push ("Sync now") on the library's `SyncNowSlot` worker thread and returns at once (`data.started` is `false` when one is already running; never queued). |
+| `status()` | `save_relay_session_status` | Offline read of local session state (`ready`, `ready_code`, `outcome`, `outcome_code`, `booted`, `pulled`, `final_push_running`, `restored_ready`, `push_waiting`, `mark_waiting`, `last_synced`, `service`). Safe from any thread. |
+| `afterGame(timeoutMs = 0)` | `save_relay_session_after_game` | Runs the final push on clean game exit (`timeoutMs = 0` waits until finished), clearing the open-elsewhere mark and resetting play state so a subsequent `onDestroy()` answers `"not_booted"` instead of pushing twice. |
+| `onDestroy(timeoutMs = 3000)` / `close()` | `save_relay_session_after_game` | Detaches the prompt listener, unblocks any waiting prompt queue, shuts down the pause/resume executor, and runs the bounded final push for up to `SaveRelaySession.FINAL_PUSH_TIMEOUT_MS` (3000 ms), sharing `SaveRelay.pushBounded`'s single `session::run_bounded` slot and durable `push_waiting` flag. |
+
+### The JSON `ask` prompt bridge
+
+During `beforeGame`, `save_relay_jni.c`'s `session_ask` attaches the Rust worker thread via `AttachCurrentThread`, passes the request JSON as a standard UTF-8 `ByteArray` (#779), clears any Java exception so the callback returns normally to Rust, and copies the `{"answer":"..."}` reply into a `malloc` buffer that Rust wipes and frees.
+
+1. **Receive prompts and re-attach across rotation.** Pass `onPrompt` to `SaveRelaySession(relay, manifestJson, savesDir) { requestJson -> ... }`, or call `session.setPromptListener(...)` in `onStart`/`onResume` and `session.clearPromptListener()` when an Activity detaches. Attaching a non-null listener while a prompt is already waiting immediately re-delivers `session.pendingPrompt()` to the new screen.
+2. **Prompt kinds (`kind`) and valid `session.answer(choice)` tokens:**
+   - `"sign_in"` (`again`, `allow_not_now`, `message`; requests never carry secrets, account usernames, or paths): complete sign-in through `SaveRelay.setup` or `LoopbackSignIn`, then call `session.answer("signed_in")`, `session.answer("not_now")` (when `allow_not_now` is `true`), or `session.answer("cancel")`.
+   - `"conflict"` (`server`, `local` summary strings `"<device>, saved <YYYY-MM-DD HH:MM UTC>, <play time>"`): call `session.answer("server")` or `session.answer("local")`. Which save to keep is always chosen explicitly; an empty or cancelled reply re-prompts until one side is picked.
+   - `"held"` (`device`, `since`): another device's `playing.json` mark is up; call `session.answer("play_anyway")` or `session.answer("check_again")`.
+   - `"blocked"` (`why` is `"offline"`, `"error"`, or `"sign_in_cancelled"`, `message`, `can_turn_off`): call `session.answer("retry")`, `session.answer("sign_in_again")` (when `why == "sign_in_cancelled"`), or `session.answer("turn_off")` (when `can_turn_off` is `true`; offline never offers `"turn_off"`).
+3. **Defaults and cancellation.** `session.cancelPrompt()` (or a `null`/unparseable reply) unblocks the waiting prompt so the Rust bridge takes its harmless default (`cancel`, `check_again`, or `retry`) after a brief pause.
+
+```kotlin
+val session = SaveRelaySession(relay, manifestJson, savesDir) { requestJson ->
+    mainHandler.post { showSaveSyncDialog(requestJson, session) }
+}
+
+// Play button:
+session.beforeGame { envelope ->
+    mainHandler.post { launchGameActivity(envelope) }
+}
+
+// Activity lifecycle:
+override fun onResume() { super.onResume(); session.onResume() }
+override fun onPause() { session.onPause(); super.onPause() }
+override fun onDestroy() { session.onDestroy(); super.onDestroy() }
+```
 
 ## Browser OAuth (`signInStart` / `signInFinish`) on Android 15+
 

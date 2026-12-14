@@ -954,7 +954,7 @@ impl save_relay::hub::RequestHandler for CliTestPairHandler<'_> {
     fn files(
         &mut self,
         _stream: &mut dyn save_relay::hub::Stream,
-        _device: &str,
+        _peer: &save_relay::hub::Peer,
         _target: save_relay::gamefiles::HostOs,
     ) -> Result<()> {
         unreachable!("cli_hub pairing test")
@@ -1327,4 +1327,1069 @@ fn help_lists_hub_pair() {
         help.contains("hub pair --app <id> --address <ip:port> --hub <name>"),
         "{help}"
     );
+}
+
+// #524: `save-relay hub pull` over loopback TCP, JSON/text envelopes, folder protections,
+// `EXIT_CANCELLED` (7), `storage_full` (1), and home-network `--address` enforcement.
+
+fn pull_serial() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+struct CliTestFilesHandler {
+    files_wire: save_relay::hub::FilesWire,
+    builds_root: PathBuf,
+    app_id: String,
+}
+
+impl save_relay::hub::RequestHandler for CliTestFilesHandler {
+    fn pair(
+        &mut self,
+        _stream: &mut dyn save_relay::hub::Stream,
+        _device: &str,
+        _target: save_relay::gamefiles::HostOs,
+    ) -> Result<()> {
+        unreachable!("cli_hub pull test")
+    }
+
+    fn files(
+        &mut self,
+        stream: &mut dyn save_relay::hub::Stream,
+        peer: &save_relay::hub::Peer,
+        target: save_relay::gamefiles::HostOs,
+    ) -> Result<()> {
+        save_relay::hub::serve_files(
+            stream,
+            &self.files_wire,
+            peer,
+            &self.builds_root,
+            &self.app_id,
+            target,
+        )
+    }
+}
+
+#[test]
+fn help_lists_hub_pull() {
+    let help = save_relay::cli::usage();
+    assert!(
+        help.contains("hub paired --app <id> [--wait-ms <n>]") && help.contains("hub pull --app <id> [--address <ip:port>] [--wait-ms <n>] --dest <dir> --state <dir>"),
+        "{help}"
+    );
+}
+
+#[test]
+fn pull_refuses_public_addresses_zero_port_bad_flags_and_protected_overlaps_before_connecting() {
+    let _turn = pull_serial();
+    let machine = Machine::new();
+    let dest = machine.root.join("install");
+    let state = machine.root.join("state");
+    let dest_s = dest.to_str().unwrap();
+    let state_s = state.to_str().unwrap();
+
+    for words in [
+        &["hub", "pull"][..],
+        &[
+            "hub",
+            "pull",
+            "--app",
+            "Bad_ID",
+            "--address",
+            "127.0.0.1:4123",
+            "--dest",
+            dest_s,
+            "--state",
+            state_s,
+        ][..],
+        &[
+            "hub",
+            "pull",
+            "--app",
+            "demo-game",
+            "--wait-ms",
+            "not-a-number",
+            "--dest",
+            dest_s,
+            "--state",
+            state_s,
+        ][..],
+        &[
+            "hub",
+            "pull",
+            "--app",
+            "demo-game",
+            "--address",
+            "127.0.0.1:4123",
+            "--state",
+            state_s,
+        ][..],
+        &[
+            "hub",
+            "pull",
+            "--app",
+            "demo-game",
+            "--address",
+            "127.0.0.1:4123",
+            "--dest",
+            dest_s,
+        ][..],
+        &[
+            "hub",
+            "pull",
+            "--app",
+            "demo-game",
+            "--address",
+            "8.8.8.8:4123",
+            "--dest",
+            dest_s,
+            "--state",
+            state_s,
+        ][..],
+        &[
+            "hub",
+            "pull",
+            "--app",
+            "demo-game",
+            "--address",
+            "1.1.1.1:9000",
+            "--dest",
+            dest_s,
+            "--state",
+            state_s,
+        ][..],
+        &[
+            "hub",
+            "pull",
+            "--app",
+            "demo-game",
+            "--address",
+            "[::ffff:192.168.1.10]:4123",
+            "--dest",
+            dest_s,
+            "--state",
+            state_s,
+        ][..],
+        &[
+            "hub",
+            "pull",
+            "--app",
+            "demo-game",
+            "--address",
+            "127.0.0.1:0",
+            "--dest",
+            dest_s,
+            "--state",
+            state_s,
+        ][..],
+        &[
+            "hub",
+            "pull",
+            "--app",
+            "demo-game",
+            "--address",
+            "192.168.1.10:0",
+            "--dest",
+            dest_s,
+            "--state",
+            state_s,
+        ][..],
+        &[
+            "hub",
+            "pull",
+            "--app",
+            "demo-game",
+            "--address",
+            "127.0.0.1:4123",
+            "--dest",
+            "",
+            "--state",
+            state_s,
+        ][..],
+        &[
+            "hub",
+            "pull",
+            "--app",
+            "demo-game",
+            "--address",
+            "127.0.0.1:4123",
+            "--dest",
+            dest_s,
+            "--state",
+            "",
+        ][..],
+        &[
+            "hub",
+            "pull",
+            "--app",
+            "demo-game",
+            "--address",
+            "127.0.0.1:4123",
+            "--dest",
+            dest_s,
+            "--state",
+            state_s,
+            "extra",
+        ][..],
+    ] {
+        let (code, envelope) = machine.json(words);
+        assert_eq!(code, 2, "{words:?}: {envelope}");
+        assert_eq!(envelope["ok"], false, "{words:?}: {envelope}");
+        assert_eq!(envelope["command"], "hub-pull", "{words:?}: {envelope}");
+        assert_eq!(envelope["error"]["code"], "usage", "{words:?}: {envelope}");
+    }
+
+    // Protected folder overlaps and foreign `--state` files are refused with `destination_conflict`
+    // (exit 1) before any TCP connection is attempted.
+    let data_overlap = machine.vars.data.join("save-relay").join("inside-data");
+    let foreign_state = machine.root.join("foreign-state");
+    fs::create_dir_all(&foreign_state).unwrap();
+    fs::write(foreign_state.join("notes.txt"), b"foreign").unwrap();
+
+    for (bad_dest, bad_state) in [
+        (&dest, &dest),
+        (&data_overlap, &state),
+        (&dest, &foreign_state),
+    ] {
+        let (code, envelope) = machine.json(&[
+            "hub",
+            "pull",
+            "--app",
+            "demo-game",
+            "--address",
+            "127.0.0.1:9",
+            "--dest",
+            bad_dest.to_str().unwrap(),
+            "--state",
+            bad_state.to_str().unwrap(),
+        ]);
+        assert_eq!(code, 1, "{envelope}");
+        assert_eq!(envelope["ok"], false, "{envelope}");
+        assert_eq!(envelope["command"], "hub-pull", "{envelope}");
+        assert_eq!(
+            envelope["error"]["code"], "destination_conflict",
+            "{envelope}"
+        );
+    }
+}
+
+#[test]
+fn pull_over_loopback_installs_published_tree_and_prints_valid_envelope_and_clean_text() {
+    use save_relay::api::HubPullData;
+    use save_relay::gamefiles::HostOs;
+    use save_relay::hub::{
+        name_ok, remember_hub, serve_request, FilesWire, HubPeers, RouteWire, TcpHubStream,
+        HUB_STAGE_DIR,
+    };
+    use std::net::TcpListener;
+    use std::thread;
+
+    let _turn = pull_serial();
+    let Some(os) = HostOs::current().filter(|os| *os != HostOs::Threeds) else {
+        return;
+    };
+
+    let (device_machine, _dev_creds) = Machine::with_file_store();
+    let (hub_machine, _hub_creds) = Machine::with_file_store();
+
+    let source = hub_machine.prepared("prepared-pull");
+    let (pub_code, pub_env) = hub_machine.json(&[
+        "hub",
+        "publish",
+        "--app",
+        "demo-game",
+        "--os",
+        os.token(),
+        "--from",
+        source.to_str().unwrap(),
+        "--build-id",
+        "build-524",
+    ]);
+    assert_eq!(pub_code, 0, "{pub_env}");
+
+    let raw_device = save_relay::platform::machine_name();
+    let device_name = if name_ok(&raw_device) {
+        raw_device
+    } else {
+        "device".to_string()
+    };
+    let shared_key = test_key(0x73);
+    let hub_app_dir = hub_machine.app_hub_dir("demo-game");
+    let device_app_dir = device_machine.app_hub_dir("demo-game");
+    remember_peer(
+        &hub_app_dir,
+        &*hub_machine.creds,
+        "demo-game",
+        &device_name,
+        &shared_key,
+    )
+    .unwrap();
+    remember_peer(
+        &device_app_dir,
+        &*device_machine.creds,
+        "demo-game",
+        "studio-hub",
+        &shared_key,
+    )
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let addr_str = addr.to_string();
+    remember_hub(&device_app_dir, "studio-hub", &addr_str).unwrap();
+
+    let dest = device_machine.root.join("game-install");
+    let state = device_machine.root.join("game-state");
+
+    let builds_root = hub_machine.vars.data.join("save-relay").join("hub");
+    let route_wire = RouteWire::for_app("demo-game");
+    let files_wire = FilesWire::for_app("demo-game");
+
+    // 1. `--json` pull installs all files and prints one valid `HubPullData` envelope.
+    let (code, raw_json) = thread::scope(|scope| {
+        let server = scope.spawn(|| {
+            let (accepted, _) = listener.accept().unwrap();
+            let mut stream = TcpHubStream::from_stream(accepted).unwrap();
+            let peers = HubPeers {
+                hub_dir: &hub_app_dir,
+                store: &*hub_machine.creds,
+                app: "demo-game",
+            };
+            let mut handler = CliTestFilesHandler {
+                files_wire: files_wire.clone(),
+                builds_root: builds_root.clone(),
+                app_id: "demo-game".into(),
+            };
+            serve_request(&mut stream, &route_wire, &peers, &mut handler)
+        });
+
+        let args = device_machine.args(&[
+            "hub",
+            "pull",
+            "--app",
+            "demo-game",
+            "--address",
+            &addr_str,
+            "--dest",
+            dest.to_str().unwrap(),
+            "--state",
+            state.to_str().unwrap(),
+            "--json",
+        ]);
+        let res = device_machine.run(&args);
+        server.join().unwrap().unwrap();
+        res
+    });
+
+    assert_eq!(code, 0, "{raw_json}");
+    assert_eq!(raw_json.trim_end().lines().count(), 1, "{raw_json}");
+    assert_contains_no_key_material(&raw_json, &shared_key);
+    assert!(
+        !raw_json.contains(&device_machine.root.display().to_string()),
+        "absolute path leaked in JSON: {raw_json}"
+    );
+    let envelope: Value = serde_json::from_str(raw_json.trim_end()).unwrap();
+    assert_eq!(envelope["ok"], true);
+    assert_eq!(envelope["command"], "hub-pull");
+    let parsed_data: HubPullData = serde_json::from_value(envelope["data"].clone()).unwrap();
+    assert_eq!(
+        parsed_data,
+        HubPullData {
+            app_id: "demo-game".into(),
+            hub: "studio-hub".into(),
+            address: addr_str.clone(),
+            state: "complete".into(),
+            build_id: Some("build-524".into()),
+            files_done: 2,
+            files_total: 2,
+            bytes_done: 1010,
+            bytes_total: 1010,
+            downloaded_files: 2,
+            skipped_files: 0,
+            bytes_fetched: 1010,
+        }
+    );
+    assert_eq!(fs::read(dest.join("player")).unwrap(), vec![1u8; 1000]);
+    assert_eq!(fs::read(dest.join("lib/big.bin")).unwrap(), vec![2u8; 10]);
+    assert!(!dest.join("logs").exists());
+    assert!(state.join("installed.json").is_file());
+
+    // Leave a stale `.hub-stage` folder in the owned `--state` directory to verify
+    // `refuse_foreign_state` permits it and the next `hub pull` sweeps it under the engine lock.
+    fs::create_dir_all(state.join(HUB_STAGE_DIR)).unwrap();
+    fs::write(state.join(HUB_STAGE_DIR).join("stale.tmp"), b"stale").unwrap();
+
+    // 2. Second pull in human text mode sweeps `.hub-stage`, skips already-installed files, writes
+    //    no absolute path or key to stdout, and exits 0.
+    let (text_code, text_out) = thread::scope(|scope| {
+        let server = scope.spawn(|| {
+            let (accepted, _) = listener.accept().unwrap();
+            let mut stream = TcpHubStream::from_stream(accepted).unwrap();
+            let peers = HubPeers {
+                hub_dir: &hub_app_dir,
+                store: &*hub_machine.creds,
+                app: "demo-game",
+            };
+            let mut handler = CliTestFilesHandler {
+                files_wire: files_wire.clone(),
+                builds_root: builds_root.clone(),
+                app_id: "demo-game".into(),
+            };
+            serve_request(&mut stream, &route_wire, &peers, &mut handler)
+        });
+
+        let args = device_machine.args(&[
+            "hub",
+            "pull",
+            "--app",
+            "demo-game",
+            "--address",
+            &addr_str,
+            "--dest",
+            dest.to_str().unwrap(),
+            "--state",
+            state.to_str().unwrap(),
+        ]);
+        let res = device_machine.run(&args);
+        server.join().unwrap().unwrap();
+        res
+    });
+
+    assert_eq!(text_code, 0, "{text_out}");
+    assert!(!state.join(HUB_STAGE_DIR).exists());
+    assert!(
+        text_out.contains("0 fetched now, 2 already there"),
+        "{text_out}"
+    );
+    assert!(text_out.contains("studio-hub"), "{text_out}");
+    assert_contains_no_key_material(&text_out, &shared_key);
+    assert!(
+        !text_out.contains(&device_machine.root.display().to_string()),
+        "absolute path leaked in text: {text_out}"
+    );
+}
+
+#[test]
+fn pull_cancelled_via_interrupt_exits_with_7_and_next_pull_resumes_to_completion() {
+    use save_relay::cli::{request_interrupt, EXIT_CANCELLED};
+    use save_relay::gamefiles::HostOs;
+    use save_relay::hub::publish::publish;
+    use save_relay::hub::{
+        name_ok, serve_request, FilesWire, HubPeers, RouteWire, Stream, TcpHubStream, CHUNK_SIZE,
+    };
+    use std::io::{self, Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    struct InterruptingStream<S> {
+        inner: S,
+        written: usize,
+        trigger_at: usize,
+        parts_dir: PathBuf,
+        fired: bool,
+    }
+
+    impl<S: Read> Read for InterruptingStream<S> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.inner.read(buf)
+        }
+    }
+
+    impl<S: Write> Write for InterruptingStream<S> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let n = self.inner.write(buf)?;
+            self.written += n;
+            if !self.fired && self.written >= self.trigger_at {
+                self.fired = true;
+                let _ = self.inner.flush();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                while std::time::Instant::now() < deadline {
+                    let has_verified_json = fs::read_dir(&self.parts_dir)
+                        .ok()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|e| e.ok())
+                        .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("json"));
+                    if has_verified_json {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                request_interrupt();
+            }
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    impl<S: Stream> Stream for InterruptingStream<S> {}
+
+    let _turn = pull_serial();
+    let Some(os) = HostOs::current().filter(|os| *os != HostOs::Threeds) else {
+        return;
+    };
+
+    let device_machine = Machine::new();
+    let hub_machine = Machine::new();
+
+    let src = hub_machine.root.join("big-src");
+    fs::create_dir_all(&src).unwrap();
+    let file_a = vec![0x41u8; CHUNK_SIZE + 300];
+    let file_b = vec![0x42u8; CHUNK_SIZE * 3 + 300];
+    fs::write(src.join("a_first.pak"), &file_a).unwrap();
+    fs::write(src.join("b_second.pak"), &file_b).unwrap();
+    let builds_root = hub_machine.vars.data.join("save-relay").join("hub");
+    publish(&builds_root, "demo-game", os, &src, Some("build-cancel")).unwrap();
+
+    let raw_device = save_relay::platform::machine_name();
+    let device_name = if name_ok(&raw_device) {
+        raw_device
+    } else {
+        "device".to_string()
+    };
+    let shared_key = test_key(0x74);
+    let hub_app_dir = hub_machine.app_hub_dir("demo-game");
+    let device_app_dir = device_machine.app_hub_dir("demo-game");
+    remember_peer(
+        &hub_app_dir,
+        &*hub_machine.creds,
+        "demo-game",
+        &device_name,
+        &shared_key,
+    )
+    .unwrap();
+    remember_peer(
+        &device_app_dir,
+        &*device_machine.creds,
+        "demo-game",
+        "studio-hub",
+        &shared_key,
+    )
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_str = listener.local_addr().unwrap().to_string();
+    let dest = device_machine.root.join("dest");
+    let state = device_machine.root.join("state");
+    let route_wire = RouteWire::for_app("demo-game");
+    let files_wire = FilesWire::for_app("demo-game");
+
+    // 1. Trigger interrupt mid-pull -> exit code 7 (`EXIT_CANCELLED`) with `state: "cancelled"`.
+    let (cancel_code, cancel_env) = thread::scope(|scope| {
+        let server = scope.spawn(|| {
+            let (accepted, _) = listener.accept().unwrap();
+            let mut stream = InterruptingStream {
+                inner: TcpHubStream::from_stream(accepted).unwrap(),
+                written: 0,
+                trigger_at: file_a.len() + CHUNK_SIZE,
+                parts_dir: state.join("parts"),
+                fired: false,
+            };
+            let peers = HubPeers {
+                hub_dir: &hub_app_dir,
+                store: &*hub_machine.creds,
+                app: "demo-game",
+            };
+            let mut handler = CliTestFilesHandler {
+                files_wire: files_wire.clone(),
+                builds_root: builds_root.clone(),
+                app_id: "demo-game".into(),
+            };
+            let _ = serve_request(&mut stream, &route_wire, &peers, &mut handler);
+        });
+
+        let res = device_machine.json(&[
+            "hub",
+            "pull",
+            "--app",
+            "demo-game",
+            "--address",
+            &addr_str,
+            "--dest",
+            dest.to_str().unwrap(),
+            "--state",
+            state.to_str().unwrap(),
+        ]);
+        server.join().unwrap();
+        res
+    });
+
+    assert_eq!(cancel_code, EXIT_CANCELLED, "{cancel_env}");
+    assert_eq!(cancel_code, 7);
+    assert_eq!(cancel_env["ok"], true);
+    assert_eq!(cancel_env["command"], "hub-pull");
+    assert_eq!(cancel_env["data"]["state"], "cancelled");
+    assert!(!dest.join("a_first.pak").exists());
+    assert!(!dest.join("b_second.pak").exists());
+
+    // 2. Re-running `hub pull` clears the embedded interrupt flag, resumes `a_first.pak` from
+    //    `state/parts`, and completes with exit code 0.
+    let (resume_code, resume_env) = thread::scope(|scope| {
+        let server = scope.spawn(|| {
+            let (accepted, _) = listener.accept().unwrap();
+            let mut stream = TcpHubStream::from_stream(accepted).unwrap();
+            let peers = HubPeers {
+                hub_dir: &hub_app_dir,
+                store: &*hub_machine.creds,
+                app: "demo-game",
+            };
+            let mut handler = CliTestFilesHandler {
+                files_wire: files_wire.clone(),
+                builds_root: builds_root.clone(),
+                app_id: "demo-game".into(),
+            };
+            serve_request(&mut stream, &route_wire, &peers, &mut handler)
+        });
+
+        let res = device_machine.json(&[
+            "hub",
+            "pull",
+            "--app",
+            "demo-game",
+            "--address",
+            &addr_str,
+            "--dest",
+            dest.to_str().unwrap(),
+            "--state",
+            state.to_str().unwrap(),
+        ]);
+        server.join().unwrap().unwrap();
+        res
+    });
+
+    assert_eq!(resume_code, 0, "{resume_env}");
+    assert_eq!(resume_env["data"]["state"], "complete");
+    assert_eq!(resume_env["data"]["skipped_files"], 1);
+    assert_eq!(resume_env["data"]["downloaded_files"], 1);
+    assert_eq!(resume_env["data"]["bytes_fetched"], file_b.len() as u64);
+    assert_eq!(fs::read(dest.join("a_first.pak")).unwrap(), file_a);
+    assert_eq!(fs::read(dest.join("b_second.pak")).unwrap(), file_b);
+}
+
+#[test]
+fn pull_with_insufficient_free_space_exits_1_with_storage_full_before_requesting_payload() {
+    use save_relay::gamefiles::{HostOs, MANIFEST_MAX_BYTES};
+    use save_relay::hub::{
+        handshake_peer, name_ok, serve_request, FilesWire, HubPeers, Peer, RequestHandler,
+        RouteWire, Stream, TcpHubStream,
+    };
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicBool;
+    use std::thread;
+
+    struct HugeManifestHandler<'a> {
+        files_wire: FilesWire,
+        client_sent_have: &'a AtomicBool,
+    }
+
+    impl RequestHandler for HugeManifestHandler<'_> {
+        fn pair(&mut self, _: &mut dyn Stream, _: &str, _: HostOs) -> Result<()> {
+            unreachable!()
+        }
+
+        fn files(&mut self, stream: &mut dyn Stream, peer: &Peer, target: HostOs) -> Result<()> {
+            let mut channel = handshake_peer(
+                stream,
+                self.files_wire.channel(),
+                peer,
+                target.token(),
+                true,
+            )?;
+            let huge: u64 = 1 << 60;
+            let manifest_json = format!(
+                r#"{{"version":1,"app_id":"demo-game","files":[{{"path":"huge.pak","size":{huge},"sha256":"{}"}}]}}"#,
+                "ab".repeat(32)
+            );
+            channel.send(
+                stream,
+                self.files_wire.manifest_aad(),
+                manifest_json.into_bytes(),
+            )?;
+            if channel
+                .receive(stream, self.files_wire.have_aad(), MANIFEST_MAX_BYTES)
+                .is_ok()
+            {
+                self.client_sent_have.store(true, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+    }
+
+    let _turn = pull_serial();
+    if HostOs::current()
+        .filter(|os| *os != HostOs::Threeds)
+        .is_none()
+    {
+        return;
+    }
+
+    let device_machine = Machine::new();
+    let hub_machine = Machine::new();
+
+    let raw_device = save_relay::platform::machine_name();
+    let device_name = if name_ok(&raw_device) {
+        raw_device
+    } else {
+        "device".to_string()
+    };
+    let shared_key = test_key(0x75);
+    let hub_app_dir = hub_machine.app_hub_dir("demo-game");
+    let device_app_dir = device_machine.app_hub_dir("demo-game");
+    remember_peer(
+        &hub_app_dir,
+        &*hub_machine.creds,
+        "demo-game",
+        &device_name,
+        &shared_key,
+    )
+    .unwrap();
+    remember_peer(
+        &device_app_dir,
+        &*device_machine.creds,
+        "demo-game",
+        "studio-hub",
+        &shared_key,
+    )
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_str = listener.local_addr().unwrap().to_string();
+    let dest = device_machine.root.join("dest");
+    let state = device_machine.root.join("state");
+    let route_wire = RouteWire::for_app("demo-game");
+    let files_wire = FilesWire::for_app("demo-game");
+    let client_sent_have = AtomicBool::new(false);
+
+    let (code, envelope) = thread::scope(|scope| {
+        let server = scope.spawn(|| {
+            let (accepted, _) = listener.accept().unwrap();
+            let mut stream = TcpHubStream::from_stream(accepted).unwrap();
+            let peers = HubPeers {
+                hub_dir: &hub_app_dir,
+                store: &*hub_machine.creds,
+                app: "demo-game",
+            };
+            let mut handler = HugeManifestHandler {
+                files_wire: files_wire.clone(),
+                client_sent_have: &client_sent_have,
+            };
+            let _ = serve_request(&mut stream, &route_wire, &peers, &mut handler);
+        });
+
+        let res = device_machine.json(&[
+            "hub",
+            "pull",
+            "--app",
+            "demo-game",
+            "--address",
+            &addr_str,
+            "--dest",
+            dest.to_str().unwrap(),
+            "--state",
+            state.to_str().unwrap(),
+        ]);
+        server.join().unwrap();
+        res
+    });
+
+    assert_eq!(code, 1, "{envelope}");
+    assert_eq!(envelope["ok"], false);
+    assert_eq!(envelope["command"], "hub-pull");
+    assert_eq!(envelope["error"]["code"], "storage_full", "{envelope}");
+    assert!(
+        !client_sent_have.load(Ordering::SeqCst),
+        "device must fail with storage_full before sending have-list"
+    );
+    assert!(!dest.join("huge.pak").exists());
+}
+
+#[test]
+fn paired_command_reports_choice_or_exits_1_with_hub_code_and_pull_uses_remembered_hub_without_address(
+) {
+    use save_relay::api::{HubPairedData, HubPullData};
+    use save_relay::gamefiles::HostOs;
+    use save_relay::hub::{name_ok, remember_hub, HostConfig, HubHost};
+    use std::net::TcpListener;
+
+    let _turn = pull_serial();
+    let Some(os) = HostOs::current().filter(|os| *os != HostOs::Threeds) else {
+        return;
+    };
+
+    let (device_machine, _dev_creds) = Machine::with_file_store();
+    let (hub_machine, _hub_creds) = Machine::with_file_store();
+
+    // 1. Usage errors on `hub paired` exit 2 with `command: "hub-paired"` and `code: "usage"`.
+    for bad in [
+        &["hub", "paired"][..],
+        &["hub", "paired", "--app", "BAD APP"][..],
+        &["hub", "paired", "--app", "demo-game", "--wait-ms", "abc"][..],
+        &["hub", "paired", "--app", "demo-game", "extra"][..],
+    ] {
+        let (code, env) = device_machine.json(bad);
+        assert_eq!(code, 2, "{bad:?}: {env}");
+        assert_eq!(env["ok"], false);
+        assert_eq!(env["command"], "hub-paired");
+        assert_eq!(env["error"]["code"], "usage");
+    }
+
+    // 2. Nothing paired and nothing discovered -> exit 1 with `code: "hub"` ("No paired hub found").
+    let (unpaired_code, unpaired_env) =
+        device_machine.json(&["hub", "paired", "--app", "demo-game", "--wait-ms", "0"]);
+    assert_eq!(unpaired_code, 1, "{unpaired_env}");
+    assert_eq!(unpaired_env["ok"], false);
+    assert_eq!(unpaired_env["command"], "hub-paired");
+    assert_eq!(unpaired_env["error"]["code"], "hub");
+    assert!(
+        unpaired_env["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("No paired hub found"),
+        "{unpaired_env}"
+    );
+
+    let dest_empty = device_machine.root.join("unpaired-dest");
+    let state_empty = device_machine.root.join("unpaired-state");
+    let (pull_unpaired_code, pull_unpaired_env) = device_machine.json(&[
+        "hub",
+        "pull",
+        "--app",
+        "demo-game",
+        "--wait-ms",
+        "0",
+        "--dest",
+        dest_empty.to_str().unwrap(),
+        "--state",
+        state_empty.to_str().unwrap(),
+    ]);
+    assert_eq!(pull_unpaired_code, 1, "{pull_unpaired_env}");
+    assert_eq!(pull_unpaired_env["ok"], false);
+    assert_eq!(pull_unpaired_env["command"], "hub-pull");
+    assert_eq!(pull_unpaired_env["error"]["code"], "hub");
+
+    // 3. Publish a build and start a running `HubHost` with `HostConfig::published_files`.
+    let source = hub_machine.prepared("prepared-529");
+    let (pub_code, pub_env) = hub_machine.json(&[
+        "hub",
+        "publish",
+        "--app",
+        "demo-game",
+        "--os",
+        os.token(),
+        "--from",
+        source.to_str().unwrap(),
+        "--build-id",
+        "build-529",
+    ]);
+    assert_eq!(pub_code, 0, "{pub_env}");
+
+    let builds_root = hub_machine.vars.data.join("save-relay").join("hub");
+    let hub_store = std::sync::Arc::new(save_relay::creds::MemoryStore::new());
+    let raw_device = save_relay::platform::machine_name();
+    let device_name = if name_ok(&raw_device) {
+        raw_device
+    } else {
+        "device".to_string()
+    };
+    let shared_key = test_key(0x79);
+    let hub_app_dir = hub_machine.app_hub_dir("demo-game");
+    let device_app_dir = device_machine.app_hub_dir("demo-game");
+    remember_peer(
+        &hub_app_dir,
+        &*hub_store,
+        "demo-game",
+        &device_name,
+        &shared_key,
+    )
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let host = HubHost::start(
+        vec![listener],
+        HostConfig {
+            app_id: "demo-game".into(),
+            name: "studio-hub".into(),
+            targets: vec![os],
+            hub_dir: builds_root.clone(),
+            store: hub_store,
+            files: Some(HostConfig::published_files(builds_root, "demo-game")),
+            pair: false,
+            announce: false,
+            on_request: None,
+        },
+    )
+    .unwrap();
+    let addr_str = host.address().to_string();
+    remember_peer(
+        &device_app_dir,
+        &*device_machine.creds,
+        "demo-game",
+        "studio-hub",
+        &shared_key,
+    )
+    .unwrap();
+    remember_hub(&device_app_dir, "studio-hub", &addr_str).unwrap();
+
+    // 4. `hub paired --app demo-game --wait-ms 0 --json` returns the remembered paired hub without keys.
+    let (paired_code, paired_raw) = device_machine.run(&device_machine.args(&[
+        "hub",
+        "paired",
+        "--app",
+        "demo-game",
+        "--wait-ms",
+        "0",
+        "--json",
+    ]));
+    assert_eq!(paired_code, 0, "{paired_raw}");
+    assert_contains_no_key_material(&paired_raw, &shared_key);
+    let paired_env: Value = serde_json::from_str(paired_raw.trim_end()).unwrap();
+    assert_eq!(paired_env["ok"], true);
+    assert_eq!(paired_env["command"], "hub-paired");
+    let paired_data: HubPairedData = serde_json::from_value(paired_env["data"].clone()).unwrap();
+    assert_eq!(
+        paired_data,
+        HubPairedData {
+            app_id: "demo-game".into(),
+            hub_name: "studio-hub".into(),
+            hub_address: addr_str.clone(),
+            peers: vec!["studio-hub".into()],
+        }
+    );
+
+    // 5. `hub pull` with NO `--address` pulls from the paired hub via `find_paired`.
+    let dest = device_machine.root.join("paired-dest");
+    let state = device_machine.root.join("paired-state");
+    let (pull_code, pull_env) = device_machine.json(&[
+        "hub",
+        "pull",
+        "--app",
+        "demo-game",
+        "--wait-ms",
+        "0",
+        "--dest",
+        dest.to_str().unwrap(),
+        "--state",
+        state.to_str().unwrap(),
+    ]);
+    assert_eq!(pull_code, 0, "{pull_env}");
+    assert_eq!(pull_env["ok"], true);
+    assert_eq!(pull_env["command"], "hub-pull");
+    let pull_data: HubPullData = serde_json::from_value(pull_env["data"].clone()).unwrap();
+    assert_eq!(pull_data.hub, "studio-hub");
+    assert_eq!(pull_data.address, addr_str);
+    assert_eq!(pull_data.build_id.as_deref(), Some("build-529"));
+    assert_eq!(fs::read(dest.join("player")).unwrap(), vec![1u8; 1000]);
+    assert_eq!(fs::read(dest.join("lib/big.bin")).unwrap(), vec![2u8; 10]);
+
+    host.stop();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pull_without_address_discovers_paired_hub_over_mdns_on_loopback() {
+    use save_relay::gamefiles::HostOs;
+    use save_relay::hub::{name_ok, remember_hub, HostConfig, HubHost, HUB_FILE};
+    use std::net::TcpListener;
+
+    let _turn = pull_serial();
+    let Some(os) = HostOs::current().filter(|os| *os != HostOs::Threeds) else {
+        return;
+    };
+
+    let (device_machine, _dev_creds) = Machine::with_file_store();
+    let (hub_machine, _hub_creds) = Machine::with_file_store();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let live_addr = listener.local_addr().unwrap();
+    let app_id = format!("hub-pull-mdns-{}-{}", std::process::id(), live_addr.port());
+
+    let source = hub_machine.prepared("prepared-mdns");
+    let (pub_code, pub_env) = hub_machine.json(&[
+        "hub",
+        "publish",
+        "--app",
+        &app_id,
+        "--os",
+        os.token(),
+        "--from",
+        source.to_str().unwrap(),
+        "--build-id",
+        "build-mdns-529",
+    ]);
+    assert_eq!(pub_code, 0, "{pub_env}");
+
+    let builds_root = hub_machine.vars.data.join("save-relay").join("hub");
+    let hub_store = std::sync::Arc::new(save_relay::creds::MemoryStore::new());
+    let raw_device = save_relay::platform::machine_name();
+    let device_name = if name_ok(&raw_device) {
+        raw_device
+    } else {
+        "device".to_string()
+    };
+    let shared_key = test_key(0x7a);
+    let hub_app_dir = hub_machine.app_hub_dir(&app_id);
+    let device_app_dir = device_machine.app_hub_dir(&app_id);
+    remember_peer(
+        &hub_app_dir,
+        &*hub_store,
+        &app_id,
+        &device_name,
+        &shared_key,
+    )
+    .unwrap();
+
+    let host = HubHost::start(
+        vec![listener],
+        HostConfig {
+            app_id: app_id.clone(),
+            name: "loopback-hub".into(),
+            targets: vec![os],
+            hub_dir: builds_root.clone(),
+            store: hub_store,
+            files: Some(HostConfig::published_files(builds_root, &app_id)),
+            pair: false,
+            announce: true,
+            on_request: None,
+        },
+    )
+    .unwrap();
+    remember_peer(
+        &device_app_dir,
+        &*device_machine.creds,
+        &app_id,
+        "loopback-hub",
+        &shared_key,
+    )
+    .unwrap();
+    // Record a stale unused remembered port in hub.json: live mDNS discovery must win over it
+    // without rewriting hub.json on disk.
+    let stale_addr = "127.0.0.1:9";
+    remember_hub(&device_app_dir, "loopback-hub", stale_addr).unwrap();
+
+    let dest = device_machine.root.join("mdns-dest");
+    let state = device_machine.root.join("mdns-state");
+    let (pull_code, pull_env) = device_machine.json(&[
+        "hub",
+        "pull",
+        "--app",
+        &app_id,
+        "--dest",
+        dest.to_str().unwrap(),
+        "--state",
+        state.to_str().unwrap(),
+    ]);
+    assert_eq!(pull_code, 0, "{pull_env}");
+    assert_eq!(pull_env["data"]["hub"], "loopback-hub");
+    assert_eq!(pull_env["data"]["address"], live_addr.to_string());
+    assert_eq!(fs::read(dest.join("player")).unwrap(), vec![1u8; 1000]);
+
+    // hub.json is not rewritten on discovery (#529).
+    let hub_json: Value =
+        serde_json::from_str(&fs::read_to_string(device_app_dir.join(HUB_FILE)).unwrap()).unwrap();
+    assert_eq!(hub_json["address"], stale_addr);
+
+    host.stop();
 }

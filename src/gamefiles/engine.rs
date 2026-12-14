@@ -911,6 +911,26 @@ fn free_bytes(options: &Options, folder: &Path) -> Option<u64> {
     }
 }
 
+/// Refuse (`storage_full`) when the volume holding `folder` has fewer than `need` bytes free.
+/// An unknown figure checks nothing: a full disk then surfaces as the write error it is.
+#[cfg_attr(not(feature = "hub"), allow(dead_code))]
+pub(crate) fn check_free_space(
+    options: &Options,
+    folder: &Path,
+    need: u64,
+    what: &str,
+) -> Result<()> {
+    if need == 0 {
+        return Ok(());
+    }
+    match free_bytes(options, folder) {
+        Some(free) if free < need => Err(Error::StorageFull(format!(
+            "{what} needs {need} more bytes and this device has {free} free; free some space, then run the download again (what was fetched is kept)"
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// Open an existing folder for reading only (never creating anything); `None` when it is not
 /// there or cannot be opened without following a link.
 fn open_existing(path: &Path) -> Option<Dir> {
@@ -1514,15 +1534,7 @@ impl Run<'_> {
     /// Refuse (`storage_full`) when the volume has fewer than `need` bytes free. An unknown
     /// figure checks nothing: a full disk then surfaces as the write error it is.
     fn require_space(&self, need: u64, what: &str) -> Result<()> {
-        if need == 0 {
-            return Ok(());
-        }
-        match free_bytes(self.options, Path::new(&self.dirs.dest_id)) {
-            Some(free) if free < need => Err(Error::StorageFull(format!(
-                "{what} needs {need} more bytes and this device has {free} free; free some space, then run the download again (what was fetched is kept)"
-            ))),
-            _ => Ok(()),
-        }
+        check_free_space(self.options, Path::new(&self.dirs.dest_id), need, what)
     }
 
     /// The bytes this run still has to fetch: every file not in the game folder yet, less what
@@ -1848,6 +1860,70 @@ pub fn local_status(manifest: &Manifest, dest: &Path, state_dir: &Path) -> Resul
         }
     }
     Ok(status)
+}
+
+/// Indices of `manifest.files` already present in `dest` as plain files (never through a link or
+/// reparse point) with the exact manifest `size` and `sha256` that [`external::External::publish`]
+/// will keep or adopt in place without a staged `.part` copy (#525).
+///
+/// Purely read-only: inspects `dest` and `state_dir` via [`fsx::Dir`] and never creates, links,
+/// copies, moves, or modifies anything.
+pub fn matching_in_dest(manifest: &Manifest, dest: &Path, state_dir: &Path) -> Result<Vec<usize>> {
+    let Some(dest_dir) = open_existing(dest) else {
+        return Ok(Vec::new());
+    };
+    let dest_id = std::fs::canonicalize(dest)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let state = open_existing(state_dir);
+    let case_insensitive = state.as_ref().is_some_and(update::is_case_insensitive);
+    let earlier = state
+        .as_ref()
+        .and_then(|s| update::read_record(s, &manifest.app_id, &dest_id))
+        .filter(|r| r.manifest_sha256 != manifest.digest);
+    let recorded = earlier.as_ref().map(|r| r.lookup(case_insensitive));
+
+    let mut matched = Vec::new();
+    for (index, entry) in manifest.files.iter().enumerate() {
+        let Found::Entry(meta) = probe(&dest_dir, &entry.path)? else {
+            continue;
+        };
+        if meta.kind != Kind::File || meta.len != entry.size {
+            continue;
+        }
+        let rec = match &recorded {
+            Some(lookup) => lookup.get(Some(&dest_dir), &entry.path)?,
+            None => None,
+        };
+        if rec.is_some_and(|old| old.sig.sha256 != entry.sha256) {
+            continue;
+        }
+        if case_insensitive {
+            if let Some(on_disk) = update::actual_leaf(&dest_dir, &entry.path)? {
+                if on_disk != segments(&entry.path).1 {
+                    let valid_rename = rec.is_some_and(|r| {
+                        r.sig.size == entry.size
+                            && r.sig.sha256 == entry.sha256
+                            && r.path != entry.path
+                            && segments(&r.path).1 == on_disk
+                    });
+                    if !valid_rename {
+                        continue;
+                    }
+                }
+            }
+        }
+        let Some((parent, leaf)) = existing_parent(&dest_dir, &entry.path) else {
+            continue;
+        };
+        let Ok((len, hash)) = sha256_named(&parent, leaf) else {
+            continue;
+        };
+        if len == entry.size && hash == entry.sha256 {
+            matched.push(index);
+        }
+    }
+    Ok(matched)
 }
 
 impl Run<'_> {

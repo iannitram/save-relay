@@ -68,12 +68,9 @@ When both Dropbox and Google Drive are signed in on the console, `3ds/src/sync.r
 
 ### What was not run on a real console
 
-- Only host unit tests have been run (`cargo test --manifest-path 3ds/Cargo.toml signin`), using `save_relay::fake::FakeDropbox` and local temporary folders.
-- Not built for `armv6k-nintendo-3ds` and not run on a real Nintendo 3DS or New 3DS XL.
-- Not exercised over `CurlTransport` with a real TLS handshake to `api.dropboxapi.com`, nor against a live Dropbox account or the live Dropbox app registration's no-redirect code flow.
-- Not connected to a console QR rendering screen or on-screen keyboard UI (those are separate issues).
-- The Google Drive device-code flow (`3ds/src/drive_signin.rs`, X19) has only been host unit tested (`cargo test --manifest-path 3ds/Cargo.toml drive_signin`), against `save_relay::fake::FakeDrive` with invented tokens: not built for the console, not exercised over `CurlTransport` with a real TLS handshake to `oauth2.googleapis.com`, nor run against a live Google account or the live device flow.
-- Two-cloud save sync and `clouds.json` (`3ds/src/sync.rs`, X22, #730) have only been host tested (`cargo test --manifest-path 3ds/Cargo.toml`) against `save_relay::fake::FakeDropbox` and `save_relay::fake::FakeDrive` with synthetic saves: not yet run on a real console.
+- Only host unit and integration tests have been run (`cargo test --manifest-path 3ds/Cargo.toml`), using `save_relay::fake::FakeDropbox`, `save_relay::fake::FakeDrive`, and local temporary folders, plus CI compilation for `armv6k-nintendo-3ds` in the `threeds-console` job.
+- **Not run on a real Nintendo 3DS or New 3DS XL.**
+- Not exercised over `CurlTransport` on real hardware with a live TLS handshake to `api.dropboxapi.com` or `oauth2.googleapis.com`, nor against a live Dropbox or Google account.
 
 ## Publishing a game for the console
 
@@ -115,9 +112,28 @@ Under the same direct-to-service route (ADR 0005), the console app installs a pu
 
 ### What was not run on a real console
 
-- Only host unit tests have been run (`cargo test --manifest-path 3ds/Cargo.toml install`), with an in-memory `GameSource` and `InstallTarget` over invented bytes.
-- The console's real install target is written (`3ds/src/ctr_am.rs`, X21, #729: `CtrTarget` over libctru's AM service, `amInit`, `AM_GetTitleCount`/`AM_GetTitleList`/`AM_GetTitleInfo`, `AM_StartCiaInstall`, `FSFILE_Write`, `AM_FinishCiaInstall`, `AM_CancelCIAInstall`, and `FSUSER_GetSdmcArchiveResource` for free space). It is only built in the console CI job, never run on a real console: no game has been installed by it. SD-card installs only, never NAND. Before any byte reaches the install service the CIA's own title id is read from its start (`ctr_am/cia.rs`, host-tested) and a CIA that is not the title `install.json` named is refused.
-- Not built for `armv6k-nintendo-3ds` and not run on a real Nintendo 3DS or New 3DS XL.
+- Only host unit and integration tests have been run (`cargo test --manifest-path 3ds/Cargo.toml install` and `cargo test --manifest-path 3ds/Cargo.toml app`), with in-memory or fake `GameSource` and `InstallTarget` implementations over invented bytes.
+- The console's real install target (`3ds/src/ctr_am.rs`, X21, #729: `CtrTarget` over libctru's AM service and `FSUSER_GetSdmcArchiveResource`) is compiled in the `threeds-console` CI job only and **has not been run on a real 3DS console**: no game has been installed by it. SD-card installs only, never NAND. Before any byte reaches the install service the CIA's own title id is read from its start (`ctr_am/cia.rs`, host-tested) and a CIA that is not the title `install.json` named is refused.
+
+## Console screens and controls (#624, #731, X23)
+
+`3ds/src/app.rs` implements the console app's host-testable state machine and pure character-grid screen renderer (zero `ctru` dependencies) for the 400x240 top screen (`50` columns x `30` lines) and 320x240 bottom screen (`40` columns x `30` lines, 8x8 console font), while `3ds/src/ui.rs` (`#[cfg(target_os = "horizon")]`) is the thin `ctru-rs` input and drawing shell (`Console`, `Gfx`, `Hid`, `Apt`, `Soc`, `RomFS`, `SoftwareKeyboard`) driving `App` over `CurlTransport`, `CtrConsole`, and `CtrTarget`. Wi-Fi only; there is no background sync.
+
+- **Tabs and global controls:** `L` / `R` cycles between **Titles**, **Library**, and **Settings**; `START` exits to the Homebrew Launcher.
+- **Titles (`#624`):**
+  - Lists application titles whose SD save/extdata archives the console can open (`sync.rs`), with skip-listed titles (`skip.rs`) marked `[skip] <name> (unavailable)` and showing their skip reason.
+  - Shows a detail panel for the selected title: title ID (for example `00040000e0123400`), sync state (`in sync`, `newer on this console`, `newer on service`, `both changed`, `offline`, or `not signed in`), last device, `last pushed`, and `last pulled`.
+  - `A` or `X` pushes the selected title; `Y` pulls it; `SELECT` refreshes cloud status; `B` cancels an in-progress transfer between steps before any archive commit, pairing with `pull_title` / `pull_title_mirrored`'s all-or-nothing staged rollback so cancelling never leaves a partial save.
+  - When both sides changed since the last sync, `threeds::tie::resolve_conflict` keeps the newer copy (ties and first syncs go to the service copy) and displays `Both sides changed: kept the older copy, restore it from <backup entry>`, naming the kept loser backup entry in `history/`.
+- **Library (`#731`, X23):**
+  - Lists games published under `game-files/<app>/3ds/manifest.json` + `files/install.json` across the connected cloud(s), showing each game's size, SD card free space (`InstallTarget::free_bytes`), and status (`installed`, `update available`, `not installed`, or greyed/disabled `[disabled] needs <n> MB free` when `need_bytes > free_bytes`). When two clouds are connected and one is down, the library still loads cleanly from the reachable cloud.
+  - `X` (or `Left` / `Right`) cycles the download `Source:` line between `either` (default when two clouds are signed in: primary falling back to the second cloud via `save_relay::gamefiles::mirror::MirrorSource`), `Dropbox`, and `Google Drive`.
+  - `A` starts or resumes the install (`A : Resume (<bytes> on card)` whenever `.part` or verified piece files already sit in `sdmc:/3ds/save-relay/staging/install/<app>/`). The progress screen shows `Phase: Downloading` / `Installing`, `piece <n> of <m>`, bytes done/total, and `B : Cancel` (keeping verified/downloaded pieces on the card). Every `InstallError` variant (`NotPublished`, `NoSpace`, `AlreadyInstalled`, `Corrupt`, `Source`, `Cancelled`, `Target`) maps to a clear human-readable notice without echoing raw file or HTTP bodies.
+- **Settings (`#624`, `#731`):**
+  - `Up` / `Down` selects **Dropbox** or **Google Drive**. `A` starts no-browser sign-in (Dropbox PKCE link/QR payload with `Y` launching `SoftwareKeyboard` and masking typed code characters with `*` on screen; Google Drive device-code link/QR payload and short user code with `A` polling `drive_signin::finish`). `X` signs out, deleting `sdmc:/3ds/save-relay/dropbox.token` or `sdmc:/3ds/save-relay/gdrive.token` and updating `sdmc:/3ds/save-relay/clouds.json`.
+  - When both clouds are signed in, `Y` switches the primary cloud, `SELECT` runs `sync::retry_title_pending` to catch up a behind cloud, and the status line shows `Dropbox + Google Drive: in sync` or `Google Drive behind (<n>)` / `Dropbox behind (<n>)`.
+  - Refresh tokens, access tokens, PKCE verifiers, device codes, typed authorization codes, and raw save or game-file bytes never appear on screen, in logs, or in error strings (locked by `3ds/tests/app.rs`).
+- **Not run on real hardware:** `3ds/src/app.rs` and `3ds/src/ui.rs` are host-tested (`cargo test --manifest-path 3ds/Cargo.toml app`) and CI-compiled (`threeds-console`) only, and **have not been run on a real 3DS console.**
 
 ## When devkitPro is down
 

@@ -1245,3 +1245,203 @@ JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeGameFilesStatus(
   }
   return result;
 }
+
+/*
+ * Phone save-sync session controller (#519): JNI shims for `org.saverelay.SaveRelaySession` over
+ * `save_relay_session_*` (#514), including the JSON prompt callback bridge (`session_ask`).
+ * Adapted from iannitram/ACNH-Universal at d088071a (MIT): runtime/src/relay_android.cpp.
+ * Strings cross JNI exclusively as standard UTF-8 `jbyteArray` values (#779).
+ */
+typedef struct SessionAskContext {
+  jobject bridge;
+  jmethodID ask;
+} SessionAskContext;
+
+static char *session_ask(void *user_data, const char *request_json) {
+  SessionAskContext *ctx = (SessionAskContext *)user_data;
+  if (ctx == NULL || ctx->bridge == NULL || ctx->ask == NULL ||
+      request_json == NULL) {
+    return NULL;
+  }
+  int attached = 0;
+  JNIEnv *env = get_env(&attached);
+  if (env == NULL) {
+    return NULL;
+  }
+  char *reply_text = NULL;
+  jbyteArray jrequest = bytes_from_cstr(env, request_json);
+  if (jrequest != NULL) {
+    jbyteArray jreply = (jbyteArray)(*env)->CallObjectMethod(
+        env, ctx->bridge, ctx->ask, jrequest);
+    if ((*env)->ExceptionCheck(env)) {
+      /* Callbacks must always return normally to Rust; null selects the harmless default. */
+      (*env)->ExceptionClear(env);
+    } else if (jreply != NULL) {
+      size_t reply_len = 0;
+      if (utf8_cstr_from_bytes(env, jreply, &reply_text, &reply_len) != 1) {
+        reply_text = NULL;
+      }
+      wipe_jbyte_array(env, jreply);
+      (*env)->DeleteLocalRef(env, jreply);
+    }
+    wipe_jbyte_array(env, jrequest);
+    (*env)->DeleteLocalRef(env, jrequest);
+  }
+  release_env(attached);
+  return reply_text;
+}
+
+static jbyteArray finish_line_bytes(JNIEnv *env, jlong pointer) {
+  jbyteArray out = Java_org_saverelay_SaveRelay_nativeRead(env, NULL, pointer);
+  Java_org_saverelay_SaveRelay_nativeFree(env, NULL, pointer);
+  return out;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_org_saverelay_SaveRelaySession_nativeSessionBeforeGame(
+    JNIEnv *env, jobject thiz, jbyteArray manifest, jbyteArray saves,
+    jobject ask_bridge) {
+  (void)thiz;
+  Utf8Arg args[2] = {
+      enter_utf8(env, manifest),
+      enter_utf8(env, saves),
+  };
+  jlong line = 0;
+  if (args_ok("session-before-game", args, 2, &line)) {
+    if (ask_bridge == NULL) {
+      line = wrap_rust_line(
+          save_relay_session_before_game(args[0].text, args[1].text, NULL, NULL));
+    } else {
+      SessionAskContext ctx = {NULL, NULL};
+      jclass cls = (*env)->GetObjectClass(env, ask_bridge);
+      if (cls != NULL) {
+        ctx.ask = (*env)->GetMethodID(env, cls, "ask", "([B)[B");
+        if (ctx.ask == NULL) {
+          (*env)->ExceptionClear(env);
+        }
+        (*env)->DeleteLocalRef(env, cls);
+      }
+      if (ctx.ask != NULL) {
+        ctx.bridge = (*env)->NewGlobalRef(env, ask_bridge);
+        if ((*env)->ExceptionCheck(env)) {
+          (*env)->ExceptionClear(env);
+          ctx.bridge = NULL;
+        }
+      }
+      if (ctx.bridge != NULL && ctx.ask != NULL) {
+        line = wrap_rust_line(save_relay_session_before_game(
+            args[0].text, args[1].text, session_ask, &ctx));
+        (*env)->DeleteGlobalRef(env, ctx.bridge);
+        wipe_bytes(&ctx, sizeof(ctx));
+      } else {
+        line = wrap_c_error("session-before-game",
+                            "ask bridge lacks ask([B)[B method");
+      }
+    }
+  }
+  for (size_t i = 0; i < 2; i++) {
+    leave_utf8(&args[i]);
+  }
+  return finish_line_bytes(env, line);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_org_saverelay_SaveRelaySession_nativeSessionAfterGame(
+    JNIEnv *env, jobject thiz, jbyteArray manifest, jbyteArray saves,
+    jint timeout_ms) {
+  (void)thiz;
+  Utf8Arg args[2] = {
+      enter_utf8(env, manifest),
+      enter_utf8(env, saves),
+  };
+  jlong line = 0;
+  if (args_ok("session-after-game", args, 2, &line)) {
+    if (timeout_ms < 0) {
+      line = wrap_c_error("session-after-game",
+                          "timeout_ms must not be negative");
+    } else {
+      line = wrap_rust_line(save_relay_session_after_game(
+          args[0].text, args[1].text, (uint32_t)timeout_ms));
+    }
+  }
+  for (size_t i = 0; i < 2; i++) {
+    leave_utf8(&args[i]);
+  }
+  return finish_line_bytes(env, line);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_org_saverelay_SaveRelaySession_nativeSessionBackground(
+    JNIEnv *env, jobject thiz, jbyteArray manifest, jbyteArray saves) {
+  (void)thiz;
+  Utf8Arg args[2] = {
+      enter_utf8(env, manifest),
+      enter_utf8(env, saves),
+  };
+  jlong line = 0;
+  if (args_ok("session-background", args, 2, &line)) {
+    line = wrap_rust_line(
+        save_relay_session_background(args[0].text, args[1].text));
+  }
+  for (size_t i = 0; i < 2; i++) {
+    leave_utf8(&args[i]);
+  }
+  return finish_line_bytes(env, line);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_org_saverelay_SaveRelaySession_nativeSessionResume(
+    JNIEnv *env, jobject thiz, jbyteArray manifest, jbyteArray saves) {
+  (void)thiz;
+  Utf8Arg args[2] = {
+      enter_utf8(env, manifest),
+      enter_utf8(env, saves),
+  };
+  jlong line = 0;
+  if (args_ok("session-resume", args, 2, &line)) {
+    line = wrap_rust_line(
+        save_relay_session_resume(args[0].text, args[1].text));
+  }
+  for (size_t i = 0; i < 2; i++) {
+    leave_utf8(&args[i]);
+  }
+  return finish_line_bytes(env, line);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_org_saverelay_SaveRelaySession_nativeSessionSyncNow(
+    JNIEnv *env, jobject thiz, jbyteArray manifest, jbyteArray saves) {
+  (void)thiz;
+  Utf8Arg args[2] = {
+      enter_utf8(env, manifest),
+      enter_utf8(env, saves),
+  };
+  jlong line = 0;
+  if (args_ok("session-sync-now", args, 2, &line)) {
+    line = wrap_rust_line(
+        save_relay_session_sync_now(args[0].text, args[1].text));
+  }
+  for (size_t i = 0; i < 2; i++) {
+    leave_utf8(&args[i]);
+  }
+  return finish_line_bytes(env, line);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_org_saverelay_SaveRelaySession_nativeSessionStatus(
+    JNIEnv *env, jobject thiz, jbyteArray manifest, jbyteArray saves) {
+  (void)thiz;
+  Utf8Arg args[2] = {
+      enter_utf8(env, manifest),
+      enter_utf8(env, saves),
+  };
+  jlong line = 0;
+  if (args_ok("session-status", args, 2, &line)) {
+    line = wrap_rust_line(
+        save_relay_session_status(args[0].text, args[1].text));
+  }
+  for (size_t i = 0; i < 2; i++) {
+    leave_utf8(&args[i]);
+  }
+  return finish_line_bytes(env, line);
+}
