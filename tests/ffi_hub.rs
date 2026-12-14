@@ -287,6 +287,7 @@ mod with_hub {
                 cred_delete: Some(test_cred_delete),
                 http: Some(unused_http),
             };
+            set_hub_wait_ms_for_tests(Some(0));
             let ans = envelope(unsafe { save_relay_init(&native) });
             assert_eq!(ans["ok"], true, "save_relay_init failed: {ans}");
             Self {
@@ -450,7 +451,7 @@ mod with_hub {
         assert_eq!(digits1.len(), 6);
         assert!(digits1.chars().all(|ch| ch.is_ascii_digit()));
         let waiting1 = hub
-            .wait_for_pairing(Duration::from_secs(3))
+            .wait_for_pairing(Duration::from_secs(10))
             .expect("hub should show waiting device #1");
         assert_eq!(waiting1.digits, digits1);
 
@@ -479,7 +480,7 @@ mod with_hub {
         assert_eq!(started3["ok"], true, "third pair_start failed: {started3}");
         let digits3 = started3["data"]["digits"].as_str().unwrap();
         let waiting3 = hub
-            .wait_for_pairing(Duration::from_secs(3))
+            .wait_for_pairing(Duration::from_secs(10))
             .expect("hub should show waiting device #3");
         assert_eq!(waiting3.digits, digits3);
         assert!(hub.answer_pairing(waiting3.id, true));
@@ -569,7 +570,7 @@ mod with_hub {
             save_relay_hub_pair_start(app_c.as_ptr(), addr_c.as_ptr(), hub_c.as_ptr())
         });
         assert_eq!(started["ok"], true, "{started}");
-        let waiting = hub.wait_for_pairing(Duration::from_secs(3)).unwrap();
+        let waiting = hub.wait_for_pairing(Duration::from_secs(10)).unwrap();
         assert!(hub.answer_pairing(waiting.id, true));
         assert_eq!(envelope(save_relay_hub_pair_finish(1))["ok"], true);
 
@@ -711,7 +712,7 @@ mod with_hub {
             while !*paused {
                 let (next, timeout) = self
                     .cv
-                    .wait_timeout(paused, Duration::from_secs(5))
+                    .wait_timeout(paused, Duration::from_secs(20))
                     .unwrap();
                 paused = next;
                 assert!(
@@ -728,8 +729,19 @@ mod with_hub {
         }
     }
 
-    /// `Stream` wrapper that parks once at a chosen write count so a test can deterministically
-    /// inspect mid-pull progress, concurrent `busy` rejection, and `save_relay_game_files_cancel`.
+    /// RAII guard ensuring `StreamGate::release` runs even if an assertion unwinds.
+    struct ReleaseGateOnDrop(Arc<StreamGate>);
+
+    impl Drop for ReleaseGateOnDrop {
+        /// Unpark any server thread waiting on the gate when leaving the test scope.
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+
+    /// `Stream` wrapper that parks once at a chosen full-chunk frame count so a test can
+    /// deterministically inspect mid-pull progress, concurrent `busy` rejection, and
+    /// `save_relay_game_files_cancel`.
     struct GatedStream<'a> {
         inner: &'a mut dyn Stream,
         gate: Option<&'a StreamGate>,
@@ -743,9 +755,10 @@ mod with_hub {
     }
 
     impl Write for GatedStream<'_> {
-        /// Write to the wrapped stream and pause once at `gate.pause_at_write` full chunk frames.
+        /// Write the full buffer to the wrapped stream so partial OS socket writes on macOS never
+        /// split or double-count a `CHUNK_SIZE` frame before parking at `gate.pause_at_write`.
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            let n = self.inner.write(buf)?;
+            self.inner.write_all(buf)?;
             if let Some(gate) = self.gate {
                 // Only count full-sized chunk frames (>= CHUNK_SIZE) so handshake and manifest frames pass freely.
                 if buf.len() >= CHUNK_SIZE {
@@ -757,7 +770,7 @@ mod with_hub {
                         let mut rel = gate.released.lock().unwrap();
                         while !*rel {
                             let (next, timeout) =
-                                gate.cv.wait_timeout(rel, Duration::from_secs(5)).unwrap();
+                                gate.cv.wait_timeout(rel, Duration::from_secs(20)).unwrap();
                             rel = next;
                             if timeout.timed_out() {
                                 break;
@@ -766,7 +779,7 @@ mod with_hub {
                     }
                 }
             }
-            Ok(n)
+            Ok(buf.len())
         }
 
         /// Flush the wrapped hub stream.
@@ -825,6 +838,7 @@ mod with_hub {
         publish::publish(&hub_dir, "demo-game", target, &src_dir, Some("v1")).unwrap();
 
         let gate = Arc::new(StreamGate::new(4));
+        let _release_guard = ReleaseGateOnDrop(gate.clone());
         let gate_active = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let handler_hub_dir = hub_dir.clone();
         let handler_gate = gate.clone();
@@ -868,7 +882,7 @@ mod with_hub {
             save_relay_hub_pair_start(app_c.as_ptr(), addr_c.as_ptr(), hub_c.as_ptr())
         });
         assert_eq!(started["ok"], true, "{started}");
-        let waiting = hub.wait_for_pairing(Duration::from_secs(3)).unwrap();
+        let waiting = hub.wait_for_pairing(Duration::from_secs(10)).unwrap();
         assert!(hub.answer_pairing(waiting.id, true));
         assert_eq!(envelope(save_relay_hub_pair_finish(1))["ok"], true);
 
@@ -891,9 +905,10 @@ mod with_hub {
 
         gate.wait_until_paused();
 
-        // Wait briefly for the client to process the flushed 4th chunk into GAME_FILES_PROGRESS.
+        // Wait for the client to durable-sync file_a (`F_FULLFSYNC` on macOS) and record progress.
         let mut running_prog = Value::Null;
-        for _ in 0..50 {
+        let poll_deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while std::time::Instant::now() < poll_deadline {
             let p = envelope(save_relay_game_files_progress());
             if p["data"]["bytes_done"].as_u64().unwrap_or(0) >= (CHUNK_SIZE * 3) as u64 {
                 running_prog = p;

@@ -385,7 +385,7 @@ pub unsafe extern "C" fn save_relay_http_respond(
         );
         if let Some(headers) = headers {
             for line in headers.lines() {
-                if let Some((name, value)) = line.split_once(':') {
+                if let Some((name, value) ) = line.split_once(':') {
                     response = response.header(name.trim(), value.trim());
                 }
             }
@@ -2972,6 +2972,19 @@ pub unsafe extern "C" fn save_relay_game_files_status(
 #[cfg(feature = "hub")]
 const DEFAULT_HUB_WAIT_MS: u64 = 2000;
 
+/// Tests: optional override for `DEFAULT_HUB_WAIT_MS` (`u64::MAX` = use `DEFAULT_HUB_WAIT_MS`;
+/// `0` = resolve from `hub.json` offline without starting mDNS multicast on non-Linux runners).
+#[cfg(feature = "hub")]
+static HUB_WAIT_MS_OVERRIDE: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Tests: override the mDNS browse timeout (ms) used when `save_relay_hub_pull` resolves a paired
+/// hub with a null or empty `address` (`None` restores `DEFAULT_HUB_WAIT_MS`).
+#[cfg(feature = "hub")]
+#[doc(hidden)]
+pub fn set_hub_wait_ms_for_tests(wait_ms: Option<u64>) {
+    HUB_WAIT_MS_OVERRIDE.store(wait_ms.unwrap_or(u64::MAX), Ordering::SeqCst);
+}
+
 /// An in-progress device pairing exchange waiting for `save_relay_hub_pair_finish`.
 #[cfg(feature = "hub")]
 struct PendingHubPair {
@@ -3395,11 +3408,11 @@ unsafe fn hub_pull_impl(
         Some(addr) => (addr, None),
         None => {
             let known = crate::hub::read_peers(&app_dir, &creds, app_id)?;
-            let wait_ms = if known.is_empty() {
-                0
-            } else {
-                DEFAULT_HUB_WAIT_MS
+            let configured_wait = match HUB_WAIT_MS_OVERRIDE.load(Ordering::SeqCst) {
+                u64::MAX => DEFAULT_HUB_WAIT_MS,
+                override_ms => override_ms,
             };
+            let wait_ms = if known.is_empty() { 0 } else { configured_wait };
             let choice = crate::hub::find_paired(&app_dir, &creds, app_id, target, wait_ms)?;
             (choice.hub_address, Some(choice.hub_name))
         }

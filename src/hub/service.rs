@@ -578,16 +578,38 @@ impl<S: Stream, C: Clock> DevicePairing<S, C> {
             let _ = self
                 .attempt
                 .finish(&mut self.stream, false, hub_name, peers, &|| false);
+            if self.addr.is_some() {
+                await_hub_refusal_ack(&mut self.stream);
+            }
             return Err(hub_error("invalid hub name"));
         }
-        let _peer = self
+        let outcome = self
             .attempt
-            .finish(&mut self.stream, accepted, hub_name, peers, &|| false)
-            .map_err(route_error)?;
+            .finish(&mut self.stream, accepted, hub_name, peers, &|| false);
+        if !accepted && self.addr.is_some() {
+            await_hub_refusal_ack(&mut self.stream);
+        }
+        let _peer = outcome.map_err(route_error)?;
         if let Some(addr) = self.addr {
             remember_hub(peers.hub_dir, hub_name, &addr.to_string()).map_err(route_error)?;
         }
         Ok(())
+    }
+}
+
+/// Drain the hub's 33-byte refusal reply (or EOF) on a live TCP pairing stream after declining so
+/// the hub's `PairingSession` slot is already released when `DevicePairing::finish` returns.
+fn await_hub_refusal_ack<S: Stream>(stream: &mut S) {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let mut sink = [0u8; 33];
+    let mut read_total = 0usize;
+    while read_total < sink.len() {
+        match stream.read(&mut sink[read_total..]) {
+            Ok(0) => break,
+            Ok(n) => read_total += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
     }
 }
 
