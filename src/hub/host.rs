@@ -1,20 +1,26 @@
 // SPDX-License-Identifier: MIT
-// Adapted from iannitram/ACNH-Universal at d088071a (MIT): crates/core/src/hub/host.rs lines
-// 1-92 and 134-331 (`HostConfig`, `RequestHook`, `RequestRecord`, `HostStatus`, `MAX_CONNECTIONS`,
-// `HubHost`), and the display test at lines 395-435. See NOTICE. Changes here: per-app
-// `RouteWire` and `PairWire`, keys in `CredentialStore` with `peers.json` under
-// `<hub_dir>/<app_id>/`, pluggable `FilesHandler` (optional for pairing-only hubs), immediate
+// Adapted from iannitram/ACNH-Universal at d088071a0c69674ad3d38ca55c1cb2a9a44c6b2e (MIT; see
+// NOTICE): crates/core/src/hub/host.rs lines 1-92 and 134-331 (`HostConfig`, `RequestHook`,
+// `RequestRecord`, `HostStatus`, `MAX_CONNECTIONS`, `HubHost`), the display test at lines 395-435,
+// app/src/hub_host.rs lines 16-18 and 361-387 (`HUB_LOG_MAX_BYTES`, `HUB_LOG_KEEP`, tailnet
+// listener bind fallback, and serialized rotating `hub.log`), and crates/core/src/fsutil.rs lines
+// 240-399 (`append_line_rotating`, `rotate`, `rotated_path`, `rename_ignoring_missing`, and its
+// rotation tests), with hub discovery/transport roots in iannitram/totk-universal at 80148e16.
+// Changes here: per-app `RouteWire` and `PairWire`, keys in `CredentialStore` with `peers.json`
+// under `<hub_dir>/<app_id>/`, pluggable `FilesHandler` (optional for pairing-only hubs), immediate
 // accept-and-close on the 33rd concurrent connection, and short-polled active-socket shutdown so
 // `stop()` wakes blocked reads promptly across Linux, macOS, and Windows.
-//! A running home-network hub (#526): announces itself over mDNS when asked, routes incoming
-//! pairing and file-transfer connections under a per-app wire header, reports each finished
-//! request without pairing digits, and shows the owner any device waiting to pair.
+//! A running home-network hub (#526, #528): announces itself over mDNS when asked, binds an
+//! optional tailnet listener beside the primary home-network listener, routes incoming pairing and
+//! file-transfer connections under a per-app wire header, writes each finished request to a
+//! size-rotated `hub.log` without pairing digits, and shows the owner any device waiting to pair.
 
 use super::discover::announce;
 use super::files::{serve_files, FilesWire};
-use super::net::is_home_network;
+use super::net::{is_home_network, pick_listen_addresses};
 use super::pair::PairWire;
 use super::peers::{HubPeers, Peer};
+use super::publish::newest;
 use super::service::{
     name_ok, serve_pair, serve_request_hooked, RequestHandler, RouteWire, REQUEST_TIMEOUT,
 };
@@ -25,9 +31,11 @@ use crate::error::{Error, Result};
 use crate::gamefiles::manifest::check_app_id;
 use crate::gamefiles::HostOs;
 use std::collections::HashMap;
+use std::ffi::OsString;
+use std::fs;
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -36,6 +44,21 @@ use std::time::{Duration, Instant};
 /// Maximum concurrent connections served by a [`HubHost`]; a 33rd connection is accepted and
 /// immediately closed without an answer.
 pub const MAX_CONNECTIONS: usize = 32;
+
+/// Rotate `hub.log` at 1 MiB, keeping the current file and four older numbered files (#528).
+pub const HUB_LOG_MAX_BYTES: u64 = 1024 * 1024;
+
+/// Number of `hub.log` files kept across rotations (`hub.log` plus `hub.1.log` .. `hub.4.log`).
+pub const HUB_LOG_KEEP: usize = 5;
+
+/// Every [`HostOs`] target supported on the home-network hub wire (excludes `3ds`).
+pub const ALL_HUB_TARGETS: [HostOs; 5] = [
+    HostOs::Linux,
+    HostOs::Windows,
+    HostOs::Macos,
+    HostOs::Ios,
+    HostOs::Android,
+];
 
 /// Physical socket read poll slice used by [`StoppableStream`] so [`HubHost::stop`] wakes silent
 /// connections within ~50 ms even on Windows Winsock2, where `TcpStream::shutdown` on a cloned
@@ -144,6 +167,143 @@ impl HostConfig {
             serve_files(stream, &wire, peer, &hub_dir, &app_id, target)
         })
     }
+
+    /// List every hub target OS under `hub_dir` that currently has a valid published build for
+    /// `app_id` (#528).
+    pub fn published_targets(hub_dir: &Path, app_id: &str) -> Result<Vec<HostOs>> {
+        check_app_id(app_id).map_err(|error| Error::Hub(format!("invalid app id: {error}")))?;
+        let mut targets = Vec::new();
+        for os in ALL_HUB_TARGETS {
+            if newest(hub_dir, app_id, os)?.is_some() {
+                targets.push(os);
+            }
+        }
+        Ok(targets)
+    }
+}
+
+/// Bind `primary` on the home network and best-effort bind `tailnet` on the same port (falling
+/// back to port `0` when that port is busy).
+///
+/// A failure to bind `tailnet` is never fatal: when the second address cannot be bound, the hub
+/// still serves `primary` (#528).
+pub fn bind_listeners(primary: SocketAddr, tailnet: Option<IpAddr>) -> Result<Vec<TcpListener>> {
+    if primary.port() == 0 || primary.ip().is_unspecified() || !is_home_network(primary.ip()) {
+        return Err(Error::Hub(format!(
+            "listener address {primary} is outside the home network"
+        )));
+    }
+    let lan = TcpListener::bind(primary)?;
+    let lan_addr = lan.local_addr()?;
+    let mut listeners = vec![lan];
+    let tailnet = pick_listen_addresses(None, tailnet)
+        .into_iter()
+        .next()
+        .filter(|candidate| *candidate != lan_addr.ip());
+    if let Some(tailnet) = tailnet {
+        if let Ok(listener) = TcpListener::bind((tailnet, lan_addr.port()))
+            .or_else(|_| TcpListener::bind((tailnet, 0)))
+        {
+            listeners.push(listener);
+        }
+    }
+    Ok(listeners)
+}
+
+/// Append `line` and a newline to `path`, rotating `path` first when its size is at least
+/// `max_bytes` (#528).
+///
+/// Just before appending, if `path` exists and is at least `max_bytes` long, it is rotated:
+/// `<stem>.<keep-1>.<ext>` is removed, lower-numbered files shift up by one
+/// (`<stem>.1.<ext>` -> `<stem>.2.<ext>`, ...), and `path` becomes `<stem>.1.<ext>`. At most
+/// `keep` files remain (`hub.log` plus `hub.1.log` .. `hub.4.log` when `keep == 5`). `keep <= 1`
+/// removes `path` when over the limit and starts fresh. Missing parent folders are created.
+pub fn append_line_rotating(
+    path: &Path,
+    line: &str,
+    max_bytes: u64,
+    keep: usize,
+) -> io::Result<()> {
+    if fs::metadata(path).is_ok_and(|meta| meta.len() >= max_bytes) {
+        rotate(path, keep)?;
+    }
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    file.write_all(line.as_bytes())?;
+    file.write_all(b"\n")?;
+    Ok(())
+}
+
+/// Rotate `path` so that at most `keep` files remain: the active file plus `keep - 1` numbered backups.
+fn rotate(path: &Path, keep: usize) -> io::Result<()> {
+    if keep <= 1 {
+        return match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        };
+    }
+    let _ = fs::remove_file(rotated_path(path, keep - 1));
+    for index in (1..=keep - 2).rev() {
+        rename_ignoring_missing(&rotated_path(path, index), &rotated_path(path, index + 1))?;
+    }
+    rename_ignoring_missing(path, &rotated_path(path, 1))
+}
+
+/// Build rotated backup path `<stem>.<index>.<ext>` (or `<stem>.<index>` when `path` has no extension).
+fn rotated_path(path: &Path, index: usize) -> PathBuf {
+    let stem = path.file_stem().unwrap_or_default();
+    let mut name = OsString::from(stem);
+    name.push(format!(".{index}"));
+    if let Some(extension) = path.extension() {
+        name.push(".");
+        name.push(extension);
+    }
+    path.with_file_name(name)
+}
+
+/// Rename `from` onto `to`, removing `to` first for Windows compatibility and ignoring a missing `from`.
+fn rename_ignoring_missing(from: &Path, to: &Path) -> io::Result<()> {
+    let _ = fs::remove_file(to);
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Secondary line callback invoked by [`rotating_log_hook`] after each rotating `hub.log` write.
+pub type LogLineSink = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Build a thread-safe [`RequestHook`] that serializes rotating writes to `log_path` behind one
+/// [`Mutex`] and optionally forwards the formatted line to `also` (#528).
+pub fn rotating_log_hook(
+    log_path: PathBuf,
+    max_bytes: u64,
+    keep: usize,
+    also: Option<LogLineSink>,
+) -> RequestHook {
+    let log_lock = Mutex::new(());
+    Arc::new(move |record: &RequestRecord| {
+        let line = record.to_string();
+        {
+            let _guard = log_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _ = append_line_rotating(&log_path, &line, max_bytes, keep);
+        }
+        if let Some(also) = &also {
+            also(&line);
+        }
+    })
 }
 
 /// Wraps a `TcpHubStream` in short read slices so a blocked worker notices `stop` within `STOP_POLL`.
@@ -728,7 +888,54 @@ impl Drop for HubHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::creds::MemoryStore;
 
+    /// Unique counter for scratch folders allocated by unit tests in this module.
+    static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
+
+    /// RAII scratch folder under `std::env::temp_dir()` removed automatically on drop.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        /// Create a fresh empty scratch folder with `label`.
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "save-relay-hub-host-{label}-{}-{}",
+                std::process::id(),
+                NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        /// Return the scratch folder path.
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        /// Remove the scratch folder and all its contents on normal exit or panic.
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Read `path` as UTF-8 text.
+    fn read(path: &Path) -> String {
+        fs::read_to_string(path).unwrap()
+    }
+
+    /// Parse every line of `path` as a `usize`.
+    fn numbered_lines(path: &Path) -> Vec<usize> {
+        read(path)
+            .lines()
+            .map(|line| line.parse().unwrap())
+            .collect()
+    }
+
+    /// Verify `RequestRecord::Display` formats ok, failed, and unknown records on a single line.
     #[test]
     fn a_request_record_is_one_line_with_its_result() {
         let addr: SocketAddr = "100.87.92.92:51234".parse().unwrap();
@@ -771,6 +978,7 @@ mod tests {
         );
     }
 
+    /// Verify `mdns_labels` sanitizes and bounds DNS-SD instance and `.local.` hostnames.
     #[test]
     fn mdns_labels_produce_valid_bounded_dns_labels() {
         let (instance, hostname) = mdns_labels("Studio Mac.local", 8420);
@@ -786,6 +994,7 @@ mod tests {
         assert!(long_host.ends_with(".local."));
     }
 
+    /// Verify `StoppableStream` aborts a blocked read promptly when `stop` becomes true.
     #[test]
     fn stoppable_stream_wakes_blocked_read_on_stop_flag_without_socket_shutdown() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -816,5 +1025,163 @@ mod tests {
             assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
         });
         assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    /// Verify appending below `max_bytes` grows `hub.log` in place without rotating.
+    #[test]
+    fn appending_below_the_limit_grows_one_file() {
+        let dir = TempDir::new("rot-below");
+        let path = dir.path().join("hub.log");
+        for line in ["one", "two", "three"] {
+            append_line_rotating(&path, line, 1024, 5).unwrap();
+        }
+        assert_eq!(read(&path), "one\ntwo\nthree\n");
+        assert!(!dir.path().join("hub.1.log").exists());
+    }
+
+    /// Verify rotating past `max_bytes` keeps at most five ordered log files (`hub.log` .. `hub.4.log`).
+    #[test]
+    fn filling_past_the_limit_keeps_the_newest_five_files() {
+        let dir = TempDir::new("rot-five");
+        let path = dir.path().join("hub.log");
+        for line in 0..100 {
+            append_line_rotating(&path, &format!("{line:04}"), 20, 5).unwrap();
+        }
+        let names = [
+            "hub.log",
+            "hub.1.log",
+            "hub.2.log",
+            "hub.3.log",
+            "hub.4.log",
+        ];
+        for name in names {
+            assert!(dir.path().join(name).exists(), "{name} is missing");
+        }
+        assert!(!dir.path().join("hub.5.log").exists());
+        let files: Vec<Vec<usize>> = names
+            .iter()
+            .map(|name| numbered_lines(&dir.path().join(name)))
+            .collect();
+        for (index, file) in files.iter().enumerate() {
+            assert!(
+                file.windows(2).all(|pair| pair[0] < pair[1]),
+                "file {index} is out of order"
+            );
+        }
+        for pair in files.windows(2) {
+            assert!(
+                pair[0][0] > *pair[1].last().unwrap(),
+                "the numbered files are out of order"
+            );
+        }
+        assert_eq!(files[0].last().copied(), Some(99));
+        assert!(
+            !files.iter().flatten().any(|line| *line == 0),
+            "the oldest lines are gone"
+        );
+    }
+
+    /// Verify `keep == 1` resets `hub.log` without creating numbered backup files.
+    #[test]
+    fn keep_one_leaves_only_the_current_file() {
+        let dir = TempDir::new("rot-one");
+        let path = dir.path().join("hub.log");
+        for line in 0..50 {
+            append_line_rotating(&path, &format!("{line:04}"), 10, 1).unwrap();
+        }
+        assert!(path.exists());
+        assert!(!dir.path().join("hub.1.log").exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert_eq!(numbered_lines(&path).last().copied(), Some(49));
+    }
+
+    /// Verify `append_line_rotating` creates missing parent directories automatically.
+    #[test]
+    fn appending_creates_the_parent_folder() {
+        let dir = TempDir::new("rot-parent");
+        let path = dir.path().join("nested").join("logs").join("hub.log");
+        append_line_rotating(&path, "hello", 1024, 5).unwrap();
+        assert_eq!(read(&path), "hello\n");
+    }
+
+    /// Verify `rotating_log_hook` serializes parallel request writers and keeps five intact files.
+    #[test]
+    fn rotating_log_hook_serializes_parallel_writers_and_keeps_five_files() {
+        let dir = TempDir::new("rot-parallel");
+        let log_path = dir.path().join("hub.log");
+        let hook = rotating_log_hook(log_path.clone(), 180, HUB_LOG_KEEP, None);
+        let addr: SocketAddr = "127.0.0.1:41234".parse().unwrap();
+
+        std::thread::scope(|scope| {
+            for worker in 0..6u64 {
+                let hook = Arc::clone(&hook);
+                scope.spawn(move || {
+                    for seq in 0..25u64 {
+                        hook(&RequestRecord {
+                            addr: Some(addr),
+                            device: Some(format!("dev-{worker}")),
+                            op: Some("files"),
+                            bytes_sent: worker * 100 + seq,
+                            elapsed: Duration::from_secs(1),
+                            result: Ok(()),
+                        });
+                    }
+                });
+            }
+        });
+
+        let names = [
+            "hub.log",
+            "hub.1.log",
+            "hub.2.log",
+            "hub.3.log",
+            "hub.4.log",
+        ];
+        for name in names {
+            let content = read(&dir.path().join(name));
+            assert!(!content.is_empty(), "{name} should not be empty");
+            for line in content.lines() {
+                assert!(
+                    line.starts_with("hub: 127.0.0.1:41234 dev-")
+                        && line.contains(" files sent ")
+                        && line.ends_with(" bytes in 1 s: ok"),
+                    "corrupted parallel line in {name}: {line}"
+                );
+            }
+        }
+        assert!(!dir.path().join("hub.5.log").exists());
+    }
+
+    /// Verify `bind_listeners` treats an unbindable tailnet address as non-fatal and serves primary.
+    #[test]
+    fn bind_listeners_ignores_an_unbindable_tailnet_address_and_still_serves_primary() {
+        let dir = TempDir::new("bind-fallback");
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let primary: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        // 100.64.255.254 is in CGNAT tailnet 100.64.0.0/10 (`pick_listen_addresses` accepts it),
+        // and is unassigned on the host so `TcpListener::bind` fails with `AddrNotAvailable`.
+        let unbindable_tailnet: IpAddr = "100.64.255.254".parse().unwrap();
+
+        let listeners = bind_listeners(primary, Some(unbindable_tailnet)).unwrap();
+        assert_eq!(listeners.len(), 1);
+        let host = HubHost::start(
+            listeners,
+            HostConfig {
+                app_id: "demo-game".into(),
+                name: "hub".into(),
+                targets: vec![HostOs::Linux],
+                hub_dir: dir.path().join("hub"),
+                store: Arc::new(MemoryStore::new()),
+                files: None,
+                pair: false,
+                announce: false,
+                on_request: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(host.addresses(), vec![primary]);
+        host.stop();
     }
 }
