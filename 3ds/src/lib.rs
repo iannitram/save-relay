@@ -7,6 +7,8 @@
 //! - [`http::CurlTransport`]: save-relay's [`save_relay::http::Transport`] over libcurl and
 //!   mbedTLS, so the Dropbox and Google Drive backends run on the console unchanged. Certificate
 //!   and host-name checks are always on.
+//! - [`tls_proof`]: host-testable TLS handshake proof runner and token-free report formatter for
+//!   the console TLS proof app (`save-relay-tls-proof.3dsx`, #623).
 //! - [`signin`]: host-testable Dropbox OAuth (PKCE) sign-in with no browser on the console and
 //!   atomic SD-card refresh-token storage (#619).
 //! - [`drive_signin`]: host-testable Google Drive device-code sign-in with no browser on the
@@ -34,6 +36,7 @@ pub mod install;
 pub mod signin;
 pub mod skip;
 pub mod sync;
+pub mod tls_proof;
 
 #[cfg_attr(not(target_os = "horizon"), allow(dead_code))]
 #[path = "ctr_fs/path.rs"]
