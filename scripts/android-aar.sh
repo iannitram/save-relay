@@ -101,6 +101,7 @@ build() {
     package="org.saverelay">
     <uses-sdk android:minSdkVersion="${MIN_SDK}" />
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
 </manifest>
 EOF
   : > "$stage/aar/R.txt"
@@ -130,6 +131,7 @@ check() {
   for f in AndroidManifest.xml classes.jar R.txt "$so" LICENSE NOTICE \
            sources/kotlin/org/saverelay/SaveRelay.kt sources/kotlin/org/saverelay/SaveRelayLibrary.kt \
            sources/kotlin/org/saverelay/SaveRelayHost.kt \
+           sources/kotlin/org/saverelay/HubMulticastLock.kt \
            sources/kotlin/org/saverelay/HttpUrlConnectionHost.kt sources/kotlin/org/saverelay/LoopbackSignIn.kt \
            sources/cpp/save_relay_jni.c sources/include/save_relay.h; do
     [ -f "$dir/$f" ] || die "the .aar lacks $f"
@@ -137,6 +139,7 @@ check() {
   [ "$(find "$dir/jni" -name '*.so' | wc -l)" -eq 1 ] || die "the .aar must hold exactly one .so"
   grep -q 'package="org.saverelay"' "$dir/AndroidManifest.xml" || die "the manifest's package is not org.saverelay"
   grep -q "android:minSdkVersion=\"${MIN_SDK}\"" "$dir/AndroidManifest.xml" || die "the manifest's minSdkVersion is not ${MIN_SDK}"
+  grep -q 'android.permission.CHANGE_WIFI_MULTICAST_STATE' "$dir/AndroidManifest.xml" || die "the manifest lacks CHANGE_WIFI_MULTICAST_STATE"
 
   # The name the wrapper loads by default is the file's name.
   local loaded
@@ -177,12 +180,15 @@ check() {
   cat > "$dir/caller/src/Caller.kt" <<'EOF'
 package org.saverelay.check
 
+import android.content.Context
 import java.io.File
 import org.saverelay.FileCredentialStore
 import org.saverelay.HttpUrlConnectionHost
 import org.saverelay.LoopbackSignIn
 import org.saverelay.SaveRelay
 import org.saverelay.SaveRelayHost
+import org.saverelay.hubDiscover
+import org.saverelay.hubPull
 
 fun connect(files: File): String {
     val host: SaveRelayHost = HttpUrlConnectionHost(FileCredentialStore(File(files, "save-relay-credentials")))
@@ -191,9 +197,14 @@ fun connect(files: File): String {
         signIn.setForeground(true)
         val gen = signIn.start("dropbox", device = "Android") { _ -> }
         signIn.cancel(gen)
-        return relay.pull(null, null) + relay.status(null, null) + relay.gameFilesVersion() + SaveRelay.GAME_FILES_VERSION
+        return relay.pull(null, null) + relay.status(null, null) + relay.gameFilesVersion() + SaveRelay.GAME_FILES_VERSION +
+            relay.hubVersion() + SaveRelay.HUB_VERSION + relay.hubPaired("check-game") + relay.hubProgress() + relay.hubCancel()
     }
 }
+
+fun discoverOnPhone(context: Context, relay: SaveRelay, files: File): String =
+    relay.hubDiscover(context, "check-game", 1500) +
+        relay.hubPull(context, "check-game", null, "$files/dest", "$files/state")
 EOF
   "$kotlinc" -no-jdk -no-reflect -jvm-target 1.8 \
     -classpath "$ANDROID_JAR:$dir/classes.jar" -d "$dir/caller/out" "$dir/caller/src/Caller.kt"
