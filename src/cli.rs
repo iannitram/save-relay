@@ -38,11 +38,13 @@
 //! save-relay 3ds pack <file.cia> --title-id <16 hex> --version <n> --out <dir> [--piece-mib <n>] [--install-bytes <n>] [--json]
 //!                    (cut a CIA into pieces for the console and write install.json; no sign-in, no setup)
 //! save-relay hub publish --app <id> --os <os> --from <dir> [--build-id <id>] [--json]
+//! save-relay hub serve --app <id> --name <name> --address <ip:port> [--pair]
 //! save-relay hub find --app <id> [--wait-ms <n>] [--os <os>] [--json]
 //! save-relay hub pair --app <id> --address <ip:port> --hub <name> [--json]
+//! save-relay hub paired --app <id> [--wait-ms <n>] [--json]
 //! save-relay hub peers --app <id> [--json]
 //! save-relay hub forget --app <id> <name> [--json]
-//! save-relay hub pull --app <id> --address <ip:port> --dest <dir> --state <dir> [--json]
+//! save-relay hub pull --app <id> [--address <ip:port>] [--wait-ms <n>] --dest <dir> --state <dir> [--json]
 //! save-relay help | --help | -h
 //! save-relay version | --version | -V
 //! ```
@@ -86,7 +88,7 @@ mod threeds;
 
 pub use game_files::{install_interrupt, request_interrupt, GameFilesCommand, EXIT_CANCELLED};
 #[cfg(feature = "hub")]
-pub use hub::{ask_yes_no, HubCommand};
+pub use hub::{answer_waiting, ask_yes_no, HubCommand};
 pub use threeds::ThreeDsCommand;
 
 /// The default server folder that holds every game.
@@ -908,7 +910,19 @@ pub fn parse(args: &[String]) -> Result<Args> {
         "game-files" => Command::GameFiles(game_files::parse(&args[1..])?),
         "3ds" => Command::ThreeDs(threeds::parse(&args[1..])?),
         #[cfg(feature = "hub")]
-        "hub" => Command::Hub(hub::parse(&args[1..])?),
+        "hub" if matches!(args.get(1), Some(&"help" | &"--help" | &"-h")) && args.len() == 2 => {
+            Command::Help
+        }
+        #[cfg(feature = "hub")]
+        "hub" => {
+            let parsed_hub = hub::parse(&args[1..])?;
+            if json && matches!(parsed_hub, HubCommand::Serve { .. }) {
+                return Err(Error::Usage(
+                    "hub serve does not support --json (--json prints one envelope line)".into(),
+                ));
+            }
+            Command::Hub(parsed_hub)
+        }
         #[cfg(not(feature = "hub"))]
         "hub" => {
             return Err(Error::Usage(
@@ -1236,7 +1250,7 @@ pub fn command_name(command: &Command) -> &'static str {
 /// The help text printed by `help`.
 pub fn usage() -> &'static str {
     #[cfg(feature = "hub")]
-    const HUB: &str = "  hub publish --app <id> --os <os> --from <dir> [--build-id <id>]\n  hub find --app <id> [--wait-ms <n>] [--os <os>]\n          (default --wait-ms 2000; plain text is one line per hub, `<name> <addr>:<port> <targets comma-joined>`, or `no hubs found`)\n  hub pair --app <id> --address <ip:port> --hub <name>\n  hub paired --app <id> [--wait-ms <n>]\n  hub peers --app <id>\n  hub forget --app <id> <name>\n  hub pull --app <id> [--address <ip:port>] [--wait-ms <n>] --dest <dir> --state <dir>\n";
+    const HUB: &str = "  hub publish --app <id> --os <os> --from <dir> [--build-id <id>]\n  hub serve --app <id> --name <name> --address <ip:port> [--pair]\n  hub find --app <id> [--wait-ms <n>] [--os <os>]\n          (default --wait-ms 2000; plain text is one line per hub, `<name> <addr>:<port> <targets comma-joined>`, or `no hubs found`)\n  hub pair --app <id> --address <ip:port> --hub <name>\n  hub paired --app <id> [--wait-ms <n>]\n  hub peers --app <id>\n  hub forget --app <id> <name>\n  hub pull --app <id> [--address <ip:port>] [--wait-ms <n>] --dest <dir> --state <dir>\n";
     #[cfg(not(feature = "hub"))]
     const HUB: &str = "";
     static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -1317,11 +1331,33 @@ fn outcome<T: Serialize>(command: &str, data: &T, text: String, code: i32) -> Ou
 struct Context<'a> {
     remote: &'a dyn Remote,
     creds: &'a dyn CredentialStore,
+    #[cfg(feature = "hub")]
+    hub_creds: Option<Arc<dyn CredentialStore + Send + Sync>>,
     store: &'a LocalStore,
     vars: &'a PathVars,
     platform: Platform,
     now: u64,
     net: &'a Net<'a>,
+}
+
+/// Route Unix `SIGTERM` to `request_interrupt` for `hub serve` so subprocess tests and service
+/// managers stop the hub cleanly instead of killing it mid-announcement (#528).
+#[cfg(all(unix, feature = "hub"))]
+fn install_serve_term_signal() {
+    const SIGTERM: i32 = 15;
+    extern "C" {
+        /// Install `handler` for Unix signal `sig` via libc `signal(2)`.
+        fn signal(sig: i32, handler: usize) -> usize;
+    }
+    /// Async-signal-safe `SIGTERM` handler setting the shared CLI stop flag.
+    extern "C" fn on_sigterm(_: i32) {
+        request_interrupt();
+    }
+    let handler = on_sigterm as extern "C" fn(i32) as usize;
+    // SAFETY: `on_sigterm` only stores to an `AtomicBool`.
+    unsafe {
+        signal(SIGTERM, handler);
+    }
 }
 
 /// What a command needs from outside that `Context` does not carry: the transport Google Drive
@@ -1433,7 +1469,8 @@ fn run_with_paths(
     // Only a command that talks to the server needs a connection; the others get a remote
     // that is never asked. Google Drive and Dropbox connect inside the command (`with_remote`).
     let parsed = parse(args);
-    // Ctrl-C stops a game-file download after its next durable chunk (`game_files`).
+    // Ctrl-C stops a game-file download after its next durable chunk (`game_files`) and shuts down
+    // `hub serve` cleanly (#528).
     let needs_interrupt = match &parsed {
         Ok(Args {
             command: Command::GameFiles(GameFilesCommand::Download { .. }),
@@ -1441,13 +1478,23 @@ fn run_with_paths(
         }) => true,
         #[cfg(feature = "hub")]
         Ok(Args {
-            command: Command::Hub(HubCommand::Pull { .. }),
+            command: Command::Hub(HubCommand::Pull { .. } | HubCommand::Serve { .. }),
             ..
         }) => true,
         _ => false,
     };
     if needs_interrupt {
         install_interrupt();
+        #[cfg(all(unix, feature = "hub"))]
+        if matches!(
+            &parsed,
+            Ok(Args {
+                command: Command::Hub(HubCommand::Serve { .. }),
+                ..
+            })
+        ) {
+            install_serve_term_signal();
+        }
     }
     let connected: Result<(Box<dyn Remote>, Option<Secret>)> = match &parsed {
         Ok(Args {
@@ -1477,17 +1524,37 @@ fn run_with_paths(
         }
     };
     match password_line {
-        // `setup` read its password above; `run_with_net` reads it again from this one line.
+        // `setup` read its password above; `run_with_net_inner` reads it again from this one line.
         Some(line) => {
             // Both copies of the password are wiped when the command ends; the second is one
             // exact allocation, where `format!` would grow it and free smaller copies (K8).
             let mut again = std::io::Cursor::new(creds::line(line.expose()));
-            run_with_net(
-                args, &mut again, stdout, &*remote, &*creds, &store, &vars, now, &net,
+            run_with_net_inner(
+                args,
+                &mut again,
+                stdout,
+                &*remote,
+                &*creds,
+                #[cfg(feature = "hub")]
+                Some(Arc::clone(&creds)),
+                &store,
+                &vars,
+                now,
+                &net,
             )
         }
-        None => run_with_net(
-            args, stdin, stdout, &*remote, &*creds, &store, &vars, now, &net,
+        None => run_with_net_inner(
+            args,
+            stdin,
+            stdout,
+            &*remote,
+            &*creds,
+            #[cfg(feature = "hub")]
+            Some(Arc::clone(&creds)),
+            &store,
+            &vars,
+            now,
+            &net,
         ),
     }
 }
@@ -1534,6 +1601,36 @@ pub fn run_with_net(
     now: u64,
     net: &Net<'_>,
 ) -> i32 {
+    run_with_net_inner(
+        args,
+        stdin,
+        stdout,
+        remote,
+        creds,
+        #[cfg(feature = "hub")]
+        None,
+        store,
+        vars,
+        now,
+        net,
+    )
+}
+
+/// Shared `run_with_net` implementation carrying an optional thread-safe `hub_creds` handle when
+/// invoked from `run_with_paths`.
+#[allow(clippy::too_many_arguments)]
+fn run_with_net_inner(
+    args: &[String],
+    stdin: &mut dyn Read,
+    stdout: &mut dyn Write,
+    remote: &dyn Remote,
+    creds: &dyn CredentialStore,
+    #[cfg(feature = "hub")] hub_creds: Option<Arc<dyn CredentialStore + Send + Sync>>,
+    store: &LocalStore,
+    vars: &PathVars,
+    now: u64,
+    net: &Net<'_>,
+) -> i32 {
     let parsed = match parse(args) {
         Ok(parsed) => parsed,
         Err(error) => {
@@ -1568,6 +1665,8 @@ pub fn run_with_net(
     let context = Context {
         remote,
         creds,
+        #[cfg(feature = "hub")]
+        hub_creds,
         store,
         vars,
         platform: Platform::current(),
@@ -1616,7 +1715,9 @@ pub fn run_with_net(
         return match hub::execute(hub_command, json, stdin, stdout, &context) {
             Ok(done) => {
                 let shown = if json { &done.json } else { &done.text };
-                let _ = writeln!(stdout, "{}", shown.trim_end());
+                if !(matches!(hub_command, HubCommand::Serve { .. }) && shown.is_empty()) {
+                    let _ = writeln!(stdout, "{}", shown.trim_end());
+                }
                 done.code
             }
             Err(error) => print_failure(stdout, json, name, &error),
@@ -4313,39 +4414,68 @@ impl Remote for FailedRemote {
     }
 }
 
-/// The system store, except in a debug build with `SAVE_RELAY_TEST_PASSWORD` set: then that
-/// password is used for every account (the integration tests, `tests/cli_webdav.rs`).
+/// Return a `FileStore` path from `SAVE_RELAY_TEST_CREDS_FILE` in debug builds only so subprocess
+/// CLI tests run without touching or requiring an OS keyring; release builds never read it.
+#[cfg(debug_assertions)]
+fn test_creds_file_from_env() -> Option<PathBuf> {
+    std::env::var("SAVE_RELAY_TEST_CREDS_FILE")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Release builds ignore `SAVE_RELAY_TEST_CREDS_FILE`.
+#[cfg(not(debug_assertions))]
+fn test_creds_file_from_env() -> Option<PathBuf> {
+    None
+}
+
+/// The system store, except in a debug build with `SAVE_RELAY_TEST_CREDS_FILE` or
+/// `SAVE_RELAY_TEST_PASSWORD` set (for subprocess integration tests).
 #[cfg(feature = "keyring")]
-fn real_credentials() -> Box<dyn CredentialStore> {
+fn real_credentials() -> Arc<dyn CredentialStore + Send + Sync> {
+    if let Some(path) = test_creds_file_from_env() {
+        return Arc::new(creds::FileStore::new(path));
+    }
     match creds::test_password_from_env(&|name| std::env::var(name).ok()) {
-        Some(password) => Box::new(creds::EnvPasswordStore::new(password)),
-        None => Box::new(creds::KeyringStore::new()),
+        Some(password) => Arc::new(creds::EnvPasswordStore::new(password)),
+        None => Arc::new(creds::KeyringStore::new()),
     }
 }
 
 /// A build without the `keyring` feature has no credential store of its own (a mobile build
-/// supplies one); every use says so.
+/// supplies one); every use says so unless a debug test points `SAVE_RELAY_TEST_CREDS_FILE` at a
+/// scratch login file.
 #[cfg(not(feature = "keyring"))]
-fn real_credentials() -> Box<dyn CredentialStore> {
+fn real_credentials() -> Arc<dyn CredentialStore + Send + Sync> {
+    /// Fallback credential store reporting that no OS keyring was compiled into this build.
     struct Missing;
     impl CredentialStore for Missing {
+        /// Report that no credential store is compiled in.
         fn get(&self, _: &str) -> Result<Option<Secret>> {
             Err(unavailable())
         }
+        /// Report that no credential store is compiled in.
         fn set(&self, _: &str, _: &Secret) -> Result<()> {
             Err(unavailable())
         }
+        /// Report that no credential store is compiled in.
         fn delete(&self, _: &str) -> Result<()> {
             Err(unavailable())
         }
+        /// Return `"none"` as the missing credential store's kind.
         fn kind(&self) -> &'static str {
             "none"
         }
     }
+    /// Build the missing-credential-store error.
     fn unavailable() -> Error {
         Error::Credentials("this build has no credential store".into())
     }
-    Box::new(Missing)
+    if let Some(path) = test_creds_file_from_env() {
+        return Arc::new(creds::FileStore::new(path));
+    }
+    Arc::new(Missing)
 }
 
 /// The transport the real environment uses: ureq, or one that is always unreachable in a build
