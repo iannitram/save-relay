@@ -65,6 +65,10 @@ With Steam closed, `save-relay uninstall` restores the previous Steam launch opt
 
 To also remove this machine's stored sign-in and save-relay state folders, use `save-relay uninstall --forget`; it asks first (`--yes` confirms, including for `--json`). It does not remove prepared game files from an app's download destination. Service setup is described in [`docs/services.md`](docs/services.md); security reports go through [`SECURITY.md`](SECURITY.md).
 
+## Home-network hub
+
+A build computer can publish prepared game files locally (`save-relay hub publish`) and serve them over your home network or tailnet (`save-relay hub serve`) to paired desktops, handhelds, and Android apps (`save-relay hub find`, `pair`, `pull`, and Kotlin `SaveRelay.hub*`) over an authenticated ChaCha20-Poly1305 channel without cloud accounts, internet exposure, or touching save sync. See [`docs/hub.md`](docs/hub.md) and [`docs/adr/0013-home-network-hub.md`](docs/adr/0013-home-network-hub.md); the hub is covered by CI tests and is not yet device-verified (#533, #536).
+
 ## Start here
 
 - `IDEA.md`: the idea, in my words.
