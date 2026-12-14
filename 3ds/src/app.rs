@@ -122,6 +122,7 @@ pub enum Tab {
 }
 
 impl Tab {
+    /// Advance clockwise (`Titles -> Library -> Settings -> Titles`) on `R`.
     fn next(self) -> Self {
         match self {
             Tab::Titles => Tab::Library,
@@ -130,6 +131,7 @@ impl Tab {
         }
     }
 
+    /// Step counter-clockwise (`Titles -> Settings -> Library -> Titles`) on `L`.
     fn prev(self) -> Self {
         match self {
             Tab::Titles => Tab::Settings,
@@ -182,6 +184,7 @@ impl TitleStatus {
         }
     }
 
+    /// True when this title is on the 3DS hardware/anti-rollback skip list and cannot be synced.
     pub fn is_skipped(&self) -> bool {
         matches!(self, TitleStatus::Skipped { .. })
     }
@@ -214,6 +217,7 @@ pub enum LibraryStatus {
 }
 
 impl LibraryStatus {
+    /// Human-readable status badge shown beside a published game in the Library screen.
     pub fn label(&self) -> String {
         match self {
             LibraryStatus::Installed { .. } => "installed".into(),
@@ -223,6 +227,7 @@ impl LibraryStatus {
         }
     }
 
+    /// True when installing is disabled because the title is already up to date or exceeds free SD space.
     pub fn is_disabled(&self) -> bool {
         matches!(
             self,
@@ -274,6 +279,7 @@ impl InstallSourceChoice {
         }
     }
 
+    /// Cycle to the next download source choice (`Either -> Dropbox -> GoogleDrive -> Either`).
     pub fn next(self) -> Self {
         match self {
             InstallSourceChoice::Either => InstallSourceChoice::Dropbox,
@@ -381,6 +387,7 @@ pub struct AppConfig {
 }
 
 impl Default for AppConfig {
+    /// Production defaults (`new-3ds-xl`, root `"save-relay"`, production Dropbox client, `DEFAULT_CHUNK`).
     fn default() -> Self {
         Self {
             device: "new-3ds-xl".into(),
@@ -411,6 +418,7 @@ pub trait ConsoleBackend {
     fn install_target(&mut self) -> save_relay::Result<&mut dyn InstallTarget>;
 }
 
+/// Direction of an interactive 3DS title save sync.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncKind {
     Push,
@@ -418,6 +426,7 @@ pub enum SyncKind {
 }
 
 impl SyncKind {
+    /// Present-participle heading prefix (`"Pushing"` or `"Pulling"`) for the sync progress screen.
     fn verb(self) -> &'static str {
         match self {
             SyncKind::Push => "Pushing",
@@ -431,25 +440,30 @@ impl SyncKind {
 struct ZeroizingCode(String);
 
 impl ZeroizingCode {
+    /// Zeroize any previous authorization code bytes and store `text`.
     fn set(&mut self, text: &str) {
         self.0.zeroize();
         self.0.push_str(text);
     }
 
+    /// Zeroize and empty the in-memory authorization code buffer.
     fn clear(&mut self) {
         self.0.zeroize();
     }
 
+    /// Borrow the current authorization code slice for the token exchange.
     fn as_str(&self) -> &str {
         &self.0
     }
 
+    /// Count Unicode scalar values so the UI can render a matching `*` mask without exposing characters.
     fn char_len(&self) -> usize {
         self.0.chars().count()
     }
 }
 
 impl Drop for ZeroizingCode {
+    /// Wipe the authorization code buffer when the sign-in modal closes or drops.
     fn drop(&mut self) {
         self.0.zeroize();
     }
@@ -488,16 +502,19 @@ struct TitleTimes {
     device: Option<String>,
 }
 
+/// `CredentialStore` adapter routing `"dropbox"` and `"gdrive"` token rotations to their SD token files.
 struct TokenStoreCreds {
     dropbox: TokenStore,
     drive: TokenStore,
 }
 
 impl save_relay::creds::CredentialStore for TokenStoreCreds {
+    /// Identifier for the 3DS SD-card token-file store.
     fn kind(&self) -> &'static str {
         "3ds-sdmc"
     }
 
+    /// Load the refresh token for `"dropbox"` or `"gdrive"` from its dedicated SD token file.
     fn get(&self, account: &str) -> save_relay::Result<Option<save_relay::creds::Secret>> {
         match account {
             "dropbox" => self.dropbox.load(),
@@ -506,6 +523,7 @@ impl save_relay::creds::CredentialStore for TokenStoreCreds {
         }
     }
 
+    /// Atomically persist a new or rotated refresh token for `"dropbox"` or `"gdrive"`.
     fn set(&self, account: &str, secret: &save_relay::creds::Secret) -> save_relay::Result<()> {
         match account {
             "dropbox" => self.dropbox.save(secret),
@@ -514,6 +532,7 @@ impl save_relay::creds::CredentialStore for TokenStoreCreds {
         }
     }
 
+    /// Delete the SD token file for `"dropbox"` or `"gdrive"`.
     fn delete(&self, account: &str) -> save_relay::Result<()> {
         match account {
             "dropbox" => self.dropbox.remove(),
@@ -523,6 +542,7 @@ impl save_relay::creds::CredentialStore for TokenStoreCreds {
     }
 }
 
+/// Connected Dropbox and/or Google Drive clients paired with their `TokenSource` rotation guards.
 struct OpenClouds {
     dropbox: Option<Dropbox>,
     dropbox_tokens: Option<TokenSource>,
@@ -532,6 +552,7 @@ struct OpenClouds {
 }
 
 impl OpenClouds {
+    /// Construct an `OpenClouds` with no active cloud clients.
     fn empty(dropbox_store: TokenStore, drive_store: TokenStore) -> Self {
         Self {
             dropbox: None,
@@ -545,10 +566,12 @@ impl OpenClouds {
         }
     }
 
+    /// True when at least one cloud client (Dropbox or Google Drive) is open.
     fn any(&self) -> bool {
         self.dropbox.is_some() || self.drive.is_some()
     }
 
+    /// Return both cloud clients when Dropbox and Google Drive are simultaneously signed in.
     fn both(&self) -> Option<(&Dropbox, &Drive)> {
         self.dropbox.as_ref().zip(self.drive.as_ref())
     }
@@ -567,6 +590,7 @@ impl OpenClouds {
         }
     }
 
+    /// Persist any rotated refresh tokens buffered on `dropbox_tokens` or `drive_tokens` to the SD card.
     fn flush_rotated(&self) -> save_relay::Result<()> {
         if let Some(tokens) = &self.dropbox_tokens {
             if let Some(next) = tokens.rotated() {
@@ -583,6 +607,7 @@ impl OpenClouds {
 }
 
 impl Drop for OpenClouds {
+    /// Best-effort flush of any rotated refresh tokens before dropping the cloud clients.
     fn drop(&mut self) {
         let _ = self.flush_rotated();
     }
@@ -594,26 +619,32 @@ impl Drop for OpenClouds {
 struct ProbeTarget;
 
 impl InstallTarget for ProbeTarget {
+    /// Report unbounded space (`u64::MAX`) so library discovery never fails `install::plan`'s space check.
     fn free_bytes(&self) -> io::Result<u64> {
         Ok(u64::MAX)
     }
 
+    /// Report `None` so library discovery plans every published title even if already installed.
     fn installed_version(&self, _title_id: u64) -> io::Result<Option<u16>> {
         Ok(None)
     }
 
+    /// No-op CIA stream start (never called during `install::plan`).
     fn begin(&mut self, _title_id: u64) -> io::Result<()> {
         Ok(())
     }
 
+    /// No-op CIA stream write (never called during `install::plan`).
     fn write(&mut self, _bytes: &[u8]) -> io::Result<()> {
         Ok(())
     }
 
+    /// No-op CIA stream commit (never called during `install::plan`).
     fn finish(&mut self) -> io::Result<()> {
         Ok(())
     }
 
+    /// No-op CIA stream abort (never called during `install::plan`).
     fn cancel(&mut self) {}
 }
 
@@ -667,10 +698,12 @@ impl App {
         app
     }
 
+    /// Currently active top-level tab (`Titles`, `Library`, or `Settings`).
     pub fn tab(&self) -> Tab {
         self.tab
     }
 
+    /// Switch to `tab` when no modal is open and refresh that tab's data from `backend`.
     pub fn select_tab(&mut self, tab: Tab, backend: &mut dyn ConsoleBackend) {
         if !matches!(self.modal, Modal::None) {
             return;
@@ -683,62 +716,77 @@ impl App {
         }
     }
 
+    /// Current list of console titles and their cloud sync comparison states.
     pub fn titles(&self) -> &[TitleRow] {
         &self.titles
     }
 
+    /// Zero-based cursor index in `titles()`.
     pub fn selected_title_index(&self) -> usize {
         self.selected_title
     }
 
+    /// Currently highlighted row in the Titles tab, or `None` when the title list is empty.
     pub fn selected_title(&self) -> Option<&TitleRow> {
         self.titles.get(self.selected_title)
     }
 
+    /// Current list of published 3DS games discovered across connected clouds.
     pub fn library(&self) -> &[LibraryRow] {
         &self.library
     }
 
+    /// Zero-based cursor index in `library()`.
     pub fn selected_game_index(&self) -> usize {
         self.selected_game
     }
 
+    /// Currently highlighted published game in the Library tab, or `None` when empty.
     pub fn selected_game(&self) -> Option<&LibraryRow> {
         self.library.get(self.selected_game)
     }
 
+    /// Free space on the console's SD card in bytes as of the last Library refresh.
     pub fn sd_free_bytes(&self) -> u64 {
         self.sd_free_bytes
     }
 
+    /// Selected cloud download source (`Either`, `Dropbox`, or `GoogleDrive`) for Library installs.
     pub fn install_source(&self) -> InstallSourceChoice {
         self.install_source
     }
 
+    /// Explicitly set the cloud download source for Library installs.
     pub fn set_install_source(&mut self, choice: InstallSourceChoice) {
         self.install_source = choice;
     }
 
+    /// Advance `install_source` to the next `InstallSourceChoice` option.
     pub fn cycle_install_source(&mut self) {
         self.install_source = self.install_source.next();
     }
 
+    /// True when a readable Dropbox refresh token is present on the SD card.
     pub fn is_dropbox_signed_in(&self) -> bool {
         self.dropbox_signed_in
     }
 
+    /// True when a readable Google Drive refresh token is present on the SD card.
     pub fn is_drive_signed_in(&self) -> bool {
         self.drive_signed_in
     }
 
+    /// Current non-secret `clouds.json` settings (primary cloud and enabled cloud flags).
     pub fn clouds_settings(&self) -> &CloudsSettings {
         &self.clouds
     }
 
+    /// True while the Dropbox PKCE QR/code-entry sign-in modal is active.
     pub fn is_dropbox_signin_open(&self) -> bool {
         matches!(self.modal, Modal::DropboxSignIn { .. })
     }
 
+    /// True while the Google Drive device-code sign-in modal is active.
     pub fn is_drive_signin_open(&self) -> bool {
         matches!(self.modal, Modal::DriveSignIn { .. })
     }
@@ -776,14 +824,17 @@ impl App {
         }
     }
 
+    /// Build a `TokenStore` pointing at `paths.dropbox_token`.
     fn dropbox_store(&self) -> TokenStore {
         TokenStore::new(&self.paths.dropbox_token)
     }
 
+    /// Build a `TokenStore` pointing at `paths.drive_token`.
     fn drive_store(&self) -> TokenStore {
         TokenStore::new(&self.paths.drive_token)
     }
 
+    /// Re-check `dropbox.token` and `gdrive.token`, reconcile `clouds.json` flags, and keep `install_source` valid.
     fn reload_auth_status(&mut self) {
         self.dropbox_signed_in = match self.dropbox_store().load() {
             Ok(Some(_)) => true,
@@ -822,6 +873,7 @@ impl App {
         }
     }
 
+    /// Reconcile `clouds` with current sign-in flags and write `clouds.json` (surfacing any I/O error as a safe notice).
     fn persist_clouds_settings(&mut self) {
         self.clouds = reconcile_clouds_with_tokens(
             self.clouds.primary,
@@ -833,6 +885,7 @@ impl App {
         }
     }
 
+    /// Open authenticated `Dropbox` and/or `Drive` clients for every currently signed-in cloud.
     fn open_clouds(&self, backend: &dyn ConsoleBackend) -> save_relay::Result<OpenClouds> {
         let dropbox_store = self.dropbox_store();
         let drive_store = self.drive_store();
@@ -1132,6 +1185,7 @@ impl App {
         }
     }
 
+    /// Plan `app_id` against `ProbeTarget` across connected cloud(s) (falling back from primary to secondary via `MirrorSource`).
     fn plan_for_library(&self, open: &OpenClouds, app_id: &str) -> Result<Plan, InstallError> {
         match (open.dropbox.as_ref(), open.drive.as_ref()) {
             (Some(dbx), Some(drv)) => {
@@ -1190,6 +1244,7 @@ impl App {
         }
     }
 
+    /// Dispatch D-pad navigation, push (`A`/`X`), pull (`Y`), and refresh (`SELECT`) in the Titles tab.
     fn handle_titles_button(
         &mut self,
         button: PadButton,
@@ -1217,6 +1272,7 @@ impl App {
         }
     }
 
+    /// Dispatch D-pad navigation, source cycling (`X`/Left/Right), install/resume (`A`), and refresh (`SELECT`) in the Library tab.
     fn handle_library_button(
         &mut self,
         button: PadButton,
@@ -1244,6 +1300,7 @@ impl App {
         }
     }
 
+    /// Dispatch cloud selection, sign-in (`A`), sign-out (`X`), primary swap (`Y`), and mirror catch-up (`SELECT`) in Settings.
     fn handle_settings_button(&mut self, button: PadButton, backend: &mut dyn ConsoleBackend) {
         let selected_cloud = if self.settings_row == 0 {
             ConsoleCloud::Dropbox
@@ -1691,6 +1748,7 @@ impl App {
         self.run_title_sync(SyncKind::Pull, backend, observer);
     }
 
+    /// Execute a staged, `B`-cancellable push or pull for the selected title across one or both connected clouds.
     fn run_title_sync(
         &mut self,
         kind: SyncKind,
@@ -1950,6 +2008,7 @@ impl App {
         }
     }
 
+    /// Check whether a requested pull faces local-newer or both-changed saves so the 3DS mtime conflict settler should run.
     fn pull_needs_conflict_settler(
         &self,
         console: &dyn Console,
@@ -1973,6 +2032,7 @@ impl App {
         )
     }
 
+    /// Record per-title push/pull timestamps and update `self.notice` from a completed `SyncReport`.
     fn apply_sync_report(
         &mut self,
         kind: SyncKind,
@@ -2027,10 +2087,12 @@ impl App {
         let _ = kind;
     }
 
+    /// Path to `<store_data>/3ds-title-times.json` storing non-secret last-pushed/pulled timestamps.
     fn title_ledger_path(&self) -> PathBuf {
         self.paths.store_data.join("3ds-title-times.json")
     }
 
+    /// Load the per-title timestamp ledger from disk, returning an empty map if absent or corrupt.
     fn load_title_ledger(&self) -> BTreeMap<String, TitleTimes> {
         let Ok(text) = fs::read_to_string(self.title_ledger_path()) else {
             return BTreeMap::new();
@@ -2038,6 +2100,7 @@ impl App {
         serde_json::from_str(&text).unwrap_or_default()
     }
 
+    /// Atomically update `game_id`'s `last_pushed`, `last_pulled`, and `device` fields in `3ds-title-times.json`.
     fn record_title_times(
         &self,
         game_id: &str,
@@ -2112,6 +2175,7 @@ impl App {
         }
     }
 
+    /// Render the two-line top-screen tab bar and cloud connection summary.
     fn render_header(&self, top: &mut Builder) {
         let tabs = match self.tab {
             Tab::Titles => "[Titles] Library Settings",
@@ -2128,6 +2192,7 @@ impl App {
         top.push(&"=".repeat(TOP_COLS));
     }
 
+    /// Render the Titles list and selected title details on the top screen plus button hints on the bottom screen.
     fn render_titles(&self, top: &mut Builder, bottom: &mut Builder) {
         self.render_header(top);
 
@@ -2194,6 +2259,7 @@ impl App {
         self.render_notice_box(top, bottom);
     }
 
+    /// Render published 3DS games, SD free space, and resume status on the top screen plus Library controls on the bottom screen.
     fn render_library(&self, top: &mut Builder, bottom: &mut Builder) {
         self.render_header(top);
         top.push(&format!(
@@ -2287,6 +2353,7 @@ impl App {
         self.render_notice_box(top, bottom);
     }
 
+    /// Render Dropbox and Google Drive sign-in status, primary badge, and mirror status in the Settings tab.
     fn render_settings(&self, top: &mut Builder, bottom: &mut Builder) {
         self.render_header(top);
         top.push("Cloud Settings (Wi-Fi only, no background sync)");
@@ -2361,6 +2428,7 @@ impl App {
         self.render_notice_box(top, bottom);
     }
 
+    /// Render the Dropbox PKCE QR payload status, short link, and `*`-masked code length modal.
     fn render_dropbox_signin(
         &self,
         top: &mut Builder,
@@ -2393,6 +2461,7 @@ impl App {
         self.render_notice_box(top, bottom);
     }
 
+    /// Render the Google Drive device-code URL, user code, and `drive.file` scope modal.
     fn render_drive_signin(&self, top: &mut Builder, bottom: &mut Builder, session: &DriveSession) {
         top.push("Google Drive Sign-In (device code)");
         top.push(&"=".repeat(TOP_COLS));
@@ -2414,6 +2483,7 @@ impl App {
         self.render_notice_box(top, bottom);
     }
 
+    /// Render the in-flight save push/pull progress modal with `B : Cancel` hint.
     fn render_sync_progress(
         &self,
         top: &mut Builder,
@@ -2434,6 +2504,7 @@ impl App {
         bottom.push("B : Cancel (leaves save untouched)");
     }
 
+    /// Render the piece and byte progress modal during a Library download or CIA install.
     fn render_install_progress(
         &self,
         top: &mut Builder,
@@ -2470,6 +2541,7 @@ impl App {
         bottom.push("B : Cancel (verified pieces kept)");
     }
 
+    /// Append the latest sanitized notice or error message to whichever screens still have at least 3 rows free.
     fn render_notice_box(&self, top: &mut Builder, bottom: &mut Builder) {
         if let Some(msg) = &self.notice {
             if top.remaining() >= 3 {
@@ -2484,6 +2556,7 @@ impl App {
     }
 }
 
+/// Recompute `CloudsSettings` enabled flags and primary cloud from which SD token files actually exist.
 fn reconcile_clouds_with_tokens(
     preferred_primary: ConsoleCloud,
     dropbox_on: bool,
@@ -2502,6 +2575,7 @@ fn reconcile_clouds_with_tokens(
     }
 }
 
+/// Sum plain-file byte lengths inside `dir` to report already-staged `.part` and piece bytes for Resume.
 fn staged_bytes_on_card(dir: &Path) -> u64 {
     let Ok(entries) = fs::read_dir(dir) else {
         return 0;
@@ -2517,6 +2591,7 @@ fn staged_bytes_on_card(dir: &Path) -> u64 {
     total
 }
 
+/// Fixed-grid screen text accumulator enforcing `max_cols` width and `max_lines` height.
 struct Builder {
     max_cols: usize,
     max_lines: usize,
@@ -2524,6 +2599,7 @@ struct Builder {
 }
 
 impl Builder {
+    /// Create an empty screen builder bounded to `max_cols` columns by `max_lines` rows.
     fn new(max_cols: usize, max_lines: usize) -> Self {
         Self {
             max_cols,
@@ -2532,10 +2608,12 @@ impl Builder {
         }
     }
 
+    /// Number of unused rows still available on this screen.
     fn remaining(&self) -> usize {
         self.max_lines.saturating_sub(self.lines.len())
     }
 
+    /// Append one sanitized line truncated with `..` at `max_cols`, ignoring extra lines once full.
     fn push(&mut self, text: &str) {
         if self.lines.len() >= self.max_lines {
             return;
@@ -2543,6 +2621,7 @@ impl Builder {
         self.lines.push(fit_line(text, self.max_cols));
     }
 
+    /// Word-wrap `text` to `max_cols` and append as many wrapped rows as still fit on screen.
     fn push_wrapped(&mut self, text: &str) {
         for line in wrap_text(text, self.max_cols) {
             if self.lines.len() >= self.max_lines {
@@ -2552,6 +2631,7 @@ impl Builder {
         }
     }
 
+    /// Finalize the accumulated lines into a bounds-checked `ScreenText`.
     fn finish(mut self) -> ScreenText {
         self.lines.truncate(self.max_lines);
         for line in &mut self.lines {
@@ -2563,12 +2643,14 @@ impl Builder {
     }
 }
 
+/// Replace ASCII/Unicode control characters with spaces so raw strings cannot inject terminal escapes.
 fn sanitize_single_line(text: &str) -> String {
     text.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect()
 }
 
+/// Sanitize `text` to a single line and truncate with a trailing `..` if wider than `max_cols`.
 fn fit_line(text: &str, max_cols: usize) -> String {
     let clean = sanitize_single_line(text);
     let count = clean.chars().count();
@@ -2583,6 +2665,7 @@ fn fit_line(text: &str, max_cols: usize) -> String {
     out
 }
 
+/// Sanitize and word-wrap `text` into lines of at most `max_cols` characters, splitting oversized tokens.
 fn wrap_text(text: &str, max_cols: usize) -> Vec<String> {
     let clean = sanitize_single_line(text);
     if clean.is_empty() || max_cols == 0 {
@@ -2622,6 +2705,7 @@ fn wrap_text(text: &str, max_cols: usize) -> Vec<String> {
     out
 }
 
+/// Slice a single whitespace-free token longer than `max_cols` into full-width rows plus any trailing remainder in `current`.
 fn chunk_long_word(word: &str, max_cols: usize, out: &mut Vec<String>, current: &mut String) {
     let mut buf = String::new();
     for ch in word.chars() {
@@ -2633,6 +2717,7 @@ fn chunk_long_word(word: &str, max_cols: usize, out: &mut Vec<String>, current: 
     *current = buf;
 }
 
+/// Format an optional RFC 3339 timestamp as `YYYY-MM-DD HH:MM` (or `"never"` when `None`).
 fn short_stamp(rfc3339: Option<&str>) -> String {
     match rfc3339 {
         Some(s) if s.len() >= 16 => s[..16].replace('T', " "),
@@ -2641,6 +2726,7 @@ fn short_stamp(rfc3339: Option<&str>) -> String {
     }
 }
 
+/// Read and SHA-256 hash a title's save and extdata archives into a `SaveSet` stamped with `saved_at`.
 fn local_save_set(
     console: &dyn Console,
     title_id: u64,
@@ -2660,6 +2746,7 @@ fn local_save_set(
     Ok(SaveSet { files })
 }
 
+/// Read `game_id`'s remote `ServerView` from `primary`, falling back to the secondary cloud if `primary` is unreachable.
 fn read_clouds_server_view(
     open: &OpenClouds,
     primary: ConsoleCloud,
@@ -2682,6 +2769,7 @@ fn read_clouds_server_view(
     }
 }
 
+/// Fetch and parse `<root>/<game_id>/state.json` from `remote` into a `ServerView` and last-writer device name.
 fn read_server_view(
     remote: &dyn Remote,
     layout: &Layout,
@@ -2711,6 +2799,7 @@ fn read_server_view(
     }
 }
 
+/// User-facing notice shown after pressing `B` to cancel an in-flight push or pull.
 fn cancelled_sync_message(kind: SyncKind) -> String {
     match kind {
         SyncKind::Push => "Push cancelled.".into(),
@@ -2718,6 +2807,7 @@ fn cancelled_sync_message(kind: SyncKind) -> String {
     }
 }
 
+/// True when `res` failed with the internal `CANCEL_SENTINEL` raised by `CancellableRemote` or `PreCommitCancelArchive`.
 fn is_cancelled_error<T>(res: &save_relay::Result<T>) -> bool {
     match res {
         Err(Error::Io(msg)) => msg.contains(CANCEL_SENTINEL),
@@ -2769,6 +2859,7 @@ struct CancellableRemote<'a, 'b> {
 }
 
 impl CancellableRemote<'_, '_> {
+    /// Poll the UI progress observer and abort with `CANCEL_SENTINEL` if `B` was pressed.
     fn check(&self) -> save_relay::Result<()> {
         if !self.stop.load(Ordering::Relaxed) {
             let mut obs = self.observer.borrow_mut();
@@ -2784,26 +2875,31 @@ impl CancellableRemote<'_, '_> {
 }
 
 impl Remote for CancellableRemote<'_, '_> {
+    /// Check for `B` cancellation, then list remote directory `dir`.
     fn list(&self, dir: &str) -> save_relay::Result<Vec<RemoteEntry>> {
         self.check()?;
         self.inner.list(dir)
     }
 
+    /// Check for `B` cancellation, then fetch `path` into memory.
     fn get(&self, path: &str) -> save_relay::Result<(Vec<u8>, String)> {
         self.check()?;
         self.inner.get(path)
     }
 
+    /// Check for `B` cancellation, then stream `path` into `out` (up to `max` bytes).
     fn get_to(&self, path: &str, out: &mut dyn Write, max: u64) -> save_relay::Result<String> {
         self.check()?;
         self.inner.get_to(path, out, max)
     }
 
+    /// Check for `B` cancellation, then upload `bytes` to `path` under precondition `pre`.
     fn put(&self, path: &str, bytes: &[u8], pre: &Precondition) -> save_relay::Result<String> {
         self.check()?;
         self.inner.put(path, bytes, pre)
     }
 
+    /// Check for `B` cancellation, then stream `len` bytes from `source` to `path` under `pre`.
     fn put_file(
         &self,
         path: &str,
@@ -2815,26 +2911,31 @@ impl Remote for CancellableRemote<'_, '_> {
         self.inner.put_file(path, source, len, pre)
     }
 
+    /// Check for `B` cancellation, then create remote folder `dir`.
     fn mkcol(&self, dir: &str) -> save_relay::Result<()> {
         self.check()?;
         self.inner.mkcol(dir)
     }
 
+    /// Check for `B` cancellation, then copy `from` to `to` on the remote service.
     fn copy(&self, from: &str, to: &str) -> save_relay::Result<()> {
         self.check()?;
         self.inner.copy(from, to)
     }
 
+    /// Check for `B` cancellation, then move `from` to `to` on the remote service.
     fn move_to(&self, from: &str, to: &str) -> save_relay::Result<()> {
         self.check()?;
         self.inner.move_to(from, to)
     }
 
+    /// Check for `B` cancellation, then delete `path` on the remote service.
     fn delete(&self, path: &str) -> save_relay::Result<()> {
         self.check()?;
         self.inner.delete(path)
     }
 
+    /// Forward `needs_rev_marker` to the wrapped `Remote`.
     fn needs_rev_marker(&self) -> bool {
         self.inner.needs_rev_marker()
     }
@@ -2848,14 +2949,17 @@ struct PreCommitCancelArchive<'a> {
 }
 
 impl SaveArchive for PreCommitCancelArchive<'_> {
+    /// Forward file enumeration to the underlying console archive.
     fn list_files(&self) -> io::Result<Vec<FileInfo>> {
         self.inner.list_files()
     }
 
+    /// Forward file reads (used for pre-pull snapshot backup) to the underlying console archive.
     fn read_file(&self, rel: &str) -> io::Result<Vec<u8>> {
         self.inner.read_file(rel)
     }
 
+    /// Refuse archive writes with `CANCEL_SENTINEL` once `stop` is set so `sync.rs` rolls back cleanly before commit.
     fn write_file(&self, rel: &str, data: &[u8]) -> io::Result<()> {
         if self.stop.load(Ordering::Relaxed) {
             return Err(io::Error::other(CANCEL_SENTINEL));
@@ -2863,6 +2967,7 @@ impl SaveArchive for PreCommitCancelArchive<'_> {
         self.inner.write_file(rel, data)
     }
 
+    /// Refuse archive deletions with `CANCEL_SENTINEL` once `stop` is set so `sync.rs` rolls back cleanly before commit.
     fn delete_file(&self, rel: &str) -> io::Result<()> {
         if self.stop.load(Ordering::Relaxed) {
             return Err(io::Error::other(CANCEL_SENTINEL));
@@ -2870,6 +2975,7 @@ impl SaveArchive for PreCommitCancelArchive<'_> {
         self.inner.delete_file(rel)
     }
 
+    /// Commit staged archive mutations through FSUSER `ControlArchive` once all writes succeed.
     fn commit(&self) -> io::Result<()> {
         self.inner.commit()
     }
