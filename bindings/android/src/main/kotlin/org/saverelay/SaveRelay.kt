@@ -588,6 +588,111 @@ class SaveRelay(
             ),
         )
 
+    // Home-network hub (#532, #534, #535): discover a build computer over mDNS, pair once by
+    // six-digit numeric comparison, and pull published game files into `destDir` staged under
+    // `stateDir`, sharing the one-download-at-a-time game-files slot (`hubProgress` / `hubCancel`).
+    // Adapted from iannitram/ACNH-Universal at d088071a0c69674ad3d38ca55c1cb2a9a44c6b2e (MIT; see
+    // NOTICE): crates/runtime/src/hub_android.rs and runtime/src/hub_android.cpp.
+
+    /**
+     * The version of the home-network hub interface the loaded native library speaks (`1` when
+     * built with the `hub` feature, `0` when built without it; compare with [HUB_VERSION]).
+     */
+    fun hubVersion(): Int = nativeHubVersion()
+
+    /**
+     * Discovers home-network hubs over mDNS serving [appId] for this platform, waiting up to
+     * [timeoutMs] milliseconds (`"hub-find"` envelope). Acquires [multicastLock] before browsing
+     * and releases it in `finally`; on Android, prefer the `SaveRelay.hubDiscover(context, appId,
+     * timeoutMs)` extension in `HubMulticastLock.kt`, which holds a `WifiManager.MulticastLock`
+     * automatically. When [timeoutMs] is `0`, validates [appId] and returns an empty `hubs` list
+     * without starting mDNS. Call off the main thread.
+     */
+    fun hubDiscover(
+        appId: String,
+        timeoutMs: Int,
+        multicastLock: MulticastLockProvider = MulticastLockProvider.NOOP,
+    ): String =
+        discoverWithMulticastLock(multicastLock) {
+            take(nativeHubDiscover(appId.encodeToByteArray(), timeoutMs))
+        }
+
+    /**
+     * Reads the remembered paired hub (`hub.json`) and paired peer names (`peers.json`) for [appId]
+     * from local disk without running mDNS (`"hub-paired"` envelope: `app_id`, `hub_name`,
+     * `hub_address`, `peers`).
+     */
+    fun hubPaired(appId: String): String = take(nativeHubPaired(appId.encodeToByteArray()))
+
+    /**
+     * Starts two-step six-digit numeric-comparison pairing with [hubName] at home-network
+     * `<ip:port>` [address] for [appId] (`"hub-pair"` envelope with `data.digits`). Ends any
+     * unanswered previous pairing attempt as Back first; complete with [hubPairFinish]. Call off
+     * the main thread.
+     */
+    fun hubPairStart(
+        appId: String,
+        address: String,
+        hubName: String,
+    ): String =
+        take(
+            nativeHubPairStart(
+                appId.encodeToByteArray(),
+                address.encodeToByteArray(),
+                hubName.encodeToByteArray(),
+            ),
+        )
+
+    /**
+     * Finishes the pairing attempt started by [hubPairStart] (`"hub-pair"` envelope): `true`
+     * confirms Codes match and stores the pairing key in [SaveRelayHost.credentialSet] plus
+     * `peers.json` and `hub.json`; `false` declines as Back without storing anything. Call off the
+     * main thread.
+     */
+    fun hubPairFinish(accept: Boolean): String = take(nativeHubPairFinish(if (accept) 1 else 0))
+
+    /**
+     * Pulls the published game-files build for [appId] from a paired home-network hub into
+     * [destDir], staging resumably under [stateDir] (`"hub-pull"` envelope). [address] may be
+     * `null` or `""` to resolve the paired hub automatically (acquiring [multicastLock] so live
+     * mDNS discovery receives multicast replies on Android; prefer the
+     * `SaveRelay.hubPull(context, appId, address, destDir, stateDir)` extension in
+     * `HubMulticastLock.kt`), or an explicit `"<ip>:<port>"` (which skips [multicastLock]).
+     * Shares the one-download-at-a-time game-files slot: poll [hubProgress] (or
+     * [gameFilesProgress]) and cancel with [hubCancel] (or [gameFilesCancel]) from another thread.
+     */
+    fun hubPull(
+        appId: String,
+        address: String?,
+        destDir: String,
+        stateDir: String,
+        multicastLock: MulticastLockProvider = MulticastLockProvider.NOOP,
+    ): String =
+        trackedDownload("hub-pull") {
+            pullWithMulticastLock(address, multicastLock) {
+                take(
+                    nativeHubPull(
+                        appId.encodeToByteArray(),
+                        address?.encodeToByteArray(),
+                        destDir.encodeToByteArray(),
+                        stateDir.encodeToByteArray(),
+                    ),
+                )
+            }
+        }
+
+    /**
+     * Latest progress of the running or last hub pull (delegates to [gameFilesProgress], since
+     * [hubPull] shares the game-files download slot).
+     */
+    fun hubProgress(): String = gameFilesProgress()
+
+    /**
+     * Requests cancellation of an in-flight hub pull after the current chunk is durable (delegates
+     * to [gameFilesCancel], since [hubPull] shares the game-files download slot).
+     */
+    fun hubCancel(): String = gameFilesCancel()
+
     /**
      * Cancels a running download, waits until its call has returned (it is cancelled first, so
      * that is after the current chunk plus, at worst, a retry wait) and then releases the native
@@ -613,7 +718,8 @@ class SaveRelay(
     private fun trackedDownload(command: String, call: () -> String): String {
         synchronized(lifecycle) {
             if (closeRequested) {
-                return "{\"ok\":false,\"command\":\"$command\",\"error\":{\"class\":\"fatal\"," +
+                val cls = if (command.startsWith("game-files")) "\"class\":\"fatal\"," else ""
+                return "{\"ok\":false,\"command\":\"$command\",\"error\":{$cls" +
                     "\"code\":\"usage\",\"message\":\"SaveRelay is closed\"}}"
             }
             activeDownloads++
@@ -821,12 +927,42 @@ class SaveRelay(
 
     private external fun nativeGameFilesStatus(manifestJson: ByteArray?, destDir: ByteArray?): Long
 
+    /** Native JNI bridge to `save_relay_hub_version`. */
+    private external fun nativeHubVersion(): Int
+
+    /** Native JNI bridge to `save_relay_hub_discover`. */
+    private external fun nativeHubDiscover(appId: ByteArray?, timeoutMs: Int): Long
+
+    /** Native JNI bridge to `save_relay_hub_paired`. */
+    private external fun nativeHubPaired(appId: ByteArray?): Long
+
+    /** Native JNI bridge to `save_relay_hub_pair_start`. */
+    private external fun nativeHubPairStart(
+        appId: ByteArray?,
+        address: ByteArray?,
+        hubName: ByteArray?,
+    ): Long
+
+    /** Native JNI bridge to `save_relay_hub_pair_finish`. */
+    private external fun nativeHubPairFinish(accept: Int): Long
+
+    /** Native JNI bridge to `save_relay_hub_pull`. */
+    private external fun nativeHubPull(
+        appId: ByteArray?,
+        address: ByteArray?,
+        destDir: ByteArray?,
+        stateDir: ByteArray?,
+    ): Long
+
     companion object {
         /** The whole-interface version this wrapper was written against (`save_relay_interface_version`). */
         const val INTERFACE_VERSION = 1
 
         /** The game-file interface version this wrapper was written against (`save_relay_game_files_version`). */
         const val GAME_FILES_VERSION = 3
+
+        /** The home-network hub interface version this wrapper was written against (`save_relay_hub_version`). */
+        const val HUB_VERSION: Int = 1
 
         /** The wait [pushBounded] uses by default: what a destroyed activity can spare. */
         const val FINAL_PUSH_TIMEOUT_MS = 3000
@@ -954,3 +1090,114 @@ private fun jsonString(value: String): String {
     out.append('"')
     return out.toString()
 }
+
+/**
+ * Releasable handle for a Wi-Fi multicast lock held across a single [SaveRelay.hubDiscover] call
+ * (#535). Kept free of `android.*` types so JVM tests compile and run without `android.jar`.
+ */
+fun interface HubMulticastLock {
+    /** Releases the held multicast lock once mDNS browsing finishes. */
+    fun release()
+}
+
+/**
+ * Seam supplying a [HubMulticastLock] around [SaveRelay.hubDiscover] (#535). On Android,
+ * `HubMulticastLock.kt` supplies `WifiManager.MulticastLock`; JVM tests inject a recording fake.
+ */
+fun interface MulticastLockProvider {
+    /** Acquires a multicast lock for mDNS discovery, or returns `null` if unavailable or denied. */
+    fun acquire(): HubMulticastLock?
+
+    companion object {
+        /** No-op provider used when the caller manages multicast state externally or on the JVM. */
+        val NOOP: MulticastLockProvider = MulticastLockProvider { null }
+    }
+}
+
+/**
+ * Minimal platform adapter over a Wi-Fi multicast lock (`WifiManager.MulticastLock` on Android),
+ * allowing [multicastLockProvider] to be verified in pure-JVM tests without `android.jar` (#535).
+ */
+internal interface RawMulticastLock {
+    /** Configures whether the lock is reference-counted (save-relay uses `false`). */
+    fun setReferenceCounted(refCounted: Boolean)
+
+    /** Requests multicast packet delivery from the Wi-Fi stack. */
+    fun acquire()
+
+    /** Whether the lock is currently held. */
+    val isHeld: Boolean
+
+    /** Releases multicast packet delivery back to the Wi-Fi stack. */
+    fun release()
+}
+
+/**
+ * Builds a [MulticastLockProvider] over [factory]: disables reference counting, calls
+ * [RawMulticastLock.acquire], returns `null` without throwing if Wi-Fi is absent or
+ * `CHANGE_WIFI_MULTICAST_STATE` is denied, and releases the lock only while held (#535).
+ */
+internal fun multicastLockProvider(factory: () -> RawMulticastLock?): MulticastLockProvider =
+    MulticastLockProvider {
+        val raw =
+            try {
+                factory()
+            } catch (_: Throwable) {
+                null
+            } ?: return@MulticastLockProvider null
+        try {
+            raw.setReferenceCounted(false)
+            raw.acquire()
+            HubMulticastLock {
+                if (raw.isHeld) {
+                    raw.release()
+                }
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+/**
+ * Acquires a [HubMulticastLock] from [provider] before invoking [discover] and guarantees its
+ * release in `finally` even when [discover] throws (#535). Lock acquire/release exceptions never
+ * abort [discover] or mask its return value.
+ */
+internal fun <T> discoverWithMulticastLock(
+    provider: MulticastLockProvider,
+    discover: () -> T,
+): T {
+    val lock =
+        try {
+            provider.acquire()
+        } catch (_: Throwable) {
+            null
+        }
+    return try {
+        discover()
+    } finally {
+        if (lock != null) {
+            try {
+                lock.release()
+            } catch (_: Throwable) {
+                // Best-effort release: never mask the discovery answer or failure.
+            }
+        }
+    }
+}
+
+/**
+ * Runs [pull] under [discoverWithMulticastLock] only when [address] is `null` or blank (so live
+ * `hub::find_paired` mDNS discovery receives multicast packets on Android), and runs [pull]
+ * directly without acquiring a multicast lock when an explicit `<ip:port>` [address] is given.
+ */
+internal fun <T> pullWithMulticastLock(
+    address: String?,
+    provider: MulticastLockProvider,
+    pull: () -> T,
+): T =
+    if (address.isNullOrBlank()) {
+        discoverWithMulticastLock(provider, pull)
+    } else {
+        pull()
+    }
