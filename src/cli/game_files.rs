@@ -548,11 +548,13 @@ pub(super) fn refuse_foreign_state(state: &Path) -> Result<()> {
     Ok(())
 }
 
+/// True when `name` is the hub pull staging directory (`.hub-stage`) allowed inside `--state`.
 #[cfg(feature = "hub")]
 fn is_hub_stage_dir(name: &str) -> bool {
     name == crate::hub::HUB_STAGE_DIR
 }
 
+/// Always `false` when built without the `hub` feature.
 #[cfg(not(feature = "hub"))]
 fn is_hub_stage_dir(_name: &str) -> bool {
     false

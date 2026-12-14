@@ -112,14 +112,17 @@ impl FilesWire {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+/// JSON payload sent in the manifest frame slot when the hub refuses a `files` request.
 struct Refusal {
     refused: String,
 }
 
+/// Construct an `Error::Hub` from a static or formatted hub message.
 fn hub_error(message: &str) -> Error {
     Error::Hub(message.into())
 }
 
+/// Reject targets that do not use hub game-files transfers (`HostOs::Threeds`).
 fn check_target(target: HostOs) -> Result<()> {
     if target == HostOs::Threeds {
         return Err(hub_error("invalid target"));
@@ -127,6 +130,7 @@ fn check_target(target: HostOs) -> Result<()> {
     Ok(())
 }
 
+/// Strip control characters, cap at `MAX_REFUSAL_CHARS`, and return `None` if nothing printable remains.
 fn sanitize_reason(raw: &str) -> Option<String> {
     let cleaned: String = raw
         .chars()
@@ -144,6 +148,7 @@ pub fn refusal_reason(bytes: &[u8]) -> Option<String> {
     sanitize_reason(&refusal.refused)
 }
 
+/// Best-effort send of a sanitized refusal frame in the encrypted manifest slot before closing.
 fn send_refusal(stream: &mut dyn Stream, channel: &mut Channel, aad: &[u8], error: &Error) {
     let candidate = match error {
         Error::Hub(message) => message.as_str(),
@@ -166,6 +171,7 @@ pub fn chunk_aad(manifest_digest: &str, file_index: usize, chunk_index: u64) -> 
     aad
 }
 
+/// Parse and validate the device's JSON list of unique already-present manifest file indices (`< count`).
 fn parse_have(bytes: &[u8], count: usize) -> Result<BTreeSet<usize>> {
     let list: Vec<u64> =
         serde_json::from_slice(bytes).map_err(|_| hub_error("invalid file have-list"))?;
@@ -182,10 +188,12 @@ fn parse_have(bytes: &[u8], count: usize) -> Result<BTreeSet<usize>> {
     Ok(have)
 }
 
+/// True when `meta` describes a symbolic link or a Windows reparse point.
 fn is_link_meta(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink() || is_reparse_meta(meta)
 }
 
+/// True on Windows when `meta` carries `FILE_ATTRIBUTE_REPARSE_POINT` (junctions and symlinks).
 #[cfg(windows)]
 fn is_reparse_meta(meta: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
@@ -193,17 +201,20 @@ fn is_reparse_meta(meta: &fs::Metadata) -> bool {
     meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
+/// Always `false` on non-Windows targets where `FileType::is_symlink` covers links.
 #[cfg(not(windows))]
 fn is_reparse_meta(_meta: &fs::Metadata) -> bool {
     false
 }
 
+/// Split a validated `/`-separated relative manifest path into its parent folder segments and leaf name.
 fn split_rel(rel: &str) -> (&[&str], Vec<&str>, &str) {
     let mut parts: Vec<&str> = rel.split('/').collect();
     let leaf = parts.pop().unwrap_or(rel);
     (&[], parts, leaf)
 }
 
+/// Step from `root` through `folders` via `fsx::Dir` without following symlinks or junctions.
 fn walk_parent(root: &Dir, folders: &[&str], on_link_msg: &'static str) -> Result<Dir> {
     let mut current = root
         .try_clone()
@@ -220,6 +231,7 @@ fn walk_parent(root: &Dir, folders: &[&str], on_link_msg: &'static str) -> Resul
     Ok(current)
 }
 
+/// Confirm that `entry` inside `build_dir` is a plain file with a stable file ID and matching byte size.
 fn check_build_entry(build_dir: &Dir, entry: &Entry) -> Result<()> {
     let (_, folders, leaf) = split_rel(&entry.path);
     let parent = walk_parent(build_dir, &folders, "a build folder is a link")?;
@@ -245,6 +257,7 @@ fn check_build_entry(build_dir: &Dir, entry: &Entry) -> Result<()> {
     Ok(())
 }
 
+/// Open `<hub_dir>/<app_id>/<os>/<build_name>` as an `fsx::Dir`, refusing links at every segment.
 fn open_build_dir(hub_dir: &Path, app_id: &str, target: HostOs, build_name: &str) -> Result<Dir> {
     let meta =
         fs::symlink_metadata(hub_dir).map_err(|_| hub_error("the hub store is unavailable"))?;
@@ -275,6 +288,7 @@ fn open_build_dir(hub_dir: &Path, app_id: &str, target: HostOs, build_name: &str
     os_dir.sub(build_name, false).map_err(map_sub)
 }
 
+/// Read, size-bound, identity-check, and parse `manifest.json` from `build_dir`.
 fn read_build_manifest(build_dir: &Dir, app_id: &str) -> Result<(Manifest, Vec<u8>)> {
     let meta = build_dir
         .stat(MANIFEST_FILE)
@@ -312,6 +326,7 @@ fn read_build_manifest(build_dir: &Dir, app_id: &str) -> Result<(Manifest, Vec<u
     Ok((manifest, bytes))
 }
 
+/// Locate the newest published build for `(app_id, target)` under `hub_dir` and pre-validate every entry.
 fn load_published_build(
     hub_dir: &Path,
     app_id: &str,
@@ -341,6 +356,7 @@ fn load_published_build(
     Ok((build_dir, manifest, manifest_bytes))
 }
 
+/// Open payload file `rel` inside `build_dir` for reading while verifying its file ID and `expected_size` did not change.
 fn open_build_file(build_dir: &Dir, rel: &str, expected_size: u64) -> Result<File> {
     let changed = || hub_error("a build file changed while serving");
     let (_, folders, leaf) = split_rel(rel);
@@ -367,6 +383,7 @@ fn open_build_file(build_dir: &Dir, rel: &str, expected_size: u64) -> Result<Fil
     Ok(file)
 }
 
+/// Fill `buf` completely from `file`, treating an unexpected early EOF as a concurrent build mutation.
 fn read_exact_chunk(file: &mut File, buf: &mut [u8]) -> Result<()> {
     let mut filled = 0;
     while filled < buf.len() {
@@ -542,6 +559,7 @@ impl PullOutcome {
     }
 }
 
+/// Recursively delete plain directory `name` under `parent` via `fsx::Dir`, unlinking any link entries without following them.
 fn remove_plain_dir(parent: &Dir, name: &str) -> Result<()> {
     let dir = parent
         .sub(name, false)
@@ -612,6 +630,7 @@ pub fn sweep_hub_stage(state_dir: &Path) -> Result<bool> {
 }
 
 #[derive(Deserialize)]
+/// Minimal `hub.json` projection extracting the remembered hub's peer name.
 struct RememberedHubRecord {
     name: String,
 }
@@ -637,6 +656,7 @@ pub fn hub_peer(peers: &HubPeers<'_>) -> Result<Peer> {
     }
 }
 
+/// Classify a staging write or sync error as `Error::StorageFull` when the volume is full, else `Error::Io`.
 fn part_write_error(what: &str, rel: &str, err: std::io::Error) -> Error {
     if fsx::is_full(&err) {
         Error::StorageFull(format!(
@@ -647,6 +667,7 @@ fn part_write_error(what: &str, rel: &str, err: std::io::Error) -> Error {
     }
 }
 
+/// Build a `PullOutcome::Cancelled` report preserving progress counters at the moment cancellation was observed.
 #[allow(clippy::too_many_arguments)]
 fn cancelled_outcome(
     app_id: &str,
