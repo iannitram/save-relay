@@ -38,6 +38,8 @@ Check each download against \`SHA256SUMS\` first. Nothing here installs: each fi
 
 **Steam Deck Game Mode (Decky):** download \`save-relay-decky-$v.zip\`. In Decky's settings turn on Developer mode, then Developer, Install Plugin from ZIP File, and pick the zip. The plugin carries its own Linux binary.
 
+**Nintendo 3DS (New 3DS XL):** download \`save-relay-3ds-$v.zip\`, check it against \`SHA256SUMS\`, unpack it, and copy \`save-relay-3ds/save-relay.3dsx\` to \`3ds/save-relay/save-relay.3dsx\` on the SD card, then start it from the Homebrew Launcher (see \`3ds/README.md\`, "Install on the console").
+
 **iOS game ports:** link \`lib/libsave_relay.a\` from \`save-relay-$v-aarch64-apple-ios.zip\` and add \`bindings/ios/SaveRelay.swift\` (see the README).
 
 **Android game ports:** add \`save-relay-$v-aarch64-linux-android.aar\` to the app (arm64-v8a, API level 29 or later) with \`kotlin-stdlib\` (see \`docs/android.md\`).
