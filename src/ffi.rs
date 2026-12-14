@@ -2304,6 +2304,10 @@ pub const INTERFACE_VERSION: c_int = 1;
 /// `installed`, which may finish an interrupted update but otherwise reads only file sizes.
 pub const GAME_FILES_ABI_VERSION: c_int = 3;
 
+/// The version of the home-network hub part of the C interface (`save_relay_hub_version`):
+/// `1` when built with the `hub` feature, `0` when built without it (#532).
+pub const HUB_ABI_VERSION: c_int = if cfg!(feature = "hub") { 1 } else { 0 };
+
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
@@ -2953,6 +2957,612 @@ pub unsafe extern "C" fn save_relay_game_files_status(
     })
 }
 
+// ---------------------------------------------------------------------------------------------
+// Phone home-network hub C interface (#532, #534): discovery, offline paired-hub status, two-step
+// six-digit pairing, and resumable manifest-driven pull sharing the one-download-at-a-time
+// game-files slot (`claim_download`, `GAME_FILES_PROGRESS`, `save_relay_game_files_progress`,
+// `save_relay_game_files_cancel`).
+// Adapted from iannitram/ACNH-Universal at d088071a0c69674ad3d38ca55c1cb2a9a44c6b2e (MIT; see
+// NOTICE): crates/runtime/src/hub_android.rs (lines 17-55, 79-98, 102-127, 129-219, 224-261),
+// whose discovery and framed hub channel adapted iannitram/totk-universal at 80148e16.
+// ---------------------------------------------------------------------------------------------
+
+/// Default mDNS browse window (ms) when `save_relay_hub_pull` resolves a paired hub with an
+/// omitted/empty `address` (matches `src/cli/hub.rs`'s `DEFAULT_WAIT_MS`).
+#[cfg(feature = "hub")]
+const DEFAULT_HUB_WAIT_MS: u64 = 2000;
+
+/// An in-progress device pairing exchange waiting for `save_relay_hub_pair_finish`.
+#[cfg(feature = "hub")]
+struct PendingHubPair {
+    pairing: crate::hub::DevicePairing,
+    host: Arc<Host>,
+    app_id: String,
+    hub_name: String,
+    addr: std::net::SocketAddr,
+}
+
+#[cfg(feature = "hub")]
+impl PendingHubPair {
+    /// End an unanswered pairing attempt as Back (`finish(false)`), writing no peer or hub record.
+    fn decline(self) {
+        let app_dir = app_hub_dir(&self.host, &self.app_id);
+        let creds = HostCreds(self.host.clone());
+        let peers = crate::hub::HubPeers {
+            hub_dir: &app_dir,
+            store: &creds,
+            app: &self.app_id,
+        };
+        let _ = self.pairing.finish(false, &self.hub_name, &peers);
+    }
+}
+
+/// Process-wide slot holding at most one pending two-step phone pairing exchange (#532).
+#[cfg(feature = "hub")]
+static PENDING_HUB_PAIR: Mutex<Option<PendingHubPair>> = Mutex::new(None);
+
+/// Per-app hub state folder `<data>/save-relay/hub/<app_id>` matching `src/cli/hub.rs`.
+#[cfg(feature = "hub")]
+fn app_hub_dir(host: &Host, app_id: &str) -> PathBuf {
+    AppDirs::from_vars(&host.vars).data.join("hub").join(app_id)
+}
+
+/// Current target OS for phone/desktop hub operations (`HostOs::Threeds` does not use the hub wire).
+#[cfg(feature = "hub")]
+fn hub_target_os() -> Result<crate::gamefiles::HostOs> {
+    crate::gamefiles::HostOs::current()
+        .filter(|os| *os != crate::gamefiles::HostOs::Threeds)
+        .ok_or_else(|| Error::Hub("this platform cannot use a home-network hub".into()))
+}
+
+/// Whether `name` is valid both on the hub routing wire (`name_ok`) and as a `peers.json` entry.
+#[cfg(feature = "hub")]
+fn hub_peer_name_ok(name: &str) -> bool {
+    crate::hub::name_ok(name)
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && !name.contains('\0')
+}
+
+/// Validate a non-empty peer or hub name against routing and filesystem/account rules.
+#[cfg(feature = "hub")]
+fn check_hub_peer_name(label: &str, name: &str) -> Result<String> {
+    let trimmed = name.trim();
+    if !hub_peer_name_ok(trimmed) {
+        return Err(Error::Usage(format!(
+            "{label} must be 1-128 UTF-8 bytes with no control characters, '/', '\\' or '..'"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Parse and validate a home-network `<ip:port>` hub socket address (non-zero port, home-network IP).
+#[cfg(feature = "hub")]
+fn check_hub_socket_addr(text: &str) -> Result<std::net::SocketAddr> {
+    let trimmed = text.trim();
+    let address = trimmed.parse::<std::net::SocketAddr>().map_err(|_| {
+        Error::Usage(format!(
+            "address must be an <ip:port> socket address (got '{text}')"
+        ))
+    })?;
+    if address.port() == 0 {
+        return Err(Error::Usage(
+            "address port must be from 1 to 65535 (got 0)".into(),
+        ));
+    }
+    if address.ip().is_unspecified() || !crate::hub::is_home_network(address.ip()) {
+        return Err(Error::Usage(format!(
+            "address {} is outside the home network",
+            address.ip()
+        )));
+    }
+    Ok(address)
+}
+
+/// Generate a fresh random fallback device label (`device-` + 12 hex digits) when no host name is usable.
+#[cfg(feature = "hub")]
+fn random_hub_device_label() -> String {
+    let mut bytes = [0u8; 6];
+    if getrandom::getrandom(&mut bytes).is_ok() {
+        let mut hex = String::with_capacity(19);
+        hex.push_str("device-");
+        for byte in bytes {
+            use std::fmt::Write;
+            let _ = write!(&mut hex, "{byte:02x}");
+        }
+        hex
+    } else {
+        format!("device-{:x}", std::process::id())
+    }
+}
+
+/// Resolve and persist this host's hub device label under `<config>/save-relay/hub/device-id.txt`
+/// so `save_relay_hub_pair_start` and later `save_relay_hub_pull` calls always present the same
+/// paired device name even when cloud save sync has not been set up or changes later.
+#[cfg(feature = "hub")]
+fn hub_device_name(host: &Host) -> Result<String> {
+    let dirs = AppDirs::from_vars(&host.vars);
+    let hub_cfg_dir = dirs.config.join("hub");
+    let id_path = hub_cfg_dir.join("device-id.txt");
+    if let Ok(existing) = std::fs::read_to_string(&id_path) {
+        let trimmed = existing.trim();
+        if hub_peer_name_ok(trimmed) {
+            return Ok(trimmed.to_owned());
+        }
+    }
+    let store = LocalStore::new(dirs);
+    let from_config = store
+        .load_config()
+        .ok()
+        .flatten()
+        .map(|cfg| cfg.device)
+        .filter(|name| hub_peer_name_ok(name));
+    let chosen = match from_config {
+        Some(device) => device,
+        None => {
+            let machine = crate::platform::machine_name();
+            let unusable_localhost =
+                cfg!(target_os = "android") && machine.eq_ignore_ascii_case("localhost");
+            if !unusable_localhost && hub_peer_name_ok(&machine) {
+                machine
+            } else {
+                random_hub_device_label()
+            }
+        }
+    };
+    std::fs::create_dir_all(&hub_cfg_dir)
+        .map_err(|e| Error::Io(format!("cannot create {}: {e}", hub_cfg_dir.display())))?;
+    craft_atomic::atomic_write(&id_path, format!("{chosen}\n").as_bytes())
+        .map_err(|e| Error::Io(format!("cannot write {}: {e}", id_path.display())))?;
+    Ok(chosen)
+}
+
+/// Keep only discovered hubs whose `targets` include `target` and convert them into `api::HubFound` records.
+#[cfg(feature = "hub")]
+fn filter_discovered_hubs(
+    found: Vec<crate::hub::Found>,
+    target: crate::gamefiles::HostOs,
+) -> Vec<api::HubFound> {
+    found
+        .into_iter()
+        .filter(|hub| hub.targets.contains(&target))
+        .map(|hub| api::HubFound {
+            hub: hub.hub,
+            addr: hub.addr.to_string(),
+            port: u64::from(hub.port),
+            targets: hub
+                .targets
+                .into_iter()
+                .map(|os| os.token().to_string())
+                .collect(),
+        })
+        .collect()
+}
+
+/// Refuse a `dest_dir` or `state_dir` that overlaps save-relay's own `config` or `data` folders.
+#[cfg(feature = "hub")]
+fn refuse_host_dir_overlap(
+    host: &Host,
+    dest: &std::path::Path,
+    state: &std::path::Path,
+) -> Result<()> {
+    let resolve = |p: &std::path::Path| {
+        crate::gamefiles::fsx::resolve_lenient(p).unwrap_or_else(|_| p.to_path_buf())
+    };
+    let fold = |p: &std::path::Path| -> Vec<String> {
+        p.components()
+            .map(|c| {
+                let s = c.as_os_str().to_string_lossy().into_owned();
+                if cfg!(any(
+                    windows,
+                    target_os = "macos",
+                    target_os = "ios",
+                    target_os = "android"
+                )) {
+                    s.to_lowercase()
+                } else {
+                    s
+                }
+            })
+            .collect()
+    };
+    let overlaps = |a: &[String], b: &[String]| a.starts_with(b) || b.starts_with(a);
+
+    let dirs = AppDirs::from_vars(&host.vars);
+    let dest_key = fold(&resolve(dest));
+    let state_key = fold(&resolve(state));
+    for (what, own) in [
+        ("save-relay's config folder", dirs.config),
+        ("save-relay's data folder", dirs.data),
+    ] {
+        let own_key = fold(&resolve(&own));
+        if overlaps(&dest_key, &own_key) {
+            return Err(Error::DestinationConflict(format!(
+                "the game folder may not overlap {what}"
+            )));
+        }
+        if overlaps(&state_key, &own_key) {
+            return Err(Error::DestinationConflict(format!(
+                "the state folder may not overlap {what}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Standard `Error::Hub` returned when save-relay was compiled without the `hub` Cargo feature.
+#[cfg(not(feature = "hub"))]
+fn hub_disabled_error() -> Error {
+    Error::Hub("built without the hub feature".into())
+}
+
+/// Discover hubs on the home network serving `app_id` for this platform (`HostOs::current()`),
+/// waiting up to `timeout_ms` milliseconds (`command` `"hub-find"`).
+#[cfg(feature = "hub")]
+unsafe fn hub_discover_impl(app_id: *const c_char, timeout_ms: u32) -> Result<String> {
+    let _host = host()?;
+    let app_id = text(app_id, "app_id")?;
+    gamefiles::manifest::check_app_id(app_id)?;
+    let target = hub_target_os()?;
+    if timeout_ms == 0 {
+        return Ok(api::success(
+            "hub-find",
+            &api::HubFindData { hubs: Vec::new() },
+        ));
+    }
+    let found = crate::hub::discover(app_id, u64::from(timeout_ms))?;
+    let hubs = filter_discovered_hubs(found, target);
+    Ok(api::success("hub-find", &api::HubFindData { hubs }))
+}
+
+/// Stub returning error code `"hub"` when compiled without the `hub` feature.
+#[cfg(not(feature = "hub"))]
+unsafe fn hub_discover_impl(app_id: *const c_char, timeout_ms: u32) -> Result<String> {
+    let _ = (app_id, timeout_ms);
+    Err(hub_disabled_error())
+}
+
+/// Read the offline paired-hub record (`hub.json` + `peers.json`) for `app_id` without running
+/// mDNS discovery (`command` `"hub-paired"`).
+#[cfg(feature = "hub")]
+unsafe fn hub_paired_impl(app_id: *const c_char) -> Result<String> {
+    let host = host()?;
+    let app_id = text(app_id, "app_id")?;
+    gamefiles::manifest::check_app_id(app_id)?;
+    let app_dir = app_hub_dir(&host, app_id);
+    let creds = HostCreds(host.clone());
+    let paired = crate::hub::read_paired_state(&app_dir, &creds, app_id)?;
+    let (hub_name, hub_address) = match paired.hub {
+        Some((name, addr)) => (name, addr.to_string()),
+        None => (String::new(), String::new()),
+    };
+    Ok(api::success(
+        "hub-paired",
+        &api::HubPairedData {
+            app_id: app_id.to_string(),
+            hub_name,
+            hub_address,
+            peers: paired.peers,
+        },
+    ))
+}
+
+/// Stub returning error code `"hub"` when compiled without the `hub` feature.
+#[cfg(not(feature = "hub"))]
+unsafe fn hub_paired_impl(app_id: *const c_char) -> Result<String> {
+    let _ = app_id;
+    Err(hub_disabled_error())
+}
+
+/// Begin two-step six-digit numeric-comparison pairing with `hub_name` at `address`, ending any
+/// unanswered earlier attempt as Back first (`command` `"hub-pair"`).
+#[cfg(feature = "hub")]
+unsafe fn hub_pair_start_impl(
+    app_id: *const c_char,
+    address: *const c_char,
+    hub_name: *const c_char,
+) -> Result<String> {
+    let host = host()?;
+    let (app_id, address, hub_name) = (
+        text(app_id, "app_id")?,
+        text(address, "address")?,
+        text(hub_name, "hub_name")?,
+    );
+    gamefiles::manifest::check_app_id(app_id)?;
+    let sock = check_hub_socket_addr(address)?;
+    let hub_name = check_hub_peer_name("hub_name", hub_name)?;
+    let target = hub_target_os()?;
+    let device = hub_device_name(&host)?;
+
+    if let Some(old) = lock(&PENDING_HUB_PAIR).take() {
+        old.decline();
+    }
+
+    let route_wire = crate::hub::RouteWire::for_app(app_id);
+    let pair_wire = crate::hub::PairWire::for_app(app_id);
+    let pairing =
+        crate::hub::DevicePairing::connect(sock, &route_wire, &pair_wire, &device, target)?;
+    let digits = pairing.digits().to_string();
+    let addr_text = sock.to_string();
+    let prompt = api::HubPairPromptData {
+        app_id: app_id.to_string(),
+        hub: hub_name.clone(),
+        address: addr_text,
+        digits,
+    };
+    {
+        let mut slot = lock(&PENDING_HUB_PAIR);
+        if let Some(raced) = slot.take() {
+            raced.decline();
+        }
+        *slot = Some(PendingHubPair {
+            pairing,
+            host,
+            app_id: app_id.to_string(),
+            hub_name,
+            addr: sock,
+        });
+    }
+    Ok(api::success("hub-pair", &prompt))
+}
+
+/// Stub returning error code `"hub"` when compiled without the `hub` feature.
+#[cfg(not(feature = "hub"))]
+unsafe fn hub_pair_start_impl(
+    app_id: *const c_char,
+    address: *const c_char,
+    hub_name: *const c_char,
+) -> Result<String> {
+    let _ = (app_id, address, hub_name);
+    Err(hub_disabled_error())
+}
+
+/// Finish the pending pairing attempt started by `save_relay_hub_pair_start` (`accept != 0`
+/// confirms and stores the pairing key in `HostCreds`; `accept == 0` declines as Back).
+#[cfg(feature = "hub")]
+fn hub_pair_finish_impl(accept: c_int) -> Result<String> {
+    let _host = host()?;
+    let pending = lock(&PENDING_HUB_PAIR).take().ok_or_else(|| {
+        Error::Hub("no pairing is waiting: call save_relay_hub_pair_start first".into())
+    })?;
+    let app_dir = app_hub_dir(&pending.host, &pending.app_id);
+    let creds = HostCreds(pending.host.clone());
+    let peers = crate::hub::HubPeers {
+        hub_dir: &app_dir,
+        store: &creds,
+        app: &pending.app_id,
+    };
+    let accepted = accept != 0;
+    pending
+        .pairing
+        .finish(accepted, &pending.hub_name, &peers)?;
+    Ok(api::success(
+        "hub-pair",
+        &api::HubPairData {
+            app_id: pending.app_id,
+            hub: pending.hub_name,
+            address: pending.addr.to_string(),
+        },
+    ))
+}
+
+/// Stub returning error code `"hub"` when compiled without the `hub` feature.
+#[cfg(not(feature = "hub"))]
+fn hub_pair_finish_impl(accept: c_int) -> Result<String> {
+    let _ = accept;
+    Err(hub_disabled_error())
+}
+
+/// Pull published game files for `app_id` and `HostOs::current()` from a paired home-network hub
+/// into `dest_dir` staged under `state_dir`, sharing the one-download-at-a-time game-files slot.
+#[cfg(feature = "hub")]
+unsafe fn hub_pull_impl(
+    app_id: *const c_char,
+    address: *const c_char,
+    dest_dir: *const c_char,
+    state_dir: *const c_char,
+) -> Result<String> {
+    let (app_id, raw_addr, dest, state) = (
+        text(app_id, "app_id")?,
+        optional_text(address, "address")?,
+        text(dest_dir, "dest_dir")?,
+        text(state_dir, "state_dir")?,
+    );
+    if dest.is_empty() {
+        return Err(Error::Usage("dest_dir must not be empty".into()));
+    }
+    if state.is_empty() {
+        return Err(Error::Usage("state_dir must not be empty".into()));
+    }
+    let explicit_addr = match raw_addr.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(addr_text) => Some(check_hub_socket_addr(addr_text)?),
+        None => None,
+    };
+
+    let (host, _run, stop) = claim_download(Some(app_id))?;
+    gamefiles::manifest::check_app_id(app_id)?;
+    let target = hub_target_os()?;
+    let dest_path = std::path::Path::new(dest);
+    let state_path = std::path::Path::new(state);
+    refuse_host_dir_overlap(&host, dest_path, state_path)?;
+    let protected = protected_saves(&host)?;
+    let device = hub_device_name(&host)?;
+
+    let app_dir = app_hub_dir(&host, app_id);
+    let creds = HostCreds(host.clone());
+    let (resolved_addr, chosen_hub) = match explicit_addr {
+        Some(addr) => (addr, None),
+        None => {
+            let known = crate::hub::read_peers(&app_dir, &creds, app_id)?;
+            let wait_ms = if known.is_empty() {
+                0
+            } else {
+                DEFAULT_HUB_WAIT_MS
+            };
+            let choice = crate::hub::find_paired(&app_dir, &creds, app_id, target, wait_ms)?;
+            (choice.hub_address, Some(choice.hub_name))
+        }
+    };
+
+    let hub_peers = crate::hub::HubPeers {
+        hub_dir: &app_dir,
+        store: &creds,
+        app: app_id,
+    };
+    let route_wire = crate::hub::RouteWire::for_app(app_id);
+    let files_wire = crate::hub::FilesWire::for_app(app_id);
+    let addr_text = resolved_addr.to_string();
+
+    let mut on_progress = |done: u64, total: u64| {
+        if let Some(progress) = lock(&GAME_FILES_PROGRESS).as_mut() {
+            progress.state = State::Running;
+            progress.bytes_done = done;
+            progress.bytes_total = total;
+        }
+    };
+    let mut pull_opts = crate::hub::PullOptions::new(&stop, &mut on_progress);
+    pull_opts.engine.protected = protected;
+    let chunk = GAME_FILES_CHUNK.load(Ordering::SeqCst);
+    if chunk > 0 {
+        pull_opts.engine.chunk = chunk;
+    }
+
+    let (hub_name, outcome_pull) = crate::hub::pull_hub(
+        resolved_addr,
+        &route_wire,
+        &files_wire,
+        &device,
+        target,
+        chosen_hub.as_deref(),
+        &hub_peers,
+        dest_path,
+        state_path,
+        &mut pull_opts,
+    )?;
+    let report = outcome_pull.into_report();
+    *lock(&GAME_FILES_PROGRESS) = Some(report.progress.clone());
+    let state_str = match report.progress.state {
+        State::Cancelled => "cancelled",
+        _ => "complete",
+    };
+    let data = api::HubPullData {
+        app_id: app_id.to_string(),
+        hub: hub_name,
+        address: addr_text,
+        state: state_str.to_string(),
+        build_id: report.build_id,
+        files_done: report.progress.files_done,
+        files_total: report.progress.files_total,
+        bytes_done: report.progress.bytes_done,
+        bytes_total: report.progress.bytes_total,
+        downloaded_files: report.downloaded_files,
+        skipped_files: report.skipped_files,
+        bytes_fetched: report.bytes_fetched,
+    };
+    Ok(api::success("hub-pull", &data))
+}
+
+/// Stub returning error code `"hub"` when compiled without the `hub` feature.
+#[cfg(not(feature = "hub"))]
+unsafe fn hub_pull_impl(
+    app_id: *const c_char,
+    address: *const c_char,
+    dest_dir: *const c_char,
+    state_dir: *const c_char,
+) -> Result<String> {
+    let _ = (app_id, address, dest_dir, state_dir);
+    Err(hub_disabled_error())
+}
+
+/// The version of the home-network hub functions (`HUB_ABI_VERSION`: `1` when built with the `hub`
+/// feature, `0` when built without it). No allocation, no envelope, callable before
+/// `save_relay_init` (#532).
+#[no_mangle]
+pub extern "C" fn save_relay_hub_version() -> c_int {
+    HUB_ABI_VERSION
+}
+
+/// Discover home-network hubs over mDNS serving `app_id` and this platform (`HostOs::current()`),
+/// waiting up to `timeout_ms` milliseconds (#532). When `timeout_ms == 0`, validates `host()` and
+/// `app_id` and returns an empty `hubs` list immediately without starting mDNS. Returns the
+/// `"hub-find"` envelope (`HubFindData`).
+///
+/// # Safety
+/// `app_id` is null (refused) or a NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn save_relay_hub_discover(
+    app_id: *const c_char,
+    timeout_ms: u32,
+) -> *mut c_char {
+    guard("hub-find", || hub_discover_impl(app_id, timeout_ms))
+}
+
+/// Read the remembered paired hub (`hub.json`) and paired peer names (`peers.json`) for `app_id`
+/// under `<data>/save-relay/hub/<app_id>/` without touching mDNS or the network (#532). Returns
+/// the `"hub-paired"` envelope (`HubPairedData`: `app_id`, `hub_name`, `hub_address`, `peers`;
+/// `hub_name` and `hub_address` are `""` when no paired hub is remembered).
+///
+/// # Safety
+/// `app_id` is null (refused) or a NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn save_relay_hub_paired(app_id: *const c_char) -> *mut c_char {
+    guard("hub-paired", || hub_paired_impl(app_id))
+}
+
+/// Start pairing with the home-network hub `hub_name` at `address` (`"<ip>:<port>"`) for `app_id`
+/// (#532): runs the X25519 + commitment key exchange, holds the pending `DevicePairing` attempt in
+/// memory (ending any unanswered earlier attempt as Back first), and returns the `"hub-pair"`
+/// envelope (`HubPairPromptData`: `app_id`, `hub`, `address`, `digits`). Finish the attempt with
+/// `save_relay_hub_pair_finish`.
+///
+/// # Safety
+/// `app_id`, `address`, and `hub_name` must each be null (refused) or a NUL-terminated UTF-8
+/// string.
+#[no_mangle]
+pub unsafe extern "C" fn save_relay_hub_pair_start(
+    app_id: *const c_char,
+    address: *const c_char,
+    hub_name: *const c_char,
+) -> *mut c_char {
+    guard("hub-pair", || {
+        hub_pair_start_impl(app_id, address, hub_name)
+    })
+}
+
+/// Finish the pending pairing attempt started by `save_relay_hub_pair_start` (#532). When
+/// `accept != 0` (Codes match), exchanges confirmation MACs with the hub, stores the 32-byte
+/// pairing key in the host's credential store (`hub/<app_id>/<hub_name>`), records the peer in
+/// `peers.json` and `(hub_name, address)` in `hub.json`, and returns the `"hub-pair"` envelope
+/// (`HubPairData`). When `accept == 0` (Back), sends refusal on the stream, writes nothing, and
+/// returns a `"hub-pair"` error envelope (`code` `"hub"`).
+#[no_mangle]
+pub extern "C" fn save_relay_hub_pair_finish(accept: c_int) -> *mut c_char {
+    guard("hub-pair", || hub_pair_finish_impl(accept))
+}
+
+/// Pull the published game-files build for `app_id` and this platform (`HostOs::current()`) from a
+/// paired home-network hub into `dest_dir` staged resumably under `state_dir` (#534). `address`
+/// may be null or `""` to resolve the paired hub automatically (`find_paired` / `hub.json`), or an
+/// explicit home-network `"<ip>:<port>"`. Shares the one-download-at-a-time game-files slot,
+/// `save_relay_game_files_progress`, and `save_relay_game_files_cancel`. Returns the `"hub-pull"`
+/// envelope (`HubPullData`, with `data.state` set to `"complete"` or `"cancelled"`).
+///
+/// # Safety
+/// `app_id`, `dest_dir`, and `state_dir` must each be null (refused) or a NUL-terminated UTF-8
+/// string; `address` may be null or a NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn save_relay_hub_pull(
+    app_id: *const c_char,
+    address: *const c_char,
+    dest_dir: *const c_char,
+    state_dir: *const c_char,
+) -> *mut c_char {
+    guard("hub-pull", || {
+        hub_pull_impl(app_id, address, dest_dir, state_dir)
+    })
+}
+
 #[cfg(test)]
 mod range_sink_tests {
     use super::*;
@@ -3224,5 +3834,41 @@ mod bridge_prompt_tests {
         assert_eq!(state.requests[7]["can_turn_off"], false);
         assert_eq!(state.requests[8]["why"], "error");
         assert_eq!(state.requests[8]["can_turn_off"], true);
+    }
+}
+
+#[cfg(all(test, feature = "hub"))]
+mod hub_filter_tests {
+    use super::*;
+    use crate::gamefiles::HostOs;
+    use crate::hub::Found;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    /// Verify `filter_discovered_hubs` keeps only hubs advertising the caller's `HostOs` target.
+    #[test]
+    fn filter_discovered_hubs_keeps_only_matching_host_os() {
+        let found = vec![
+            Found {
+                hub: "desktop-only".into(),
+                addr: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)),
+                port: 4100,
+                targets: vec![HostOs::Linux, HostOs::Windows],
+            },
+            Found {
+                hub: "phone-ready".into(),
+                addr: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 11)),
+                port: 4101,
+                targets: vec![HostOs::Linux, HostOs::Android],
+            },
+        ];
+        let android = filter_discovered_hubs(found.clone(), HostOs::Android);
+        assert_eq!(android.len(), 1);
+        assert_eq!(android[0].hub, "phone-ready");
+        assert_eq!(android[0].addr, "192.168.1.11");
+        assert_eq!(android[0].port, 4101);
+        assert_eq!(android[0].targets, vec!["linux", "android"]);
+
+        let ios = filter_discovered_hubs(found, HostOs::Ios);
+        assert!(ios.is_empty());
     }
 }
