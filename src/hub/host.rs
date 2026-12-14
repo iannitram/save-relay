@@ -146,6 +146,7 @@ impl HostConfig {
     }
 }
 
+/// Wraps a `TcpHubStream` in short read slices so a blocked worker notices `stop` within `STOP_POLL`.
 struct StoppableStream<'a> {
     inner: TcpHubStream,
     stop: &'a AtomicBool,
@@ -153,6 +154,7 @@ struct StoppableStream<'a> {
 }
 
 impl<'a> StoppableStream<'a> {
+    /// Capture `inner`'s logical read timeout and install a bounded poll-slice read timeout.
     fn new(mut inner: TcpHubStream, stop: &'a AtomicBool) -> io::Result<Self> {
         let logical_read_timeout = inner.read_timeout()?;
         let slice = Self::poll_slice(logical_read_timeout);
@@ -164,6 +166,7 @@ impl<'a> StoppableStream<'a> {
         })
     }
 
+    /// Choose one read poll slice capped at `STOP_POLL` (and at least 1 ms when `timeout` is zero).
     fn poll_slice(timeout: Option<Duration>) -> Duration {
         match timeout {
             Some(d) if d < STOP_POLL => {
@@ -179,6 +182,7 @@ impl<'a> StoppableStream<'a> {
 }
 
 impl Read for StoppableStream<'_> {
+    /// Read bytes while polling `stop` between short socket timeouts until `logical_read_timeout` elapses.
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
@@ -219,6 +223,7 @@ impl Read for StoppableStream<'_> {
 }
 
 impl Write for StoppableStream<'_> {
+    /// Abort with `ConnectionAborted` if the hub is stopping; otherwise write to the underlying socket.
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if self.stop.load(Ordering::Acquire) {
             return Err(io::Error::new(
@@ -229,42 +234,50 @@ impl Write for StoppableStream<'_> {
         self.inner.write(buf)
     }
 
+    /// Flush buffered bytes on the underlying TCP stream.
     fn flush(&mut self) -> io::Result<()> {
         self.inner.flush()
     }
 }
 
 impl Stream for StoppableStream<'_> {
+    /// Record the caller's logical read timeout while keeping the kernel read slice bounded by `STOP_POLL`.
     fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
         self.logical_read_timeout = timeout;
         let slice = Self::poll_slice(timeout);
         self.inner.set_read_timeout(Some(slice))
     }
 
+    /// Forward the write timeout directly to the underlying TCP stream.
     fn set_write_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
         self.inner.set_write_timeout(timeout)
     }
 
+    /// Return the logical read timeout visible to protocol callers rather than the internal poll slice.
     fn read_timeout(&self) -> io::Result<Option<Duration>> {
         Ok(self.logical_read_timeout)
     }
 
+    /// Return the write timeout configured on the underlying TCP stream.
     fn write_timeout(&self) -> io::Result<Option<Duration>> {
         self.inner.write_timeout()
     }
 
+    /// Switch the stream to bulk-transfer socket timeouts while preserving `STOP_POLL` read slicing.
     fn configure_transfer(&mut self) -> io::Result<()> {
         self.inner.configure_transfer()?;
         self.set_read_timeout(Some(IO_TIMEOUT))
     }
 }
 
+/// Live worker TCP clones tracked so `shutdown` can unblock in-flight sockets immediately.
 struct ActiveStreams {
     stopping: bool,
     next_id: u64,
     streams: HashMap<u64, TcpStream>,
 }
 
+/// State shared between `HubHost`, its accept loop, and per-connection worker threads.
 struct Shared {
     stop: AtomicBool,
     active: AtomicUsize,
@@ -274,12 +287,14 @@ struct Shared {
     pairing: Option<Mutex<PairingSession>>,
 }
 
+/// RAII guard removing a finished connection's socket clone and decrementing `active` on drop.
 struct ConnectionGuard<'a> {
     shared: &'a Shared,
     conn_id: u64,
 }
 
 impl Drop for ConnectionGuard<'_> {
+    /// Unregister this connection's socket handle and decrement the active worker count.
     fn drop(&mut self) {
         if let Ok(mut guard) = self.shared.active_streams.lock() {
             guard.streams.remove(&self.conn_id);
@@ -288,6 +303,7 @@ impl Drop for ConnectionGuard<'_> {
     }
 }
 
+/// Per-connection dispatcher wiring `service::serve` requests to pairing and file-serving handlers.
 struct HostRequestHandler<'a> {
     shared: &'a Shared,
     pair_wire: &'a PairWire,
@@ -298,6 +314,7 @@ struct HostRequestHandler<'a> {
 }
 
 impl RequestHandler for HostRequestHandler<'_> {
+    /// Re-open an expired pairing window when pairing is enabled and run the SPAKE2 pairing handshake.
     fn pair(&mut self, stream: &mut dyn Stream, device: &str, target: HostOs) -> Result<()> {
         if !self.shared.stop.load(Ordering::Acquire) {
             if let Some(pairing) = self.pairing {
@@ -318,6 +335,7 @@ impl RequestHandler for HostRequestHandler<'_> {
         Ok(())
     }
 
+    /// Verify that file serving is enabled for `target` and delegate the stream to `FilesHandler`.
     fn files(&mut self, stream: &mut dyn Stream, peer: &Peer, target: HostOs) -> Result<()> {
         let Some(files) = self.files else {
             return Err(Error::Hub("this hub is not serving files".into()));
@@ -332,6 +350,7 @@ impl RequestHandler for HostRequestHandler<'_> {
     }
 }
 
+/// True when `name` is a valid display name without path separators, `..`, or NUL bytes.
 fn hub_name_ok(name: &str) -> bool {
     name_ok(name)
         && !name.contains('/')
@@ -672,6 +691,7 @@ impl HubHost {
         self.shutdown();
     }
 
+    /// Signal all hub threads to stop, decline any waiting pairing request, shut down active sockets, and join the accept thread.
     fn shutdown(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
         if let Some(pairing) = &self.shared.pairing {
@@ -699,6 +719,7 @@ impl HubHost {
 }
 
 impl Drop for HubHost {
+    /// Ensure the background accept loop, active connections, and mDNS announcement stop cleanly on drop.
     fn drop(&mut self) {
         self.shutdown();
     }

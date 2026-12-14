@@ -289,6 +289,7 @@ class SaveRelaySession : AutoCloseable {
         onDestroy(FINAL_PUSH_TIMEOUT_MS)
     }
 
+    /** Drain queued background/resume tasks on [lifecycleExecutor] in unit tests within [timeoutMs]. */
     internal fun awaitLifecycleIdleForTest(timeoutMs: Long = 3000L): Boolean {
         if (lifecycleExecutor.isShutdown) {
             return lifecycleExecutor.awaitTermination(timeoutMs, TimeUnit.MILLISECONDS)
@@ -302,6 +303,7 @@ class SaveRelaySession : AutoCloseable {
         }
     }
 
+    /** Publish [requestJson] to the active prompt listener and block the worker thread until [answer] or [onDestroy] wakes it. */
     internal fun awaitPromptAnswer(requestJson: String): String? {
         val queue = ArrayBlockingQueue<PromptReply>(1)
         val listener: ((String) -> Unit)?
@@ -333,6 +335,7 @@ class SaveRelaySession : AutoCloseable {
         return if (destroyed) null else reply
     }
 
+    /** Queue [work] onto the single-threaded [lifecycleExecutor] unless [onDestroy] has already run. */
     private fun submitLifecycleWork(
         onComplete: ((String) -> Unit)?,
         work: () -> String,
@@ -351,6 +354,7 @@ class SaveRelaySession : AutoCloseable {
         }
     }
 
+    /** Invoke the host UI [listener] with [requestJson], swallowing UI exceptions so the native worker never aborts. */
     private fun deliverToListener(listener: (String) -> Unit, requestJson: String) {
         try {
             listener(requestJson)
@@ -359,7 +363,9 @@ class SaveRelaySession : AutoCloseable {
         }
     }
 
+    /** Production [SessionBackend] marshalling UTF-8 byte arrays to and from the native JNI session functions. */
     private inner class JniBackend : SessionBackend {
+        /** Encode arguments as UTF-8 bytes and invoke the native before-game session entry point. */
         override fun beforeGame(
             manifestJson: String?,
             savesDir: String?,
@@ -371,6 +377,7 @@ class SaveRelaySession : AutoCloseable {
                 askBridge,
             ).decodeToString()
 
+        /** Encode arguments as UTF-8 bytes and invoke the native bounded after-game push entry point. */
         override fun afterGame(
             manifestJson: String?,
             savesDir: String?,
@@ -382,24 +389,28 @@ class SaveRelaySession : AutoCloseable {
                 timeoutMs,
             ).decodeToString()
 
+        /** Encode arguments as UTF-8 bytes and invoke the native background checkpoint entry point. */
         override fun background(manifestJson: String?, savesDir: String?): String =
             nativeSessionBackground(
                 manifestJson?.encodeToByteArray(),
                 savesDir?.encodeToByteArray(),
             ).decodeToString()
 
+        /** Encode arguments as UTF-8 bytes and invoke the native resume remark/mirror entry point. */
         override fun resume(manifestJson: String?, savesDir: String?): String =
             nativeSessionResume(
                 manifestJson?.encodeToByteArray(),
                 savesDir?.encodeToByteArray(),
             ).decodeToString()
 
+        /** Encode arguments as UTF-8 bytes and invoke the native manual in-game sync entry point. */
         override fun syncNow(manifestJson: String?, savesDir: String?): String =
             nativeSessionSyncNow(
                 manifestJson?.encodeToByteArray(),
                 savesDir?.encodeToByteArray(),
             ).decodeToString()
 
+        /** Encode arguments as UTF-8 bytes and invoke the native non-blocking session status entry point. */
         override fun status(manifestJson: String?, savesDir: String?): String =
             nativeSessionStatus(
                 manifestJson?.encodeToByteArray(),
@@ -407,35 +418,42 @@ class SaveRelaySession : AutoCloseable {
             ).decodeToString()
     }
 
+    /** Boxed nullable reply JSON placed into [ArrayBlockingQueue] (which forbids raw `null` elements). */
     private class PromptReply(val json: String?)
 
+    /** JNI bridge to the native before-game session controller, passing UTF-8 byte arrays and [askBridge]. */
     private external fun nativeSessionBeforeGame(
         manifestJson: ByteArray?,
         savesDir: ByteArray?,
         askBridge: JniSessionAskBridge?,
     ): ByteArray
 
+    /** JNI bridge to the native after-game bounded push controller (`timeoutMs` in milliseconds). */
     private external fun nativeSessionAfterGame(
         manifestJson: ByteArray?,
         savesDir: ByteArray?,
         timeoutMs: Int,
     ): ByteArray
 
+    /** JNI bridge to the native pause/background checkpoint controller. */
     private external fun nativeSessionBackground(
         manifestJson: ByteArray?,
         savesDir: ByteArray?,
     ): ByteArray
 
+    /** JNI bridge to the native foreground resume controller. */
     private external fun nativeSessionResume(
         manifestJson: ByteArray?,
         savesDir: ByteArray?,
     ): ByteArray
 
+    /** JNI bridge to the native in-game `Sync now` controller. */
     private external fun nativeSessionSyncNow(
         manifestJson: ByteArray?,
         savesDir: ByteArray?,
     ): ByteArray
 
+    /** JNI bridge to the native non-blocking session status query. */
     private external fun nativeSessionStatus(
         manifestJson: ByteArray?,
         savesDir: ByteArray?,
@@ -453,6 +471,7 @@ class SaveRelaySession : AutoCloseable {
 
         private const val HEX = "0123456789abcdef"
 
+        /** Escape and double-quote [value] as a standard RFC 8259 JSON string literal without external JSON dependencies. */
         internal fun quoteJsonString(value: String): String {
             val out = StringBuilder(value.length + 2)
             out.append('"')
@@ -481,25 +500,32 @@ class SaveRelaySession : AutoCloseable {
     }
 }
 
+/** Seam over the six native session calls so JVM unit tests can exercise [SaveRelaySession] without loading JNI. */
 internal interface SessionBackend {
+    /** Run the blocking before-game pull/prompt loop and return its JSON envelope. */
     fun beforeGame(
         manifestJson: String?,
         savesDir: String?,
         askBridge: JniSessionAskBridge,
     ): String
 
+    /** Run the bounded quit-time push (`timeoutMs`) and return its JSON envelope. */
     fun afterGame(
         manifestJson: String?,
         savesDir: String?,
         timeoutMs: Int,
     ): String
 
+    /** Run the silent background checkpoint push and return its JSON envelope. */
     fun background(manifestJson: String?, savesDir: String?): String
 
+    /** Re-assert this device's open-elsewhere mark and mirror catch-up on resume, returning its JSON envelope. */
     fun resume(manifestJson: String?, savesDir: String?): String
 
+    /** Run an explicit in-game `Sync now` check/push and return its JSON envelope. */
     fun syncNow(manifestJson: String?, savesDir: String?): String
 
+    /** Read non-blocking local session readiness and last `Sync now` outcome as a JSON envelope. */
     fun status(manifestJson: String?, savesDir: String?): String
 }
 
@@ -509,6 +535,7 @@ internal interface SessionBackend {
  * bytecode name is `"ask"` with descriptor `"([B)[B"`.
  */
 internal class JniSessionAskBridge(private val session: SaveRelaySession) {
+    /** Decode [request] from UTF-8, wipe the input buffer, block for the host answer, and return UTF-8 reply bytes. */
     fun ask(request: ByteArray): ByteArray? {
         val requestJson =
             try {

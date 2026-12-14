@@ -38,6 +38,7 @@ struct HorizonBackend {
 }
 
 impl HorizonBackend {
+    /// Initialize libcurl TLS transport, FSUSER archive access, and the `am:net`/`am:u` install target.
     fn new() -> Self {
         let ua = format!("save-relay-3ds/{}", env!("CARGO_PKG_VERSION"));
         let transport = CurlTransport::new(&ua).ok().map(Arc::new);
@@ -51,14 +52,17 @@ impl HorizonBackend {
 }
 
 impl ConsoleBackend for HorizonBackend {
+    /// Return the wall-clock Unix timestamp provider (`stamp::now`).
     fn clock(&self) -> Clock {
         stamp::now
     }
 
+    /// Block the current thread for `secs` seconds between OAuth device-code polls.
     fn sleep(&self, secs: u64) {
         std::thread::sleep(Duration::from_secs(secs));
     }
 
+    /// Return the shared `CurlTransport` handle, or `Error::Unreachable` if Wi-Fi/TLS failed to start.
     fn transport_for(&self, _cloud: ConsoleCloud) -> save_relay::Result<Arc<dyn Transport>> {
         match &self.transport {
             Some(t) => Ok(t.clone()),
@@ -68,6 +72,7 @@ impl ConsoleBackend for HorizonBackend {
         }
     }
 
+    /// Enumerate SD-installed 3DS application titles with readable save archives (plus skipped titles) and probe default extdata.
     fn list_titles(&self) -> Vec<ConsoleTitleEntry> {
         let now = stamp::now();
         let mut out = Vec::new();
@@ -112,10 +117,12 @@ impl ConsoleBackend for HorizonBackend {
         out
     }
 
+    /// Return the FSUSER save and extdata archive opener (`CtrConsole`).
     fn console(&self) -> &dyn SyncConsole {
         &self.fs_console
     }
 
+    /// Return the console's SD CIA install target (`CtrTarget`), or `Error::Io` if AM failed to initialize.
     fn install_target(&mut self) -> save_relay::Result<&mut dyn InstallTarget> {
         match self.am_target.as_mut() {
             Some(target) => Ok(target),
@@ -154,6 +161,7 @@ fn list_sd_application_titles() -> Vec<u64> {
     ids
 }
 
+/// Select `console`, clear its text buffer, and print each 1-indexed row of `screen`.
 fn draw_console(console: &Console<'_>, screen: &ScreenText) {
     console.select();
     console.clear();
@@ -163,11 +171,13 @@ fn draw_console(console: &Console<'_>, screen: &ScreenText) {
     let _ = std::io::stdout().flush();
 }
 
+/// Render both the 50x30 top text screen and 40x30 bottom text screen.
 fn draw_screens(top: &Console<'_>, bottom: &Console<'_>, screens: &Screens) {
     draw_console(top, &screens.top);
     draw_console(bottom, &screens.bottom);
 }
 
+/// Open the 3DS system software keyboard in masked password mode to collect a Dropbox authorization code.
 fn prompt_auth_code(apt: &Apt, gfx: &Gfx) -> Option<String> {
     let mut keyboard = SoftwareKeyboard::new(Kind::Normal, ButtonConfig::LeftRight);
     keyboard.set_max_text_len(256);
@@ -181,6 +191,7 @@ fn prompt_auth_code(apt: &Apt, gfx: &Gfx) -> Option<String> {
     }
 }
 
+/// Translate newly pressed `ctru` `KeyPad` bits into a single logical `PadButton` action.
 fn map_keys(down: KeyPad) -> Option<PadButton> {
     if down.intersects(KeyPad::UP) {
         Some(PadButton::Up)
