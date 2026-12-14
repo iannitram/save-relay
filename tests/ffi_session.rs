@@ -474,6 +474,7 @@ fn interface_version_stays_one_under_adr_0007() {
 
 #[test]
 fn first_start_sign_in_cancel_and_not_now_and_signed_in_follow_protocol() {
+    let _serial = serial_slots();
     let mem = std::sync::Arc::new(MemoryRemote::new());
     let remote = ControllableRemote::new(mem.clone());
 
@@ -569,6 +570,7 @@ fn first_start_sign_in_cancel_and_not_now_and_signed_in_follow_protocol() {
 
 #[test]
 fn conflict_reasks_on_null_empty_or_invalid_json_until_side_is_picked() {
+    let _serial = serial_slots();
     let mem = std::sync::Arc::new(MemoryRemote::new());
     let remote = ControllableRemote::new(mem.clone());
 
@@ -625,6 +627,7 @@ fn conflict_reasks_on_null_empty_or_invalid_json_until_side_is_picked() {
 
 #[test]
 fn held_game_supports_check_again_and_play_anyway() {
+    let _serial = serial_slots();
     let mem = std::sync::Arc::new(MemoryRemote::new());
     let remote = ControllableRemote::new(mem.clone());
 
@@ -658,6 +661,7 @@ fn held_game_supports_check_again_and_play_anyway() {
 
 #[test]
 fn offline_refuses_turn_off_and_recovers_on_retry_while_sign_in_cancelled_allows_turn_off() {
+    let _serial = serial_slots();
     let mem = std::sync::Arc::new(MemoryRemote::new());
     let remote = ControllableRemote::new(mem.clone());
 
@@ -945,6 +949,7 @@ fn final_push_meeting_busy_behind_checkpoint_leaves_push_waiting_for_next_before
 
 #[test]
 fn null_and_invalid_arguments_return_usage_envelopes_without_panicking() {
+    let _serial = serial_slots();
     let mem = std::sync::Arc::new(MemoryRemote::new());
     let dev = Device::new("null-checks");
     dev.init(mem);

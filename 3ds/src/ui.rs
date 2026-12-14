@@ -263,3 +263,19 @@ pub fn run() {
         gfx.wait_for_vblank();
     }
 }
+
+/// POSIX `fchown` stub missing from devkitARM's `libsysbase` (which provides `fchmod` but not
+/// `fchown`). `craft-atomic` references `std::os::unix::fs::fchown` on Unix-family targets and
+/// falls back cleanly when `fchown` reports `ENOSYS`.
+///
+/// # Safety
+/// Sets thread-local `errno` via `ctru_sys::__errno()`.
+#[no_mangle]
+pub unsafe extern "C" fn fchown(
+    fd: libc::c_int,
+    _owner: libc::uid_t,
+    _group: libc::gid_t,
+) -> libc::c_int {
+    *ctru_sys::__errno() = if fd < 0 { libc::EBADF } else { libc::ENOSYS };
+    -1
+}

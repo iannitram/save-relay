@@ -29,6 +29,11 @@ fn main() {
             }
         });
 
+        // devkitARM's libsysbase omits `fchown`, which Rust's `std::os::unix::fs::fchown`
+        // (referenced by `craft-atomic`) calls. Force GNU ld to retain our ENOSYS shim from
+        // `libsave_relay_3ds.rlib` before scanning `libstd.rlib`.
+        println!("cargo:rustc-link-arg=-Wl,-u,fchown");
+
         // Group the static portlibs, libctru and newlib (`libc`, `libm`) at the end of the linker
         // command line so GNU ld resolves `libcurl.a <-> libmbedtls.a <-> libmbedx509.a <->
         // libmbedcrypto.a / libz.a <-> libctru.a <-> libc.a` regardless of crate archive order.
