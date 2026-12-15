@@ -40,6 +40,27 @@ fn serial() -> MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
+#[test]
+fn exhausted_download_retryable_error_says_how_to_resume_in_text_only() {
+    let _turn = serial();
+    let m = Machine::signed_in(&[("file.bin", b"payload")]);
+    m.gate.left.store(0, Ordering::SeqCst);
+    let text_command = m.with("download", "--retries 0");
+    let (code, text) = m.line(&text_command);
+    assert_eq!(code, 5);
+    assert!(
+        text.ends_with("Run the same command again to continue; what was fetched is kept.\n"),
+        "{text}"
+    );
+
+    let (json_code, json) = m.json(&format!("{text_command} --json"));
+    assert_eq!(json_code, 5);
+    assert_eq!(
+        json["error"]["message"],
+        "the server is unreachable: the line went dead"
+    );
+}
+
 fn clock() -> u64 {
     T0
 }

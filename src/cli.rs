@@ -1781,7 +1781,14 @@ fn print_failure(stdout: &mut dyn Write, json: bool, command: &str, error: &Erro
         };
         let _ = writeln!(stdout, "{line}");
     } else {
-        let _ = writeln!(stdout, "save-relay: {error}");
+        if command == "game-files-download" && error.class() == crate::error::Class::Retryable {
+            let _ = writeln!(
+                stdout,
+                "save-relay: {error}. Run the same command again to continue; what was fetched is kept."
+            );
+        } else {
+            let _ = writeln!(stdout, "save-relay: {error}");
+        }
         if matches!(error, Error::Usage(_)) {
             let _ = writeln!(stdout, "Run `save-relay help` for the commands.");
         }

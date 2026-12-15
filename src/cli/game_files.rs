@@ -990,20 +990,38 @@ pub(super) fn execute(
             // an early Ctrl-C must survive until here. Embedded runs start clean.
             let interrupt = prepare_interrupt();
             let mut shown = Shown::default();
+            let mut run_options = options(
+                *chunk,
+                *retries,
+                legacy_root,
+                expect_build_ids.clone(),
+                expect_abi.clone(),
+                protected,
+            );
+            if !json {
+                let app_id = app_id.clone();
+                run_options.retry_notice = Some(std::sync::Arc::new(
+                    move |attempt, limit, delay, error| {
+                        let reason = match error {
+                            Error::Unreachable(reason) => reason.as_str(),
+                            Error::RateLimited { message, .. } => message.as_str(),
+                            _ => "request failed",
+                        };
+                        let _ = writeln!(
+                            std::io::stderr().lock(),
+                            "{app_id}: no answer from the server ({reason}); trying again in {} s (attempt {attempt} of {limit})",
+                            delay.as_secs()
+                        );
+                    },
+                ));
+            }
             let report = with_source(cx, |source| {
                 engine::run_report(
                     source,
                     app_id,
                     dest,
                     state,
-                    &options(
-                        *chunk,
-                        *retries,
-                        legacy_root,
-                        expect_build_ids.clone(),
-                        expect_abi.clone(),
-                        protected,
-                    ),
+                    &run_options,
                     interrupt,
                     &mut |progress| {
                         if !json {
