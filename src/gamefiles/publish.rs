@@ -1,8 +1,8 @@
 //! `save-relay game-files publish` (#328): put a prepared folder on the service through
-//! `Remote::put_file`, skip the files already there with the same size and SHA-256, and write
+//! `Remote::publish_file`, skip the files already there with the same size and SHA-256, and write
 //! `manifest.json` last so a partial upload is never read as ready. The loop is
 //! provider-neutral: Dropbox (#349), Google Drive (#384) and Nextcloud (#385) bring their own
-//! upload behind `Remote::put_file`, and nothing here names a service.
+//! upload behind `Remote::publish_file`, and nothing here names a service.
 
 use crate::error::{Error, Result};
 use crate::gamefiles::manifest::{self, Manifest, Mode};
@@ -51,12 +51,11 @@ pub struct Published {
 
 /// Publish the files under `folder` that `manifest` lists, in path order, then `manifest.json`
 /// last. `layout` is the host's choice: [`Layout::Standard`] for `game-files/<app-id>/<os>/`, or
-/// the allowlisted [`Layout::Legacy`] root. The layout is validated first, and the paths were
-/// already validated by the scanner (so a refused `user/`, `root/user/` or `root/config.ini`
-/// path never reaches here). An empty file is uploaded as an empty file. A file whose size and
-/// SHA-256 are already recorded, or listed by a published manifest of this exact digest, is
-/// skipped; each uploaded file is hashed as the upload reads it, so a file that changed in
-/// place (same size) fails the publish before the manifest is written.
+/// the allowlisted [`Layout::Legacy`] root. The layout and paths are validated before any
+/// remote call (a caller can edit `Manifest`'s public fields). An empty file is uploaded as an
+/// empty file. A file whose size and SHA-256 are already recorded, or listed by a published
+/// manifest of this exact digest, is skipped. Each upload is hashed while it is read, so a
+/// file that changed in place (same size) fails before the manifest is written.
 pub fn publish(
     remote: &dyn Remote,
     folder: &Path,
@@ -80,6 +79,10 @@ pub fn publish(
         Layout::Legacy { root } => Mode::Legacy { root },
         _ => Mode::Standard,
     };
+    // Use the same validator as the downloader, and bind the record to the exact JSON that
+    // will be published, even when the supplied manifest was parsed from differently spaced JSON.
+    let json = manifest.to_json()?;
+    let manifest = manifest::parse_with(json.as_bytes(), &manifest.app_id, mode)?;
     let root = place.root(&manifest.app_id);
     let manifest_path = place
         .manifest_path(&manifest.app_id)
@@ -101,15 +104,20 @@ pub fn publish(
             }
         }
     }
-    if let Ok((bytes, _)) = remote.get(&manifest_path) {
-        if let Ok(published) = manifest::parse_with(&bytes, &manifest.app_id, mode) {
-            if published.digest == manifest.digest {
-                for entry in published.files {
-                    known.insert(entry.path, (entry.size, entry.sha256));
+    let mut ready = match remote.get(&manifest_path) {
+        Ok((bytes, _)) => {
+            if let Ok(published) = manifest::parse_with(&bytes, &manifest.app_id, mode) {
+                if published.digest == manifest.digest {
+                    for entry in published.files {
+                        known.insert(entry.path, (entry.size, entry.sha256));
+                    }
                 }
             }
+            true
         }
-    }
+        Err(Error::NotFound(_)) => false,
+        Err(error) => return Err(error),
+    };
 
     let mut record = Record {
         manifest_digest: manifest.digest.clone(),
@@ -157,6 +165,15 @@ pub fn publish(
             ));
             continue;
         }
+        // An earlier manifest must stop advertising readiness before any payload is replaced,
+        // including a repair of an unchanged build whose recorded file is missing.
+        if ready {
+            match remote.delete(&manifest_path) {
+                Ok(()) | Err(Error::NotFound(_)) => {}
+                Err(error) => return Err(error),
+            }
+            ready = false;
+        }
         if let Some(parent) = parent_of(&remote_path) {
             if made.insert(parent.to_string()) {
                 ensure_dir(remote, parent)?;
@@ -179,7 +196,7 @@ pub fn publish(
         // Hash the bytes as the upload reads them: a file may have changed in place
         // after the scan (same size).
         let mut reader = HashingReader::new(file);
-        remote.put_file(&remote_path, &mut reader, entry.size, &Precondition::Any)?;
+        remote.publish_file(&remote_path, &mut reader, entry.size)?;
         if reader.finish(entry.size).as_deref() != Some(entry.sha256.as_str()) {
             return Err(Error::Io(format!(
                 "{} changed during publish (sha256 mismatch)",
@@ -197,7 +214,6 @@ pub fn publish(
     }
 
     // Last, so a partial upload is never read as ready.
-    let json = manifest.to_json()?;
     remote.put(&manifest_path, json.as_bytes(), &Precondition::Any)?;
     // Best effort: a leftover record is harmless, its digest no longer matches once the next
     // manifest is published, and it is ignored on an unchanged republish only through the

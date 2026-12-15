@@ -810,8 +810,8 @@ fn with_source<T>(
     service::storing_game_rotation(&opened, cx.creds, || work(opened.source.as_ref()))
 }
 
-/// Run `work` with a `Remote` for the configured service: an upload goes through the same
-/// `put_file` a save sync does. A set-up machine opens its service from the config (a rotated
+/// Run `work` with a `Remote` for the configured service: the publisher uses its checked
+/// `publish_file` helper. A set-up machine opens its service from the config (a rotated
 /// refresh token is stored the moment it is issued); after "turn off save sync" the game-files
 /// record and its own account are used, as the game-file downloads do.
 fn with_publish_remote<T>(cx: &Context, work: impl FnOnce(&dyn Remote) -> Result<T>) -> Result<T> {
