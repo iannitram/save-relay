@@ -224,14 +224,15 @@ fn stop_game(child: &mut Child) -> Result<bool> {
     }
 }
 
-/// Unix termination signals: SIGHUP and SIGTERM (Steam's force exit, a logout, a shutdown). The
-/// first is recorded for the wait loop in `play`; any later one ends `wrap` at once with
-/// `_exit`, which leaves `playing.json` for the next launch to handle.
+/// Unix termination signals: SIGINT (Ctrl-C), SIGHUP and SIGTERM (Steam's force exit, a logout,
+/// a shutdown). The first is recorded for the wait loop in `play`; any later one ends `wrap` at
+/// once with `_exit`, which leaves `playing.json` for the next launch to handle.
 #[cfg(unix)]
 mod signals {
     use std::sync::atomic::{AtomicI32, Ordering};
 
     const SIGHUP: i32 = 1;
+    const SIGINT: i32 = 2;
     const SIGTERM: i32 = 15;
     /// The first signal received; 0 while none has come.
     static FIRST: AtomicI32 = AtomicI32::new(0);
@@ -252,10 +253,10 @@ mod signals {
         }
     }
 
-    /// Route SIGHUP and SIGTERM to `on_signal`.
+    /// Route SIGINT, SIGHUP and SIGTERM to `on_signal`.
     pub fn install() {
         let handler = on_signal as extern "C" fn(i32) as usize;
-        for sig in [SIGHUP, SIGTERM] {
+        for sig in [SIGHUP, SIGINT, SIGTERM] {
             // SAFETY: `handler` is an `extern "C" fn(i32)` that only touches an atomic and `_exit`.
             unsafe {
                 signal(sig, handler);
