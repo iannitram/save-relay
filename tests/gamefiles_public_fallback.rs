@@ -7,6 +7,8 @@ use save_relay::gamefiles::{GameSource, RangeAnswer};
 use save_relay::{Error, Result};
 use std::sync::Mutex;
 
+type ErrorMaker = fn() -> Error;
+
 /// What a scripted source answers to every request.
 #[derive(Clone)]
 enum Script {
@@ -53,7 +55,12 @@ impl GameSource for Scripted {
             Script::Fails(error) => Err(error()),
             Script::Serves => Ok(RangeAnswer {
                 status: 206,
-                content_range: Some(format!("bytes {}-{}/{}", start, start + len - 1, self.total)),
+                content_range: Some(format!(
+                    "bytes {}-{}/{}",
+                    start,
+                    start + len - 1,
+                    self.total
+                )),
                 content_encoding: None,
                 content_type: None,
                 identity: Some(self.identity.to_string()),
@@ -110,7 +117,7 @@ fn a_first_source_that_is_unreachable_is_skipped() {
 
 #[test]
 fn a_revoked_first_source_falls_through_to_the_second() {
-    let cases: [(&str, fn() -> Error); 5] = [
+    let cases: [(&str, ErrorMaker); 5] = [
         ("AuthFailed", auth_failed),
         ("ReauthNeeded", reauth_needed),
         ("NotFound", not_found),
@@ -138,12 +145,18 @@ fn when_both_fail_the_second_error_is_returned() {
     let first = Scripted::fails(auth_failed);
     let second = Scripted::fails(auth_failed);
     let both = MirrorSource::new(&first, &second);
-    assert!(matches!(both.fetch("big.bin", 0, 10), Err(Error::AuthFailed)));
+    assert!(matches!(
+        both.fetch("big.bin", 0, 10),
+        Err(Error::AuthFailed)
+    ));
 
     let first = Scripted::fails(not_found);
     let second = Scripted::fails(server_error);
     let mixed = MirrorSource::new(&first, &second);
-    assert!(matches!(mixed.fetch("big.bin", 0, 10), Err(Error::Server(_))));
+    assert!(matches!(
+        mixed.fetch("big.bin", 0, 10),
+        Err(Error::Server(_))
+    ));
 }
 
 #[test]
@@ -177,7 +190,10 @@ fn fetch_matching_does_not_forward_the_expected_tag() {
         .unwrap();
     // Known limit: the mirror's own identity is not either cloud's, so `If-Match` is lost
     // through a mirror; the engine's final size and SHA-256 check is the guard.
-    assert_eq!(*first.expected_seen.lock().unwrap(), Vec::<Option<String>>::new());
+    assert_eq!(
+        *first.expected_seen.lock().unwrap(),
+        Vec::<Option<String>>::new()
+    );
 }
 
 #[test]
