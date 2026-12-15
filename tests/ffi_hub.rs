@@ -11,36 +11,11 @@ use serde_json::Value;
 #[cfg(feature = "hub")]
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
-use std::sync::{Mutex, Once};
+use std::sync::Mutex;
 
 /// Process-wide FFI tests serialize through `SERIAL` because `HOST`, `PENDING_HUB_PAIR`,
 /// `DOWNLOAD`, and `GAME_FILES_PROGRESS` are process-global slots.
 static SERIAL: Mutex<()> = Mutex::new(());
-
-/// Install a once-per-process panic hook that logs only the integer source line in `tests/ffi_hub.rs`
-/// (never paths, hostnames, addresses, or values) as a CI annotation if an assertion ever panics.
-fn install_line_panic_marker() {
-    static HOOK: Once = Once::new();
-    HOOK.call_once(|| {
-        let previous = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            if let Some(loc) = info.location() {
-                let tag = if loc.file().ends_with("ffi_hub.rs") {
-                    "tests/ffi_hub.rs"
-                } else {
-                    "external"
-                };
-                println!(
-                    "::error file=tests/ffi_hub.rs,line={}::ffi_hub panic at {}:{}",
-                    loc.line(),
-                    tag,
-                    loc.line()
-                );
-            }
-            previous(info);
-        }));
-    });
-}
 
 /// Per-host in-memory credential map passed via `SaveRelayHost.user_data`.
 #[cfg(feature = "hub")]
@@ -158,7 +133,6 @@ fn envelope(pointer: *mut c_char) -> Value {
 /// while `save_relay_interface_version()` remains `1` (ADR 0007).
 #[test]
 fn hub_version_is_callable_before_init_and_matches_feature_gate() {
-    install_line_panic_marker();
     assert_eq!(save_relay_interface_version(), 1);
     let expected = if cfg!(feature = "hub") { 1 } else { 0 };
     assert_eq!(HUB_ABI_VERSION, expected);
@@ -202,7 +176,6 @@ impl Drop for TempDir {
 #[cfg(not(feature = "hub"))]
 #[test]
 fn without_hub_feature_every_hub_call_links_and_answers_code_hub() {
-    install_line_panic_marker();
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = TempDir::new("no-hub");
     let p_str = c(tmp.0.to_str().unwrap());
@@ -292,7 +265,6 @@ mod with_hub {
     impl HostFixture {
         /// Create `home`, `data`, `config` folders under a fresh `TempDir` and call `save_relay_init`.
         fn init(tag: &str) -> Self {
-            install_line_panic_marker();
             let root = TempDir::new(tag);
             let home = root.join("home");
             let data = root.join("data");
@@ -725,12 +697,19 @@ mod with_hub {
         hub.stop();
     }
 
+    /// Mutable flags protected by a single `Mutex` so `StreamGate`'s `Condvar` is always paired
+    /// with one `pthread_mutex_t` on macOS (`pthread_cond_timedwait` rejects mixed mutexes with `EINVAL`).
+    #[derive(Default)]
+    struct GateState {
+        paused: bool,
+        released: bool,
+    }
+
     /// Gate coordinating mid-transfer progress inspection, `busy` slot checks, and cancellation.
     struct StreamGate {
         writes: AtomicUsize,
         pause_at_write: usize,
-        paused: Mutex<bool>,
-        released: Mutex<bool>,
+        state: Mutex<GateState>,
         cv: Condvar,
     }
 
@@ -740,21 +719,20 @@ mod with_hub {
             Self {
                 writes: AtomicUsize::new(0),
                 pause_at_write,
-                paused: Mutex::new(false),
-                released: Mutex::new(false),
+                state: Mutex::new(GateState::default()),
                 cv: Condvar::new(),
             }
         }
 
         /// Wait on the test thread until the server stream reaches the pause point.
         fn wait_until_paused(&self) {
-            let mut paused = self.paused.lock().unwrap();
-            while !*paused {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            while !guard.paused {
                 let (next, timeout) = self
                     .cv
-                    .wait_timeout(paused, Duration::from_secs(20))
-                    .unwrap();
-                paused = next;
+                    .wait_timeout(guard, Duration::from_secs(20))
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = next;
                 assert!(
                     !timeout.timed_out(),
                     "timed out waiting for hub stream to pause"
@@ -764,7 +742,10 @@ mod with_hub {
 
         /// Release the parked server stream.
         fn release(&self) {
-            *self.released.lock().unwrap() = true;
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .released = true;
             self.cv.notify_all();
         }
     }
@@ -805,13 +786,15 @@ mod with_hub {
                     let count = gate.writes.fetch_add(1, Ordering::SeqCst) + 1;
                     if count == gate.pause_at_write {
                         let _ = self.inner.flush();
-                        *gate.paused.lock().unwrap() = true;
+                        let mut guard = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.paused = true;
                         gate.cv.notify_all();
-                        let mut rel = gate.released.lock().unwrap();
-                        while !*rel {
-                            let (next, timeout) =
-                                gate.cv.wait_timeout(rel, Duration::from_secs(20)).unwrap();
-                            rel = next;
+                        while !guard.released {
+                            let (next, timeout) = gate
+                                .cv
+                                .wait_timeout(guard, Duration::from_secs(20))
+                                .unwrap_or_else(|e| e.into_inner());
+                            guard = next;
                             if timeout.timed_out() {
                                 break;
                             }
@@ -891,7 +874,6 @@ mod with_hub {
         publish::publish(&hub_dir, "demo-game", target, &src_dir, Some("v1")).unwrap();
 
         let gate = Arc::new(StreamGate::new(4));
-        let _release_guard = ReleaseGateOnDrop(gate.clone());
         let gate_active = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let handler_hub_dir = hub_dir.clone();
         let handler_gate = gate.clone();
@@ -926,6 +908,7 @@ mod with_hub {
             },
         )
         .unwrap();
+        let _release_guard = ReleaseGateOnDrop(gate.clone());
         let addr_str = hub.address().to_string();
         let app_c = c("demo-game");
         let addr_c = c(&addr_str);
