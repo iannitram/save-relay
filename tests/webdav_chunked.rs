@@ -351,7 +351,9 @@ fn the_publisher_resumes_nextcloud_chunks_and_publishes_the_manifest_last() {
     );
     assert!(matches!(first, Err(Error::Unreachable(_))), "{first:?}");
     assert!(fake.file("game-files/demo/linux/manifest.json").is_none());
-    assert!(fake.file("game-files/demo/linux/files/prepared.bin").is_none());
+    assert!(fake
+        .file("game-files/demo/linux/files/prepared.bin")
+        .is_none());
     fake.state.lock().unwrap().chunk_puts_left = None;
     let before = fake.count("PUT", UPLOADS);
     let done = publish(
@@ -368,7 +370,8 @@ fn the_publisher_resumes_nextcloud_chunks_and_publishes_the_manifest_last() {
     assert_eq!(fake.count("PROPFIND", UPLOADS), 1);
     assert_eq!(fake.count("MOVE", UPLOADS), 1);
     assert_eq!(
-        fake.file("game-files/demo/linux/files/prepared.bin").unwrap(),
+        fake.file("game-files/demo/linux/files/prepared.bin")
+            .unwrap(),
         bytes
     );
     assert_eq!(

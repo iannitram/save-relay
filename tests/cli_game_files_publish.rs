@@ -801,8 +801,15 @@ fn an_interrupted_update_removes_the_old_manifest_and_resumes_before_publishing_
         write_prepared(&prepared, &[("a.bin", b"old-a"), ("b.bin", b"old-b")]);
         let old = Manifest::scan(&prepared, APP, None, None).unwrap();
         let remote = backend.remote();
-        publish(&*remote, &prepared, &old, &Layout::Standard, os(), &mut |_| {})
-            .unwrap_or_else(|error| panic!("{label}: {error}"));
+        publish(
+            &*remote,
+            &prepared,
+            &old,
+            &Layout::Standard,
+            os(),
+            &mut |_| {},
+        )
+        .unwrap_or_else(|error| panic!("{label}: {error}"));
 
         write_prepared(&prepared, &[("a.bin", b"new-a"), ("b.bin", b"new-b")]);
         let new = Manifest::scan(&prepared, APP, None, None).unwrap();
@@ -824,7 +831,10 @@ fn an_interrupted_update_removes_the_old_manifest_and_resumes_before_publishing_
         )
         .unwrap_err();
         assert!(matches!(error, Error::Unreachable(_)), "{label}: {error}");
-        assert!(backend.remote_file(&manifest_path(APP)).is_none(), "{label}");
+        assert!(
+            backend.remote_file(&manifest_path(APP)).is_none(),
+            "{label}"
+        );
 
         let done = publish(
             &*remote,

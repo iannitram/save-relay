@@ -432,7 +432,10 @@ fn publish_revalidates_mutated_payload_paths_before_any_remote_call() {
                 &mut |_| {},
             )
             .unwrap_err();
-            assert!(matches!(error, Error::ManifestInvalid(_)), "{path}: {error}");
+            assert!(
+                matches!(error, Error::ManifestInvalid(_)),
+                "{path}: {error}"
+            );
             assert_eq!(
                 remote.calls(),
                 0,

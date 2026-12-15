@@ -1701,9 +1701,8 @@ impl Remote for Drive {
                 "{path} changed size while it was uploaded"
             )));
         }
-        self.metadata(&uploaded.id, path).map(|file| {
-            guard::make_etag(file.version, file.claim.as_deref().unwrap_or(""))
-        })
+        self.metadata(&uploaded.id, path)
+            .map(|file| guard::make_etag(file.version, file.claim.as_deref().unwrap_or("")))
     }
 
     fn mkcol(&self, dir: &str) -> Result<()> {

@@ -287,7 +287,11 @@ fn publishing_a_small_file_checks_the_session_content_hash_too() {
     backend.mkcol("g").unwrap();
     let bytes = data(23);
     let rev = backend
-        .publish_file("g/prepared.bin", &mut Cursor::new(&bytes), bytes.len() as u64)
+        .publish_file(
+            "g/prepared.bin",
+            &mut Cursor::new(&bytes),
+            bytes.len() as u64,
+        )
         .unwrap();
     assert_eq!(session_requests(&fake, "start"), 1);
     assert_eq!(session_requests(&fake, "finish"), 1);
