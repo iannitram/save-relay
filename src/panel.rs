@@ -391,6 +391,18 @@ pub fn api_call(command: &str, body: &[u8]) -> Result<ApiCall> {
         let Some(value) = fields.get(*name) else {
             continue;
         };
+        if *name == "slot" {
+            let slot = match value {
+                Value::Number(number) => number
+                    .as_u64()
+                    .filter(|slot| (1..=10).contains(slot))
+                    .ok_or_else(|| usage_error("slot must be a whole number from 1 to 10"))?,
+                _ => return Err(usage_error("'slot' has the wrong type")),
+            };
+            argv.push("--slot".to_string());
+            argv.push(slot.to_string());
+            continue;
+        }
         match value {
             Value::Bool(on) if SWITCHES.contains(name) => {
                 if *on {
@@ -814,11 +826,11 @@ fn command_words(command: &str) -> Vec<String> {
 /// The positional fields and the flag fields of each command.
 fn fields_of(command: &str) -> (&'static [&'static str], &'static [&'static str]) {
     match command {
-        "history" => (&["game"], &[]),
-        "status" => (&["game"], &[]),
-        "pull" => (&["game"], &["anyway"]),
-        "restore" => (&["game", "entry"], &[]),
-        "answer" => (&["game", "answer"], &[]),
+        "history" => (&["game"], &["slot"]),
+        "status" => (&["game"], &["slot"]),
+        "pull" => (&["game"], &["anyway", "slot"]),
+        "restore" => (&["game", "entry"], &["slot"]),
+        "answer" => (&["game", "answer"], &["slot"]),
         "steam-games" => (&[], &["refresh"]),
         "install-wrap" => (&["app-ids"], &["remove"]),
         "launch-option" => (&["appid"], &["remove", "current"]),
