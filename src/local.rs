@@ -214,6 +214,52 @@ impl LocalStore {
         &self.dirs
     }
 
+    /// `forget <game>`: remove this machine's local records for one game, leaving the server,
+    /// save files, account-wide config and credentials, caches and other games alone. Returns the
+    /// kind name of each record that existed, in a fixed order; missing entries are not an error.
+    pub fn forget_game(&self, game: &str) -> Result<Vec<String>> {
+        let data = &self.dirs.data;
+        let files = [
+            ("last", data.join("last").join(format!("{game}.json"))),
+            ("game", data.join("games").join(format!("{game}.json"))),
+            ("session", data.join("session").join(format!("{game}.json"))),
+            ("pending", data.join("pending").join(format!("{game}.json"))),
+            ("waiting", data.join("waiting").join(game)),
+            (
+                "push-waiting",
+                data.join("push-waiting").join(format!("{game}.json")),
+            ),
+            (
+                "mark-waiting",
+                data.join("mark-waiting").join(format!("{game}.json")),
+            ),
+            (
+                "drive-claim-evidence",
+                data.join("drive-claim-evidence")
+                    .join(format!("{game}.json")),
+            ),
+            (
+                "manifest",
+                data.join("ffi").join(format!("{game}.manifest.json")),
+            ),
+        ];
+        let mut removed = Vec::new();
+        for (kind, path) in files {
+            match fs::remove_file(&path) {
+                Ok(()) => removed.push(kind.to_string()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let safety = data.join("safety").join(game);
+        match fs::remove_dir_all(&safety) {
+            Ok(()) => removed.push("safety".to_string()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(removed)
+    }
+
     /// `uninstall --forget`: remove this machine's state folders (`AppDirs::config` and
     /// `AppDirs::data`: the config, last-synced records, game records, pending choices, and the
     /// Steam and ludusavi caches) and return the paths that existed, each once. Nothing else is
