@@ -761,7 +761,7 @@ fn failed_tailnet_bind_is_non_fatal_and_hub_still_serves_primary_home_address() 
     let address = listening_lines
         .first()
         .and_then(|line| line.strip_prefix("Hub listening on "))
-        .unwrap_or("127.0.0.1:0")
+        .expect("expected a hub listening line")
         .to_owned();
     assert_eq!(
         listening_lines,
