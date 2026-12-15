@@ -260,6 +260,41 @@ fn a_kept_cursor_carries_on_without_sending_the_start_again() {
 }
 
 #[test]
+fn a_stale_saved_cursor_reconciles_to_the_server_offset_without_restarting() {
+    for saved_offset in [0, 20] {
+        let (backend, fake) = setup();
+        let bytes = data(23);
+        let mut cursor = interrupted(&backend, "g/stale.bin", &bytes, 10);
+        cursor.offset = saved_offset;
+        let (result, seen) = upload(
+            &backend,
+            "g/stale.bin",
+            &bytes,
+            &Precondition::Any,
+            5,
+            Some(cursor),
+        );
+        assert_eq!(result.unwrap().content_hash, hash_of(&bytes));
+        assert_eq!(seen.first().map(|cursor| cursor.offset), Some(10));
+        assert_eq!(session_requests(&fake, "start"), 1);
+        assert_eq!(backend.get("g/stale.bin").unwrap().0, bytes);
+    }
+}
+
+#[test]
+fn publishing_a_small_file_checks_the_session_content_hash_too() {
+    let (backend, fake) = setup();
+    backend.mkcol("g").unwrap();
+    let bytes = data(23);
+    let rev = backend
+        .publish_file("g/prepared.bin", &mut Cursor::new(&bytes), bytes.len() as u64)
+        .unwrap();
+    assert_eq!(session_requests(&fake, "start"), 1);
+    assert_eq!(session_requests(&fake, "finish"), 1);
+    assert_eq!(backend.get("g/prepared.bin").unwrap(), (bytes, rev));
+}
+
+#[test]
 fn a_resumed_upload_of_a_changed_file_is_refused() {
     let (backend, _fake) = setup();
     let before = data(23);

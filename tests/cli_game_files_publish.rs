@@ -91,6 +91,9 @@ impl FakeDav {
     }
 
     fn handle(&self, request: &Request) -> Result<Response> {
+        if request.url.contains("/remote.php/dav/uploads/") {
+            return Ok(Response::new(404, ""));
+        }
         let mut state = self.state.lock().unwrap();
         let raw = request
             .url
@@ -786,6 +789,59 @@ fn an_unchanged_republish_uploads_no_payload_and_only_rewrites_the_manifest() {
         let written = backend.remote_file(&manifest_path(APP)).expect("manifest");
         let parsed = save_relay::gamefiles::manifest::parse(&written, APP).unwrap();
         assert_eq!(parsed.digest, manifest.digest, "{label}");
+    }
+}
+
+#[test]
+fn an_interrupted_update_removes_the_old_manifest_and_resumes_before_publishing_it() {
+    for backend in backends() {
+        let label = backend.label();
+        let env = Env::new();
+        let prepared = env.dir("prepared");
+        write_prepared(&prepared, &[("a.bin", b"old-a"), ("b.bin", b"old-b")]);
+        let old = Manifest::scan(&prepared, APP, None, None).unwrap();
+        let remote = backend.remote();
+        publish(&*remote, &prepared, &old, &Layout::Standard, os(), &mut |_| {})
+            .unwrap_or_else(|error| panic!("{label}: {error}"));
+
+        write_prepared(&prepared, &[("a.bin", b"new-a"), ("b.bin", b"new-b")]);
+        let new = Manifest::scan(&prepared, APP, None, None).unwrap();
+        let failing = Failing::new(&*remote, 2);
+        let error = publish(
+            &failing,
+            &prepared,
+            &new,
+            &Layout::Standard,
+            os(),
+            &mut |line| {
+                if line.starts_with("uploading ") {
+                    assert!(
+                        backend.remote_file(&manifest_path(APP)).is_none(),
+                        "{label}: no ready manifest while replacing payload"
+                    );
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::Unreachable(_)), "{label}: {error}");
+        assert!(backend.remote_file(&manifest_path(APP)).is_none(), "{label}");
+
+        let done = publish(
+            &*remote,
+            &prepared,
+            &new,
+            &Layout::Standard,
+            os(),
+            &mut |_| {},
+        )
+        .unwrap_or_else(|error| panic!("{label}: {error}"));
+        assert_eq!(done.files_skipped, 1, "{label}");
+        assert_eq!(done.files_uploaded, 1, "{label}");
+        assert_eq!(
+            backend.remote_file(&manifest_path(APP)).unwrap(),
+            new.to_json().unwrap().as_bytes(),
+            "{label}"
+        );
     }
 }
 

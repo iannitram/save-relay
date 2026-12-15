@@ -664,6 +664,24 @@ impl Remote for Dropbox {
         }
         Ok(uploaded.rev)
     }
+    fn publish_file(&self, path: &str, source: &mut dyn ReadSeek, len: u64) -> Result<String> {
+        checked(path)?;
+        self.parent(path)?;
+        let uploaded = self.upload_large(
+            path,
+            source,
+            &Precondition::Any,
+            self.upload_chunk,
+            None,
+            &mut |_| {},
+        )?;
+        if uploaded.size != len {
+            return Err(Error::Io(format!(
+                "{path} changed size while it was uploaded"
+            )));
+        }
+        Ok(uploaded.rev)
+    }
     fn put(&self, path: &str, bytes: &[u8], pre: &Precondition) -> Result<String> {
         checked(path)?;
         if path.is_empty() {

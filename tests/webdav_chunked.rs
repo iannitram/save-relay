@@ -4,7 +4,12 @@
 //! one-`PUT` fallback and its size limit, the destination guards, a full account, and a
 //! read-back that does not match. Synthetic bytes only; no game data.
 
+mod support_gamefiles;
+
 use save_relay::creds::Secret;
+use save_relay::gamefiles::manifest::Manifest;
+use save_relay::gamefiles::publish::publish;
+use save_relay::gamefiles::{HostOs, Layout};
 use save_relay::http::{Request, Response, Transport};
 use save_relay::remote::{Precondition, Remote};
 use save_relay::webdav::{Uploaded, WebDav, MIN_CHUNK};
@@ -94,6 +99,12 @@ impl Fake {
             .expect("a files URL")
             .to_string();
         match request.method.as_str() {
+            "MKCOL" => Ok(Response::new(201, "")),
+            "DELETE" => Ok(if state.files.remove(&path).is_some() {
+                Response::new(204, "")
+            } else {
+                Response::new(404, "")
+            }),
             "PROPFIND" => Ok(Self::listing(
                 &format!("/remote.php/dav/files/alex/{path}"),
                 state
@@ -319,6 +330,60 @@ fn a_large_file_goes_up_in_numbered_chunks_and_is_checked() {
     assert_eq!(
         seen,
         [(0, size), (CHUNK, size), (2 * CHUNK, size), (size, size)]
+    );
+}
+
+#[test]
+fn the_publisher_resumes_nextcloud_chunks_and_publishes_the_manifest_last() {
+    let fake = Fake::new(true);
+    let bytes = data(save_relay::webdav::UPLOAD_CHUNK + 12_345);
+    let prepared = support_gamefiles::folder("publish-nextcloud");
+    std::fs::write(prepared.join("prepared.bin"), &bytes).unwrap();
+    let manifest = Manifest::scan(&prepared, "demo", None, None).unwrap();
+    fake.state.lock().unwrap().chunk_puts_left = Some(1);
+    let first = publish(
+        &dav(&fake),
+        &prepared,
+        &manifest,
+        &Layout::Standard,
+        HostOs::Linux,
+        &mut |_| {},
+    );
+    assert!(matches!(first, Err(Error::Unreachable(_))), "{first:?}");
+    assert!(fake.file("game-files/demo/linux/manifest.json").is_none());
+    assert!(fake.file("game-files/demo/linux/files/prepared.bin").is_none());
+    fake.state.lock().unwrap().chunk_puts_left = None;
+    let before = fake.count("PUT", UPLOADS);
+    let done = publish(
+        &dav(&fake),
+        &prepared,
+        &manifest,
+        &Layout::Standard,
+        HostOs::Linux,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(done.files_uploaded, 1);
+    assert_eq!(fake.count("PUT", UPLOADS) - before, 1);
+    assert_eq!(fake.count("PROPFIND", UPLOADS), 1);
+    assert_eq!(fake.count("MOVE", UPLOADS), 1);
+    assert_eq!(
+        fake.file("game-files/demo/linux/files/prepared.bin").unwrap(),
+        bytes
+    );
+    assert_eq!(
+        fake.file("game-files/demo/linux/manifest.json").unwrap(),
+        manifest.to_json().unwrap().as_bytes()
+    );
+    let puts: Vec<String> = fake
+        .log()
+        .into_iter()
+        .filter(|(method, _)| method == "PUT")
+        .map(|(_, url)| url)
+        .collect();
+    assert_eq!(
+        puts.last().unwrap(),
+        &format!("{FILES}game-files/demo/linux/manifest.json")
     );
 }
 

@@ -70,6 +70,12 @@ pub trait Remote {
         let bytes = read_whole(source, len)?;
         self.put(path, &bytes, pre)
     }
+    /// Upload a prepared game payload. The default uses `put_file`; the three services use
+    /// their publisher helpers to check the committed size and content, and Nextcloud uses
+    /// chunked upload v2. Save sync keeps its own `put_file` contract and overwrite guards.
+    fn publish_file(&self, path: &str, source: &mut dyn ReadSeek, len: u64) -> Result<String> {
+        self.put_file(path, source, len, &Precondition::Any)
+    }
     /// Create one folder. Already a folder: `Ok`. Missing parent: `Error::NotFound(parent)`.
     /// A file is there: `Error::Server`.
     fn mkcol(&self, dir: &str) -> Result<()>;
