@@ -26,7 +26,7 @@ use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Monotonic counter keeping scratch directory names distinct within a test binary run.
@@ -176,13 +176,124 @@ fn run_cli(home: &Path, machine: &str, args: &[&str], input: Option<&str>) -> Ou
     child.wait_with_output().unwrap()
 }
 
-/// Allocate an ephemeral loopback TCP port.
-fn free_loopback_port() -> u16 {
+/// Keeps port selection and the bind that follows it from overlapping across parallel tests.
+static PORT_LOCK: Mutex<()> = Mutex::new(());
+
+/// Return a `127.0.0.1:<port>` address from a listener bound to port 0.
+fn ephemeral_loopback_address() -> String {
     TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
         .unwrap()
-        .port()
+        .to_string()
+}
+
+/// True when `message` reports a port taken between selecting it and binding it.
+fn is_port_in_use(message: &str) -> bool {
+    message.contains("Address already in use")
+        || message.contains("Only one usage of each socket address")
+        || message.contains("(os error 48)")
+        || message.contains("(os error 98)")
+        || message.contains("(os error 10048)")
+}
+
+/// A spawned `hub serve` child whose startup lines through `pairing armed` were already read.
+struct ServingHub {
+    address: String,
+    guard: ServeChild,
+    stdin: Option<std::process::ChildStdin>,
+    stdout: BufReader<std::process::ChildStdout>,
+    prefix: Vec<String>,
+}
+
+/// Start `hub serve --pair` on a fresh ephemeral loopback address, retrying if a parallel test
+/// claims the port before the child binds it.
+fn start_hub_serve(
+    home: &Path,
+    machine: &str,
+    pipe_stdin: bool,
+    tailnet_addr: Option<&str>,
+) -> ServingHub {
+    let _lock = PORT_LOCK.lock().unwrap();
+    loop {
+        let address = ephemeral_loopback_address();
+        let mut command = base_command(
+            home,
+            machine,
+            &[
+                "hub",
+                "serve",
+                "--app",
+                "demo-game",
+                "--name",
+                "hub",
+                "--address",
+                &address,
+                "--pair",
+            ],
+        );
+        if let Some(tailnet_addr) = tailnet_addr {
+            command.env("SAVE_RELAY_TEST_TAILNET_ADDR", tailnet_addr);
+        }
+        let mut raw_child = command
+            .stdin(if pipe_stdin {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = if pipe_stdin {
+            Some(raw_child.stdin.take().unwrap())
+        } else {
+            None
+        };
+        let stdout = raw_child.stdout.take().unwrap();
+        let guard = ServeChild::new(raw_child);
+        let mut reader = BufReader::new(stdout);
+        let mut prefix = Vec::new();
+        let mut retry = false;
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).unwrap();
+            if n == 0 {
+                break;
+            }
+            let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_owned();
+            if is_port_in_use(&trimmed) {
+                retry = true;
+            }
+            if trimmed.contains("pairing armed") {
+                return ServingHub {
+                    address,
+                    guard,
+                    stdin,
+                    stdout: reader,
+                    prefix,
+                };
+            }
+            prefix.push(trimmed);
+        }
+        if !retry {
+            panic!("hub serve exited before pairing armed; saw {prefix:?}");
+        }
+        drop(guard);
+    }
+}
+
+/// Bind `bind_listeners` on a fresh ephemeral loopback primary, retrying on a port collision.
+fn bind_listeners_retrying(tailnet: IpAddr) -> (SocketAddr, Vec<TcpListener>) {
+    let _lock = PORT_LOCK.lock().unwrap();
+    loop {
+        let address: SocketAddr = ephemeral_loopback_address().parse().unwrap();
+        match bind_listeners(address, Some(tailnet)) {
+            Ok(listeners) => return (address, listeners),
+            Err(error) if is_port_in_use(&error.to_string()) => continue,
+            Err(error) => panic!("bind_listeners failed: {error}"),
+        }
+    }
 }
 
 /// Check that `line` strictly matches `hub: <addr> <device> <op> sent <n> bytes in <s> s: ok|failed (...)`.
@@ -255,34 +366,12 @@ fn publish_then_serve_pairs_on_y_serves_pull_and_logs_without_pairing_digits() {
         String::from_utf8_lossy(&published.stderr)
     );
 
-    let port = free_loopback_port();
-    let address = format!("127.0.0.1:{port}");
-    let mut raw_child = base_command(
-        &server_home,
-        "server",
-        &[
-            "hub",
-            "serve",
-            "--app",
-            "demo-game",
-            "--name",
-            "hub",
-            "--address",
-            &address,
-            "--pair",
-        ],
-    )
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .spawn()
-    .unwrap();
-    let mut hub_stdin = raw_child.stdin.take().unwrap();
-    let hub_stdout = raw_child.stdout.take().unwrap();
-    let mut guard = ServeChild::new(raw_child);
-
-    let mut reader = BufReader::new(hub_stdout);
-    let mut stdout_lines = Vec::new();
+    let started = start_hub_serve(&server_home, "server", true, None);
+    let address = started.address;
+    let mut guard = started.guard;
+    let mut hub_stdin = started.stdin.expect("hub serve stdin must be piped");
+    let mut reader = started.stdout;
+    let mut stdout_lines = started.prefix;
     let mut next_line = |lines: &mut Vec<String>| -> String {
         let mut line = String::new();
         let n = reader.read_line(&mut line).unwrap();
@@ -292,7 +381,6 @@ fn publish_then_serve_pairs_on_y_serves_pull_and_logs_without_pairing_digits() {
         trimmed
     };
 
-    while !next_line(&mut stdout_lines).contains("pairing armed") {}
     assert!(
         stdout_lines
             .iter()
@@ -484,33 +572,11 @@ fn closed_stdin_on_hub_serve_answers_no_automatically_and_device_is_not_paired()
     let server_home = root.path().join("server");
     let client_home = root.path().join("client");
 
-    let port = free_loopback_port();
-    let address = format!("127.0.0.1:{port}");
-    let mut raw_child = base_command(
-        &server_home,
-        "server",
-        &[
-            "hub",
-            "serve",
-            "--app",
-            "demo-game",
-            "--name",
-            "hub",
-            "--address",
-            &address,
-            "--pair",
-        ],
-    )
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .spawn()
-    .unwrap();
-    let hub_stdout = raw_child.stdout.take().unwrap();
-    let mut guard = ServeChild::new(raw_child);
-
-    let mut reader = BufReader::new(hub_stdout);
-    let mut seen = Vec::new();
+    let started = start_hub_serve(&server_home, "server", false, None);
+    let address = started.address;
+    let mut guard = started.guard;
+    let mut reader = started.stdout;
+    let mut seen = started.prefix;
     let mut next_line = |lines: &mut Vec<String>| -> String {
         let mut line = String::new();
         let n = reader.read_line(&mut line).unwrap();
@@ -519,8 +585,6 @@ fn closed_stdin_on_hub_serve_answers_no_automatically_and_device_is_not_paired()
         lines.push(trimmed.clone());
         trimmed
     };
-
-    while !next_line(&mut seen).contains("pairing armed") {}
 
     let paired = run_cli(
         &client_home,
@@ -677,9 +741,7 @@ fn failed_tailnet_bind_is_non_fatal_and_hub_still_serves_primary_home_address() 
 
     // 1. Library seam (`bind_listeners` + `HubHost::start`): unbindable second address falls back
     //    cleanly to the primary home address.
-    let lib_port = free_loopback_port();
-    let lib_primary: SocketAddr = format!("127.0.0.1:{lib_port}").parse().unwrap();
-    let listeners = bind_listeners(lib_primary, Some(unbindable_tailnet)).unwrap();
+    let (lib_primary, listeners) = bind_listeners_retrying(unbindable_tailnet);
     assert_eq!(listeners.len(), 1);
     let host = HubHost::start(
         listeners,
@@ -723,46 +785,19 @@ fn failed_tailnet_bind_is_non_fatal_and_hub_still_serves_primary_home_address() 
     );
     assert!(pub_out.status.success());
 
-    let port = free_loopback_port();
-    let address = format!("127.0.0.1:{port}");
-    let mut raw_child = base_command(
-        &server_home,
-        "server",
-        &[
-            "hub",
-            "serve",
-            "--app",
-            "demo-game",
-            "--name",
-            "hub",
-            "--address",
-            &address,
-            "--pair",
-        ],
-    )
-    .env("SAVE_RELAY_TEST_TAILNET_ADDR", "100.64.255.254")
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .spawn()
-    .unwrap();
-    let mut hub_stdin = raw_child.stdin.take().unwrap();
-    let hub_stdout = raw_child.stdout.take().unwrap();
-    let mut guard = ServeChild::new(raw_child);
-
-    let mut lines = BufReader::new(hub_stdout).lines();
+    let started = start_hub_serve(&server_home, "server", true, Some("100.64.255.254"));
+    let address = started.address;
+    let mut guard = started.guard;
+    let mut hub_stdin = started.stdin.expect("hub serve stdin must be piped");
+    let listening_lines: Vec<String> = started
+        .prefix
+        .iter()
+        .filter(|line| line.starts_with("Hub listening on "))
+        .cloned()
+        .collect();
+    let mut lines = started.stdout.lines();
     let mut next_line = || lines.next().expect("hub serve exited early").unwrap();
 
-    let mut listening_lines = Vec::new();
-    loop {
-        let line = next_line();
-        if line.starts_with("Hub listening on ") {
-            listening_lines.push(line.clone());
-        }
-        if line.contains("pairing armed") {
-            break;
-        }
-    }
     assert_eq!(
         listening_lines,
         vec![format!("Hub listening on {address}")],
@@ -957,48 +992,58 @@ fn hub_help_lists_all_subcommands_and_serve_validates_flags_json_and_in_process_
     };
     let store = LocalStore::new(AppDirs::from_vars(&vars));
     let creds = MemoryStore::new();
-    let port = free_loopback_port();
-    let args: Vec<String> = [
-        "hub",
-        "serve",
-        "--app",
-        "demo-game",
-        "--name",
-        "hub",
-        "--address",
-        &format!("127.0.0.1:{port}"),
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect();
+    let (code, captured) = {
+        let _lock = PORT_LOCK.lock().unwrap();
+        loop {
+            let address = ephemeral_loopback_address();
+            let args: Vec<String> = [
+                "hub",
+                "serve",
+                "--app",
+                "demo-game",
+                "--name",
+                "hub",
+                "--address",
+                &address,
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect();
 
-    std::thread::scope(|scope| {
-        let stopper = scope.spawn(|| {
-            std::thread::sleep(Duration::from_millis(120));
-            request_interrupt();
-        });
-        let net = Net {
-            transport: Arc::new(NoNetwork),
-            open_browser: &no_browser,
-            clients: ClientSet::shipped(),
-            game_mode: false,
-            clock: || 1_793_476_260,
-        };
-        let mut captured = Vec::new();
-        let code = run_with_net(
-            &args,
-            &mut std::io::empty(),
-            &mut captured,
-            &MemoryRemote::new(),
-            &creds,
-            &store,
-            &vars,
-            1_793_476_260,
-            &net,
-        );
-        stopper.join().unwrap();
-        assert_eq!(code, 0);
-        let text = String::from_utf8(captured).unwrap();
-        assert!(text.contains("Hub listening; pairing off"), "{text}");
-    });
+            let (code, captured) = std::thread::scope(|scope| {
+                let stopper = scope.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(120));
+                    request_interrupt();
+                });
+                let net = Net {
+                    transport: Arc::new(NoNetwork),
+                    open_browser: &no_browser,
+                    clients: ClientSet::shipped(),
+                    game_mode: false,
+                    clock: || 1_793_476_260,
+                };
+                let mut captured = Vec::new();
+                let code = run_with_net(
+                    &args,
+                    &mut std::io::empty(),
+                    &mut captured,
+                    &MemoryRemote::new(),
+                    &creds,
+                    &store,
+                    &vars,
+                    1_793_476_260,
+                    &net,
+                );
+                stopper.join().unwrap();
+                (code, captured)
+            });
+            if code != 0 && is_port_in_use(&String::from_utf8_lossy(&captured)) {
+                continue;
+            }
+            break (code, captured);
+        }
+    };
+    assert_eq!(code, 0);
+    let text = String::from_utf8(captured).unwrap();
+    assert!(text.contains("Hub listening; pairing off"), "{text}");
 }
