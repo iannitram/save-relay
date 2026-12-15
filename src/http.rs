@@ -422,6 +422,9 @@ fn read_answer(
             headers.push((name.clone(), value.to_string()));
         }
     }
+    if trace_on(std::env::var(TRACE_VARIABLE).ok().as_deref()) {
+        eprintln!("{}", trace_line(request, status, &headers));
+    }
     let reading =
         |error: std::io::Error| Error::Unreachable(format!("{host}: reading the answer: {error}"));
     let mut body = Vec::new();
@@ -481,6 +484,107 @@ fn host_of(url: &str) -> &str {
         .or_else(|| url.strip_prefix("http://"))
         .unwrap_or(url);
     rest.split(['/', '?', '#']).next().unwrap_or(rest)
+}
+
+/// The environment variable that opts into the HTTP request trace (#801). When it is set to a
+/// value that is neither empty nor `0`, `read_answer` prints one stderr line per request, so a
+/// failure through a proxy can be read from the requests themselves.
+pub const TRACE_VARIABLE: &str = "SAVE_RELAY_HTTP_TRACE";
+
+/// Whether the trace variable asks for output: true only for a `Some` value that is neither
+/// empty nor exactly `0`. Unset (`None`) is off.
+pub fn trace_on(value: Option<&str>) -> bool {
+    match value {
+        Some(value) => !value.is_empty() && value != "0",
+        None => false,
+    }
+}
+
+/// The path part of `url`: no scheme, host, port, query or fragment. The trace prints this and
+/// never the server, so a request line cannot name the host it went to (#801).
+fn path_of(url: &str) -> &str {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    match rest.find('/') {
+        Some(idx) => {
+            let after = &rest[idx..];
+            let end = after.find(['?', '#']).unwrap_or(after.len());
+            &after[..end]
+        }
+        None => "",
+    }
+}
+
+/// Append one `Name=<value>` pair to `line`, separated by a single space.
+fn push_trace_pair(line: &mut String, name: &str, value: &str) {
+    line.push(' ');
+    line.push_str(name);
+    line.push('=');
+    line.push_str(value);
+}
+
+/// Append a `Name=<value>` pair only when `value` is present.
+fn push_trace_header(line: &mut String, name: &str, value: Option<&str>) {
+    if let Some(value) = value {
+        push_trace_pair(line, name, value);
+    }
+}
+
+/// One line of the opt-in trace (#801): `http-trace`, the method, the URL path only, the status,
+/// then the headers worth reading, each as `Name=<value>`. Request headers come first (`If-Match`,
+/// `If-None-Match`, `Destination` as its path only, `Content-Length`), then response headers
+/// (`ETag`, `Content-Encoding`, `Via`, and every `X-Forwarded-*`). `Authorization`, `Cookie` and
+/// `Set-Cookie` are always `REDACTED`; no other header and no body is ever printed.
+pub fn trace_line(request: &Request, status: u16, response_headers: &[(String, String)]) -> String {
+    let mut line = String::from("http-trace ");
+    line.push_str(&request.method);
+    line.push(' ');
+    line.push_str(path_of(&request.url));
+    line.push(' ');
+    line.push_str(&status.to_string());
+
+    push_trace_header(&mut line, "If-Match", request.header_value("If-Match"));
+    push_trace_header(
+        &mut line,
+        "If-None-Match",
+        request.header_value("If-None-Match"),
+    );
+    if let Some(destination) = request.header_value("Destination") {
+        push_trace_pair(&mut line, "Destination", path_of(destination));
+    }
+    push_trace_header(
+        &mut line,
+        "Content-Length",
+        request.header_value("Content-Length"),
+    );
+
+    push_trace_header(&mut line, "ETag", find(response_headers, "ETag"));
+    push_trace_header(
+        &mut line,
+        "Content-Encoding",
+        find(response_headers, "Content-Encoding"),
+    );
+    push_trace_header(&mut line, "Via", find(response_headers, "Via"));
+    for (name, value) in response_headers {
+        if let Some(prefix) = name.get(..12) {
+            if prefix.eq_ignore_ascii_case("X-Forwarded-") {
+                push_trace_pair(&mut line, name, value);
+            }
+        }
+    }
+
+    if request.header_value("Authorization").is_some() {
+        push_trace_pair(&mut line, "Authorization", "REDACTED");
+    }
+    if request.header_value("Cookie").is_some() {
+        push_trace_pair(&mut line, "Cookie", "REDACTED");
+    }
+    if find(response_headers, "Set-Cookie").is_some() {
+        push_trace_pair(&mut line, "Set-Cookie", "REDACTED");
+    }
+    line
 }
 
 /// `bytes 0-99/1000` as `(0, 99, 1000)`, the parts of the `Content-Range` header the game-file
@@ -556,5 +660,54 @@ mod wipe_tests {
         assert_eq!(HEADER_WIPES.with(|c| c.get()) - before, 2);
         drop(original);
         assert_eq!(HEADER_WIPES.with(|c| c.get()) - before, 4);
+    }
+
+    #[test]
+    fn trace_never_prints_authorization_or_cookie() {
+        let request = Request::new("GET", "https://h.example/files")
+            .header("Authorization", "Basic ZGV2LW1hcmtlci0x")
+            .header("Cookie", "sid=dev-marker-2");
+        let response_headers = vec![("Set-Cookie".to_string(), "s=dev-marker-3".to_string())];
+        let line = trace_line(&request, 200, &response_headers);
+        assert!(!line.contains("ZGV2LW1hcmtlci0x"));
+        assert!(!line.contains("dev-marker-2"));
+        assert!(!line.contains("dev-marker-3"));
+        assert!(line.contains("REDACTED"));
+    }
+
+    #[test]
+    fn trace_line_shows_if_match_and_status() {
+        let request = Request::new(
+            "PUT",
+            "https://h.example:18082/remote.php/dav/files/u/x.json?q=1",
+        )
+        .header("If-Match", "\"abc\"");
+        let response_headers = vec![("ETag".to_string(), "\"def\"".to_string())];
+        let line = trace_line(&request, 412, &response_headers);
+        assert!(line.contains("If-Match=\"abc\""));
+        assert!(line.contains(" 412"));
+        assert!(line.contains("ETag=\"def\""));
+        assert!(line.contains("/remote.php/dav/files/u/x.json"));
+        assert!(!line.contains("h.example"));
+        assert!(!line.contains("18082"));
+        assert!(!line.contains("q=1"));
+    }
+
+    #[test]
+    fn trace_destination_is_a_path_only() {
+        let request = Request::new("MOVE", "https://h.example/old")
+            .header("Destination", "https://h.example/a/b");
+        let response_headers: Vec<(String, String)> = Vec::new();
+        let line = trace_line(&request, 201, &response_headers);
+        assert!(line.contains("Destination=/a/b"));
+        assert!(!line.contains("h.example"));
+    }
+
+    #[test]
+    fn trace_is_off_unless_the_variable_is_set() {
+        assert!(!trace_on(None));
+        assert!(!trace_on(Some("")));
+        assert!(!trace_on(Some("0")));
+        assert!(trace_on(Some("1")));
     }
 }
