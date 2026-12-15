@@ -11,11 +11,36 @@ use serde_json::Value;
 #[cfg(feature = "hub")]
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
-use std::sync::Mutex;
+use std::sync::{Mutex, Once};
 
 /// Process-wide FFI tests serialize through `SERIAL` because `HOST`, `PENDING_HUB_PAIR`,
 /// `DOWNLOAD`, and `GAME_FILES_PROGRESS` are process-global slots.
 static SERIAL: Mutex<()> = Mutex::new(());
+
+/// Install a once-per-process panic hook that logs only the integer source line in `tests/ffi_hub.rs`
+/// (never paths, hostnames, addresses, or values) as a CI annotation if an assertion ever panics.
+fn install_line_panic_marker() {
+    static HOOK: Once = Once::new();
+    HOOK.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if let Some(loc) = info.location() {
+                let tag = if loc.file().ends_with("ffi_hub.rs") {
+                    "tests/ffi_hub.rs"
+                } else {
+                    "external"
+                };
+                println!(
+                    "::error file=tests/ffi_hub.rs,line={}::ffi_hub panic at {}:{}",
+                    loc.line(),
+                    tag,
+                    loc.line()
+                );
+            }
+            previous(info);
+        }));
+    });
+}
 
 /// Per-host in-memory credential map passed via `SaveRelayHost.user_data`.
 #[cfg(feature = "hub")]
@@ -133,6 +158,7 @@ fn envelope(pointer: *mut c_char) -> Value {
 /// while `save_relay_interface_version()` remains `1` (ADR 0007).
 #[test]
 fn hub_version_is_callable_before_init_and_matches_feature_gate() {
+    install_line_panic_marker();
     assert_eq!(save_relay_interface_version(), 1);
     let expected = if cfg!(feature = "hub") { 1 } else { 0 };
     assert_eq!(HUB_ABI_VERSION, expected);
@@ -176,6 +202,7 @@ impl Drop for TempDir {
 #[cfg(not(feature = "hub"))]
 #[test]
 fn without_hub_feature_every_hub_call_links_and_answers_code_hub() {
+    install_line_panic_marker();
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = TempDir::new("no-hub");
     let p_str = c(tmp.0.to_str().unwrap());
@@ -251,18 +278,21 @@ mod with_hub {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Condvar};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
-    /// Initialized FFI host fixture holding its folder `CString`s and `MapCreds` alive.
+    /// Initialized FFI host fixture holding its folder `CString`s and `'static` `MapCreds`
+    /// (`creds` is leaked on purpose like `tests/ffi.rs` because `HOST` and `THREAD_HOST` keep
+    /// `user_data` across tests for the lifetime of the test process).
     struct HostFixture {
         root: TempDir,
-        creds: Box<MapCreds>,
+        creds: &'static MapCreds,
         _c_paths: [CString; 3],
     }
 
     impl HostFixture {
         /// Create `home`, `data`, `config` folders under a fresh `TempDir` and call `save_relay_init`.
         fn init(tag: &str) -> Self {
+            install_line_panic_marker();
             let root = TempDir::new(tag);
             let home = root.join("home");
             let data = root.join("data");
@@ -275,9 +305,9 @@ mod with_hub {
                 c(data.to_str().unwrap()),
                 c(config.to_str().unwrap()),
             ];
-            let creds = Box::new(MapCreds::default());
+            let creds: &'static MapCreds = Box::leak(Box::new(MapCreds::default()));
             let native = SaveRelayHost {
-                user_data: (&*creds as *const MapCreds as *mut MapCreds).cast::<c_void>(),
+                user_data: (creds as *const MapCreds as *mut MapCreds).cast::<c_void>(),
                 home: c_paths[0].as_ptr(),
                 data: c_paths[1].as_ptr(),
                 config: c_paths[2].as_ptr(),
@@ -300,7 +330,7 @@ mod with_hub {
         /// Build a raw `SaveRelayHost` struct pointing at this fixture's paths and credentials.
         fn raw_host(&self) -> SaveRelayHost {
             SaveRelayHost {
-                user_data: (&*self.creds as *const MapCreds as *mut MapCreds).cast::<c_void>(),
+                user_data: (self.creds as *const MapCreds as *mut MapCreds).cast::<c_void>(),
                 home: self._c_paths[0].as_ptr(),
                 data: self._c_paths[1].as_ptr(),
                 config: self._c_paths[2].as_ptr(),
@@ -463,6 +493,10 @@ mod with_hub {
         assert_eq!(started2["ok"], true, "second pair_start failed: {started2}");
         let digits2 = started2["data"]["digits"].as_str().unwrap();
         assert_eq!(digits2.len(), 6);
+        let waiting2 = hub
+            .wait_for_pairing(Duration::from_secs(10))
+            .expect("hub should show waiting device #2");
+        assert_eq!(waiting2.digits, digits2);
 
         // 3. Decline attempt #2 as Back (`accept = 0`): writes nothing to creds, peers.json, or hub.json.
         let declined = envelope(save_relay_hub_pair_finish(0));
@@ -472,6 +506,12 @@ mod with_hub {
         assert!(fx.secret(&hub_account("demo-game", "studio-pc")).is_none());
         assert!(!fx.app_hub_dir("demo-game").join(PEERS_FILE).exists());
         assert!(!fx.app_hub_dir("demo-game").join(HUB_FILE).exists());
+
+        let clear_deadline = Instant::now() + Duration::from_secs(5);
+        while hub.status().waiting.is_some() && Instant::now() < clear_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(hub.status().waiting.is_none());
 
         // 4. Start attempt #3 and confirm on both hub and phone (`accept = 1`).
         let started3 = envelope(unsafe {
@@ -815,6 +855,19 @@ mod with_hub {
         }
     }
 
+    /// Return whether `parts_dir` already holds at least one durable `.json` file checkpoint.
+    fn has_verified_part_checkpoint(parts_dir: &std::path::Path) -> bool {
+        fs::read_dir(parts_dir).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                entry
+                    .path()
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext == "json")
+            })
+        })
+    }
+
     /// Verify `save_relay_hub_pull` shares the game-files download slot (`busy` against concurrent
     /// downloads/cleanup/init), updates `save_relay_game_files_progress` while streaming, honours
     /// `save_relay_game_files_cancel` mid-pull, and resumes from `state_dir` on the next call (#534).
@@ -829,7 +882,7 @@ mod with_hub {
 
         // Two multi-chunk files: file_a (3 * 64 KiB) completes before pause_at_write = 4 (first chunk of file_b).
         let file_a = payload(0x31, CHUNK_SIZE * 3);
-        let file_b = payload(0x57, CHUNK_SIZE * 3);
+        let file_b = payload(0x57, CHUNK_SIZE * 6);
         let total_expected = (file_a.len() + file_b.len()) as u64;
         fs::write(src_dir.join("a_first.pak"), &file_a).unwrap();
         fs::write(src_dir.join("b_second.pak"), &file_b).unwrap();
@@ -905,12 +958,16 @@ mod with_hub {
 
         gate.wait_until_paused();
 
-        // Wait for the client to durable-sync file_a (`F_FULLFSYNC` on macOS) and record progress.
+        // Wait for the client to durable-sync file_a (`F_FULLFSYNC` on macOS), write its verified
+        // `.json` checkpoint under `state_dir/parts`, and record mid-transfer progress.
+        let parts_dir = state_dir.join("parts");
         let mut running_prog = Value::Null;
-        let poll_deadline = std::time::Instant::now() + Duration::from_secs(15);
-        while std::time::Instant::now() < poll_deadline {
+        let poll_deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < poll_deadline {
             let p = envelope(save_relay_game_files_progress());
-            if p["data"]["bytes_done"].as_u64().unwrap_or(0) >= (CHUNK_SIZE * 3) as u64 {
+            if p["data"]["bytes_done"].as_u64().unwrap_or(0) >= (CHUNK_SIZE * 3) as u64
+                && has_verified_part_checkpoint(&parts_dir)
+            {
                 running_prog = p;
                 break;
             }
