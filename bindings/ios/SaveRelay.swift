@@ -742,6 +742,23 @@ public final class SaveRelay {
         }
     }
 
+    /// `gameFilesInstalled` with an explicit `verify` flag (default false, the size-only check).
+    /// When true, every recorded file that passed the size check is also hashed against the
+    /// install record; `verified` is true only when all matched and `changed` names the first
+    /// file whose SHA-256 differs.
+    public func gameFilesInstalledWithVerify(
+        appId: String?, destDir: String?, stateDir: String?, verify: Bool = false
+    ) -> String {
+        withOptionalCString(appId) { appPointer in
+            withOptionalCString(destDir) { destPointer in
+                withOptionalCString(stateDir) { statePointer in
+                    takeString(save_relay_game_files_installed_with_verify(
+                        appPointer, destPointer, statePointer, verify ? 1 : 0))
+                }
+            }
+        }
+    }
+
     /// `gameFilesPlan` for an app whose files sit in a legacy folder (`legacyRoot`, such as
     /// `acnh-universal-game/ios`): the manifest is `<legacyRoot>/manifest.json` and the payload
     /// sits beside it. Read in place; nothing on the service is moved. `legacyRoot` is a plain

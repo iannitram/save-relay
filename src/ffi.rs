@@ -2582,14 +2582,30 @@ pub unsafe extern "C" fn save_relay_game_files_download(
     })
 }
 
+fn installed_game_files(app_id: &str, dest: &str, state: &str, verify: bool) -> Result<String> {
+    // The host must be initialised like every other game-files call, but its folders and
+    // network are not used: the engine reads the two given folders only.
+    let _host = host()?;
+    let dest = std::path::Path::new(dest);
+    let state = std::path::Path::new(state);
+    let installed = if verify {
+        engine::installed_verified(app_id, dest, state)?
+    } else {
+        engine::installed(app_id, dest, state)?
+    };
+    Ok(api::success("game-files-installed", &installed))
+}
+
 /// Whether `app_id` is installed in `dest_dir` with its state in `state_dir`: the envelope
 /// `game-files-installed` whose `data` is the engine's `Installed` (`app_id`, `ready`, `busy`,
-/// the first missing or wrong-size file as `missing`, and the adopt `hint`). Offline: it reads
-/// the state and game folders only and makes no network request. It takes the state lock, so it
-/// may block while it finishes an interrupted update; a download in this process holding the
-/// lock answers `busy` without waiting. Without an interrupted update it checks sizes only and
-/// never a file's contents, so it is safe on a UI thread. This differs from the compatibility
-/// call `save_relay_game_files_status`, which hashes every file and takes an inline manifest.
+/// `verified`, the first missing or wrong-size file as `missing`, the first file whose SHA-256
+/// differs from the record as `changed`, and the adopt `hint`). Offline: it reads the state and
+/// game folders only and makes no network request. It takes the state lock, so it may block
+/// while it finishes an interrupted update; a download in this process holding the lock answers
+/// `busy` without waiting. Without an interrupted update it checks sizes only and never a
+/// file's contents, so it is safe on a UI thread; `verified` is false and `changed` absent.
+/// This differs from the compatibility call `save_relay_game_files_status`, which hashes every
+/// file and takes an inline manifest.
 ///
 /// # Safety
 /// Each pointer is null (refused) or a NUL-terminated string.
@@ -2605,15 +2621,33 @@ pub unsafe extern "C" fn save_relay_game_files_installed(
             text(dest_dir, "dest_dir")?,
             text(state_dir, "state_dir")?,
         );
-        // The host must be initialised like every other game-files call, but its folders and
-        // network are not used: the engine reads the two given folders only.
-        let _host = host()?;
-        let installed = engine::installed(
-            app_id,
-            std::path::Path::new(dest),
-            std::path::Path::new(state),
-        )?;
-        Ok(api::success("game-files-installed", &installed))
+        installed_game_files(app_id, dest, state, false)
+    })
+}
+
+/// `save_relay_game_files_installed` with an explicit `verify` flag (any nonzero value asks for
+/// the hash pass, 0 is the same as the call above): when set, every recorded file that passed
+/// the size check is also hashed and compared with the install record, so `verified` is true
+/// only when every file matched and `changed` names the first file whose SHA-256 differs. Same
+/// envelope, offline rules, lock and `data`. Since version 3, additive (no existing signature
+/// changed).
+///
+/// # Safety
+/// Each pointer is null (refused) or a NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn save_relay_game_files_installed_with_verify(
+    app_id: *const c_char,
+    dest_dir: *const c_char,
+    state_dir: *const c_char,
+    verify: c_int,
+) -> *mut c_char {
+    guard("game-files-installed", || {
+        let (app_id, dest, state) = (
+            text(app_id, "app_id")?,
+            text(dest_dir, "dest_dir")?,
+            text(state_dir, "state_dir")?,
+        );
+        installed_game_files(app_id, dest, state, verify != 0)
     })
 }
 

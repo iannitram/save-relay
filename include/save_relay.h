@@ -337,8 +337,9 @@ char *save_relay_session_status(const char *manifest_json, const char *saves_dir
  * `build_id` or `nx_game_abi` is not one the caller expects is refused (error code
  * "incompatible_game_files", class "fatal") before any range request. Version 3 adds, and
  * changes no signature: save_relay_game_files_installed, an offline check of whether a game is
- * installed (the same data as `save-relay game-files installed`); it may block while it finishes
- * an interrupted update, but without one it reads only file sizes.
+ * installed (the same data as `save-relay game-files installed`), and its additive companion
+ * save_relay_game_files_installed_with_verify, which asks for the hash pass; it may block while
+ * it finishes an interrupted update, but without one the plain call reads only file sizes.
  *
  * SERVICE. The files come from whichever service this device is signed in to or set up for, in
  * its folder: Dropbox's App folder, the Nextcloud account's WebDAV files root, or My Drive under
@@ -501,16 +502,27 @@ char *save_relay_game_files_download(const char *app_id, const char *dest_dir,
                                      const char *state_dir);
 
 /* Whether `app_id` is installed in `dest_dir` with its state in `state_dir`. Offline: it reads
- * those two folders only and makes no network request. data: app_id, ready, busy, missing (the
- * first recorded file missing or the wrong size, when one is) and hint (when there is one; a
+ * those two folders only and makes no network request. data: app_id, ready, busy, verified
+ * (true only when the hash pass ran and every file matched), missing (the first recorded file
+ * missing or the wrong size, when one is), changed (the first recorded file whose SHA-256
+ * differs from the record, when the hash pass ran and found one) and hint (when there is one; a
  * missing record points at one complete run to adopt the files). It takes the state lock, so it
  * may block while it finishes an interrupted update, and a download in this process holding the
  * lock answers busy without waiting. Without an interrupted update it checks file sizes only
- * (never a file's contents), so it is safe on a UI thread. This differs from the compatibility
- * call save_relay_game_files_status below, which hashes every file against an inline manifest.
+ * (never a file's contents), so it is safe on a UI thread; verified is false, changed is absent
+ * and ready says sizes were checked. This differs from the compatibility call
+ * save_relay_game_files_status below, which hashes every file against an inline manifest.
  * Since version 3 (#502). */
 char *save_relay_game_files_installed(const char *app_id, const char *dest_dir,
                                       const char *state_dir);
+
+/* save_relay_game_files_installed with an explicit `verify` flag: 0 asks for the same size-only
+ * check, nonzero also hashes every recorded file that passed the size check (SHA-256, streamed,
+ * never through a link) and compares it with installed.json; verified is true only when every
+ * file matched and changed names the first file whose SHA-256 differs. Same envelope, offline
+ * rules and lock. Additive in version 3 (no existing signature changed). */
+char *save_relay_game_files_installed_with_verify(const char *app_id, const char *dest_dir,
+                                                  const char *state_dir, int verify);
 
 /* data: the latest progress of the running or last download (state, app_id, files_done,
  * files_total, bytes_done, bytes_total, current), or null before any. Cheap; poll it twice a
