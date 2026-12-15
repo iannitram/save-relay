@@ -483,6 +483,73 @@ fn host_of(url: &str) -> &str {
     rest.split(['/', '?', '#']).next().unwrap_or(rest)
 }
 
+/// The wait a `Retry-After` header asks for, in seconds: either a non-empty all-digit delta
+/// (as `u64`), or an IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) as the seconds from
+/// `now_unix` (zero at or before it). Anything else is `None`.
+pub fn retry_after_seconds(value: &str, now_unix: u64) -> Option<u64> {
+    let value = value.trim_matches(|ch: char| ch.is_ascii_whitespace());
+    if value.is_empty() {
+        return None;
+    }
+    if value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return value.parse::<u64>().ok();
+    }
+    if !value.is_ascii() || value.len() != 29 {
+        return None;
+    }
+    let bytes = value.as_bytes();
+    let day_names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    if !day_names.contains(&&value[0..3]) || bytes[3] != b',' || bytes[4] != b' ' {
+        return None;
+    }
+    if bytes[7] != b' ' || bytes[11] != b' ' || bytes[16] != b' ' || bytes[25] != b' ' {
+        return None;
+    }
+    if bytes[19] != b':' || bytes[22] != b':' || &value[26..29] != "GMT" {
+        return None;
+    }
+    let digits = |text: &str| -> Option<u32> {
+        if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        text.parse().ok()
+    };
+    let months = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let month = months.iter().position(|name| *name == &value[8..11])? as u32 + 1;
+    let day = digits(&value[5..7])?;
+    let year = digits(&value[12..16])?;
+    let hour = digits(&value[17..19])?;
+    let minute = digits(&value[20..22])?;
+    let second = digits(&value[23..25])?;
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ if leap => 29,
+        _ => 28,
+    };
+    if !(1..=max_day).contains(&day) || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let y = year as i64 - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = if month > 2 {
+        i64::from(month) - 3
+    } else {
+        i64::from(month) + 9
+    };
+    let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    let seconds =
+        days * 86400 + i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second);
+    let seconds = seconds.max(0) as u64;
+    Some(seconds.saturating_sub(now_unix))
+}
+
 /// `bytes 0-99/1000` as `(0, 99, 1000)`, the parts of the `Content-Range` header the game-file
 /// installer checks (docs/assets.md). The unit must be `bytes` (one space, case-sensitive) and
 /// the rest is split once at `/` and once at `-`; each of the first, last and total numbers is

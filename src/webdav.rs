@@ -648,9 +648,10 @@ pub fn strong_etag(value: Option<&str>) -> Option<String> {
 impl WebDav {
     /// A game-file GET: `Accept-Encoding: identity`, the answer bounded to `max` bytes, with
     /// `extra` headers. 401/403 is `AuthFailed`, 404 is `NotFound(path)`, 412 is
-    /// `RemoteRevised`, 429 and 5xx are `Server("webdav <status>")` (retryable), and a body
-    /// past `max` is `over_bound`'s `RangeUnsupported`. Any other status is returned for the
-    /// caller to judge. No response text reaches an error.
+    /// `RemoteRevised`, 429 and 5xx are `RateLimited("webdav <status>")` when a `Retry-After`
+    /// parses, else `Server("webdav <status>")` (retryable), and a body past `max` is
+    /// `over_bound`'s `RangeUnsupported`. Any other status is returned for the caller to
+    /// judge. No response text reaches an error.
     fn game_get(
         &self,
         path: &str,
@@ -674,7 +675,19 @@ impl WebDav {
             412 => Err(Error::RemoteRevised(format!(
                 "{path} has another ETag on the server now"
             ))),
-            status @ (429 | 500..=599) => Err(Error::Server(format!("webdav {status}"))),
+            status @ (429 | 500..=599) => {
+                let message = format!("webdav {status}");
+                match response
+                    .header_value("Retry-After")
+                    .and_then(|value| crate::http::retry_after_seconds(value, crate::stamp::now()))
+                {
+                    Some(seconds) => Err(Error::RateLimited {
+                        message,
+                        retry_after_secs: Some(seconds),
+                    }),
+                    None => Err(Error::Server(message)),
+                }
+            }
             _ => Ok(response),
         }
     }
