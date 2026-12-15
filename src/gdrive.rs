@@ -513,10 +513,9 @@ impl Drive {
                         format!("drive: HTTP {}", response.status)
                     };
                     return Err(
-                        match response
-                            .header_value("Retry-After")
-                            .and_then(|value| value.trim().parse::<u64>().ok())
-                        {
+                        match response.header_value("Retry-After").and_then(|value| {
+                            crate::http::retry_after_seconds(value, crate::stamp::now())
+                        }) {
                             Some(seconds) => Error::RateLimited {
                                 message,
                                 retry_after_secs: Some(seconds),
@@ -527,7 +526,7 @@ impl Drive {
                 }
                 let seconds = response
                     .header_value("Retry-After")
-                    .and_then(|value| value.parse::<u64>().ok())
+                    .and_then(|value| crate::http::retry_after_seconds(value, crate::stamp::now()))
                     .unwrap_or(1 << retries)
                     .min(60);
                 (self.wait)(seconds);
