@@ -135,6 +135,46 @@ Under the same direct-to-service route (ADR 0005), the console app installs a pu
   - Refresh tokens, access tokens, PKCE verifiers, device codes, typed authorization codes, and raw save or game-file bytes never appear on screen, in logs, or in error strings (locked by `3ds/tests/app.rs`).
 - **Not run on real hardware:** `3ds/src/app.rs` and `3ds/src/ui.rs` are host-tested (`cargo test --manifest-path 3ds/Cargo.toml app`) and CI-compiled (`threeds-console`) only, and **have not been run on a real 3DS console.**
 
+## TLS proof
+
+**Status: not yet device-verified.** `save-relay-tls-proof.3dsx` (`3ds/src/tls_proof.rs`, `3ds/src/bin/tls_proof.rs`, #623) is compiled in CI (`threeds-console`) and host-tested against local good, wrong-host, expired, and untrusted TLS certificates (`cargo test --manifest-path 3ds/Cargo.toml tls_proof`), and has **not** yet been run on a real Nintendo 3DS or New 3DS XL.
+
+Before using any cloud sign-in or save sync on real hardware (#341), the proof app exercises `CurlTransport` (`CURLOPT_SSL_VERIFYPEER = 1`, `CURLOPT_SSL_VERIFYHOST = 2`, TLS 1.2 floor, bundled `romfs:/cacert.pem`, zero credentials sent) against three live HTTPS endpoints:
+
+- `dropbox-api`: unauthenticated `POST https://api.dropboxapi.com/2/check/user` — must complete a verified TLS 1.2+ handshake and return an HTTP status code (such as `400` or `401`) along with the negotiated TLS version and server leaf certificate subject.
+- `wrong-host`: `GET https://wrong.host.badssl.com/` — must be refused by TLS host-name verification.
+- `expired-cert`: `GET https://expired.badssl.com/` — must be refused by TLS certificate expiry verification.
+
+### Owner run steps
+
+1. Download the `save-relay-tls-proof` artifact (`save-relay-tls-proof.3dsx`) from a green `check.yml` (`threeds-console`) run and check its SHA-256 against the hash printed in the job log.
+2. Power the New 3DS XL off, take out the SD card, and copy `save-relay-tls-proof.3dsx` to `3ds/save-relay-tls-proof/save-relay-tls-proof.3dsx` on the SD card (create the folders if they are missing). Put the SD card back in.
+3. Power the console on with Wi-Fi enabled and connected to the internet, open the Homebrew Launcher, and start `save-relay-tls-proof`.
+4. Wait a few seconds while the three checks run. Read the result on the top screen, then press `START` to exit cleanly to the Homebrew Launcher.
+5. Power the console off, open `save-relay-tls-proof.txt` from the root of the SD card (`sdmc:/save-relay-tls-proof.txt`), and paste its exact lines into [#341](https://github.com/iannitram/save-relay/issues/341) and [#623](https://github.com/iannitram/save-relay/issues/623) along with the console model, system version, custom firmware version, and Homebrew Launcher version (do not include any tokens, account details, or save files — the proof file itself never writes any token or secret).
+
+### Pass and fail lines
+
+All three checks passing (`dropbox-api` connected over verified TLS 1.2+ and both `badssl.com` certificates refused by TLS verification) produces:
+
+```text
+save-relay 3DS TLS proof (#623)
+dropbox-api: PASS (TLSv1.2, subject: <certificate subject>, HTTP <status>)
+wrong-host: PASS (refused: <libcurl TLS verification error>)
+expired-cert: PASS (refused: <libcurl TLS verification error>)
+RESULT: PASS
+```
+
+(`TLSv1.3` on `dropbox-api` also passes.)
+
+Any check failing — `dropbox-api: FAIL (...)`, `wrong-host: FAIL (accepted wrong host! ...)`, `expired-cert: FAIL (accepted expired certificate! ...)`, or `FAIL (not a TLS refusal: ...)` when Wi-Fi or DNS failed before TLS verification — ends with:
+
+```text
+RESULT: FAIL
+```
+
+If `RESULT: FAIL` persists on the console with working Wi-Fi and an accurate console clock, stop and report the output on #341 before deciding on the paired bridge fallback (#319).
+
 ## When devkitPro is down
 
 The `threeds-console` job takes the 3ds-curl, 3ds-mbedtls and 3ds-zlib portlibs from the Actions cache (key `dkp-portlibs-<image tag>-3ds-curl-3ds-mbedtls-3ds-zlib-v1`) and only syncs from `pkg.devkitpro.org` on a cache miss (#764; the server has answered 403 to GitHub's runners). A miss logs a warning, makes four attempts at the sync and then fails the job with an error naming this section: a missing cache never skips the build or builds without the portlibs. A successful sync saves the cache for the next run. Caches made on `main` are readable from pull requests, so the first run of the job on `main` after a key change seeds it. If a miss meets an outage: wait and re-run the job (the PM's train re-runs it), or, to bypass the server for good, copy `/opt/devkitpro/portlibs` from a good run into a release asset and restore from it. The image tag (`container.image` and `DEVKITARM_IMAGE`), the package list (`PORTLIBS`) and the cache key (`PORTLIBS_KEY`) are in `check.yml`; a step fails the job if the container image, `DEVKITARM_IMAGE` and the key's image part or package part disagree, so change them together. Bump the number in the key's `-v<n>` suffix to force a rebuild of the cache. The cache is saved only after the presence check, so an install that left files missing is never cached.

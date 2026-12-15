@@ -95,8 +95,11 @@ jobs:
       - run: cargo test --no-default-features --features ffi
       # The home-network hub (#433): its own feature, so its lint and tests run here too.
       - run: cargo clippy --all-targets --features hub -- -D warnings
+      - run: cargo clippy --all-targets --features ffi,hub -- -D warnings
       - run: 'cargo test --features hub --lib hub::'
-      - run: cargo test --features hub --test hub_channel --test hub_discover --test hub_home_network --test hub_pair --test hub_pair_followups --test hub_publish --test hub_peers --test hub_service --test cli_hub
+      - run: cargo test --features hub --test hub_channel --test hub_discover --test hub_home_network --test hub_pair --test hub_pair_followups --test hub_publish --test hub_peers --test hub_service --test cli_hub --test cli_hub_serve --test docs_hub
+      - run: cargo test --features ffi,hub --test ffi_hub
+      - run: cargo test --no-default-features --features ffi,hub --test ffi_hub
       # Every hub test file must be named in the step above (or in a later PR's list): this
       # fails on an unlisted one, so a new tests/hub_*.rs or tests/cli_hub*.rs cannot go unrun.
       - name: Every hub test file is run
@@ -177,6 +180,7 @@ jobs:
           key: msrv
       - run: cargo check --locked --all-targets --features ffi
       - run: cargo check --locked --all-targets --no-default-features --features ffi
+      - run: cargo check --locked --all-targets --no-default-features --features ffi,hub
 
   bindings:
     # The platform wrappers (#254): the Kotlin `SaveRelay` over its JNI shim on Android, and the
@@ -209,8 +213,11 @@ jobs:
       - name: Check the wrappers against the header (every function, every struct field and layout)
         # Checks src/ffi.rs (including compiled repr(C) struct size, alignment and field offsets),
         # include/save_relay.h, the JNI shim, SaveRelay.kt and SaveRelay.swift before the platform
-        # compilers run.
-        run: cargo test --locked --no-default-features --features ffi --test ffi_header --test ffi_bindings
+        # compilers run, both without and with the `hub` feature (#532, #534, #535).
+        run: |
+          set -euo pipefail
+          cargo test --locked --no-default-features --features ffi --test ffi_header --test ffi_bindings
+          cargo test --locked --no-default-features --features ffi,hub --test ffi_header --test ffi_bindings
       - name: Build the Rust library (Android)
         if: matrix.name == 'android'
         run: |
@@ -309,6 +316,33 @@ jobs:
             bindings/android/src/test/kotlin/org/saverelay/JsonStringArrayTest.kt \
             -include-runtime -d build/bindings/json-string-array-test.jar
           "$JAVA_HOME_17_X64/bin/java" -cp build/bindings/json-string-array-test.jar org.saverelay.JsonStringArrayTestKt
+      - name: Run the Kotlin session wrapper test (JVM)
+        if: matrix.name == 'android'
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          "$RUNNER_TEMP/kotlin/kotlinc/bin/kotlinc" \
+            bindings/android/src/main/kotlin/org/saverelay/SaveRelay.kt \
+            bindings/android/src/main/kotlin/org/saverelay/SaveRelayHost.kt \
+            bindings/android/src/main/kotlin/org/saverelay/SaveRelayLibrary.kt \
+            bindings/android/src/main/kotlin/org/saverelay/SaveRelaySession.kt \
+            bindings/android/src/test/kotlin/org/saverelay/SaveRelaySessionTest.kt \
+            -include-runtime -d build/bindings/save-relay-session-test.jar
+          "$JAVA_HOME_17_X64/bin/java" -cp build/bindings/save-relay-session-test.jar org.saverelay.SaveRelaySessionTestKt
+      - name: Run the Kotlin hub multicast-lock test (JVM)
+        # #535: MulticastLockProvider and discoverWithMulticastLock are pure Kotlin so a fake lock
+        # proves non-reference-counted acquire-before-discover and release-in-finally without android.jar.
+        if: matrix.name == 'android'
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          "$RUNNER_TEMP/kotlin/kotlinc/bin/kotlinc" \
+            bindings/android/src/main/kotlin/org/saverelay/SaveRelay.kt \
+            bindings/android/src/main/kotlin/org/saverelay/SaveRelayHost.kt \
+            bindings/android/src/main/kotlin/org/saverelay/SaveRelayLibrary.kt \
+            bindings/android/src/test/kotlin/org/saverelay/HubMulticastLockTest.kt \
+            -include-runtime -d build/bindings/hub-multicast-lock-test.jar
+          "$JAVA_HOME_17_X64/bin/java" -cp build/bindings/hub-multicast-lock-test.jar org.saverelay.HubMulticastLockTestKt
       - name: Build the debug harness APK (Android)
         # #484: the Gradle-free harness in bindings/android/example. It builds the release .aar
         # (the way release.yml's `android` job does) and then the APK with the same pinned kotlinc
@@ -391,8 +425,9 @@ jobs:
       - run: cargo clippy --locked --manifest-path 3ds/Cargo.toml --all-targets -- -D warnings
       - run: cargo test --locked --manifest-path 3ds/Cargo.toml
 
-  # Console build only (#341): a CI artifact, never a release asset in 1.0, and nothing here has
-  # been run on a real console. The Cloudpoint-derived `libz-sys` stand-in (`3ds/patches/libz-sys`,
+  # Console builds (#341, #623, #667): builds both `save-relay-3ds.3dsx` (also packed as a release
+  # asset in `release.yml`, #667) and `save-relay-tls-proof.3dsx` (a CI artifact only for the
+  # owner's TLS proof on the console, #623). Neither has been run on a real console yet. The Cloudpoint-derived `libz-sys` stand-in (`3ds/patches/libz-sys`,
   # which links devkitPro's zlib) is applied only by this job's `--config` below, not wired into
   # `3ds/Cargo.toml`, because it breaks host builds; its pins (image tag, nightly, cargo-3ds) are
   # raised by hand here and in `3ds/README.md`; Dependabot does not track them.
@@ -472,15 +507,27 @@ jobs:
         run: cargo install cargo-3ds --version "$CARGO_3DS_VERSION" --locked
       - name: Check the CA bundle is not older than a year
         run: python3 3ds/check_cacert.py
-      - name: Build the console app
+      - name: Build the console app and the TLS proof app
         working-directory: 3ds
-        run: cargo 3ds build --release --config 'patch.crates-io.libz-sys.path="patches/libz-sys"'
-      - name: Hash the artifact
-        run: sha256sum 3ds/target/armv6k-nintendo-3ds/release/save-relay-3ds.3dsx
+        run: |
+          set -euo pipefail
+          cargo 3ds build --release --bin save-relay-3ds --config 'patch.crates-io.libz-sys.path="patches/libz-sys"'
+          cargo 3ds build --release --bin save-relay-tls-proof --config 'patch.crates-io.libz-sys.path="patches/libz-sys"'
+      - name: Hash the artifacts
+        run: |
+          sha256sum \
+            3ds/target/armv6k-nintendo-3ds/release/save-relay-3ds.3dsx \
+            3ds/target/armv6k-nintendo-3ds/release/save-relay-tls-proof.3dsx
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: save-relay-3ds
           path: 3ds/target/armv6k-nintendo-3ds/release/save-relay-3ds.3dsx
+          retention-days: 14
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: save-relay-tls-proof
+          path: 3ds/target/armv6k-nintendo-3ds/release/save-relay-tls-proof.3dsx
           retention-days: 14
           if-no-files-found: error
 

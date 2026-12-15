@@ -73,13 +73,28 @@ const SWIFT_SESSION_EXEMPTIONS: &[&str] = &[
     "save_relay_session_sync_now",
 ];
 
+/// Phone home-network hub C exports (#532, #534, #535): wrapped on Android by `SaveRelay.kt`,
+/// `HubMulticastLock.kt`, and `save_relay_jni.c`; ACNH has no iOS hub client and Swift hub calls
+/// are not planned.
+const SWIFT_HUB_EXEMPTIONS: &[&str] = &[
+    "save_relay_hub_discover",
+    "save_relay_hub_pair_finish",
+    "save_relay_hub_pair_start",
+    "save_relay_hub_paired",
+    "save_relay_hub_pull",
+    "save_relay_hub_version",
+];
+
 #[test]
 fn every_exported_function_is_called_by_the_jni_shim_and_the_swift_wrapper() {
     let jni = read("bindings/android/src/main/cpp/save_relay_jni.c");
     let swift = read("bindings/ios/SaveRelay.swift");
     let names = header_functions();
     assert!(names.len() >= 25, "{names:?}");
-    for exempted in SWIFT_SESSION_EXEMPTIONS {
+    for exempted in SWIFT_SESSION_EXEMPTIONS
+        .iter()
+        .chain(SWIFT_HUB_EXEMPTIONS.iter())
+    {
         assert!(
             names.iter().any(|n| n == exempted),
             "stale Swift exemption {exempted}"
@@ -89,7 +104,9 @@ fn every_exported_function_is_called_by_the_jni_shim_and_the_swift_wrapper() {
     for name in &names {
         let call = format!("{name}(");
         assert!(jni.contains(&call), "save_relay_jni.c never calls {name}");
-        if SWIFT_SESSION_EXEMPTIONS.contains(&name.as_str()) {
+        if SWIFT_SESSION_EXEMPTIONS.contains(&name.as_str())
+            || SWIFT_HUB_EXEMPTIONS.contains(&name.as_str())
+        {
             continue;
         }
         assert!(swift.contains(&call), "SaveRelay.swift never calls {name}");
@@ -545,6 +562,13 @@ fn every_exported_function_has_a_native_a_kotlin_wrapper_and_a_swift_wrapper() {
             kotlin_body.contains(&format!("{native}(")),
             "Kotlin {method} never calls {native} for {name}"
         );
+        if wrapped.starts_with("hub_") {
+            assert!(
+                SWIFT_HUB_EXEMPTIONS.contains(&name.as_str()),
+                "unexpected hub export {name} missing from SWIFT_HUB_EXEMPTIONS"
+            );
+            continue;
+        }
         // A wrapper that needs no instance (the C call works before `init`) is a `static func`.
         let swift_marker = if wrapped == "interface_version" {
             format!("public static func {swift_method}(")
@@ -870,6 +894,77 @@ fn the_jni_shim_uses_standard_utf8_byte_arrays_and_wipes_buffers_before_free() {
         assert!(
             kt.contains("encodeToByteArray()") && kt.contains("decodeToString()"),
             "{file} must encode/decode UTF-8 byte arrays across JNI"
+        );
+    }
+}
+
+/// Verify Android hub bindings (#535): `HUB_VERSION` parity with `SAVE_RELAY_HUB_VERSION`,
+/// `SaveRelay.kt` stays free of `android.*` imports so pure-JVM tests compile without `android.jar`,
+/// `HubMulticastLock.kt` wires `WifiManager.MulticastLock` into `SaveRelay.hubDiscover(context, ...)`,
+/// `hubPull` shares `trackedDownload`, and `scripts/android-aar.sh` packs `CHANGE_WIFI_MULTICAST_STATE`.
+#[test]
+fn android_hub_bindings_and_multicast_lock_seam_match_the_header_and_aar_script() {
+    let header = read("include/save_relay.h");
+    let relay_kt = without_comments(&read(
+        "bindings/android/src/main/kotlin/org/saverelay/SaveRelay.kt",
+    ));
+    let multicast_kt = without_comments(&read(
+        "bindings/android/src/main/kotlin/org/saverelay/HubMulticastLock.kt",
+    ));
+    let aar_sh = read("scripts/android-aar.sh");
+
+    assert!(header.contains("#define SAVE_RELAY_HUB_VERSION 1"));
+    assert!(
+        relay_kt.contains("const val HUB_VERSION: Int = 1")
+            || relay_kt.contains("const val HUB_VERSION = 1"),
+        "SaveRelay.kt lacks const val HUB_VERSION = 1"
+    );
+    assert!(
+        relay_kt.contains("setReferenceCounted(false)"),
+        "SaveRelay.kt multicastLockProvider must set setReferenceCounted(false)"
+    );
+    assert!(
+        !relay_kt.contains("import android."),
+        "SaveRelay.kt must not import android.* classes so pure-JVM kotlinc tests compile without android.jar"
+    );
+
+    assert!(
+        kotlin_method_body(&relay_kt, "hubPull").contains("trackedDownload(\"hub-pull\")"),
+        "SaveRelay.hubPull must run under trackedDownload(\"hub-pull\")"
+    );
+    assert!(
+        kotlin_method_body(&relay_kt, "hubProgress").contains("gameFilesProgress()"),
+        "SaveRelay.hubProgress must delegate to gameFilesProgress()"
+    );
+    assert!(
+        kotlin_method_body(&relay_kt, "hubCancel").contains("gameFilesCancel()"),
+        "SaveRelay.hubCancel must delegate to gameFilesCancel()"
+    );
+
+    for required in [
+        "import android.content.Context",
+        "import android.net.wifi.WifiManager",
+        "createMulticastLock(",
+        "lock.setReferenceCounted(",
+        "fun SaveRelay.hubDiscover(",
+        "fun SaveRelay.hubPull(",
+        "AndroidMulticastLockProvider(context)",
+    ] {
+        assert!(
+            multicast_kt.contains(required),
+            "HubMulticastLock.kt lacks `{required}`"
+        );
+    }
+
+    for required in [
+        "android.permission.CHANGE_WIFI_MULTICAST_STATE",
+        "sources/kotlin/org/saverelay/HubMulticastLock.kt",
+        "SaveRelay.HUB_VERSION",
+        "relay.hubVersion()",
+    ] {
+        assert!(
+            aar_sh.contains(required),
+            "scripts/android-aar.sh lacks `{required}`"
         );
     }
 }

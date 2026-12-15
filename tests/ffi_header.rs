@@ -438,3 +438,49 @@ fn the_ask_callback_typedef_matches_between_rust_and_the_header_and_documents_ma
         );
     }
 }
+
+/// Verify `include/save_relay.h` defines `SAVE_RELAY_HUB_VERSION 1`, declares all six
+/// `save_relay_hub_*` entry points, and documents two-step pairing, disabled-feature fallback, and
+/// sharing the game-files download slot (`save_relay_game_files_progress` / `_cancel`) (#532, #534).
+#[test]
+fn the_header_declares_hub_version_all_hub_functions_and_shared_slot_rules() {
+    let header = std::fs::read_to_string("include/save_relay.h").unwrap();
+    assert!(
+        header.contains("#define SAVE_RELAY_HUB_VERSION 1"),
+        "include/save_relay.h lacks `#define SAVE_RELAY_HUB_VERSION 1`"
+    );
+    let stripped = compact(&without_comments(&header));
+    for decl in [
+        "int save_relay_hub_version(void);",
+        "char *save_relay_hub_discover(const char *app_id, uint32_t timeout_ms);",
+        "char *save_relay_hub_paired(const char *app_id);",
+        "char *save_relay_hub_pair_start(const char *app_id, const char *address, const char *hub_name);",
+        "char *save_relay_hub_pair_finish(int accept);",
+        "char *save_relay_hub_pull(const char *app_id, const char *address, const char *dest_dir, const char *state_dir);",
+    ] {
+        assert!(
+            stripped.contains(&compact(decl)),
+            "include/save_relay.h lacks declaration: {decl}"
+        );
+    }
+    let hub_doc = header
+        .split("#define SAVE_RELAY_HUB_VERSION 1")
+        .next()
+        .unwrap()
+        .rsplit("Phone home-network hub")
+        .next()
+        .expect("include/save_relay.h lacks Phone home-network hub doc section");
+    for required in [
+        "built without the hub feature",
+        "save_relay_game_files_progress",
+        "save_relay_game_files_cancel",
+        "cred_set",
+        "peers.json",
+        "hub.json",
+    ] {
+        assert!(
+            hub_doc.contains(required),
+            "hub header section must document `{required}`"
+        );
+    }
+}

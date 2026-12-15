@@ -211,6 +211,11 @@ make_dist() {
   echo '<!doctype html>' >"$stage/panel/index.html"
   cp "$repo/LICENSE" "$repo/NOTICE" "$stage/panel/"
   (cd "$stage/panel" && zip -q -X "$dist/save-relay-panel-$v.zip" index.html LICENSE NOTICE)
+
+  mkdir -p "$stage/3ds/save-relay-3ds"
+  printf '3DSX\000\000\000\000' >"$stage/3ds/save-relay-3ds/save-relay.3dsx"
+  cp "$repo/LICENSE" "$repo/NOTICE" "$stage/3ds/save-relay-3ds/"
+  (cd "$stage/3ds" && zip -q -r -X "$dist/save-relay-3ds-$v.zip" save-relay-3ds)
   echo "sums" >"$dist/SHA256SUMS"
 }
 
@@ -292,6 +297,24 @@ expect 1 "save-relay-$v-aarch64-linux-android.aar has no NOTICE" "assets: an And
 dist="$work/dist-android-missing"; make_dist "$dist"; rm "$dist/save-relay-$v-aarch64-linux-android.aar"
 expect 1 "missing asset save-relay-$v-aarch64-linux-android.aar" "assets: a release without the Android .aar fails" assets "$dist"
 
+dist="$work/dist-3ds-missing"; make_dist "$dist"; rm "$dist/save-relay-3ds-$v.zip"
+expect 1 "missing asset save-relay-3ds-$v.zip" "assets: a release without the 3DS zip fails" assets "$dist"
+
+dist="$work/dist-3ds-licence"; make_dist "$dist"
+rezip "$dist/save-relay-3ds-$v.zip" rm save-relay-3ds/LICENSE
+expect 1 "save-relay-3ds-$v.zip has no LICENSE" "assets: a 3DS zip without LICENSE fails" assets "$dist"
+
+dist="$work/dist-3ds-magic"; make_dist "$dist"
+rezip "$dist/save-relay-3ds-$v.zip" sh -c "printf 'MZ\000\000' > save-relay-3ds/save-relay.3dsx"
+expect 1 "is not a 3DSX file" "assets: a 3DS zip whose app is not a 3DSX fails" assets "$dist"
+
+dist="$work/dist-3ds-extra"; make_dist "$dist"
+rezip "$dist/save-relay-3ds-$v.zip" sh -c "echo x > save-relay-3ds/extra.txt"
+expect 1 "the 3DS asset is save-relay.3dsx, LICENSE and NOTICE only" "assets: a 3DS zip with an extra file fails" assets "$dist"
+
+dist="$work/dist-3ds-good"; make_dist "$dist"
+expect 0 "save-relay-3ds-$v.zip checked" "assets: a good 3DS zip passes" assets "$dist"
+
 # --- release-secret-guard.sh ----------------------------------------------------------------
 
 guard() {
@@ -344,7 +367,8 @@ expect 1 "hub_zz" "hub tests: an unlisted file fails" \
 notes="$(bash "$here/release-notes.sh" v2.3.4)"
 for needle in "pin **\`v2.3.4\`**" 'save-relay-2.3.4-x86_64-pc-windows-msvc.exe' 'save-relay-2.3.4-aarch64-apple-darwin.zip' \
   'save-relay-2.3.4-x86_64-unknown-linux-musl' 'save-relay-decky-2.3.4.zip' 'Install Plugin from ZIP File' \
-  'save-relay.exe version' './save-relay version' 'chmod +x save-relay' 'save-relay-2.3.4-aarch64-linux-android.aar'; do
+  'save-relay.exe version' './save-relay version' 'chmod +x save-relay' 'save-relay-2.3.4-aarch64-linux-android.aar' \
+  'save-relay-3ds-2.3.4.zip' 'Homebrew Launcher'; do
   expect 0 "$needle" "notes: hold $needle" printf '%s\n' "$notes"
 done
 expect 2 "not a release tag" "notes: a malformed tag is refused" bash "$here/release-notes.sh" 'main'

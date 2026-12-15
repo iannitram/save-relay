@@ -22,6 +22,10 @@ path = "src/lib.rs"
 name = "save-relay-3ds"
 path = "src/main.rs"
 
+[[bin]]
+name = "save-relay-tls-proof"
+path = "src/bin/tls_proof.rs"
+
 [dependencies]
 # The engine itself, with no network stack or keyring: this crate brings the Transport.
 save-relay = { path = "..", default-features = false }

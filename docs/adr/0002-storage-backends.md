@@ -4,6 +4,8 @@
 
 ## What
 
+Superseded in part by [ADR 0012](0012-saves-and-installs-on-two-clouds.md): a second service may be added for mirroring.
+
 The `Remote` trait (`src/remote.rs`: list, get, put with a `Precondition`, mkcol, copy, move_to, delete) is the storage interface. The sync engine, `transfer` and the layout of ADR 0001 stay as they are and never learn which service they talk to. Three backends implement it:
 
 | Backend | Module | Sign-in | Its guard for `put(state.json, Match(etag))` | etag |

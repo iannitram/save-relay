@@ -509,13 +509,22 @@ pub(crate) fn hub_side<C: Clock>(
             return Err(fail(failure));
         }
     };
-    let result = hub_exchange(t, wire, &lock, id, device, peers, context);
+    let (result, send_refusal) = match hub_exchange(t, wire, &lock, id, device, peers, context) {
+        Ok(peer) => (Ok(peer), false),
+        Err((send_refusal, error)) => (Err(error), send_refusal),
+    };
     if let Some(mut session) = lock() {
         session.finish(id, result.is_ok());
+    }
+    if send_refusal {
+        refuse(t);
     }
     result
 }
 
+/// Run the hub's pairing message exchange for reserved slot `id`; on error returns
+/// `(send_refusal, error)` so `hub_side` releases `id` in `PairingSession` before sending any
+/// trailing refusal frame.
 fn hub_exchange<'a, C: Clock + 'a>(
     t: &mut dyn Stream,
     wire: &PairWire,
@@ -524,25 +533,26 @@ fn hub_exchange<'a, C: Clock + 'a>(
     device: &str,
     peers: &HubPeers<'_>,
     context: &[u8],
-) -> Result<Peer> {
-    let secret = random32()?;
+) -> std::result::Result<Peer, (bool, Error)> {
+    let no_refusal = |error: Error| (false, error);
+    let secret = random32().map_err(no_refusal)?;
     let key = MontgomeryPoint::mul_base_clamped(*secret).to_bytes();
-    let nonce = random32()?;
+    let nonce = random32().map_err(no_refusal)?;
     let commit = commitment(wire, &key, &nonce);
-    write_version(t, wire)?;
-    t.write_all(&[OPEN])?;
-    t.write_all(&commit)?;
-    t.flush()?;
-    read_version(t, wire)?;
+    write_version(t, wire).map_err(no_refusal)?;
+    t.write_all(&[OPEN]).map_err(|e| (false, e.into()))?;
+    t.write_all(&commit).map_err(|e| (false, e.into()))?;
+    t.flush().map_err(|e| (false, e.into()))?;
+    read_version(t, wire).map_err(no_refusal)?;
     let mut offer = [0; 64];
-    t.read_exact(&mut offer)?;
+    t.read_exact(&mut offer).map_err(|e| (false, e.into()))?;
     let mut device_key = [0u8; 32];
     let mut device_nonce = [0u8; 32];
     device_key.copy_from_slice(&offer[..32]);
     device_nonce.copy_from_slice(&offer[32..]);
-    t.write_all(&key)?;
-    t.write_all(&nonce[..])?;
-    t.flush()?;
+    t.write_all(&key).map_err(|e| (false, e.into()))?;
+    t.write_all(&nonce[..]).map_err(|e| (false, e.into()))?;
+    t.flush().map_err(|e| (false, e.into()))?;
     let shared = Zeroizing::new(MontgomeryPoint(device_key).mul_clamped(*secret));
     let derived = derive_pairing(
         wire,
@@ -551,10 +561,11 @@ fn hub_exchange<'a, C: Clock + 'a>(
         (&device_key, &device_nonce),
         (&key, &nonce),
         &shared,
-    )?;
+    )
+    .map_err(no_refusal)?;
     let shown = match lock() {
         Some(mut session) => session.show(id, &derived.digits),
-        None => return Err(fail(PairFailure::Closed)),
+        None => return Err((false, fail(PairFailure::Closed))),
     };
     let deadline = shown + PAIR_WAIT;
     let state = || {
@@ -576,37 +587,34 @@ fn hub_exchange<'a, C: Clock + 'a>(
     });
     match read {
         Ok(true) => {}
-        Ok(false) => return Err(fail(PairFailure::Mismatch)),
+        Ok(false) => return Err((false, fail(PairFailure::Mismatch))),
         Err(Error::Pairing(failure @ (PairFailure::Mismatch | PairFailure::TimedOut))) => {
-            refuse(t);
-            return Err(fail(failure));
+            return Err((true, fail(failure)));
         }
-        Err(error) => return Err(error),
+        Err(error) => return Err((false, error)),
     }
     if !derived.accepted(b"device-accept", &answer) {
-        refuse(t);
-        return Err(fail(PairFailure::Mismatch));
+        return Err((true, fail(PairFailure::Mismatch)));
     }
     // Wait for the owner only: the device sends nothing after its Accept (see the module doc).
     loop {
         let (decided, now) = state();
         // Expiry wins even if the owner's late Accept arrived between polls.
         if now >= deadline {
-            refuse(t);
-            return Err(fail(PairFailure::TimedOut));
+            return Err((true, fail(PairFailure::TimedOut)));
         }
         match decided {
             Some(true) => break,
             Some(false) => {
-                refuse(t);
-                return Err(fail(PairFailure::Mismatch));
+                return Err((true, fail(PairFailure::Mismatch)));
             }
             None => std::thread::sleep(POLL),
         }
     }
-    let peer = remember(peers, device, &derived.peer_key)?;
-    t.write_all(&derived.accept(b"hub-accept"))?;
-    t.flush()?;
+    let peer = remember(peers, device, &derived.peer_key).map_err(no_refusal)?;
+    t.write_all(&derived.accept(b"hub-accept"))
+        .map_err(|e| (false, e.into()))?;
+    t.flush().map_err(|e| (false, e.into()))?;
     Ok(peer)
 }
 

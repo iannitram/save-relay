@@ -568,6 +568,84 @@ char *save_relay_game_files_download_legacy_expecting(const char *app_id, const 
 char *save_relay_download_game_files(const char *manifest_json, const char *dest_dir);
 char *save_relay_game_files_status(const char *manifest_json, const char *dest_dir);
 
+/* ---------------------------------------------------------------------------------------------
+ * Phone home-network hub (#532, #534; cargo feature `hub`): discover a paired-capable build
+ * computer on the home network, pair once by six-digit numeric comparison, and pull the published
+ * game-files build for this platform without setting up a cloud account. Adapted from
+ * iannitram/ACNH-Universal at d088071a0c69674ad3d38ca55c1cb2a9a44c6b2e (MIT; see NOTICE).
+ * Adding these functions does not change save_relay_interface_version() (still 1;
+ * docs/adr/0007-compatibility-rule.md).
+ *
+ * VERSION AND FEATURE GATE. SAVE_RELAY_HUB_VERSION is the version of this section (1).
+ * save_relay_hub_version() returns 1 when the library was compiled with the `hub` Cargo feature,
+ * or 0 when compiled without it (callable before save_relay_init; no allocation). In a library
+ * built without `hub`, every other `save_relay_hub_*` function below still links and answers an
+ * error envelope with error.code "hub" and error.message "built without the hub feature".
+ *
+ * STATE AND CREDENTIALS. Per-app hub records live under `<data>/save-relay/hub/<app_id>/`
+ * (`peers.json` holds paired names only, `hub.json` remembers `{name, address}`), this device's
+ * stable hub label is persisted in `<config>/save-relay/hub/device-id.txt`, and each 32-byte
+ * pairing key is stored exclusively through SaveRelayHost's `cred_set` / `cred_get` callbacks
+ * under `hub/<app_id>/<hub_name>`.
+ *
+ * SHARED DOWNLOAD SLOT. save_relay_hub_pull shares the one-download-at-a-time game-files slot
+ * (ONE DOWNLOAD AT A TIME PER PROCESS above) with save_relay_game_files_download: a cloud
+ * game-file download and a hub pull cannot run at once (the second call answers error.code
+ * "busy"), save_relay_init and save_relay_game_files_cleanup answer "busy" while a hub pull runs,
+ * save_relay_game_files_progress polls the running or finished hub pull's Progress (`state`
+ * "running", "complete", "cancelled" or "error", `bytes_done` rising to `bytes_total`), and
+ * save_relay_game_files_cancel stops an in-flight hub pull cleanly while keeping staged files in
+ * `state_dir` for resume. Remembered save folders and save-relay's own folders are protected from
+ * overlap (`destination_conflict`), and the required file list comes strictly from the remote
+ * hub's signed/authenticated manifest.
+ * ------------------------------------------------------------------------------------------- */
+
+#define SAVE_RELAY_HUB_VERSION 1
+
+/* The version of the home-network hub interface above: SAVE_RELAY_HUB_VERSION (1) when built with
+ * the `hub` feature, or 0 when built without it. Not an envelope; no allocation; callable before
+ * save_relay_init. */
+int save_relay_hub_version(void);
+
+/* Discover home-network hubs over mDNS serving `app_id` for this platform's OS, waiting up to
+ * `timeout_ms` milliseconds (command "hub-find", data: `{"hubs":[{"hub","addr","port",
+ * "targets"}]}`). When `timeout_ms` is 0, validates `save_relay_init` and `app_id` and returns an
+ * empty `hubs` array immediately without starting mDNS. On Android, hold a
+ * `WifiManager.MulticastLock` (`CHANGE_WIFI_MULTICAST_STATE`) while browsing. */
+char *save_relay_hub_discover(const char *app_id, uint32_t timeout_ms);
+
+/* Read the remembered paired hub (`hub.json`) and paired peer names (`peers.json`) for `app_id`
+ * from local disk without running mDNS or touching the network (command "hub-paired", data:
+ * `{"app_id","hub_name","hub_address","peers"}`; `hub_name` and `hub_address` are `""` when no
+ * valid paired hub is remembered). */
+char *save_relay_hub_paired(const char *app_id);
+
+/* Begin two-step six-digit numeric-comparison pairing with `hub_name` at home-network `<ip:port>`
+ * `address` for `app_id` (command "hub-pair", data: `{"app_id","hub","address","digits"}`).
+ * Holds the pending pairing exchange in memory until save_relay_hub_pair_finish answers it; a
+ * second save_relay_hub_pair_start ends any unanswered earlier attempt as Back (`finish(false)`)
+ * before opening the new connection. */
+char *save_relay_hub_pair_start(const char *app_id, const char *address, const char *hub_name);
+
+/* Finish the pending pairing exchange started by save_relay_hub_pair_start (command "hub-pair"):
+ *   - `accept != 0` (Codes match): confirms with the hub, writes the pairing key to `cred_set`
+ *     (`hub/<app_id>/<hub_name>`) plus `peers.json` and `hub.json`, and returns data
+ *     `{"app_id","hub","address"}`.
+ *   - `accept == 0` (Back): sends refusal on the stream, writes no credential or file, and
+ *     returns an error envelope (`error.code` "hub"). */
+char *save_relay_hub_pair_finish(int accept);
+
+/* Pull the published game-files build for `app_id` and this platform's OS from a paired
+ * home-network hub into `dest_dir`, staging resumably in `state_dir` (command "hub-pull", data:
+ * `{"app_id","hub","address","state","build_id","files_done","files_total","bytes_done",
+ * "bytes_total","downloaded_files","skipped_files","bytes_fetched"}`, where `state` is
+ * `"complete"` or `"cancelled"`). `address` may be NULL or `""` to resolve the paired hub via
+ * live discovery + `hub.json`, or an explicit home-network `"<ip>:<port>"`. Shares the game-files
+ * download slot: poll save_relay_game_files_progress and stop with save_relay_game_files_cancel
+ * from another thread. */
+char *save_relay_hub_pull(const char *app_id, const char *address, const char *dest_dir,
+                          const char *state_dir);
+
 /* Free a string returned above. NULL is ignored. */
 void save_relay_free(char *pointer);
 

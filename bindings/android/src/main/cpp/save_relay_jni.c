@@ -1247,6 +1247,122 @@ JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeGameFilesStatus(
 }
 
 /*
+ * Phone home-network hub (#535): JNI shims for `org.saverelay.SaveRelay` over `save_relay_hub_*`
+ * (#532, #534). Adapted from iannitram/ACNH-Universal at d088071a0c69674ad3d38ca55c1cb2a9a44c6b2e
+ * (MIT; see NOTICE): runtime/src/hub_android.cpp (lines 1-68). Strings cross JNI exclusively as
+ * standard UTF-8 `jbyteArray` values (#779).
+ */
+
+/*
+ * JNI entry point for `SaveRelay.hubVersion`: returns `save_relay_hub_version()` (`1` when built
+ * with `hub`, `0` without it).
+ */
+JNIEXPORT jint JNICALL Java_org_saverelay_SaveRelay_nativeHubVersion(
+    JNIEnv *env, jobject thiz) {
+  (void)env;
+  (void)thiz;
+  return (jint)save_relay_hub_version();
+}
+
+/*
+ * JNI entry point for `SaveRelay.hubDiscover`: validates UTF-8 `app` and non-negative
+ * `timeout_ms`, runs `save_relay_hub_discover`, and boxes its `"hub-find"` JSON envelope.
+ */
+JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeHubDiscover(
+    JNIEnv *env, jobject thiz, jbyteArray app, jint timeout_ms) {
+  (void)thiz;
+  Utf8Arg args[1] = {enter_utf8(env, app)};
+  jlong result = 0;
+  if (args_ok("hub-find", args, 1, &result)) {
+    if (timeout_ms < 0) {
+      result = wrap_c_error("hub-find", "timeout_ms must not be negative");
+    } else {
+      result = wrap_rust_line(
+          save_relay_hub_discover(args[0].text, (uint32_t)timeout_ms));
+    }
+  }
+  leave_utf8(&args[0]);
+  return result;
+}
+
+/*
+ * JNI entry point for `SaveRelay.hubPaired`: reads the remembered paired hub and paired peer names
+ * for `app` without network mDNS and boxes its `"hub-paired"` JSON envelope.
+ */
+JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeHubPaired(
+    JNIEnv *env, jobject thiz, jbyteArray app) {
+  (void)thiz;
+  Utf8Arg args[1] = {enter_utf8(env, app)};
+  jlong result = 0;
+  if (args_ok("hub-paired", args, 1, &result)) {
+    result = wrap_rust_line(save_relay_hub_paired(args[0].text));
+  }
+  leave_utf8(&args[0]);
+  return result;
+}
+
+/*
+ * JNI entry point for `SaveRelay.hubPairStart`: validates UTF-8 `app`, `address`, and `hub_name`,
+ * opens the six-digit pairing exchange, and boxes its `"hub-pair"` prompt JSON envelope.
+ */
+JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeHubPairStart(
+    JNIEnv *env, jobject thiz, jbyteArray app, jbyteArray address,
+    jbyteArray hub_name) {
+  (void)thiz;
+  Utf8Arg args[3] = {
+      enter_utf8(env, app),
+      enter_utf8(env, address),
+      enter_utf8(env, hub_name),
+  };
+  jlong result = 0;
+  if (args_ok("hub-pair", args, 3, &result)) {
+    result = wrap_rust_line(
+        save_relay_hub_pair_start(args[0].text, args[1].text, args[2].text));
+  }
+  for (size_t i = 0; i < 3; i++) {
+    leave_utf8(&args[i]);
+  }
+  return result;
+}
+
+/*
+ * JNI entry point for `SaveRelay.hubPairFinish`: finishes the held pairing exchange (`accept != 0`
+ * confirms; `accept == 0` declines as Back) and boxes its `"hub-pair"` JSON envelope.
+ */
+JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeHubPairFinish(
+    JNIEnv *env, jobject thiz, jint accept) {
+  (void)env;
+  (void)thiz;
+  return wrap_rust_line(save_relay_hub_pair_finish((int)accept));
+}
+
+/*
+ * JNI entry point for `SaveRelay.hubPull`: pulls published game files for `app` from a paired
+ * home-network hub (`address` may be NULL or empty) into `dest` staged under `state`, sharing the
+ * game-files download slot, and boxes its `"hub-pull"` JSON envelope.
+ */
+JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeHubPull(
+    JNIEnv *env, jobject thiz, jbyteArray app, jbyteArray address,
+    jbyteArray dest, jbyteArray state) {
+  (void)thiz;
+  Utf8Arg args[4] = {
+      enter_utf8(env, app),
+      enter_utf8(env, address),
+      enter_utf8(env, dest),
+      enter_utf8(env, state),
+  };
+  jlong result = 0;
+  if (args_ok("hub-pull", args, 4, &result)) {
+    result = wrap_rust_line(save_relay_hub_pull(args[0].text, args[1].text,
+                                                args[2].text, args[3].text));
+  }
+  for (size_t i = 0; i < 4; i++) {
+    leave_utf8(&args[i]);
+  }
+  return result;
+}
+
+/*
  * Phone save-sync session controller (#519): JNI shims for `org.saverelay.SaveRelaySession` over
  * `save_relay_session_*` (#514), including the JSON prompt callback bridge (`session_ask`).
  * Adapted from iannitram/ACNH-Universal at d088071a (MIT): runtime/src/relay_android.cpp.
