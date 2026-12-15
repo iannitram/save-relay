@@ -262,3 +262,16 @@ fn forget_game_reports_only_present_records_in_the_fixed_order() {
         Vec::<String>::new()
     );
 }
+
+#[test]
+fn forget_game_drops_its_mirror_pending_id_and_keeps_the_others() {
+    let root = TempRoot::new("mirror-pending");
+    let d = dirs(&root);
+    let store = LocalStore::new(d.clone());
+    let game = "demo-game-slot-2";
+    store.mark_mirror_pending(game).unwrap();
+    store.mark_mirror_pending("other-game").unwrap();
+
+    assert_eq!(store.forget_game(game).unwrap(), vec!["mirror-pending"]);
+    assert_eq!(store.mirror_pending().unwrap(), vec!["other-game"]);
+}

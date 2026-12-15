@@ -251,6 +251,12 @@ impl LocalStore {
                 Err(error) => return Err(error.into()),
             }
         }
+        // The game's id in the second cloud's pending list: left behind, `retry_pending` would
+        // reconcile a game this machine has forgotten.
+        if self.mirror_pending()?.iter().any(|id| id == game) {
+            self.clear_mirror_pending(game)?;
+            removed.push("mirror-pending".to_string());
+        }
         let safety = data.join("safety").join(game);
         match fs::remove_dir_all(&safety) {
             Ok(()) => removed.push("safety".to_string()),
