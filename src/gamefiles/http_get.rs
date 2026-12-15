@@ -7,7 +7,8 @@ use crate::http::{Request, Response, Transport};
 use crate::webdav::strong_etag;
 
 /// A game-file GET: `Accept-Encoding: identity`, the answer bounded to `max` bytes, with
-/// `extra` headers in order, and `Authorization: <auth>` when `auth` is given. 401/403 is
+/// `extra` headers in order, and `Authorization: <auth>` when `auth` is given. An
+/// `Authorization` entry in `extra` is ignored: only `auth` can set it. 401/403 is
 /// `AuthFailed`, 404 is `NotFound(path)`, 412 is `RemoteRevised`, 429 and 5xx are
 /// `Server("<label> <status>")` (retryable), and a body past `max` is `over_bound`'s
 /// `RangeUnsupported`. Any other status is returned for the caller to judge. No response text
@@ -29,6 +30,9 @@ pub(crate) fn game_get(
         .header("Accept-Encoding", "identity")
         .max_response_bytes(max);
     for (name, value) in extra {
+        if name.eq_ignore_ascii_case("authorization") {
+            continue;
+        }
         request = request.header(name, value);
     }
     let response = transport
@@ -217,6 +221,60 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn an_authorization_entry_in_extra_is_ignored() {
+        let fake = Fake::status(200);
+        let extra = [
+            ("Authorization", "Bearer leak".to_string()),
+            ("authorization", "Bearer leak2".to_string()),
+        ];
+        game_get(&fake, "https://h.test/f", None, "lbl", "a/f", &extra, 10).unwrap();
+        let request = fake.request();
+        assert_eq!(count(&request, "Authorization"), 0);
+
+        let fake = Fake::status(200);
+        let extra = [("AUTHORIZATION", "Bearer leak".to_string())];
+        game_get(
+            &fake,
+            "https://h.test/f",
+            Some("Basic x"),
+            "lbl",
+            "a/f",
+            &extra,
+            10,
+        )
+        .unwrap();
+        let request = fake.request();
+        assert_eq!(count(&request, "Authorization"), 1);
+        assert!(request
+            .headers
+            .contains(&("Authorization".to_string(), "Basic x".to_string())));
+
+        let fake = Fake::status(200);
+        let extra = [
+            ("AUTHORIZATION", "Bearer leak".to_string()),
+            ("Range", "bytes=0-9".to_string()),
+        ];
+        game_get(
+            &fake,
+            "https://h.test/f",
+            Some("Basic x"),
+            "lbl",
+            "a/f",
+            &extra,
+            10,
+        )
+        .unwrap();
+        let request = fake.request();
+        let names: Vec<&str> = request.headers.iter().map(|(n, _)| n.as_str()).collect();
+        let encoding = names.iter().position(|n| *n == "Accept-Encoding").unwrap();
+        let range = names.iter().position(|n| *n == "Range").unwrap();
+        assert!(range > encoding);
+        assert!(request
+            .headers
+            .contains(&("Range".to_string(), "bytes=0-9".to_string())));
     }
 
     #[test]
