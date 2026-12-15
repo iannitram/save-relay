@@ -589,12 +589,14 @@ fn path_of(url: &str) -> &str {
 
 /// Write one trace line to `out`, ignoring any write error so a closed or broken stderr can
 /// never fail the request (#802).
+#[cfg(feature = "http")]
 fn emit_trace(out: &mut dyn Write, line: &str) {
     let _ = writeln!(out, "{line}");
 }
 
 /// Print the trace line to `out` only when `value` turns tracing on, building nothing when it
 /// is off (#801, #802).
+#[cfg(feature = "http")]
 fn trace_if_on(
     out: &mut dyn Write,
     value: Option<&str>,
@@ -802,8 +804,10 @@ mod wipe_tests {
         assert!(trace_on(Some("1")));
     }
 
+    #[cfg(feature = "http")]
     struct FailingWriter;
 
+    #[cfg(feature = "http")]
     impl std::io::Write for FailingWriter {
         fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
             Err(std::io::Error::other("closed"))
@@ -814,6 +818,7 @@ mod wipe_tests {
         }
     }
 
+    #[cfg(feature = "http")]
     #[test]
     fn trace_failing_writer_does_not_panic() {
         let request = Request::new("GET", "https://h.example/files");
@@ -828,6 +833,7 @@ mod wipe_tests {
         emit_trace(&mut out, "http-trace GET /files 200");
     }
 
+    #[cfg(feature = "http")]
     #[test]
     fn trace_writes_nothing_when_off_and_one_line_when_on() {
         let request = Request::new("GET", "https://h.example/files");
