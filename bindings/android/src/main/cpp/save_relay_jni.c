@@ -1026,26 +1026,6 @@ JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeGameFilesInstalled(
   return result;
 }
 
-JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeGameFilesInstalledWithVerify(
-    JNIEnv *env, jobject thiz, jbyteArray app, jbyteArray dest,
-    jbyteArray state, jboolean verify) {
-  (void)thiz;
-  Utf8Arg args[3] = {
-      enter_utf8(env, app),
-      enter_utf8(env, dest),
-      enter_utf8(env, state),
-  };
-  jlong result = 0;
-  if (args_ok("game-files-installed", args, 3, &result)) {
-    result = wrap_rust_line(save_relay_game_files_installed_with_verify(
-        args[0].text, args[1].text, args[2].text, verify ? 1 : 0));
-  }
-  for (size_t i = 0; i < 3; i++) {
-    leave_utf8(&args[i]);
-  }
-  return result;
-}
-
 JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeGameFilesPlanLegacy(
     JNIEnv *env, jobject thiz, jbyteArray app, jbyteArray dest,
     jbyteArray state, jbyteArray root) {

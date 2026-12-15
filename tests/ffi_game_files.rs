@@ -1183,22 +1183,6 @@ fn installed_envelope(app: &CString, dest: &CString, state: &CString) -> Value {
     })
 }
 
-fn installed_with_verify_envelope(
-    app: &CString,
-    dest: &CString,
-    state: &CString,
-    verify: bool,
-) -> Value {
-    envelope(unsafe {
-        save_relay_game_files_installed_with_verify(
-            app.as_ptr(),
-            dest.as_ptr(),
-            state.as_ptr(),
-            i32::from(verify),
-        )
-    })
-}
-
 #[test]
 fn ffi_installed_refuses_null_non_utf8_and_invalid_app_ids() {
     let rig = rig("ffi-installed-arguments");
@@ -1288,60 +1272,17 @@ fn ffi_installed_matches_the_engine_for_ready_truncated_and_busy() {
 }
 
 #[test]
-fn ffi_installed_default_is_unverified_and_verify_reports_verified_and_changed() {
-    let rig = rig("ffi-installed-verify");
+fn ffi_installed_answers_verified_false_for_a_ready_install() {
+    let rig = rig("ffi-installed-verified-field");
     let (dest_c, state_c) = rig.folders("ios-two");
     let done = rig.download("ios-two");
     assert_eq!(done["data"]["state"], "complete", "{done}");
-    let dest = rig.root.join("game");
-    let state = rig.root.join("state");
     let app = c("ios-two");
-
-    let plain = installed_envelope(&app, &dest_c, &state_c);
-    assert_eq!(plain["ok"], true, "{plain}");
-    assert_eq!(plain["data"]["ready"], true, "{plain}");
-    assert_eq!(plain["data"]["verified"], false, "{plain}");
-    assert!(plain["data"].get("changed").is_none(), "{plain}");
-    let engine_plain = engine::installed("ios-two", &dest, &state).unwrap();
-    assert_eq!(
-        plain["data"],
-        serde_json::to_value(&engine_plain).unwrap(),
-        "{plain}"
-    );
-    let off = installed_with_verify_envelope(&app, &dest_c, &state_c, false);
-    assert_eq!(off["data"], plain["data"], "{off}");
-
-    let verified = installed_with_verify_envelope(&app, &dest_c, &state_c, true);
-    assert_eq!(verified["ok"], true, "{verified}");
-    assert_eq!(verified["data"]["ready"], true, "{verified}");
-    assert_eq!(verified["data"]["verified"], true, "{verified}");
-    assert!(verified["data"].get("changed").is_none(), "{verified}");
-    let engine_verified = engine::installed_verified("ios-two", &dest, &state).unwrap();
-    assert_eq!(
-        verified["data"],
-        serde_json::to_value(&engine_verified).unwrap(),
-        "{verified}"
-    );
-
-    let path = dest.join("big.bin");
-    let mut bytes = std::fs::read(&path).unwrap();
-    let middle = bytes.len() / 2;
-    bytes[middle] ^= 0x80;
-    std::fs::write(&path, &bytes).unwrap();
-    let plain = installed_envelope(&app, &dest_c, &state_c);
-    assert_eq!(plain["data"]["ready"], true, "{plain}");
-    assert_eq!(plain["data"]["verified"], false, "{plain}");
-    let changed = installed_with_verify_envelope(&app, &dest_c, &state_c, true);
-    assert_eq!(changed["ok"], true, "{changed}");
-    assert_eq!(changed["data"]["ready"], false, "{changed}");
-    assert_eq!(changed["data"]["verified"], false, "{changed}");
-    assert_eq!(changed["data"]["changed"], "big.bin", "{changed}");
-    let engine_changed = engine::installed_verified("ios-two", &dest, &state).unwrap();
-    assert_eq!(
-        changed["data"],
-        serde_json::to_value(&engine_changed).unwrap(),
-        "{changed}"
-    );
+    let answer = installed_envelope(&app, &dest_c, &state_c);
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(answer["data"]["ready"], true, "{answer}");
+    assert_eq!(answer["data"]["verified"], false, "{answer}");
+    assert!(answer["data"].get("changed").is_none(), "{answer}");
 }
 
 #[test]
