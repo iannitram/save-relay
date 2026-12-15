@@ -28,11 +28,11 @@ PLUGIN_DIR = Path(__file__).resolve().parent
 # src/panel.rs `fields_of` (and `check_setup`) allow them. Anything else is refused before a
 # process starts: no push, which, manifest, saves-dir, resolve or root (K10).
 API_COMMANDS = {
-    "status": (("game",), ()),
-    "history": (("game",), ()),
-    "restore": (("game", "entry"), ()),
-    "pull": (("game",), ("anyway",)),
-    "answer": (("game", "answer"), ()),
+    "status": (("game",), ("slot",)),
+    "history": (("game",), ("slot",)),
+    "restore": (("game", "entry"), ("slot",)),
+    "pull": (("game",), ("anyway", "slot")),
+    "answer": (("game", "answer"), ("slot",)),
     "where": ((), ()),
     "setup": ((), ("service", "no-browser", "finish")),
     "steam-games": ((), ("refresh",)),
@@ -176,6 +176,10 @@ def api_args(command, args, picture_out=None):
             ):
                 raise ValueError("current must be single-line text without NUL")
             result.append(f"--current={value}")
+        elif key == "slot":
+            if type(value) is not int or not 1 <= value <= 10:
+                raise ValueError("slot must be a whole number from 1 to 10")
+            result.extend(["--slot", str(value)])
         else:
             _check_text(key, value)
             result.extend([f"--{key}", value])

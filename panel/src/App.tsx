@@ -17,6 +17,7 @@ import type {
 } from "./api.ts";
 import { call, choose, finishSignIn, PanelError, restore, signIn } from "./actions.ts";
 import type { Bridge } from "./bridge.ts";
+import { slotArgs, type Slot } from "./slot.ts";
 import {
   ConflictView,
   AddGamesView,
@@ -55,6 +56,7 @@ export function App({ bridge, pictureUrl, token }: AppProps) {
   const [addedOverrides, setAddedOverrides] = useState<Record<number, boolean>>({});
   const [mirror, setMirror] = useState<MirrorStatus | null>(null);
   const [mirrorBusy, setMirrorBusy] = useState(false);
+  const [slot, setSlot] = useState<Slot | null>(null);
 
   // The last rows shown: a `status` that fails keeps that game's pending choice from them.
   const shown = useRef<GameRow[]>([]);
@@ -69,7 +71,10 @@ export function App({ bridge, pictureUrl, token }: AppProps) {
       setMirror(mirrorStatus && Array.isArray(mirrorStatus.games) && Array.isArray(mirrorStatus.pending) ? mirrorStatus : null);
       const loaded = await Promise.all(
         games.map(async (g): Promise<GameRow> => {
-          const status = await call<StatusData>(bridge, "status", { game: g.game }).catch(() => undefined);
+          const status = await call<StatusData>(bridge, "status", {
+            game: g.game,
+            ...slotArgs(slot),
+          }).catch(() => undefined);
           if (!status) {
             const before = shown.current.find((row) => row.game === g.game);
             return { ...g, pending: before?.pending ?? null };
@@ -83,7 +88,7 @@ export function App({ bridge, pictureUrl, token }: AppProps) {
     } catch (e) {
       setError(message(e));
     }
-  }, [bridge]);
+  }, [bridge, slot]);
 
   const syncMirror = useCallback(async () => {
     setMirrorBusy(true);
@@ -148,7 +153,7 @@ export function App({ bridge, pictureUrl, token }: AppProps) {
       const { choice } = route;
       const back = () => (route.from === "pending" ? go({ view: "pending" }) : home(`game:${choice.game}`));
       const answer = (a: Answer) =>
-        choose(bridge, { game: choice.game, pending: true }, a).then(
+        choose(bridge, { game: choice.game, pending: true }, a, slot).then(
           (r) => {
             setError(null);
             setNotice(r.message);
@@ -175,6 +180,8 @@ export function App({ bridge, pictureUrl, token }: AppProps) {
           key={route.game}
           bridge={bridge}
           game={route.game}
+          slot={slot}
+          onSlotChange={setSlot}
           pictureUrl={pictureUrl ?? panelPicture(token)}
           onBack={() => home(`game:${route.game}`)}
         />
@@ -335,6 +342,8 @@ export function panelPicture(token: string | null | undefined) {
 function Timeline(props: {
   bridge: Bridge;
   game: string;
+  slot: Slot | null;
+  onSlotChange: (slot: Slot | null) => void;
   pictureUrl: (game: string, entry: string, file: string) => string | null;
   onBack: () => void;
 }) {
@@ -345,12 +354,14 @@ function Timeline(props: {
   const [notice, setNotice] = useState<string | null>(null);
   const [restoring, setRestoring] = useState(false);
   const restoreInFlight = useRef(false);
-  const { bridge, game } = props;
+  const { bridge, game, slot } = props;
 
   const load = useCallback(
     () =>
-      call<HistoryData>(bridge, "history", { game }).then(setHistory, (e) => setError(message(e))),
-    [bridge, game],
+      call<HistoryData>(bridge, "history", { game, ...slotArgs(slot) }).then(setHistory, (e) =>
+        setError(message(e)),
+      ),
+    [bridge, game, slot],
   );
   useEffect(() => {
     void load();
@@ -368,6 +379,8 @@ function Timeline(props: {
       notice={notice}
       restoring={restoring}
       initial={opener ? `restore:${opener}` : undefined}
+      slot={slot}
+      onSlotChange={props.onSlotChange}
       onAsk={(entry) => {
         if (restoreInFlight.current) return;
         setError(null);
@@ -384,7 +397,7 @@ function Timeline(props: {
           setRestoring(true);
           setError(null);
           setNotice(null);
-          void restore(bridge, game, entry).then(
+          void restore(bridge, game, entry, slot).then(
             (r) => {
               setError(null);
               setNotice(r.message);
