@@ -280,16 +280,19 @@ mod signals {
     }
 }
 
-/// Windows console events: the console window closing (CTRL_CLOSE_EVENT), logoff and shutdown
-/// (#264, split from #243). The console calls `on_event` on a thread of its own. The first event
-/// is recorded for the wait loop in `play`, and the handler returns only once the exit push and
-/// rotated-token storage have finished (`finished`): returning TRUE early lets Windows end
-/// the process. A later event ends `wrap` at once with `_exit`, which leaves `playing.json`.
+/// Windows console events: Ctrl-C and Ctrl-Break (#817, the Windows half of #814), the console
+/// window closing (CTRL_CLOSE_EVENT), logoff and shutdown (#264, split from #243). The console
+/// calls `on_event` on a thread of its own. The first event is recorded for the wait loop in
+/// `play`, and the handler returns only once the exit push and rotated-token storage have
+/// finished (`finished`): returning TRUE early lets Windows end the process. A later event ends
+/// `wrap` at once with `_exit`, which leaves `playing.json`.
 #[cfg(windows)]
 mod console {
     use std::sync::{Mutex, Once};
     use std::time::{Duration, Instant};
 
+    const CTRL_C_EVENT: u32 = 0;
+    const CTRL_BREAK_EVENT: u32 = 1;
     const CTRL_CLOSE_EVENT: u32 = 2;
     const CTRL_LOGOFF_EVENT: u32 = 5;
     const CTRL_SHUTDOWN_EVENT: u32 = 6;
@@ -299,7 +302,19 @@ mod console {
     /// If the service cannot finish in time, exit with the mark still present for recovery.
     pub const CLEANUP_BUDGET: Duration = Duration::from_millis(4500);
 
+    /// The exit code `wrap` ends with for a console event: the numbers a shell shows (130 for
+    /// Ctrl-C, 131 for Ctrl-Break) and 128 plus the event number for close, logoff and
+    /// shutdown. Pure.
+    pub fn exit_code(event: u32) -> i32 {
+        match event {
+            CTRL_C_EVENT => 130,
+            CTRL_BREAK_EVENT => 131,
+            event => 128 + event as i32,
+        }
+    }
+
     struct State {
+        /// The first event received plus one; 0 while none has come (event 0 is CTRL_C_EVENT).
         first: u32,
         finished: bool,
     }
@@ -321,14 +336,20 @@ mod console {
         fn _exit(status: i32) -> !;
     }
 
-    /// The console's handler. Not one of the three events: FALSE, the next handler decides.
+    /// The console's handler. One of the five events: the first is recorded and the handler
+    /// waits for the cleanup; a later one ends `wrap` at once. Not one of them: FALSE, the
+    /// next handler decides.
     ///
     /// # Safety
     /// Called by the console only, as its handler routine.
     pub unsafe extern "system" fn on_event(event: u32) -> i32 {
         if !matches!(
             event,
-            CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT
+            CTRL_C_EVENT
+                | CTRL_BREAK_EVENT
+                | CTRL_CLOSE_EVENT
+                | CTRL_LOGOFF_EVENT
+                | CTRL_SHUTDOWN_EVENT
         ) {
             return FALSE;
         }
@@ -337,9 +358,9 @@ mod console {
             let mut state = STATE.lock().unwrap_or_else(|poison| poison.into_inner());
             if state.first != 0 {
                 // SAFETY: `_exit` ends the process and never returns.
-                unsafe { _exit(128 + event as i32) }
+                unsafe { _exit(exit_code(event)) }
             }
-            state.first = event;
+            state.first = event + 1;
         }
         loop {
             if STATE
@@ -352,7 +373,7 @@ mod console {
             if Instant::now() >= until {
                 // Do not leave an unfinished push running after the cleanup budget.
                 // SAFETY: `_exit` ends the process and never returns.
-                unsafe { _exit(128 + event as i32) }
+                unsafe { _exit(exit_code(event)) }
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -382,7 +403,7 @@ mod console {
             .first
         {
             0 => None,
-            event => Some(event as i32),
+            first => Some((first - 1) as i32),
         }
     }
 
@@ -420,6 +441,21 @@ fn exit_code(status: ExitStatus) -> i32 {
     1
 }
 
+/// The exit code `wrap` ends with after a termination request: on Windows, the console event's
+/// code (`console::exit_code`: 130 for Ctrl-C, 131 for Ctrl-Break, 128 plus the event number
+/// for close, logoff and shutdown); elsewhere, 128 plus the signal number. Pure.
+#[cfg(windows)]
+fn termination_code(signal: i32) -> i32 {
+    console::exit_code(signal as u32)
+}
+
+/// The exit code `wrap` ends with after a termination request: 128 plus the signal number.
+/// Pure.
+#[cfg(not(windows))]
+fn termination_code(signal: i32) -> i32 {
+    128 + signal
+}
+
 /// The whole wrap: `pull`; on a choice, write it (`store.save_pending`) and
 /// `pending::wait_for_answer`, then act on the answer or, with none, play the local saves;
 /// `play` (a termination signal ends the wait and is forwarded to the game, F80); `push` (a
@@ -445,14 +481,14 @@ pub fn run(
             note(format!(
                 "signal {signal}: the game was stopped; pushing what there is"
             ));
-            128 + signal
+            termination_code(signal)
         }
         #[cfg(windows)]
         Ok(Played::StillRunning(event)) => {
             note(format!(
                 "the game did not stop within {STOP_WAIT_SECS} s; skipping the exit push and leaving the mark"
             ));
-            return 128 + event;
+            return termination_code(event);
         }
         Err(error) => {
             note(error);
@@ -881,9 +917,9 @@ mod tests {
         // Simulate completion of an earlier wrap in this process. install must reset it.
         console::finished();
         assert_eq!(
-            unsafe { console::on_event(0) },
+            unsafe { console::on_event(3) },
             0,
-            "unrelated event is unhandled"
+            "an unknown event is unhandled"
         );
         let events = thread::spawn(move || {
             wait_for(&dir.join("started"));
@@ -947,9 +983,9 @@ mod tests {
         events.join().unwrap();
         // The game may exit before play observes the event; both paths must push safely.
         if engine.mode == "running" {
-            assert_eq!(code, 128 + event as i32);
+            assert_eq!(code, console::exit_code(event));
         } else {
-            assert!(code == 0 || code == 128 + event as i32);
+            assert!(code == 0 || code == console::exit_code(event));
         }
     }
 
@@ -1001,7 +1037,7 @@ mod tests {
             assert!(dir.join("pushed").exists());
             assert!(!dir.join("playing.json").exists());
         } else {
-            assert_eq!(status.code(), Some(128 + event as i32));
+            assert_eq!(status.code(), Some(console::exit_code(event)));
             assert!(dir.join("playing.json").exists());
             assert!(!dir.join("pushed").exists());
             if mode == "second" {
@@ -1021,14 +1057,18 @@ mod tests {
 
     #[test]
     fn console_events_push_and_clear_playing_json() {
-        for event in [2, 5, 6] {
+        // Ctrl-C and Ctrl-Break (#817) go through the same path as the close, logoff and
+        // shutdown events (#264).
+        for event in [0, 1, 2, 5, 6] {
             scenario(event, "normal");
         }
     }
 
     #[test]
     fn second_console_event_exits_at_once_and_leaves_playing_json() {
-        scenario(2, "second");
+        for event in [0, 1, 2] {
+            scenario(event, "second");
+        }
     }
 
     #[test]
@@ -1038,9 +1078,29 @@ mod tests {
 
     #[test]
     fn console_stop_leaves_a_running_game_and_skips_the_push() {
-        for event in [2, 5, 6] {
+        for event in [0, 1, 2, 5, 6] {
             scenario(event, "running");
         }
+    }
+
+    #[test]
+    fn console_event_exit_codes_are_what_a_shell_shows() {
+        // 130 and 131 are what a shell shows for Ctrl-C and Ctrl-Break; the close, logoff and
+        // shutdown events keep 128 plus the event number.
+        assert_eq!(console::exit_code(0), 130);
+        assert_eq!(console::exit_code(1), 131);
+        assert_eq!(console::exit_code(2), 130);
+        assert_eq!(console::exit_code(5), 133);
+        assert_eq!(console::exit_code(6), 134);
+    }
+
+    #[test]
+    fn an_unknown_console_event_is_left_to_the_next_handler() {
+        // Event 3 is not one of the five: FALSE, and the state is untouched (the handler
+        // reads the event before it touches the state).
+        // SAFETY: as the existing tests do, emulate the console calling its handler; an
+        // unknown event returns FALSE before the state is locked.
+        assert_eq!(unsafe { console::on_event(3) }, 0);
     }
 
     fn assert_game_running(dir: &Path) {
