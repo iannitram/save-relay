@@ -422,9 +422,13 @@ fn read_answer(
             headers.push((name.clone(), value.to_string()));
         }
     }
-    if trace_on(std::env::var(TRACE_VARIABLE).ok().as_deref()) {
-        eprintln!("{}", trace_line(request, status, &headers));
-    }
+    trace_if_on(
+        &mut std::io::stderr(),
+        std::env::var(TRACE_VARIABLE).ok().as_deref(),
+        request,
+        status,
+        &headers,
+    );
     let reading =
         |error: std::io::Error| Error::Unreachable(format!("{host}: reading the answer: {error}"));
     let mut body = Vec::new();
@@ -500,20 +504,39 @@ pub fn trace_on(value: Option<&str>) -> bool {
     }
 }
 
-/// The path part of `url`: no scheme, host, port, query or fragment. The trace prints this and
-/// never the server, so a request line cannot name the host it went to (#801).
+/// The path part of `url`: no scheme, userinfo, host, port, query or fragment. The trace prints
+/// this and never the server, so a request line cannot name the host it went to (#801).
 fn path_of(url: &str) -> &str {
     let rest = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))
         .unwrap_or(url);
-    match rest.find('/') {
-        Some(idx) => {
-            let after = &rest[idx..];
-            let end = after.find(['?', '#']).unwrap_or(after.len());
-            &after[..end]
-        }
-        None => "",
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let after = &rest[authority_end..];
+    if !after.starts_with('/') {
+        return "";
+    }
+    let end = after.find(['?', '#']).unwrap_or(after.len());
+    &after[..end]
+}
+
+/// Write one trace line to `out`, ignoring any write error so a closed or broken stderr can
+/// never fail the request (#802).
+fn emit_trace(out: &mut dyn Write, line: &str) {
+    let _ = writeln!(out, "{line}");
+}
+
+/// Print the trace line to `out` only when `value` turns tracing on, building nothing when it
+/// is off (#801, #802).
+fn trace_if_on(
+    out: &mut dyn Write,
+    value: Option<&str>,
+    request: &Request,
+    status: u16,
+    response_headers: &[(String, String)],
+) {
+    if trace_on(value) {
+        emit_trace(out, &trace_line(request, status, response_headers));
     }
 }
 
@@ -534,9 +557,10 @@ fn push_trace_header(line: &mut String, name: &str, value: Option<&str>) {
 
 /// One line of the opt-in trace (#801): `http-trace`, the method, the URL path only, the status,
 /// then the headers worth reading, each as `Name=<value>`. Request headers come first (`If-Match`,
-/// `If-None-Match`, `Destination` as its path only, `Content-Length`), then response headers
-/// (`ETag`, `Content-Encoding`, `Via`, and every `X-Forwarded-*`). `Authorization`, `Cookie` and
-/// `Set-Cookie` are always `REDACTED`; no other header and no body is ever printed.
+/// `If-None-Match`, `Destination` as its path only), then response headers (`Content-Length`,
+/// `ETag`, `Content-Encoding`, `Via`, and every `X-Forwarded-*`). `Authorization`, `Cookie` and
+/// `Set-Cookie` are always `REDACTED`; no other header and no body is ever printed. A request
+/// that fails before an answer prints no line: the trace is emitted only once an answer is read.
 pub fn trace_line(request: &Request, status: u16, response_headers: &[(String, String)]) -> String {
     let mut line = String::from("http-trace ");
     line.push_str(&request.method);
@@ -557,7 +581,7 @@ pub fn trace_line(request: &Request, status: u16, response_headers: &[(String, S
     push_trace_header(
         &mut line,
         "Content-Length",
-        request.header_value("Content-Length"),
+        find(response_headers, "Content-Length"),
     );
 
     push_trace_header(&mut line, "ETag", find(response_headers, "ETag"));
@@ -709,5 +733,72 @@ mod wipe_tests {
         assert!(!trace_on(Some("")));
         assert!(!trace_on(Some("0")));
         assert!(trace_on(Some("1")));
+    }
+
+    struct FailingWriter;
+
+    impl std::io::Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("closed"))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::other("closed"))
+        }
+    }
+
+    #[test]
+    fn trace_failing_writer_does_not_panic() {
+        let request = Request::new("GET", "https://h.example/files");
+        let mut out = FailingWriter;
+        trace_if_on(
+            &mut out,
+            Some("1"),
+            &request,
+            200,
+            &[("Content-Length".to_string(), "2".to_string())],
+        );
+        emit_trace(&mut out, "http-trace GET /files 200");
+    }
+
+    #[test]
+    fn trace_writes_nothing_when_off_and_one_line_when_on() {
+        let request = Request::new("GET", "https://h.example/files");
+        let headers = vec![("Content-Length".to_string(), "7".to_string())];
+        for value in [None, Some(""), Some("0")] {
+            let mut out: Vec<u8> = Vec::new();
+            trace_if_on(&mut out, value, &request, 200, &headers);
+            assert!(out.is_empty(), "trace wrote with {value:?}");
+        }
+        let mut out: Vec<u8> = Vec::new();
+        trace_if_on(&mut out, Some("1"), &request, 200, &headers);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.starts_with("http-trace GET /files 200"));
+        assert!(text.contains("Content-Length=7"));
+        assert_eq!(text.lines().count(), 1);
+    }
+
+    #[test]
+    fn trace_redirect_location_query_secret_is_not_printed() {
+        let request = Request::new("GET", "https://h.example/old");
+        let response_headers = vec![(
+            "Location".to_string(),
+            "https://h.example/new?token=SECRET-TOKEN-123".to_string(),
+        )];
+        let line = trace_line(&request, 302, &response_headers);
+        assert!(!line.contains("SECRET-TOKEN-123"));
+        assert!(!line.contains("token="));
+    }
+
+    #[test]
+    fn trace_destination_userinfo_and_query_are_not_printed() {
+        let request = Request::new("MOVE", "https://h.example/old")
+            .header("Destination", "https://user:secret@host/path?token=abc");
+        let line = trace_line(&request, 201, &[]);
+        assert!(line.contains("Destination=/path"));
+        assert!(!line.contains("user"));
+        assert!(!line.contains("secret"));
+        assert!(!line.contains("token=abc"));
+        assert!(!line.contains("host"));
     }
 }
