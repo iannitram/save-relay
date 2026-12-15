@@ -58,11 +58,12 @@ pub enum GameFilesCommand {
         expect_build_ids: Vec<String>,
         expect_abi: Option<String>,
     },
-    /// `game-files installed <app-id> --dest <dir> --state <dir>`
+    /// `game-files installed <app-id> --dest <dir> --state <dir> [--verify]`
     Installed {
         app_id: String,
         dest: PathBuf,
         state: PathBuf,
+        verify: bool,
     },
     /// `game-files cleanup --state <dir>`
     Cleanup { state: PathBuf },
@@ -196,12 +197,13 @@ pub(super) fn parse(args: &[&str]) -> Result<GameFilesCommand> {
             })
         }
         "installed" => {
-            let flags = super::split(rest, &["--dest", "--state"], &[])?;
+            let flags = super::split(rest, &["--dest", "--state"], &["--verify"])?;
             super::require(&flags.positionals, 1, &["<app-id>"])?;
             Ok(GameFilesCommand::Installed {
                 app_id: app_id(flags.positionals[0])?,
                 dest: folder(&flags, "--dest")?,
                 state: folder(&flags, "--state")?,
+                verify: flags.has("--verify"),
             })
         }
         "cleanup" => {
@@ -1046,17 +1048,35 @@ pub(super) fn execute(
             app_id,
             dest,
             state,
+            verify,
         } => {
             // An offline answer: the engine reads the state folder and the game folder only.
             refuse_overlaps(Some(dest), state, cx.store, cx)?;
-            let installed = engine::installed(app_id, dest, state)?;
+            let installed = if *verify {
+                engine::installed_verified(app_id, dest, state)?
+            } else {
+                engine::installed(app_id, dest, state)?
+            };
             let text = if installed.busy {
                 format!(
                     "{}: busy: another download is using this state folder; ask again when it finishes.",
                     installed.app_id
                 )
+            } else if installed.ready && installed.verified {
+                format!(
+                    "{}: ready (every file verified against the install record).",
+                    installed.app_id
+                )
             } else if installed.ready {
-                format!("{}: ready.", installed.app_id)
+                format!(
+                    "{}: ready (sizes checked; file contents not verified; use --verify to check them).",
+                    installed.app_id
+                )
+            } else if let Some(path) = installed.changed.as_deref() {
+                format!(
+                    "{}: not ready: {path} has changed (its SHA-256 differs from the install record); run the download again.",
+                    installed.app_id
+                )
             } else if let Some(path) = installed.missing.as_deref() {
                 format!(
                     "{}: not ready: {path} is missing or the wrong size.",
