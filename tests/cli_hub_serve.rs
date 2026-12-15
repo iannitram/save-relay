@@ -22,7 +22,7 @@ use save_relay::{Error, Result};
 use serde_json::Value;
 use std::fs;
 use std::io::{BufRead, BufReader, Cursor, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -176,15 +176,6 @@ fn run_cli(home: &Path, machine: &str, args: &[&str], input: Option<&str>) -> Ou
     child.wait_with_output().unwrap()
 }
 
-/// Allocate an ephemeral loopback TCP port.
-fn free_loopback_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 /// Check that `line` strictly matches `hub: <addr> <device> <op> sent <n> bytes in <s> s: ok|failed (...)`.
 fn is_valid_hub_request_line(line: &str) -> bool {
     let Some(rest) = line.strip_prefix("hub: ") else {
@@ -255,8 +246,6 @@ fn publish_then_serve_pairs_on_y_serves_pull_and_logs_without_pairing_digits() {
         String::from_utf8_lossy(&published.stderr)
     );
 
-    let port = free_loopback_port();
-    let address = format!("127.0.0.1:{port}");
     let mut raw_child = base_command(
         &server_home,
         "server",
@@ -268,7 +257,7 @@ fn publish_then_serve_pairs_on_y_serves_pull_and_logs_without_pairing_digits() {
             "--name",
             "hub",
             "--address",
-            &address,
+            "127.0.0.1:0",
             "--pair",
         ],
     )
@@ -293,6 +282,11 @@ fn publish_then_serve_pairs_on_y_serves_pull_and_logs_without_pairing_digits() {
     };
 
     while !next_line(&mut stdout_lines).contains("pairing armed") {}
+    let address = stdout_lines
+        .iter()
+        .find_map(|line| line.strip_prefix("Hub listening on "))
+        .expect("expected a hub listening line")
+        .to_owned();
     assert!(
         stdout_lines
             .iter()
@@ -484,8 +478,6 @@ fn closed_stdin_on_hub_serve_answers_no_automatically_and_device_is_not_paired()
     let server_home = root.path().join("server");
     let client_home = root.path().join("client");
 
-    let port = free_loopback_port();
-    let address = format!("127.0.0.1:{port}");
     let mut raw_child = base_command(
         &server_home,
         "server",
@@ -497,7 +489,7 @@ fn closed_stdin_on_hub_serve_answers_no_automatically_and_device_is_not_paired()
             "--name",
             "hub",
             "--address",
-            &address,
+            "127.0.0.1:0",
             "--pair",
         ],
     )
@@ -521,6 +513,11 @@ fn closed_stdin_on_hub_serve_answers_no_automatically_and_device_is_not_paired()
     };
 
     while !next_line(&mut seen).contains("pairing armed") {}
+    let address = seen
+        .iter()
+        .find_map(|line| line.strip_prefix("Hub listening on "))
+        .expect("expected a hub listening line")
+        .to_owned();
 
     let paired = run_cli(
         &client_home,
@@ -677,10 +674,10 @@ fn failed_tailnet_bind_is_non_fatal_and_hub_still_serves_primary_home_address() 
 
     // 1. Library seam (`bind_listeners` + `HubHost::start`): unbindable second address falls back
     //    cleanly to the primary home address.
-    let lib_port = free_loopback_port();
-    let lib_primary: SocketAddr = format!("127.0.0.1:{lib_port}").parse().unwrap();
-    let listeners = bind_listeners(lib_primary, Some(unbindable_tailnet)).unwrap();
+    let lib_requested: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let listeners = bind_listeners(lib_requested, Some(unbindable_tailnet)).unwrap();
     assert_eq!(listeners.len(), 1);
+    let lib_primary = listeners[0].local_addr().unwrap();
     let host = HubHost::start(
         listeners,
         HostConfig {
@@ -723,8 +720,6 @@ fn failed_tailnet_bind_is_non_fatal_and_hub_still_serves_primary_home_address() 
     );
     assert!(pub_out.status.success());
 
-    let port = free_loopback_port();
-    let address = format!("127.0.0.1:{port}");
     let mut raw_child = base_command(
         &server_home,
         "server",
@@ -736,7 +731,7 @@ fn failed_tailnet_bind_is_non_fatal_and_hub_still_serves_primary_home_address() 
             "--name",
             "hub",
             "--address",
-            &address,
+            "127.0.0.1:0",
             "--pair",
         ],
     )
@@ -763,6 +758,11 @@ fn failed_tailnet_bind_is_non_fatal_and_hub_still_serves_primary_home_address() 
             break;
         }
     }
+    let address = listening_lines
+        .first()
+        .and_then(|line| line.strip_prefix("Hub listening on "))
+        .unwrap_or("127.0.0.1:0")
+        .to_owned();
     assert_eq!(
         listening_lines,
         vec![format!("Hub listening on {address}")],
@@ -957,7 +957,6 @@ fn hub_help_lists_all_subcommands_and_serve_validates_flags_json_and_in_process_
     };
     let store = LocalStore::new(AppDirs::from_vars(&vars));
     let creds = MemoryStore::new();
-    let port = free_loopback_port();
     let args: Vec<String> = [
         "hub",
         "serve",
@@ -966,7 +965,7 @@ fn hub_help_lists_all_subcommands_and_serve_validates_flags_json_and_in_process_
         "--name",
         "hub",
         "--address",
-        &format!("127.0.0.1:{port}"),
+        "127.0.0.1:0",
     ]
     .into_iter()
     .map(String::from)
