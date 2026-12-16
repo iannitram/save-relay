@@ -501,14 +501,16 @@ char *save_relay_game_files_download(const char *app_id, const char *dest_dir,
                                      const char *state_dir);
 
 /* Whether `app_id` is installed in `dest_dir` with its state in `state_dir`. Offline: it reads
- * those two folders only and makes no network request. data: app_id, ready, busy, missing (the
- * first recorded file missing or the wrong size, when one is) and hint (when there is one; a
- * missing record points at one complete run to adopt the files). It takes the state lock, so it
- * may block while it finishes an interrupted update, and a download in this process holding the
- * lock answers busy without waiting. Without an interrupted update it checks file sizes only
- * (never a file's contents), so it is safe on a UI thread. This differs from the compatibility
- * call save_relay_game_files_status below, which hashes every file against an inline manifest.
- * Since version 3 (#502). */
+ * those two folders only and makes no network request. data: app_id, ready, busy, verified
+ * (false: this call checks sizes only, so the hash pass never ran), missing (the first recorded
+ * file missing or the wrong size, when one is), changed (absent: the hash pass never ran, so no
+ * file is named as changed) and hint (when there is one; a missing record points at one complete
+ * run to adopt the files). It takes the state lock, so it may block while it finishes an
+ * interrupted update, and a download in this process holding the lock answers busy without
+ * waiting. Without an interrupted update it checks file sizes only (never a file's contents), so
+ * it is safe on a UI thread; verified is false and changed is absent. This differs from the
+ * compatibility call save_relay_game_files_status below, which hashes every file against an
+ * inline manifest. Since version 3 (#502). */
 char *save_relay_game_files_installed(const char *app_id, const char *dest_dir,
                                       const char *state_dir);
 

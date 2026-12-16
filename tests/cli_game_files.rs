@@ -8,7 +8,9 @@
 
 mod support_gamefiles;
 
-use save_relay::cli::{request_interrupt, run_with_net, Net, EXIT_CANCELLED};
+use save_relay::cli::{
+    request_interrupt, run_with_net, run_with_net_and_stderr, Net, EXIT_CANCELLED,
+};
 use save_relay::clients::{Client, ClientSet};
 use save_relay::creds::{CredentialStore, MemoryStore, Secret};
 use save_relay::fake::{FakeDrive, REFRESH_TOKEN};
@@ -38,6 +40,78 @@ static SERIAL: Mutex<()> = Mutex::new(());
 
 fn serial() -> MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+#[test]
+fn exhausted_download_retryable_error_says_how_to_resume_in_text_only() {
+    let _turn = serial();
+    let m = Machine::signed_in(&[("file.bin", b"payload")]);
+    m.gate.left.store(0, Ordering::SeqCst);
+    let text_command = m.with("download", "--retries 0");
+    let (code, text) = m.line(&text_command);
+    assert_eq!(code, 5);
+    assert!(
+        text.ends_with("Run the same command again to continue; what was fetched is kept.\n"),
+        "{text}"
+    );
+
+    let (json_code, json) = m.json(&format!("{text_command} --json"));
+    assert_eq!(json_code, 5);
+    assert_eq!(
+        json["error"]["message"],
+        "the server is unreachable: the line went dead"
+    );
+}
+
+fn stderr_of(m: &Machine, line: &str) -> (i32, String, String) {
+    let args: Vec<String> = line.split_whitespace().map(String::from).collect();
+    m.args_with_stderr(&args)
+}
+
+#[test]
+fn a_silent_server_retry_goes_to_stderr_only_in_text_mode() {
+    let _turn = serial();
+    let m = Machine::signed_in(&[("file.bin", b"payload")]);
+    m.gate.silent_first.store(1, Ordering::SeqCst);
+    let command = m.with("download", "--retries 2");
+    let (code, out, err) = stderr_of(&m, &command);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(
+        err.contains("save-relay: no answer for 60 s; trying again in 1 s (attempt 1 of 2)\n"),
+        "{err}"
+    );
+    assert!(!out.contains("trying again"), "{out}");
+}
+
+#[test]
+fn a_silent_server_retry_leaves_json_stderr_empty_and_stdout_one_line() {
+    let _turn = serial();
+    let m = Machine::signed_in(&[("file.bin", b"payload")]);
+    m.gate.silent_first.store(1, Ordering::SeqCst);
+    let command = format!("{} --json", m.with("download", "--retries 2"));
+    let (code, out, err) = stderr_of(&m, &command);
+    assert_eq!(code, 0, "{out}{err}");
+    assert_eq!(err, "");
+    assert_eq!(out.trim_end().lines().count(), 1, "{out}");
+    let envelope: Value = serde_json::from_str(out.trim_end()).unwrap();
+    assert_eq!(envelope["ok"], true);
+}
+
+#[test]
+fn a_busy_server_retry_says_the_server_asked_us_to_wait() {
+    let _turn = serial();
+    let m = Machine::signed_in(&[("file.bin", b"payload")]);
+    m.gate.busy_first.store(1, Ordering::SeqCst);
+    let command = m.with("download", "--retries 2");
+    let (code, out, err) = stderr_of(&m, &command);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(
+        err.contains(
+            "save-relay: the server asked us to wait; trying again in 1 s (attempt 1 of 2)\n"
+        ),
+        "{err}"
+    );
+    assert!(!out.contains("asked us to wait"), "{out}");
 }
 
 fn clock() -> u64 {
@@ -72,6 +146,10 @@ struct Gate {
     inner: Arc<LocalTransport>,
     left: AtomicI64,
     interrupt_after: AtomicI64,
+    /// The next download requests that fail with no answer, then the gate serves.
+    silent_first: AtomicI64,
+    /// The next download requests the server answers "busy" to, then the gate serves.
+    busy_first: AtomicI64,
 }
 
 impl Gate {
@@ -80,6 +158,8 @@ impl Gate {
             inner,
             left: AtomicI64::new(i64::MAX),
             interrupt_after: AtomicI64::new(i64::MAX),
+            silent_first: AtomicI64::new(0),
+            busy_first: AtomicI64::new(0),
         })
     }
 }
@@ -87,6 +167,15 @@ impl Gate {
 impl Transport for Gate {
     fn send(&self, request: &Request) -> Result<Response> {
         if request.url.contains("/files/download") {
+            if self.silent_first.fetch_sub(1, Ordering::SeqCst) > 0 {
+                return Err(Error::Unreachable("the line went dead".into()));
+            }
+            if self.busy_first.fetch_sub(1, Ordering::SeqCst) > 0 {
+                return Err(Error::RateLimited {
+                    message: "slow down".into(),
+                    retry_after_secs: None,
+                });
+            }
             if self.left.fetch_sub(1, Ordering::SeqCst) <= 0 {
                 return Err(Error::Unreachable("the line went dead".into()));
             }
@@ -200,6 +289,12 @@ impl Machine {
     }
 
     fn args(&self, args: &[String]) -> (i32, String) {
+        let (code, out, _) = self.args_with_stderr(args);
+        (code, out)
+    }
+
+    /// Like `args`, with what the command wrote to standard error as a third part.
+    fn args_with_stderr(&self, args: &[String]) -> (i32, String, String) {
         let transport: Arc<dyn Transport> = self.gate.clone();
         let net = Net {
             transport,
@@ -209,7 +304,8 @@ impl Machine {
             clock,
         };
         let mut output = Vec::new();
-        let code = run_with_net(
+        let mut errors = Vec::new();
+        let code = run_with_net_and_stderr(
             args,
             &mut std::io::empty(),
             &mut output,
@@ -219,8 +315,13 @@ impl Machine {
             &self.vars,
             T0,
             &net,
+            &mut errors,
         );
-        (code, String::from_utf8(output).unwrap())
+        (
+            code,
+            String::from_utf8(output).unwrap(),
+            String::from_utf8(errors).unwrap(),
+        )
     }
 
     /// `line --json`, out of the one envelope line.
@@ -1539,6 +1640,169 @@ fn installed_is_offline_and_answers_busy_with_exit_0_while_locked() {
     assert_eq!(code, 0, "{text}");
     assert!(text.contains("busy"), "{text}");
     drop(held);
+}
+
+// ---------------------------------------------------------------------------------------
+// #813: plain installed says sizes were only checked; --verify adds the hash pass.
+// ---------------------------------------------------------------------------------------
+
+fn downloaded_install(name: &str) -> (Machine, Vec<u8>, Vec<u8>) {
+    let (big, small) = two_files();
+    let m = Machine::signed_in(&[("data/big.bin", &big), ("small.bin", &small)]);
+    let (code, text) = m.line(&m.with("download", &format!("--chunk {CHUNK}")));
+    assert_eq!(code, 0, "{name}: {text}");
+    (m, big, small)
+}
+
+#[test]
+fn installed_default_says_contents_not_verified() {
+    let _turn = serial();
+    let (m, _big, _small) = downloaded_install("default");
+    let line = m.with("installed", "");
+    let (code, e) = m.json(&line);
+    assert_eq!(code, 0, "{e}");
+    assert_eq!(e["command"], "game-files-installed");
+    assert_eq!(e["data"]["ready"], true, "{e}");
+    assert_eq!(e["data"]["verified"], false, "{e}");
+    assert!(e["data"].get("changed").is_none(), "{e}");
+    let (code, text) = m.line(&line);
+    assert_eq!(code, 0, "{text}");
+    assert!(
+        text.contains("sizes checked; file contents not verified; use --verify to check them"),
+        "{text}"
+    );
+}
+
+#[test]
+fn installed_verify_catches_a_flipped_byte() {
+    let _turn = serial();
+    let (m, _big, _small) = downloaded_install("flipped");
+    let path = m.dir("game/data/big.bin");
+    let mut bytes = fs::read(&path).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 0x01;
+    fs::write(&path, &bytes).unwrap();
+
+    let plain = m.with("installed", "");
+    let (code, e) = m.json(&plain);
+    assert_eq!(code, 0, "{e}");
+    assert_eq!(e["data"]["ready"], true, "{e}");
+    assert_eq!(e["data"]["verified"], false, "{e}");
+    assert!(e["data"].get("changed").is_none(), "{e}");
+    let (code, text) = m.line(&plain);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("not verified"), "{text}");
+
+    let verify = m.with("installed", "--verify");
+    let (code, e) = m.json(&verify);
+    assert_eq!(code, 0, "{e}");
+    assert_eq!(e["data"]["ready"], false, "{e}");
+    assert_eq!(e["data"]["verified"], false, "{e}");
+    assert_eq!(e["data"]["changed"], "data/big.bin", "{e}");
+    assert!(e["data"].get("missing").is_none(), "{e}");
+    let (code, text) = m.line(&verify);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("data/big.bin"), "{text}");
+    assert!(text.contains("has changed"), "{text}");
+    assert!(text.contains("SHA-256"), "{text}");
+}
+
+#[test]
+fn installed_verify_passes_an_untouched_install() {
+    let _turn = serial();
+    let (m, _big, _small) = downloaded_install("untouched");
+    let line = m.with("installed", "--verify");
+    let (code, e) = m.json(&line);
+    assert_eq!(code, 0, "{e}");
+    assert_eq!(e["data"]["ready"], true, "{e}");
+    assert_eq!(e["data"]["verified"], true, "{e}");
+    assert!(e["data"].get("changed").is_none(), "{e}");
+    let (code, text) = m.line(&line);
+    assert_eq!(code, 0, "{text}");
+    assert!(
+        text.contains("every file verified against the install record"),
+        "{text}"
+    );
+}
+
+fn assert_verify_matches_plain(m: &Machine) -> Value {
+    let (code, plain) = m.json(&m.with("installed", ""));
+    assert_eq!(code, 0, "{plain}");
+    let (code, verified) = m.json(&m.with("installed", "--verify"));
+    assert_eq!(code, 0, "{verified}");
+    assert_eq!(plain["data"], verified["data"], "{verified}");
+    assert_eq!(verified["data"]["verified"], false, "{verified}");
+    assert!(verified["data"].get("changed").is_none(), "{verified}");
+    verified
+}
+
+#[test]
+fn installed_verify_keeps_the_other_answers() {
+    let _turn = serial();
+
+    let (m, _big, _small) = downloaded_install("verify-missing");
+    fs::remove_file(m.dir("game/small.bin")).unwrap();
+    let e = assert_verify_matches_plain(&m);
+    assert_eq!(e["data"]["missing"], "small.bin", "{e}");
+    assert_eq!(e["data"]["ready"], false, "{e}");
+    let (code, text) = m.line(&m.with("installed", "--verify"));
+    assert_eq!(code, 0, "{text}");
+    assert!(
+        text.contains("small.bin is missing or the wrong size"),
+        "{text}"
+    );
+
+    let (m, _big, small) = downloaded_install("verify-wrong-size");
+    fs::write(m.dir("game/small.bin"), &small[..10]).unwrap();
+    let e = assert_verify_matches_plain(&m);
+    assert_eq!(e["data"]["missing"], "small.bin", "{e}");
+
+    let (m, _big, _small) = downloaded_install("verify-no-record");
+    fs::remove_file(m.dir("state/installed.json")).unwrap();
+    let e = assert_verify_matches_plain(&m);
+    let hint = e["data"]["hint"].as_str().unwrap();
+    assert!(hint.contains("adopt"), "{e}");
+
+    let m = Machine::bare();
+    let e = assert_verify_matches_plain(&m);
+    let hint = e["data"]["hint"].as_str().unwrap();
+    assert!(hint.contains("adopt"), "{e}");
+
+    let m = Machine::bare();
+    fs::create_dir_all(m.dir("state")).unwrap();
+    let held = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(m.dir("state/lock"))
+        .unwrap();
+    held.try_lock().unwrap();
+    let e = assert_verify_matches_plain(&m);
+    assert_eq!(e["data"]["busy"], true, "{e}");
+    assert_eq!(e["data"]["ready"], false, "{e}");
+    drop(held);
+}
+
+#[test]
+fn installed_verify_does_not_follow_a_link() {
+    let _turn = serial();
+    let (m, _big, small) = downloaded_install("verify-link");
+    let link = m.dir("game/small.bin");
+    let outside = m.dir("outside.bin");
+    fs::write(&outside, &small).unwrap();
+    fs::remove_file(&link).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    #[cfg(windows)]
+    if std::os::windows::fs::symlink_file(&outside, &link).is_err() {
+        eprintln!("cannot make a file symlink here; skipped");
+        return;
+    }
+    let e = assert_verify_matches_plain(&m);
+    assert_eq!(e["data"]["ready"], false, "{e}");
+    assert_eq!(e["data"]["missing"], "small.bin", "{e}");
+    let _ = fs::remove_file(&link);
+    let _ = fs::remove_file(&outside);
 }
 
 // ---------------------------------------------------------------------------------------

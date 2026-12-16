@@ -7,6 +7,7 @@
 //! save-relay push    <game> --checkpoint [...]   (the game goes on: keep the open-elsewhere mark)
 //! save-relay status  <game> [--manifest <file>] [--saves-dir <dir>] [--slot <n>] [--json]
 //! save-relay remark  <game> [--slot <n>] [--json]   (retry a mark a checkpoint could not write)
+//! save-relay forget <game> [--json]                  (remove this machine's local records for one game)
 //! save-relay history <game> [--slot <n>] [--json]
 //! save-relay restore <game> <entry> [--manifest <file>] [--saves-dir <dir>] [--slot <n>] [--json]
 //! save-relay pull    <game> --anyway [...]       (play past another machine's open-elsewhere mark)
@@ -31,7 +32,7 @@
 //!                    (no --service, --server or --user: asks which service on standard input)
 //! save-relay game-files plan     <app-id> --dest <dir> --state <dir> [--legacy-root <root>] [--json]
 //! save-relay game-files download <app-id> --dest <dir> --state <dir> [--chunk <bytes>] [--retries <n>] [--legacy-root <root>] [--json]
-//! save-relay game-files installed <app-id> --dest <dir> --state <dir> [--json]
+//! save-relay game-files installed <app-id> --dest <dir> --state <dir> [--verify] [--json]
 //! save-relay game-files cleanup  --state <dir> [--json]
 //! save-relay game-files manifest <app-id> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>] [--json]
 //! save-relay game-files publish  <app-id> <os> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>] [--json]
@@ -208,6 +209,11 @@ pub enum Command {
     /// `remark <game>` (#504): a delayed write of this machine's open-elsewhere mark that a
     /// checkpoint could not write back. Only the game id is used (`sync::remark`).
     Remark {
+        game: String,
+    },
+    /// `forget <game>` (#637): remove this machine's local records for one game; the server,
+    /// save files, config, credentials and other games are left alone.
+    Forget {
         game: String,
     },
     Status {
@@ -489,6 +495,13 @@ pub fn parse(args: &[String]) -> Result<Args> {
             }
             Command::Remark {
                 game: selected_game(flags.positionals[0], &flags)?,
+            }
+        }
+        "forget" => {
+            let flags = split(&args[1..], &[], &[])?;
+            require(&flags.positionals, 1, &["<game>"])?;
+            Command::Forget {
+                game: flags.positionals[0].to_string(),
             }
         }
         "status" => {
@@ -1215,6 +1228,7 @@ pub fn command_name(command: &Command) -> &'static str {
         Command::Pull { .. } | Command::PullAnyway { .. } => "pull",
         Command::Push { .. } | Command::Checkpoint { .. } => "push",
         Command::Remark { .. } => "remark",
+        Command::Forget { .. } => "forget",
         Command::Status { .. } | Command::GlobalStatus => "status",
         Command::MirrorStatus
         | Command::MirrorSync { .. }
@@ -1263,6 +1277,7 @@ Commands:
   push    <game> [--manifest <file>] [--saves-dir <dir>] [--slot <n>] [--resolve keep-server|keep-local] [--checkpoint]
   status  [<game> [--manifest <file>] [--saves-dir <dir>] [--slot <n>]]
   remark  <game> [--slot <n>]
+  forget <game>
   sign-out [--mirror]
   sync-off
   history <game> [--slot <n>]
@@ -1286,7 +1301,8 @@ Commands:
   mirror  copy [--from primary|secondary] [--root <folder>] [--dry-run]
   game-files plan     <app-id> --dest <dir> --state <dir> [--legacy-root <root>]
   game-files download <app-id> --dest <dir> --state <dir> [--chunk <bytes>] [--retries <n>] [--legacy-root <root>]
-  game-files installed <app-id> --dest <dir> --state <dir>
+  game-files installed <app-id> --dest <dir> --state <dir> [--verify]
+          (default checks sizes only, not contents; --verify hashes every recorded file)
   game-files cleanup  --state <dir>
   game-files manifest <app-id> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>]
   game-files publish  <app-id> <os> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>] [--mirror]
@@ -1541,6 +1557,7 @@ fn run_with_paths(
                 &vars,
                 now,
                 &net,
+                None,
             )
         }
         None => run_with_net_inner(
@@ -1555,6 +1572,7 @@ fn run_with_paths(
             &vars,
             now,
             &net,
+            None,
         ),
     }
 }
@@ -1613,6 +1631,39 @@ pub fn run_with_net(
         vars,
         now,
         net,
+        None,
+    )
+}
+
+/// `run_with_net` with a writer for the notices that must not mix with the answer (the
+/// game-files retry lines), so a test can read them apart from `stdout`. `run_with_net` sends
+/// them to the process's standard error.
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_net_and_stderr(
+    args: &[String],
+    stdin: &mut dyn Read,
+    stdout: &mut dyn Write,
+    remote: &dyn Remote,
+    creds: &dyn CredentialStore,
+    store: &LocalStore,
+    vars: &PathVars,
+    now: u64,
+    net: &Net<'_>,
+    stderr: &mut dyn Write,
+) -> i32 {
+    run_with_net_inner(
+        args,
+        stdin,
+        stdout,
+        remote,
+        creds,
+        #[cfg(feature = "hub")]
+        None,
+        store,
+        vars,
+        now,
+        net,
+        Some(stderr),
     )
 }
 
@@ -1630,6 +1681,7 @@ fn run_with_net_inner(
     vars: &PathVars,
     now: u64,
     net: &Net<'_>,
+    stderr: Option<&mut dyn Write>,
 ) -> i32 {
     let parsed = match parse(args) {
         Ok(parsed) => parsed,
@@ -1701,7 +1753,7 @@ fn run_with_net_inner(
         return uninstall_command(*forget, *yes, *dry_run, json, stdin, stdout, &context);
     }
     if let Command::GameFiles(game_files) = &command {
-        return match game_files::execute(game_files, json, stdout, &context) {
+        return match game_files::execute(game_files, json, stdout, stderr, &context) {
             Ok(done) => {
                 let shown = if json { &done.json } else { &done.text };
                 let _ = writeln!(stdout, "{}", shown.trim_end());
@@ -1781,7 +1833,14 @@ fn print_failure(stdout: &mut dyn Write, json: bool, command: &str, error: &Erro
         };
         let _ = writeln!(stdout, "{line}");
     } else {
-        let _ = writeln!(stdout, "save-relay: {error}");
+        if command == "game-files-download" && error.class() == crate::error::Class::Retryable {
+            let _ = writeln!(
+                stdout,
+                "save-relay: {error}. Run the same command again to continue; what was fetched is kept."
+            );
+        } else {
+            let _ = writeln!(stdout, "save-relay: {error}");
+        }
         if matches!(error, Error::Usage(_)) {
             let _ = writeln!(stdout, "Run `save-relay help` for the commands.");
         }
@@ -1850,12 +1909,13 @@ fn guess_command(args: &[String]) -> String {
     {
         return hub::guess_name(args);
     }
-    const NAMES: [&str; 23] = [
+    const NAMES: [&str; 24] = [
         "pull",
         "push",
         "status",
         "mirror",
         "remark",
+        "forget",
         "history",
         "repair",
         "restore",
@@ -1945,6 +2005,7 @@ fn execute(command: Command, stdin: &mut dyn Read, cx: &Context) -> Result<Outco
             sync_command("checkpoint", &game, resolve, false, cx)
         }
         Command::Remark { game } => remark_command(&game, cx),
+        Command::Forget { game } => forget_command(&game, cx),
         Command::Status { game } => status(&game, cx),
         Command::GlobalStatus => global_status(cx),
         Command::MirrorStatus => mirror::status(cx),
@@ -2497,6 +2558,39 @@ fn remark_command(game: &str, cx: &Context) -> Result<Outcome> {
         }
     };
     Ok(outcome("remark", &data, text, 0))
+}
+
+/// `forget <game>` (#637): remove this machine's local records for one game. The `<game>` is the
+/// record key verbatim. The per-game lock is taken first; a held lock is `Error::Busy` (exit 1)
+/// and changes nothing. On success the lock file is removed best effort.
+fn forget_command(game: &str, cx: &Context) -> Result<Outcome> {
+    if !is_game_id(game) {
+        return Err(Error::Usage(format!(
+            "<game> must be 1-64 lowercase letters, digits, or hyphens, not '{}'",
+            game
+        )));
+    }
+    let data_dir = cx.store.dirs().data.clone();
+    let removed = {
+        let guard = crate::lock::acquire_with_wait(&data_dir, game, std::time::Duration::ZERO)?;
+        let removed = cx.store.forget_game(game)?;
+        drop(guard);
+        removed
+    };
+    let _ = std::fs::remove_file(crate::lock::path(&data_dir, game));
+    let data = api::ForgetData {
+        game: game.to_string(),
+        removed,
+    };
+    let text = if data.removed.is_empty() {
+        format!("No local records for {game}.")
+    } else {
+        format!(
+            "Forgot local records for {game}: {}.",
+            data.removed.join(", ")
+        )
+    };
+    Ok(outcome("forget", &data, text, 0))
 }
 
 /// `status`'s `mirror`: the second cloud's service, its user and whether its token is in the

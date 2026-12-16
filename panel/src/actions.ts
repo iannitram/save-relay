@@ -3,6 +3,7 @@
 
 import type { Answer, AnswerData, Envelope, RestoreData, SetupData, SignInPrompt, SyncReport } from "./api.ts";
 import type { ApiArgs, ApiCommand, Bridge } from "./bridge.ts";
+import { slotArgs, type Slot } from "./slot.ts";
 
 export class PanelError extends Error {
   code: string;
@@ -39,15 +40,25 @@ export function choose(
   bridge: Bridge,
   target: ChoiceTarget,
   answer: Answer,
+  slot: Slot | null = null,
 ): Promise<AnswerData | SyncReport> {
   if (!target.pending && answer === "play_anyway") {
-    return call<SyncReport>(bridge, "pull", { game: target.game, anyway: true });
+    return call<SyncReport>(bridge, "pull", { game: target.game, anyway: true, ...slotArgs(slot) });
   }
-  return call<AnswerData>(bridge, "answer", { game: target.game, answer: cliAnswer(answer) });
+  return call<AnswerData>(bridge, "answer", {
+    game: target.game,
+    answer: cliAnswer(answer),
+    ...slotArgs(slot),
+  });
 }
 
-export function restore(bridge: Bridge, game: string, entry: string): Promise<RestoreData> {
-  return call<RestoreData>(bridge, "restore", { game, entry });
+export function restore(
+  bridge: Bridge,
+  game: string,
+  entry: string,
+  slot: Slot | null = null,
+): Promise<RestoreData> {
+  return call<RestoreData>(bridge, "restore", { game, entry, ...slotArgs(slot) });
 }
 
 /** Google Drive or Dropbox sign-in, as the prompt to show (`setup --no-browser`). */
