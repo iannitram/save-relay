@@ -140,6 +140,9 @@ impl WebDav {
         for (name, value) in headers {
             request = request.header(name, value);
         }
+        if method == "PROPFIND" {
+            request = request.header("Accept-Encoding", "identity");
+        }
         request
     }
 
