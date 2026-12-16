@@ -66,6 +66,11 @@ unicode-normalization = "0.1"
 # pure-Rust zbus Secret Service on Linux (no libdbus; keyring 3's sync backend needs it).
 keyring = { version = "4.2", optional = true }
 ureq = { version = "2.12", optional = true, default-features = false, features = ["tls"] }
+# A real WHATWG URL parser for the public Dropbox shared-link check (#808): hand-rolled
+# slicing missed hosts the parser normalises (a backslash read as `/`, userinfo, a percent-encoded
+# host). `ureq` already links `url` 2.5, so this adds no package, only the direct edge;
+# `default-features = false` leaves its `std` feature off (the parser needs only `alloc`).
+url = { version = "2.5", default-features = false }
 # Wipes passwords and tokens from memory when they are dropped (`creds::Secret`, K8): pure Rust,
 # MIT OR Apache-2.0, no platform code; already in the tree under rustls and keyring.
 zeroize = "1"
