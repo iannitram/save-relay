@@ -287,7 +287,7 @@ public final class SaveRelay {
 
     /// The game-file interface version this wrapper was written against
     /// (`save_relay_game_files_version`).
-    public static let gameFilesVersion: Int32 = 3
+    public static let gameFilesVersion: Int32 = 4
     /// The `error.code` of a game-files answer when the service answers but this network blocks
     /// the host that serves the file bytes (class "fatal"; `error.message` ends with the host
     /// name). A device that is only offline gets "server_unreachable" (class "retryable").
@@ -737,6 +737,23 @@ public final class SaveRelay {
             withOptionalCString(destDir) { destPointer in
                 withOptionalCString(stateDir) { statePointer in
                     takeString(save_relay_game_files_installed(appPointer, destPointer, statePointer))
+                }
+            }
+        }
+    }
+
+    /// `gameFilesInstalled` with an explicit `verify` flag (default false, the size-only check).
+    /// When true, every recorded file that passed the size check is also hashed against the
+    /// install record; `verified` is true only when all matched and `changed` names the first
+    /// file whose SHA-256 differs. Same envelope, offline rules and state lock.
+    public func gameFilesInstalledWithVerify(
+        appId: String?, destDir: String?, stateDir: String?, verify: Bool = false
+    ) -> String {
+        withOptionalCString(appId) { appPointer in
+            withOptionalCString(destDir) { destPointer in
+                withOptionalCString(stateDir) { statePointer in
+                    takeString(save_relay_game_files_installed_with_verify(
+                        appPointer, destPointer, statePointer, verify ? 1 : 0))
                 }
             }
         }
