@@ -2301,8 +2301,10 @@ pub const INTERFACE_VERSION: c_int = 1;
 /// flat folder of version 1 is still read in place), the two `_legacy` calls exist, plan data
 /// carries `remote_root` and `bytes_free`, and the error code `storage_full` exists. 3 (#502)
 /// adds `save_relay_game_files_installed`, the offline installed check behind the engine's
-/// `installed`, which may finish an interrupted update but otherwise reads only file sizes.
-pub const GAME_FILES_ABI_VERSION: c_int = 3;
+/// `installed`, which may finish an interrupted update but otherwise reads only file sizes. 4
+/// (#818, PM ruling 2026-12-15) adds `save_relay_game_files_installed_with_verify`, the same
+/// check with an explicit `verify` flag that also hashes every recorded file against the record.
+pub const GAME_FILES_ABI_VERSION: c_int = 4;
 
 /// The version of the home-network hub part of the C interface (`save_relay_hub_version`):
 /// `1` when built with the `hub` feature, `0` when built without it (#532).
@@ -2607,15 +2609,56 @@ pub unsafe extern "C" fn save_relay_game_files_installed(
             text(dest_dir, "dest_dir")?,
             text(state_dir, "state_dir")?,
         );
-        // The host must be initialised like every other game-files call, but its folders and
-        // network are not used: the engine reads the two given folders only.
-        let _host = host()?;
-        let installed = engine::installed(
+        installed_game_files(app_id, dest, state, false)
+    })
+}
+
+/// The `game-files-installed` answer for `save_relay_game_files_installed` and its `_with_verify`
+/// companion: the same envelope and offline rules, choosing `engine::installed` (size only) or
+/// `engine::installed_verified` (the hash pass) by `verify`.
+fn installed_game_files(app_id: &str, dest: &str, state: &str, verify: bool) -> Result<String> {
+    // The host must be initialised like every other game-files call, but its folders and
+    // network are not used: the engine reads the two given folders only.
+    let _host = host()?;
+    let installed = if verify {
+        engine::installed_verified(
             app_id,
             std::path::Path::new(dest),
             std::path::Path::new(state),
-        )?;
-        Ok(api::success("game-files-installed", &installed))
+        )?
+    } else {
+        engine::installed(
+            app_id,
+            std::path::Path::new(dest),
+            std::path::Path::new(state),
+        )?
+    };
+    Ok(api::success("game-files-installed", &installed))
+}
+
+/// `save_relay_game_files_installed` with an explicit `verify` flag (any nonzero value asks for
+/// the hash pass, 0 is the same as the call above): when set, every recorded file that passed
+/// the size check is also hashed and compared with the install record, so `verified` is true
+/// only when every file matched and `changed` names the first file whose SHA-256 differs (which
+/// also makes `ready` false). Same envelope, offline rules, lock and `data`. Since version 4
+/// (#818, PM ruling 2026-12-15; the new function adds and changes no signature).
+///
+/// # Safety
+/// Each pointer is null (refused) or a NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn save_relay_game_files_installed_with_verify(
+    app_id: *const c_char,
+    dest_dir: *const c_char,
+    state_dir: *const c_char,
+    verify: c_int,
+) -> *mut c_char {
+    guard("game-files-installed", || {
+        let (app_id, dest, state) = (
+            text(app_id, "app_id")?,
+            text(dest_dir, "dest_dir")?,
+            text(state_dir, "state_dir")?,
+        );
+        installed_game_files(app_id, dest, state, verify != 0)
     })
 }
 
@@ -2863,7 +2906,7 @@ pub extern "C" fn save_relay_interface_version() -> c_int {
     INTERFACE_VERSION
 }
 
-/// The version of the game-files functions (`GAME_FILES_ABI_VERSION`, 3 today): a host built
+/// The version of the game-files functions (`GAME_FILES_ABI_VERSION`, 4 today): a host built
 /// against one header can check at start-up that the library it loaded speaks the same one.
 #[no_mangle]
 pub extern "C" fn save_relay_game_files_version() -> c_int {

@@ -394,6 +394,27 @@ class SaveRelay(
         )
 
     /**
+     * [gameFilesInstalled] with an explicit `verify` flag (default false, the size-only check):
+     * when true, every recorded file that passed the size check is also hashed against the
+     * install record, so `verified` is true only when all matched and `changed` names the first
+     * file whose SHA-256 differs. Same envelope, offline rules and state lock.
+     */
+    fun gameFilesInstalledWithVerify(
+        appId: String?,
+        destDir: String?,
+        stateDir: String?,
+        verify: Boolean = false,
+    ): String =
+        take(
+            nativeGameFilesInstalledWithVerify(
+                appId?.encodeToByteArray(),
+                destDir?.encodeToByteArray(),
+                stateDir?.encodeToByteArray(),
+                verify,
+            ),
+        )
+
+    /**
      * [gameFilesPlan] for an app whose files sit in a legacy folder (`legacyRoot`, for ACNH
      * `acnh-universal-game/android`): the manifest is `<legacyRoot>/manifest.json` and the
      * payload sits beside it. Read in place; nothing on the service is moved. `legacyRoot` is a
@@ -867,6 +888,13 @@ class SaveRelay(
         stateDir: ByteArray?,
     ): Long
 
+    private external fun nativeGameFilesInstalledWithVerify(
+        appId: ByteArray?,
+        destDir: ByteArray?,
+        stateDir: ByteArray?,
+        verify: Boolean,
+    ): Long
+
     private external fun nativeGameFilesPlanLegacy(
         appId: ByteArray?,
         destDir: ByteArray?,
@@ -959,7 +987,7 @@ class SaveRelay(
         const val INTERFACE_VERSION = 1
 
         /** The game-file interface version this wrapper was written against (`save_relay_game_files_version`). */
-        const val GAME_FILES_VERSION = 3
+        const val GAME_FILES_VERSION = 4
 
         /** The home-network hub interface version this wrapper was written against (`save_relay_hub_version`). */
         const val HUB_VERSION: Int = 1
