@@ -164,6 +164,20 @@ fn store_user_id_refusal_names_the_steam_accounts() {
 }
 
 #[test]
+fn several_accounts_do_not_change_the_text_for_another_unresolved_placeholder() {
+    let mut facts = facts(Platform::Windows);
+    facts.user_id = None;
+    facts.ambiguous_users = vec!["22687237".into(), "28937765".into()];
+    let entry = entry(json!({
+        "<winDocuments>/Game/<storeUserId>": {"tags": ["save"]},
+        "<winDocuments>/Game/<notAPlaceholder>": {"tags": ["save"]}
+    }));
+    let error = locate(&entry, &facts, &[], &[]).unwrap_err().to_string();
+    assert!(error.contains("could not be resolved here"), "{error}");
+    assert!(!error.contains("more than one Steam account"), "{error}");
+}
+
+#[test]
 fn hades_windows_documents_produces_valid_manifest() {
     let facts = facts(Platform::Windows);
     let folder = "fixture/documents/Saved Games/Hades";

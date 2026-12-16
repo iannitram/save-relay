@@ -375,7 +375,12 @@ pub fn translate(
              folder; this launch names {tried}); say which with your own manifest"
         )));
     }
-    if dropped > 0 && !facts.ambiguous_users.is_empty() && facts.user_id.is_none() {
+    if dropped > 0 && !facts.ambiguous_users.is_empty() && facts.user_id.is_none() && {
+        // Only when the missing user is the whole cause: with one supplied, nothing is dropped.
+        let mut with_user = facts.clone();
+        with_user.user_id = Some(String::new());
+        named_candidates(entry, &with_user, Some(name)).1 == 0
+    } {
         return Err(Error::SaveLocationUnclear(format!(
             "{name}: more than one Steam account found ({}); pass --saves-dir or write a manifest",
             facts.ambiguous_users.join(", ")
