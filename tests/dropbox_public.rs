@@ -1,5 +1,7 @@
 //! `LinkSource` (#808): public Dropbox shared links as a `GameSource`, driven over a scripted
-//! fake `Transport`. Invented names and bytes only.
+//! fake `Transport`. Invented names and bytes only. Built with the `http` feature, like `LinkSource`.
+
+#![cfg(feature = "http")]
 
 use save_relay::dropbox::LinkSource;
 use save_relay::error::Class;
