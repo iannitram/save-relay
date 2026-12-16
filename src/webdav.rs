@@ -588,6 +588,31 @@ impl crate::remote::Remote for WebDav {
         let response = Self::judge("PUT", path, response, &[200, 201, 204])?;
         self.put_etag(path, response)
     }
+    fn publish_file(
+        &self,
+        path: &str,
+        source: &mut dyn crate::remote::ReadSeek,
+        len: u64,
+    ) -> Result<String> {
+        let uploaded = self.upload_large(
+            path,
+            source,
+            &crate::remote::Precondition::Any,
+            UPLOAD_CHUNK,
+            &mut |_, _| {},
+        )?;
+        if uploaded.size != len {
+            return Err(Error::Io(format!(
+                "{path} changed size while it was uploaded"
+            )));
+        }
+        // A resumed Nextcloud upload may read only missing chunks after hashing the whole
+        // source. Give the publisher's hashing reader one complete final pass as well.
+        source.seek(std::io::SeekFrom::Start(0))?;
+        std::io::copy(source, &mut std::io::sink())?;
+        Ok(uploaded.etag)
+    }
+
     fn mkcol(&self, dir: &str) -> Result<()> {
         self.send("MKCOL", dir, &[], vec![], &[201, 405])?;
         Ok(())
@@ -646,37 +671,21 @@ pub fn strong_etag(value: Option<&str>) -> Option<String> {
 }
 
 impl WebDav {
-    /// A game-file GET: `Accept-Encoding: identity`, the answer bounded to `max` bytes, with
-    /// `extra` headers. 401/403 is `AuthFailed`, 404 is `NotFound(path)`, 412 is
-    /// `RemoteRevised`, 429 and 5xx are `Server("webdav <status>")` (retryable), and a body
-    /// past `max` is `over_bound`'s `RangeUnsupported`. Any other status is returned for the
-    /// caller to judge. No response text reaches an error.
-    fn game_get(
+    fn get_game_file(
         &self,
         path: &str,
         extra: &[(&str, String)],
         max: usize,
     ) -> Result<crate::http::Response> {
-        let mut request = crate::http::Request::new("GET", &self.url(path))
-            .header("Authorization", &self.auth)
-            .header("Accept-Encoding", "identity")
-            .max_response_bytes(max);
-        for (name, value) in extra {
-            request = request.header(name, value);
-        }
-        let response = self
-            .transport
-            .send(&request)
-            .map_err(|error| crate::gamefiles::over_bound(error, path))?;
-        match response.status {
-            401 | 403 => Err(Error::AuthFailed),
-            404 => Err(Error::NotFound(path.to_string())),
-            412 => Err(Error::RemoteRevised(format!(
-                "{path} has another ETag on the server now"
-            ))),
-            status @ (429 | 500..=599) => Err(Error::Server(format!("webdav {status}"))),
-            _ => Ok(response),
-        }
+        crate::gamefiles::http_get::game_get(
+            &*self.transport,
+            &self.url(path),
+            Some(self.auth.as_str()),
+            "webdav",
+            path,
+            extra,
+            max,
+        )
     }
 }
 
@@ -696,7 +705,7 @@ impl crate::gamefiles::GameSource for WebDav {
         crate::gamefiles::check_file_path(path)?;
         let max = max.min(crate::gamefiles::MANIFEST_MAX_BYTES);
         let response = self
-            .game_get(path, &[], max)
+            .get_game_file(path, &[], max)
             .map_err(|error| crate::gamefiles::over_manifest_bound(error, path, max))?;
         match response.status {
             200 => Ok(response.body),
@@ -722,20 +731,9 @@ impl crate::gamefiles::GameSource for WebDav {
         if let Some(tag) = strong_etag(expected) {
             extra.push(("If-Match", tag));
         }
-        let response = self.game_get(path, &extra, crate::gamefiles::range_response_bound(len))?;
-        match response.status {
-            200 | 206 | 416 => {}
-            status => return Err(Error::Server(format!("webdav {status} for {path}"))),
-        }
-        let header = |name: &str| response.header_value(name).map(str::to_string);
-        Ok(crate::gamefiles::RangeAnswer {
-            status: response.status,
-            content_range: header("Content-Range"),
-            content_encoding: header("Content-Encoding"),
-            content_type: header("Content-Type"),
-            identity: strong_etag(response.header_value("ETag")),
-            body: response.body,
-        })
+        let response =
+            self.get_game_file(path, &extra, crate::gamefiles::range_response_bound(len))?;
+        crate::gamefiles::http_get::range_answer(response, "webdav", path)
     }
 }
 

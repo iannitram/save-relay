@@ -86,7 +86,7 @@ Whether a Windows game runs under Proton comes from the launch (Steam sets `STEA
 
 ## When Steam force-closes the game (Linux, macOS)
 
-On SIGTERM or SIGHUP (Steam's force exit, a logout, a shutdown) `wrap` stops waiting, passes the signal on to the game, runs the exit push and clears this device's `playing.json` mark, then exits with 128 plus the signal number. A second signal while it does this ends `wrap` at once and leaves the mark, so the next launch handles it as an interrupted session.
+On SIGINT (Ctrl-C in the terminal), SIGTERM or SIGHUP (Steam's force exit, a logout, a shutdown) `wrap` stops waiting, passes the signal on to the game, runs the exit push and clears this device's `playing.json` mark, then exits with 128 plus the signal number: 130 for SIGINT, 143 for SIGTERM and 129 for SIGHUP. A second signal while it does this ends `wrap` at once and leaves the mark, so the next launch handles it as an interrupted session.
 
 The game has 3 seconds to exit after the signal. If it is still running, `wrap` kills and reaps it before pushing. A signal during the pull or the choice wait before the game starts is not handled.
 
