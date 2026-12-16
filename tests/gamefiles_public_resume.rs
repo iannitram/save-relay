@@ -1,19 +1,20 @@
-//! Resume and identity through the Nextcloud public share (#809, the Nextcloud half): drives
-//! `PublicShare` on a fake transport that records every request, alone and through the C
-//! fallback (`MirrorSource`), and pins what a resume protects and what only the engine's final
-//! size and SHA-256 check does. Each test cuts its first run deterministically by cancelling at
-//! the first durable checkpoint (no sleeps, no real network) and asserts the exact byte ranges
-//! the transport was asked for.
+//! Resume and identity through the no-sign-in public sources (#809): drives `PublicShare` and
+//! the Dropbox shared-link `LinkSource` on fake transports that record every request, alone and
+//! through the C fallback (`MirrorSource`), and pins what a resume protects and what only the
+//! engine's final size and SHA-256 check does. Each test cuts its first run deterministically by
+//! cancelling at the first durable checkpoint (no sleeps, no real network) and asserts the exact
+//! byte ranges the transport was asked for.
 
 mod support_gamefiles;
 
+use save_relay::dropbox::LinkSource;
 use save_relay::gamefiles::engine::{self, Options};
 use save_relay::gamefiles::mirror::MirrorSource;
 use save_relay::gamefiles::{GameSource, Progress, State};
 use save_relay::http::{Request, Response, Transport};
 use save_relay::webdav::PublicShare;
 use save_relay::{Error, Result};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -183,6 +184,111 @@ fn clear_log(share: &Share) {
     share.state.lock().unwrap().log.clear();
 }
 
+/// What the fake Dropbox-link transport holds and has seen.
+struct LinkState {
+    /// File-name token -> bytes (the manifest and the payload).
+    files: Vec<(&'static str, Vec<u8>)>,
+    /// The content host answers `Unreachable` for a range starting at or past this offset.
+    fail_from: Option<u64>,
+    /// Every request, in order.
+    log: Vec<Request>,
+}
+
+/// A fake `Transport` for public Dropbox shared links: the `www.dropbox.com` link answers a 302
+/// to a `dropboxusercontent.com` content host, which then answers a whole-file GET with 200 or a
+/// ranged GET with a 206 and a `Content-Range` naming the file's current total. The content host
+/// can be made to stop answering (`Unreachable`) from a chosen offset on. Every request is
+/// recorded; clone the handle to keep reading the log while the `LinkSource` owns the transport.
+#[derive(Clone)]
+struct Links {
+    state: Arc<Mutex<LinkState>>,
+}
+
+impl Links {
+    fn new(files: &[(&'static str, &[u8])]) -> Arc<Links> {
+        Arc::new(Links {
+            state: Arc::new(Mutex::new(LinkState {
+                files: files
+                    .iter()
+                    .map(|(name, bytes)| (*name, bytes.to_vec()))
+                    .collect(),
+                fail_from: None,
+                log: Vec::new(),
+            })),
+        })
+    }
+}
+
+impl Transport for Links {
+    fn send(&self, request: &Request) -> Result<Response> {
+        let mut state = self.state.lock().unwrap();
+        state.log.push(request.clone());
+        let url = request.url.as_str();
+        let Some((name, bytes)) = state
+            .files
+            .iter()
+            .find(|(name, _)| url.contains(*name))
+            .map(|(name, bytes)| (*name, bytes.clone()))
+        else {
+            return Ok(Response::new(404, ""));
+        };
+        // The public link redirects once to the content host that serves the bytes.
+        if !url.contains("dropboxusercontent.com") {
+            let location = format!("https://uc1.dropboxusercontent.com/cd/0/get/{name}");
+            return Ok(Response::new(302, "").header("Location", &location));
+        }
+        let total = bytes.len() as u64;
+        match request.header_value("Range") {
+            None => {
+                Ok(Response::new(200, bytes).header("Content-Type", "application/octet-stream"))
+            }
+            Some(range) => {
+                let (start, end) = parse_range(range).expect("a byte range");
+                if state.fail_from.is_some_and(|from| start >= from) {
+                    return Err(Error::Unreachable("the link stopped answering".into()));
+                }
+                let end = end.min(total - 1);
+                let body = bytes[start as usize..=end as usize].to_vec();
+                Ok(Response::new(206, body)
+                    .header("Content-Range", &format!("bytes {start}-{end}/{total}"))
+                    .header("Content-Type", "application/octet-stream"))
+            }
+        }
+    }
+}
+
+/// The `LinkSource` link table of the standard layout: one shared link per file path.
+fn link_map() -> BTreeMap<String, String> {
+    let mut links = BTreeMap::new();
+    links.insert(
+        manifest_path(),
+        "https://www.dropbox.com/scl/fi/zzmanifest.json?rlkey=K1&dl=0".into(),
+    );
+    links.insert(
+        file_path(BIG),
+        "https://www.dropbox.com/scl/fi/zzbig.bin?rlkey=K2&dl=0".into(),
+    );
+    links
+}
+
+/// Every `Range` the content host was asked for, in order. The redirect hop repeats the header,
+/// so only the content host's own requests are counted: one per chunk.
+fn content_ranges(links: &Links) -> Vec<(u64, u64)> {
+    links
+        .state
+        .lock()
+        .unwrap()
+        .log
+        .iter()
+        .filter(|request| request.url.contains("dropboxusercontent.com"))
+        .filter_map(|request| request.header_value("Range").and_then(parse_range))
+        .collect()
+}
+
+fn clear_link_log(links: &Links) {
+    links.state.lock().unwrap().log.clear();
+}
+
 fn options() -> Options {
     Options {
         chunk: CHUNK,
@@ -229,6 +335,16 @@ fn part_files(state: &Path) -> Vec<PathBuf> {
     fs::read_dir(state.join("parts"))
         .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
         .unwrap_or_default()
+}
+
+/// The service identity the single partial checkpoint under `parts/` recorded (the engine's
+/// session identity for the file in flight), or `None` when there is no checkpoint left.
+fn checkpoint_rev(state: &Path) -> Option<String> {
+    let json = part_files(state)
+        .into_iter()
+        .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))?;
+    let value: serde_json::Value = serde_json::from_slice(&fs::read(json).ok()?).ok()?;
+    value.get("rev")?.as_str().map(str::to_string)
 }
 
 fn assert_file(root: &Path, want: &[u8]) {
@@ -438,7 +554,81 @@ fn a_revoked_share_serves_the_second_source() {
     );
 }
 
-// Pending #828 (the Dropbox shared link `LinkSource`, not on this branch yet):
-// 1. `link_source_resumes_from_the_checkpoint`: the checkpointed resume through a `LinkSource`.
-// 3. `fallback_continues_the_same_partial`: a `LinkSource` first and a `PublicShare` second,
-//    continuing one partial. No code here until #828 lands.
+#[test]
+fn link_source_resumes_from_the_checkpoint() {
+    let content = body(1, 2500);
+    let descriptor = manifest(APP, &[(BIG, &content)]);
+    let links = Links::new(&[("manifest.json", &descriptor), ("big.bin", &content)]);
+    let handle = links.clone();
+    let source = LinkSource::new(link_map(), links);
+    let root = folder("link-resume");
+
+    let first = run_cut(&source, &root).unwrap();
+    assert_eq!(first.state, State::Cancelled);
+    assert_eq!(
+        content_ranges(&handle),
+        vec![(0, 999)],
+        "the first run got the first chunk only"
+    );
+    assert!(
+        !part_files(&root.join("state")).is_empty(),
+        "the checkpoint and its part survived the cut"
+    );
+
+    clear_link_log(&handle);
+    let second = run_to_end(&source, &root).unwrap();
+    assert_eq!(second.state, State::Complete);
+    assert_eq!(
+        content_ranges(&handle),
+        vec![(1000, 1999), (2000, 2499)],
+        "only the ranges after the checkpoint, none before it"
+    );
+    assert_file(&root, &content);
+}
+
+#[test]
+fn fallback_continues_the_same_partial() {
+    let content = body(1, 2500);
+    let descriptor = manifest(APP, &[(BIG, &content)]);
+
+    // The link serves the manifest and the first chunk, then stops answering past it.
+    let links = Links::new(&[("manifest.json", &descriptor), ("big.bin", &content)]);
+    links.state.lock().unwrap().fail_from = Some(CHUNK);
+    let primary = LinkSource::new(link_map(), links);
+
+    let share = Share::new();
+    seed(&share, &[(BIG, &content)]);
+    let handle = share.clone();
+    let secondary = PublicShare::new(BASE, TOKEN, Box::new(share));
+
+    let mirror = MirrorSource::new(&primary, &secondary);
+    let root = folder("link-public-fallback");
+
+    // The engine's session identity through the mirror is the mirror's own `mirror:<total>`,
+    // so the link's missing identity (`None`) can never stop a resume mid-file.
+    let probe = mirror.fetch(&file_path(BIG), 0, CHUNK).unwrap();
+    assert_eq!(probe.identity.as_deref(), Some("mirror:2500"));
+
+    let first = run_cut(&mirror, &root).unwrap();
+    assert_eq!(first.state, State::Cancelled);
+    assert_eq!(
+        checkpoint_rev(&root.join("state")).as_deref(),
+        Some("mirror:2500"),
+        "the checkpoint bound the mirror's identity, not the link's"
+    );
+
+    clear_log(&handle);
+    let second = run_to_end(&mirror, &root).unwrap();
+    assert_eq!(second.state, State::Complete);
+    assert_eq!(
+        ranges(&handle),
+        vec![(1000, 1999), (2000, 2499)],
+        "the fallback source is asked only for the ranges after the checkpoint"
+    );
+    assert_file(&root, &content);
+    assert_eq!(
+        checkpoint_rev(&root.join("state")),
+        None,
+        "the partial and its checkpoint are dropped once the file is published"
+    );
+}
