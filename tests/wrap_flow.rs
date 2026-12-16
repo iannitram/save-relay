@@ -1168,8 +1168,8 @@ struct SpiderRun {
 }
 
 /// `wrap --game steam-1000007` for a game whose only ludusavi path is
-/// `<home>/Spider Quest/<storeUserId>`, signed in as Steam user 22687237 (64-bit form
-/// 76561197982952965). `prepare` gets the two folders (32-bit, 64-bit) and the home folder before
+/// `<home>/Spider Quest/<storeUserId>`, signed in as Steam user 10000001 (64-bit form
+/// 76561197970265729). `prepare` gets the two folders (32-bit, 64-bit) and the home folder before
 /// the run; `saves_dir` is the `--saves-dir` argument, if any.
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn spider_wrap(
@@ -1187,7 +1187,7 @@ fn spider_wrap(
     let steam = fx.root.join("steam");
     let steamapps = steam.join("steamapps");
     fs::create_dir_all(&steamapps).unwrap();
-    fs::create_dir_all(steam.join("userdata/22687237")).unwrap();
+    fs::create_dir_all(steam.join("userdata/10000001")).unwrap();
     fs::write(
         steamapps.join("libraryfolders.vdf"),
         format!(
@@ -1203,8 +1203,8 @@ fn spider_wrap(
     .unwrap();
     fs::create_dir_all(&vars.home).unwrap();
     prepare(
-        &vars.home.join("Spider Quest/22687237"),
-        &vars.home.join("Spider Quest/76561197982952965"),
+        &vars.home.join("Spider Quest/10000001"),
+        &vars.home.join("Spider Quest/76561197970265729"),
     );
     let cached = ludusavi::Cache::new(&AppDirs::from_vars(&vars))
         .refresh(&Canned(SPIDER_YAML.as_bytes().to_vec()), T0, false)
