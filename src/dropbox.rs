@@ -23,7 +23,9 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod public;
 mod upload;
+pub use public::LinkSource;
 pub use upload::{
     content_hash, ContentHasher, ReadSeek, UploadCursor, Uploaded, HASH_BLOCK, UPLOAD_CHUNK,
     UPLOAD_CHUNK_MAX,
