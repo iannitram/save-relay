@@ -247,11 +247,12 @@ impl Error {
 }
 
 /// The prefixes a `Server` message puts its HTTP status after (`"dropbox 503"`,
-/// `"drive: HTTP 429 (rate limited)"`, `"webdav 500"`, `"token endpoint: 502"`). Only a status
-/// right after one of these counts: digits elsewhere (a path or a name such as `track500.pak`)
-/// never make an error retryable.
-const STATUS_PREFIXES: [&str; 6] = [
+/// `"dropbox-link 503"`, `"drive: HTTP 429 (rate limited)"`, `"webdav 500"`,
+/// `"token endpoint: 502"`). Only a status right after one of these counts: digits elsewhere
+/// (a path or a name such as `track500.pak`) never make an error retryable.
+const STATUS_PREFIXES: [&str; 7] = [
     "dropbox ",
+    "dropbox-link ",
     "drive: HTTP ",
     "webdav ",
     "token endpoint: ",
@@ -397,6 +398,8 @@ mod class_tests {
         for message in [
             "dropbox 429",
             "dropbox 503: busy",
+            "dropbox-link 429",
+            "dropbox-link 503",
             "drive: HTTP 500",
             "drive: HTTP 429 (rate limited)",
             "webdav 502",
@@ -433,6 +436,7 @@ mod class_tests {
             "dropbox 409: path/500",
             "GET game-files/x/503.bin: 404",
             "dropbox 5000",
+            "link redirect refused",
         ] {
             assert_eq!(
                 Error::Server(message.into()).class(),

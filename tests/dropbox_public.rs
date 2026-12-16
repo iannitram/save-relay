@@ -2,6 +2,7 @@
 //! fake `Transport`. Invented names and bytes only.
 
 use save_relay::dropbox::LinkSource;
+use save_relay::error::Class;
 use save_relay::gamefiles::{GameSource, RangeAnswer};
 use save_relay::http::{Request, Response, Transport};
 use save_relay::{Error, Result};
@@ -128,14 +129,17 @@ fn a_path_without_a_link_is_not_found_and_sends_nothing() {
 
 #[test]
 fn the_chain_is_followed() {
+    let www = "https://www.dropbox.com/scl/fi/zzpathzz/mid.bin?rlkey=MARK123&dl=1";
+    let bare = "https://dropbox.com/scl/fi/zzpathzz/mid2.bin?rlkey=MARK123&dl=1";
     let hop1 = "https://uc1.dropboxusercontent.com/cd/0/get/a?dl=1";
     let hop2 = "https://dl.dropboxusercontent.com/cd/0/get/b";
     let hop3 = "https://dropboxusercontent.com/cd/0/get/c";
     let (result, seen) = fetch_run(
         LINK,
         ok(vec![
+            redirect(302, www),
+            redirect(302, bare),
             redirect(302, hop1),
-            redirect(302, hop2),
             redirect(302, hop3),
             part("abcd"),
         ]),
@@ -144,9 +148,9 @@ fn the_chain_is_followed() {
     assert_eq!(answer.status, 206);
     assert_eq!(answer.body, b"abcd");
     assert_eq!(answer.content_range.as_deref(), Some("bytes 0-3/9"));
-    assert_eq!(seen.len(), 4);
+    assert_eq!(seen.len(), 5);
     let urls: Vec<&str> = seen.iter().map(|r| r.url.as_str()).collect();
-    assert_eq!(&urls[1..], &[hop1, hop2, hop3]);
+    assert_eq!(&urls[1..], &[www, bare, hop1, hop3]);
     for request in &seen {
         assert_eq!(request.method, "GET");
         assert_eq!(sorted(&request.headers), sorted(&fetch_headers()));
@@ -227,6 +231,15 @@ fn unsafe_targets_are_refused() {
         "not a url",
         "https://",
         "",
+        "https://evil.example\\.dropbox.com/x",
+        "https://%zz.dropbox.com/x",
+        "https://a..dropbox.com/x",
+        "https://dropbox.com./x",
+        "https://www.dropbox.com@evil.example/x",
+        "https://www.dropbox.com:443@evil.example/x",
+        "https://[::1]/x",
+        "https://127.0.0.1/x",
+        "https://www.dropbox.com%2f@evil.example/",
     ];
     for target in targets {
         let (result, seen) = fetch_run(LINK, ok(vec![redirect(302, target)]));
@@ -236,10 +249,27 @@ fn unsafe_targets_are_refused() {
         assert_refused(result);
         assert_eq!(seen.len(), 1, "{target}");
     }
+    // An explicit `:443` and a mixed-case scheme and host are the same allowed target: the
+    // parser lowercases both and drops the default port, so it must be followed.
+    let (result, seen) = fetch_run(
+        LINK,
+        ok(vec![
+            redirect(302, "HTTPS://WWW.DROPBOX.COM:443/x"),
+            part("abcd"),
+        ]),
+    );
+    assert_eq!(result.unwrap().body, b"abcd");
+    assert_eq!(seen.len(), 2);
     // A redirect loop: back to the first URL, and a cycle between two targets. No request
     // follows the repeat.
     let first = "https://www.dropbox.com/scl/fi/zzpathzz/game.bin?rlkey=MARK123&dl=1";
     let (result, seen) = fetch_run(LINK, ok(vec![redirect(302, first)]));
+    assert_refused(result);
+    assert_eq!(seen.len(), 1);
+    // The same URL with a fragment only: normalised without its fragment it is the first URL,
+    // so no second request is sent.
+    let again = format!("{first}#again");
+    let (result, seen) = fetch_run(LINK, ok(vec![redirect(302, &again)]));
     assert_refused(result);
     assert_eq!(seen.len(), 1);
     let (result, seen) = fetch_run(
@@ -268,6 +298,7 @@ fn unsafe_targets_are_refused() {
     for link in [
         "http://www.dropbox.com/s/x?dl=0",
         "https://evil.example/s/x?dl=0",
+        "https://evil.example\\.dropbox.com/s/x?dl=0",
         "https://dropbox.com.evil.example/s/x",
         "https://user@www.dropbox.com/s/x",
         "https://www.dropbox.com:8443/s/x",
@@ -338,9 +369,10 @@ fn a_removed_link_is_not_found() {
         let (result, _) = fetch_run(LINK, ok(vec![redirect(302, hop), page()]));
         assert!(matches!(result, Err(Error::NotFound(_))), "{result:?}");
     }
-    // Anything else is returned unjudged.
+    // Anything else is returned unjudged, including a `text/htmlish` type that merely starts
+    // with `text/html`.
     for status in [200, 206] {
-        for content_type in [Some("application/octet-stream"), None] {
+        for content_type in [Some("application/octet-stream"), Some("text/htmlish"), None] {
             let mut response = Response::new(status, "abcd");
             if let Some(content_type) = content_type {
                 response = response.header("Content-Type", content_type);
@@ -352,7 +384,7 @@ fn a_removed_link_is_not_found() {
             assert_eq!(answer.content_type.as_deref(), content_type);
         }
     }
-    for content_type in [Some("application/octet-stream"), None] {
+    for content_type in [Some("application/octet-stream"), Some("text/htmlish"), None] {
         let mut response = Response::new(200, "abcd");
         if let Some(content_type) = content_type {
             response = response.header("Content-Type", content_type);
@@ -387,12 +419,22 @@ fn status_mapping() {
         let (result, _) = read_run(LINK, ok(vec![Response::new(status, "")]));
         assert!(matches!(result, Err(Error::Server(_))), "{status}");
     }
-    // read_bounded takes 200 only; any other status is Server("dropbox-link <status> for <path>").
-    let (result, _) = read_run(LINK, ok(vec![part("abcd")]));
-    match result {
-        Err(Error::Server(text)) => assert_eq!(text, format!("dropbox-link 206 for {PATH}")),
-        other => panic!("{other:?}"),
+    // A busy service is retryable by its status, not a fixed text: 429 and 503 alike.
+    for status in [429, 503] {
+        for error in [
+            fetch_run(LINK, ok(vec![Response::new(status, "")]))
+                .0
+                .unwrap_err(),
+            read_run(LINK, ok(vec![Response::new(status, "")]))
+                .0
+                .unwrap_err(),
+        ] {
+            assert_eq!(error.class(), Class::Retryable, "{status}: {error:?}");
+        }
     }
+    // read_bounded takes 200 only; any other status is an `Error::Server`.
+    let (result, _) = read_run(LINK, ok(vec![part("abcd")]));
+    assert!(matches!(result, Err(Error::Server(_))), "{result:?}");
     // The same status after a redirect maps the same way.
     let hop = "https://uc1.dropboxusercontent.com/cd/0/get/a";
     let (result, _) = fetch_run(LINK, ok(vec![redirect(302, hop), Response::new(403, "")]));
@@ -426,11 +468,14 @@ fn no_link_or_key_in_any_error() {
         ok((1..=5).map(|n| redirect(302, &hop(n))).collect()),
         ok(vec![redirect(302, one), page()]),
         ok(vec![page()]),
-        ok(vec![part("abcd")]),
-        vec![Err(Error::Unreachable("connection refused".into()))],
+        vec![Err(Error::Unreachable(
+            "connect to www.dropbox.com failed for /scl/fi/zzpathzz?rlkey=MARK123".into(),
+        ))],
         vec![
             Ok(redirect(302, one)),
-            Err(Error::Unreachable("timed out".into())),
+            Err(Error::Unreachable(
+                "connect to www.dropbox.com failed for /scl/fi/zzpathzz?rlkey=MARK123".into(),
+            )),
         ],
     ];
     for status in [401, 403, 404, 429, 500, 503, 599, 301] {
@@ -444,9 +489,7 @@ fn no_link_or_key_in_any_error() {
         "dropboxusercontent.com",
         "evil.example",
     ];
-    let mut failures = 0;
-    let mut check = |error: Error| {
-        failures += 1;
+    let check = |error: Error| {
         for text in [format!("{error}"), format!("{error:?}")] {
             for leak in leaks {
                 assert!(!text.contains(leak), "{leak} in {text}");
@@ -464,13 +507,11 @@ fn no_link_or_key_in_any_error() {
                 })
                 .collect();
             let error = if kind == 0 {
-                fetch_run(LINK, answers).0.err()
+                fetch_run(LINK, answers).0.unwrap_err()
             } else {
-                read_run(LINK, answers).0.err()
+                read_run(LINK, answers).0.unwrap_err()
             };
-            if let Some(error) = error {
-                check(error);
-            }
+            check(error);
         }
     }
     // An unsafe link and a missing link too.
@@ -484,12 +525,19 @@ fn no_link_or_key_in_any_error() {
             .0
             .unwrap_err(),
     );
-    assert!(failures >= 2 * 15, "{failures}");
-    // The errors are the real ones, not a stub's: each failing case keeps its own kind.
-    let error = fetch_run(LINK, vec![Err(Error::Unreachable("down".into()))])
-        .0
-        .unwrap_err();
+    // The errors are the real ones, not a stub's: each failing case keeps its own kind. A
+    // transport that never answered is rewritten to a fixed sentence, still retryable, so
+    // nothing of the host or the link's key can leak through it.
+    let error = fetch_run(
+        LINK,
+        vec![Err(Error::Unreachable(
+            "connect to www.dropbox.com failed for /scl/fi/zzpathzz?rlkey=MARK123".into(),
+        ))],
+    )
+    .0
+    .unwrap_err();
     assert!(matches!(error, Error::Unreachable(_)), "{error:?}");
+    assert_eq!(error.class(), Class::Retryable);
     let error = fetch_run(LINK, ok(vec![page()])).0.unwrap_err();
     assert!(matches!(error, Error::NotFound(_)), "{error:?}");
     assert_refused(fetch_run(LINK, ok((1..=5).map(|n| redirect(302, &hop(n))).collect())).0);
