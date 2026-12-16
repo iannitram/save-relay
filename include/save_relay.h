@@ -321,7 +321,7 @@ char *save_relay_session_status(const char *manifest_json, const char *saves_dir
  * Game files (docs/assets.md, #305, #309, #310): resumable download of an app's files.
  *
  * VERSION. save_relay_game_files_version() returns the version of this part of the interface
- * (3). Within one version no signature, envelope command or error code listed here changes; a
+ * (4). Within one version no signature, envelope command or error code listed here changes; a
  * host built against this header may compare the number at start-up and refuse a library that
  * answers something else. Version 1 (1.0.0-rc.3) had the first seven functions below, read only
  * `game-files/<app_id>/`, and had no "storage_full". Version 2 adds, and changes no signature:
@@ -338,7 +338,10 @@ char *save_relay_session_status(const char *manifest_json, const char *saves_dir
  * "incompatible_game_files", class "fatal") before any range request. Version 3 adds, and
  * changes no signature: save_relay_game_files_installed, an offline check of whether a game is
  * installed (the same data as `save-relay game-files installed`); it may block while it finishes
- * an interrupted update, but without one it reads only file sizes.
+ * an interrupted update, but without one it reads only file sizes. Version 4 (PM ruling
+ * 2026-12-15) adds, and changes no signature: save_relay_game_files_installed_with_verify, the
+ * same offline check with an explicit `verify` flag that also hashes every recorded file
+ * against installed.json.
  *
  * SERVICE. The files come from whichever service this device is signed in to or set up for, in
  * its folder: Dropbox's App folder, the Nextcloud account's WebDAV files root, or My Drive under
@@ -485,7 +488,7 @@ char *save_relay_session_status(const char *manifest_json, const char *saves_dir
  * one chunk in memory (4 MiB by default), never a file.
  * ------------------------------------------------------------------------------------------- */
 
-/* The version of the game-files interface above: 3. Not an envelope; no allocation. */
+/* The version of the game-files interface above: 4. Not an envelope; no allocation. */
 int save_relay_game_files_version(void);
 
 /* What a download would do, from file sizes only; changes nothing. data: remote_root (the
@@ -513,6 +516,16 @@ char *save_relay_game_files_download(const char *app_id, const char *dest_dir,
  * inline manifest. Since version 3 (#502). */
 char *save_relay_game_files_installed(const char *app_id, const char *dest_dir,
                                       const char *state_dir);
+
+/* save_relay_game_files_installed with an explicit `verify` flag: 0 asks for the same size-only
+ * check, any nonzero value also hashes every recorded file that passed the size check (SHA-256,
+ * streamed, through the no-follow probe, never through a link) and compares it with the
+ * installed.json record. Same envelope (game-files-installed), offline rules, state lock and
+ * data as the call above; verified is true only when every file matched, and changed names the
+ * first file whose SHA-256 differs (which also makes ready false). Since version 4 (PM ruling
+ * 2026-12-15; the new function adds and changes no signature). */
+char *save_relay_game_files_installed_with_verify(const char *app_id, const char *dest_dir,
+                                                  const char *state_dir, int verify);
 
 /* data: the latest progress of the running or last download (state, app_id, files_done,
  * files_total, bytes_done, bytes_total, current), or null before any. Cheap; poll it twice a

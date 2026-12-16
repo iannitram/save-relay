@@ -8,7 +8,9 @@
 
 mod support_gamefiles;
 
-use save_relay::cli::{request_interrupt, run_with_net, Net, EXIT_CANCELLED};
+use save_relay::cli::{
+    request_interrupt, run_with_net, run_with_net_and_stderr, Net, EXIT_CANCELLED,
+};
 use save_relay::clients::{Client, ClientSet};
 use save_relay::creds::{CredentialStore, MemoryStore, Secret};
 use save_relay::fake::{FakeDrive, REFRESH_TOKEN};
@@ -38,6 +40,78 @@ static SERIAL: Mutex<()> = Mutex::new(());
 
 fn serial() -> MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+#[test]
+fn exhausted_download_retryable_error_says_how_to_resume_in_text_only() {
+    let _turn = serial();
+    let m = Machine::signed_in(&[("file.bin", b"payload")]);
+    m.gate.left.store(0, Ordering::SeqCst);
+    let text_command = m.with("download", "--retries 0");
+    let (code, text) = m.line(&text_command);
+    assert_eq!(code, 5);
+    assert!(
+        text.ends_with("Run the same command again to continue; what was fetched is kept.\n"),
+        "{text}"
+    );
+
+    let (json_code, json) = m.json(&format!("{text_command} --json"));
+    assert_eq!(json_code, 5);
+    assert_eq!(
+        json["error"]["message"],
+        "the server is unreachable: the line went dead"
+    );
+}
+
+fn stderr_of(m: &Machine, line: &str) -> (i32, String, String) {
+    let args: Vec<String> = line.split_whitespace().map(String::from).collect();
+    m.args_with_stderr(&args)
+}
+
+#[test]
+fn a_silent_server_retry_goes_to_stderr_only_in_text_mode() {
+    let _turn = serial();
+    let m = Machine::signed_in(&[("file.bin", b"payload")]);
+    m.gate.silent_first.store(1, Ordering::SeqCst);
+    let command = m.with("download", "--retries 2");
+    let (code, out, err) = stderr_of(&m, &command);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(
+        err.contains("save-relay: no answer for 60 s; trying again in 1 s (attempt 1 of 2)\n"),
+        "{err}"
+    );
+    assert!(!out.contains("trying again"), "{out}");
+}
+
+#[test]
+fn a_silent_server_retry_leaves_json_stderr_empty_and_stdout_one_line() {
+    let _turn = serial();
+    let m = Machine::signed_in(&[("file.bin", b"payload")]);
+    m.gate.silent_first.store(1, Ordering::SeqCst);
+    let command = format!("{} --json", m.with("download", "--retries 2"));
+    let (code, out, err) = stderr_of(&m, &command);
+    assert_eq!(code, 0, "{out}{err}");
+    assert_eq!(err, "");
+    assert_eq!(out.trim_end().lines().count(), 1, "{out}");
+    let envelope: Value = serde_json::from_str(out.trim_end()).unwrap();
+    assert_eq!(envelope["ok"], true);
+}
+
+#[test]
+fn a_busy_server_retry_says_the_server_asked_us_to_wait() {
+    let _turn = serial();
+    let m = Machine::signed_in(&[("file.bin", b"payload")]);
+    m.gate.busy_first.store(1, Ordering::SeqCst);
+    let command = m.with("download", "--retries 2");
+    let (code, out, err) = stderr_of(&m, &command);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(
+        err.contains(
+            "save-relay: the server asked us to wait; trying again in 1 s (attempt 1 of 2)\n"
+        ),
+        "{err}"
+    );
+    assert!(!out.contains("asked us to wait"), "{out}");
 }
 
 fn clock() -> u64 {
@@ -72,6 +146,10 @@ struct Gate {
     inner: Arc<LocalTransport>,
     left: AtomicI64,
     interrupt_after: AtomicI64,
+    /// The next download requests that fail with no answer, then the gate serves.
+    silent_first: AtomicI64,
+    /// The next download requests the server answers "busy" to, then the gate serves.
+    busy_first: AtomicI64,
 }
 
 impl Gate {
@@ -80,6 +158,8 @@ impl Gate {
             inner,
             left: AtomicI64::new(i64::MAX),
             interrupt_after: AtomicI64::new(i64::MAX),
+            silent_first: AtomicI64::new(0),
+            busy_first: AtomicI64::new(0),
         })
     }
 }
@@ -87,6 +167,15 @@ impl Gate {
 impl Transport for Gate {
     fn send(&self, request: &Request) -> Result<Response> {
         if request.url.contains("/files/download") {
+            if self.silent_first.fetch_sub(1, Ordering::SeqCst) > 0 {
+                return Err(Error::Unreachable("the line went dead".into()));
+            }
+            if self.busy_first.fetch_sub(1, Ordering::SeqCst) > 0 {
+                return Err(Error::RateLimited {
+                    message: "slow down".into(),
+                    retry_after_secs: None,
+                });
+            }
             if self.left.fetch_sub(1, Ordering::SeqCst) <= 0 {
                 return Err(Error::Unreachable("the line went dead".into()));
             }
@@ -200,6 +289,12 @@ impl Machine {
     }
 
     fn args(&self, args: &[String]) -> (i32, String) {
+        let (code, out, _) = self.args_with_stderr(args);
+        (code, out)
+    }
+
+    /// Like `args`, with what the command wrote to standard error as a third part.
+    fn args_with_stderr(&self, args: &[String]) -> (i32, String, String) {
         let transport: Arc<dyn Transport> = self.gate.clone();
         let net = Net {
             transport,
@@ -209,7 +304,8 @@ impl Machine {
             clock,
         };
         let mut output = Vec::new();
-        let code = run_with_net(
+        let mut errors = Vec::new();
+        let code = run_with_net_and_stderr(
             args,
             &mut std::io::empty(),
             &mut output,
@@ -219,8 +315,13 @@ impl Machine {
             &self.vars,
             T0,
             &net,
+            &mut errors,
         );
-        (code, String::from_utf8(output).unwrap())
+        (
+            code,
+            String::from_utf8(output).unwrap(),
+            String::from_utf8(errors).unwrap(),
+        )
     }
 
     /// `line --json`, out of the one envelope line.

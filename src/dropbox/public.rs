@@ -1,12 +1,12 @@
 //! A `GameSource` for public Dropbox shared links (#808).
 
-use crate::error::{Error, Result};
+use crate::error::{Class, Error, Result};
 use crate::gamefiles::http_get::{game_get, range_answer};
 use crate::gamefiles::{
     check_file_path, over_manifest_bound, range_end, range_response_bound, GameSource, RangeAnswer,
     MANIFEST_MAX_BYTES,
 };
-use crate::http::{Response, Transport};
+use crate::http::{Request, Response, Transport};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use url::{Host, Url};
@@ -42,8 +42,15 @@ impl LinkSource {
         let mut url = self.first_url(path)?;
         let mut visited = vec![url.clone()];
         for hop in 0..=MAX_REDIRECTS {
-            let response = game_get(&*self.transport, &url, None, LABEL, path, extra, max)
-                .map_err(no_answer)?;
+            let response = game_get(
+                &Quiet(&*self.transport),
+                &url,
+                None,
+                LABEL,
+                path,
+                extra,
+                max,
+            )?;
             if !matches!(response.status, 301 | 302 | 303 | 307 | 308) {
                 return Ok(response);
             }
@@ -68,11 +75,108 @@ fn refused() -> Error {
     Error::Server("link redirect refused".into())
 }
 
-/// A transport that never answered (DNS, connect, TLS, timeout) becomes one fixed sentence: the
-/// transport's own text can name the host or the link's query (its key). Same kind, same class.
+/// `LinkSource`'s transport with every failure rewritten by `no_answer`: a transport's own text
+/// (the host, the link's path or its `rlkey`) can never reach an error the caller sees. Only
+/// `Transport::send` is used here; the trait's other methods fall back to it.
+struct Quiet<'a>(&'a dyn Transport);
+
+impl Transport for Quiet<'_> {
+    fn send(&self, request: &Request) -> Result<Response> {
+        self.0.send(request).map_err(no_answer)
+    }
+}
+
+/// The fixed sentence a transport failure becomes: the transport's own text can name the host or
+/// the link's query (its key).
+const NO_ANSWER: &str = "dropbox-link: no answer";
+
+/// The fixed text an over-limit `Server` becomes. It keeps the phrase `http::is_over_limit`
+/// looks for (`"exceeds the"`) so `over_bound` still maps it to
+/// `range_unsupported`/`manifest_invalid`.
+const OVER_LIMIT_SERVER: &str = "dropbox-link: the answer exceeds the limit";
+
+/// The fixed text an over-limit `Unreachable` becomes. It keeps the phrase `http::is_over_limit`
+/// looks for (`"larger than allowed"`) so `over_bound` still maps it.
+const OVER_LIMIT_UNREACHABLE: &str = "dropbox-link: the answer is larger than allowed";
+
+/// Rewrites every failure a transport can hand back (`Transport::send`) so none of the
+/// transport's own text — the host, the link's path or its `rlkey` — can reach an error the
+/// caller sees. The variant, the retry class and `RateLimited`'s `retry_after_secs` are kept.
+///
+/// - An over-limit refusal (`http::is_over_limit`): `TooLarge`, a `Server` whose text says
+///   `"exceeds the"`, or an `Unreachable` that says `"larger than allowed"`. Each keeps its
+///   variant and, where the check needs one, the phrase, so `is_over_limit` still holds and
+///   `over_bound` maps it to `range_unsupported`/`manifest_invalid` as before; only the text is
+///   replaced (with `NO_ANSWER`, `OVER_LIMIT_SERVER` or `OVER_LIMIT_UNREACHABLE`).
+/// - `Unreachable` (DNS, connect, TLS, timeout) and `Io` (a local read or write) become
+///   `NO_ANSWER` text, keeping their kind; `Unreachable` stays retryable.
+/// - `Server` keeps its retry class: a busy answer becomes `"dropbox-link 503"` (still
+///   retryable by its status), any other becomes `NO_ANSWER`.
+/// - `TooLarge` keeps its variant with `NO_ANSWER` text, so `is_over_limit` still holds.
+/// - `RateLimited` keeps `retry_after_secs` and its retry class, with `NO_ANSWER` as its message.
+/// - Every other variant that carries free text (the `String` of `NotFound`, `ReauthNeeded`,
+///   `Usage`, ... ) is rebuilt as the same variant with `NO_ANSWER`; `MissingDriveClaim`'s
+///   three strings become `NO_ANSWER` with its `version` kept.
+/// - A unit variant (`AuthFailed`, `NotSetUp`, `Changed`, `SteamRunning`) and `Pairing` (which
+///   carries an enum, not text) are passed through unchanged.
 fn no_answer(error: Error) -> Error {
+    if crate::http::is_over_limit(&error) {
+        return match error {
+            Error::TooLarge(_) => Error::TooLarge(NO_ANSWER.into()),
+            Error::Server(_) => Error::Server(OVER_LIMIT_SERVER.into()),
+            Error::Unreachable(_) => Error::Unreachable(OVER_LIMIT_UNREACHABLE.into()),
+            other => other,
+        };
+    }
     match error {
-        Error::Unreachable(_) => Error::Unreachable("dropbox-link: no answer".into()),
+        Error::Unreachable(_) => Error::Unreachable(NO_ANSWER.into()),
+        Error::Server(message) => {
+            if Error::Server(message).class() == Class::Retryable {
+                Error::Server(format!("{LABEL} 503"))
+            } else {
+                Error::Server(NO_ANSWER.into())
+            }
+        }
+        Error::Io(_) => Error::Io(NO_ANSWER.into()),
+        Error::TooLarge(_) => Error::TooLarge(NO_ANSWER.into()),
+        Error::RateLimited {
+            retry_after_secs, ..
+        } => Error::RateLimited {
+            message: NO_ANSWER.into(),
+            retry_after_secs,
+        },
+        Error::Usage(_) => Error::Usage(NO_ANSWER.into()),
+        Error::ManifestInvalid(_) => Error::ManifestInvalid(NO_ANSWER.into()),
+        Error::GameUnknown(_) => Error::GameUnknown(NO_ANSWER.into()),
+        Error::StateInvalid(_) => Error::StateInvalid(NO_ANSWER.into()),
+        Error::ChangedRepair(_) => Error::ChangedRepair(NO_ANSWER.into()),
+        Error::MissingDriveClaim { version, .. } => Error::MissingDriveClaim {
+            path: NO_ANSWER.into(),
+            file_id: NO_ANSWER.into(),
+            version,
+            claim: NO_ANSWER.into(),
+        },
+        Error::NoSuchEntry(_) => Error::NoSuchEntry(NO_ANSWER.into()),
+        Error::NotFound(_) => Error::NotFound(NO_ANSWER.into()),
+        Error::Credentials(_) => Error::Credentials(NO_ANSWER.into()),
+        Error::ReauthNeeded(_) => Error::ReauthNeeded(NO_ANSWER.into()),
+        Error::TokenNotStored(_) => Error::TokenNotStored(NO_ANSWER.into()),
+        Error::SignInFailed(_) => Error::SignInFailed(NO_ANSWER.into()),
+        Error::SaveLocationUnclear(_) => Error::SaveLocationUnclear(NO_ANSWER.into()),
+        Error::SteamNotFound(_) => Error::SteamNotFound(NO_ANSWER.into()),
+        Error::NoPendingChoice(_) => Error::NoPendingChoice(NO_ANSWER.into()),
+        Error::RangeUnsupported(_) => Error::RangeUnsupported(NO_ANSWER.into()),
+        Error::RemoteChanged(_) => Error::RemoteChanged(NO_ANSWER.into()),
+        Error::RemoteRevised(_) => Error::RemoteRevised(NO_ANSWER.into()),
+        Error::IntegrityFailed(_) => Error::IntegrityFailed(NO_ANSWER.into()),
+        Error::DestinationConflict(_) => Error::DestinationConflict(NO_ANSWER.into()),
+        Error::StorageFull(_) => Error::StorageFull(NO_ANSWER.into()),
+        Error::AccountFull(_) => Error::AccountFull(NO_ANSWER.into()),
+        Error::Busy(_) => Error::Busy(NO_ANSWER.into()),
+        Error::NotYetUploaded(_) => Error::NotYetUploaded(NO_ANSWER.into()),
+        Error::IncompatibleGameFiles(_) => Error::IncompatibleGameFiles(NO_ANSWER.into()),
+        Error::DownloadHostBlocked(_) => Error::DownloadHostBlocked(NO_ANSWER.into()),
+        Error::Hub(_) => Error::Hub(NO_ANSWER.into()),
         other => other,
     }
 }

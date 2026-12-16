@@ -346,6 +346,10 @@ fn a_stalled_connection_is_unreachable_after_the_idle_timeout() {
     let server = thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         let _ = read_request(&mut stream);
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nabc")
+            .unwrap();
+        stream.flush().unwrap();
         thread::sleep(Duration::from_secs(2));
     });
     let started = Instant::now();

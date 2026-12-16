@@ -402,13 +402,23 @@ impl WebDav {
         format!("{}{}", self.files_url, encoded)
     }
 
-    /// The request for `method` on `path`: Basic auth, then `headers`.
+    /// The request for `method` on `path`: Basic auth, then `headers`. A `GET` or `PROPFIND`
+    /// also asks for `Accept-Encoding: identity` (unless `headers` name it), so an HTTPS front
+    /// end does not compress the answer and suffix the ETag that later goes back as
+    /// `If-Match` (#800).
     fn build(&self, method: &str, path: &str, headers: &[(&str, String)]) -> crate::http::Request {
         let url = self.url(path);
         let mut request = crate::http::Request::new(method, &url);
         request = request.header("Authorization", &self.auth);
         for (name, value) in headers {
             request = request.header(name, value);
+        }
+        if (method == "GET" || method == "PROPFIND")
+            && !headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("Accept-Encoding"))
+        {
+            request = request.header("Accept-Encoding", "identity");
         }
         request
     }
