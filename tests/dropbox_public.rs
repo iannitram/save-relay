@@ -4,7 +4,7 @@
 #![cfg(feature = "http")]
 
 use save_relay::dropbox::LinkSource;
-use save_relay::error::Class;
+use save_relay::error::{Class, PairFailure};
 use save_relay::gamefiles::{GameSource, RangeAnswer};
 use save_relay::http::{Request, Response, Transport, UreqTransport};
 use save_relay::{Error, Result};
@@ -671,6 +671,234 @@ fn every_transport_error_variant_is_scrubbed() {
             );
         }
     }
+}
+
+#[test]
+fn every_error_variant_is_scrubbed_and_kept() {
+    // Every variant a transport can hand back, one value each, `noisy` in every `String` field.
+    const VARIANTS: usize = 37;
+    let noisy = "connect to www.dropbox.com failed for /scl/fi/zzpathzz?rlkey=MARK123";
+    let leaks = ["www.dropbox.com", "zzpathzz", "MARK123"];
+    let check = |error: &Error| {
+        for text in [format!("{error}"), format!("{error:?}")] {
+            for leak in leaks {
+                assert!(!text.contains(leak), "{leak} in {text}");
+            }
+        }
+    };
+    let surfaced = |error: &Error, read: bool| {
+        let answers = vec![Err(error.clone())];
+        if read {
+            read_run(LINK, answers).0.unwrap_err()
+        } else {
+            fetch_run(LINK, answers).0.unwrap_err()
+        }
+    };
+
+    let values: Vec<Error> = vec![
+        Error::Usage(noisy.into()),
+        Error::ManifestInvalid(noisy.into()),
+        Error::GameUnknown(noisy.into()),
+        Error::NotSetUp,
+        Error::AuthFailed,
+        Error::Unreachable(noisy.into()),
+        Error::Server(noisy.into()),
+        Error::TooLarge(noisy.into()),
+        Error::RateLimited {
+            message: noisy.into(),
+            retry_after_secs: Some(42),
+        },
+        Error::StateInvalid(noisy.into()),
+        Error::Changed,
+        Error::ChangedRepair(noisy.into()),
+        Error::MissingDriveClaim {
+            path: noisy.into(),
+            file_id: noisy.into(),
+            version: 7,
+            claim: noisy.into(),
+        },
+        Error::NoSuchEntry(noisy.into()),
+        Error::NotFound(noisy.into()),
+        Error::Credentials(noisy.into()),
+        Error::ReauthNeeded(noisy.into()),
+        Error::TokenNotStored(noisy.into()),
+        Error::SignInFailed(noisy.into()),
+        Error::SaveLocationUnclear(noisy.into()),
+        Error::SteamNotFound(noisy.into()),
+        Error::SteamRunning,
+        Error::NoPendingChoice(noisy.into()),
+        Error::Io(noisy.into()),
+        Error::RangeUnsupported(noisy.into()),
+        Error::RemoteChanged(noisy.into()),
+        Error::RemoteRevised(noisy.into()),
+        Error::IntegrityFailed(noisy.into()),
+        Error::DestinationConflict(noisy.into()),
+        Error::StorageFull(noisy.into()),
+        Error::AccountFull(noisy.into()),
+        Error::Busy(noisy.into()),
+        Error::NotYetUploaded(noisy.into()),
+        Error::IncompatibleGameFiles(noisy.into()),
+        Error::DownloadHostBlocked(noisy.into()),
+        Error::Hub(noisy.into()),
+        Error::Pairing(PairFailure::Mismatch),
+    ];
+
+    // A `match` with no `_` arm: a new variant fails to compile until it is listed here, and each
+    // arm returns that variant's position in `values`. A variant the match knows but `values` is
+    // missing leaves its slot at zero, so the assertion below fails too.
+    fn variant_index(error: &Error) -> usize {
+        match error {
+            Error::Usage(_) => 0,
+            Error::ManifestInvalid(_) => 1,
+            Error::GameUnknown(_) => 2,
+            Error::NotSetUp => 3,
+            Error::AuthFailed => 4,
+            Error::Unreachable(_) => 5,
+            Error::Server(_) => 6,
+            Error::TooLarge(_) => 7,
+            Error::RateLimited { .. } => 8,
+            Error::StateInvalid(_) => 9,
+            Error::Changed => 10,
+            Error::ChangedRepair(_) => 11,
+            Error::MissingDriveClaim { .. } => 12,
+            Error::NoSuchEntry(_) => 13,
+            Error::NotFound(_) => 14,
+            Error::Credentials(_) => 15,
+            Error::ReauthNeeded(_) => 16,
+            Error::TokenNotStored(_) => 17,
+            Error::SignInFailed(_) => 18,
+            Error::SaveLocationUnclear(_) => 19,
+            Error::SteamNotFound(_) => 20,
+            Error::SteamRunning => 21,
+            Error::NoPendingChoice(_) => 22,
+            Error::Io(_) => 23,
+            Error::RangeUnsupported(_) => 24,
+            Error::RemoteChanged(_) => 25,
+            Error::RemoteRevised(_) => 26,
+            Error::IntegrityFailed(_) => 27,
+            Error::DestinationConflict(_) => 28,
+            Error::StorageFull(_) => 29,
+            Error::AccountFull(_) => 30,
+            Error::Busy(_) => 31,
+            Error::NotYetUploaded(_) => 32,
+            Error::IncompatibleGameFiles(_) => 33,
+            Error::DownloadHostBlocked(_) => 34,
+            Error::Hub(_) => 35,
+            Error::Pairing(_) => 36,
+        }
+    }
+    let mut seen = [0usize; VARIANTS];
+    for value in &values {
+        seen[variant_index(value)] += 1;
+    }
+    assert_eq!(values.len(), VARIANTS, "the variant list changed size");
+    assert!(
+        seen.iter().all(|&count| count == 1),
+        "a variant is missing or repeated: {seen:?}"
+    );
+
+    for value in &values {
+        let code = value.code();
+        let class = value.class();
+        for read in [false, true] {
+            let error = surfaced(value, read);
+            check(&error);
+            assert_eq!(error.class(), class, "{value:?} -> {error:?}");
+            // Two remaps sit between the transport and the caller, both documented by the
+            // functions that do them, so they are the exceptions to "the variant is kept":
+            // `over_bound` turns an over-limit `TooLarge` into a range problem, and
+            // `over_manifest_bound` turns any range problem on a whole-file read into a
+            // manifest problem. Every other variant keeps its kind and code.
+            let remapped = match (value, read) {
+                (Error::TooLarge(_), false) => Some("range_unsupported"),
+                (Error::TooLarge(_), true) | (Error::RangeUnsupported(_), true) => {
+                    Some("manifest_invalid")
+                }
+                _ => None,
+            };
+            match remapped {
+                Some(wanted) => assert_eq!(error.code(), wanted, "{value:?} -> {error:?}"),
+                None => {
+                    assert_eq!(error.code(), code, "{value:?} -> {error:?}");
+                    assert_eq!(
+                        std::mem::discriminant(&error),
+                        std::mem::discriminant(value),
+                        "the kind changed: {value:?} -> {error:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // `RateLimited` keeps the seconds it was told to wait, whether the service named one or not.
+    for retry_after_secs in [Some(42), None] {
+        let value = Error::RateLimited {
+            message: noisy.into(),
+            retry_after_secs,
+        };
+        for read in [false, true] {
+            let error = surfaced(&value, read);
+            check(&error);
+            match error {
+                Error::RateLimited {
+                    retry_after_secs: kept,
+                    ..
+                } => assert_eq!(kept, retry_after_secs, "{value:?}"),
+                other => panic!("the kind changed: {other:?}"),
+            }
+        }
+    }
+
+    // `Pairing` carries a `PairFailure`, not text: every kind passes through with its class.
+    for failure in [
+        PairFailure::Mismatch,
+        PairFailure::TimedOut,
+        PairFailure::Busy,
+        PairFailure::Closed,
+        PairFailure::Update,
+        PairFailure::Cancelled,
+    ] {
+        let value = Error::Pairing(failure);
+        let class = value.class();
+        for read in [false, true] {
+            let error = surfaced(&value, read);
+            check(&error);
+            assert_eq!(error.class(), class, "{value:?} -> {error:?}");
+            assert!(matches!(error, Error::Pairing(_)), "{error:?}");
+        }
+    }
+}
+
+#[test]
+fn the_first_request_url_is_normalised() {
+    // The link itself is spelled with an uppercase scheme and host and an explicit `:443`: the
+    // first request must carry the normalised URL, not only the redirect targets.
+    let link = "HTTPS://WWW.DROPBOX.COM:443/scl/fi/zzpathzz/game.bin?rlkey=MARK123&dl=0";
+    let wanted = "https://www.dropbox.com/scl/fi/zzpathzz/game.bin?rlkey=MARK123&dl=1";
+    let (result, seen) = fetch_run(link, ok(vec![part("abcd")]));
+    result.unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].url, wanted);
+
+    let (result, seen) = read_run(link, ok(vec![Response::new(200, "whole")]));
+    assert_eq!(result.unwrap(), b"whole");
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].url, wanted);
+}
+
+#[test]
+fn a_fragment_only_redirect_to_the_first_url_is_a_loop() {
+    // A redirect to the first URL with only a fragment added is the same URL once normalised:
+    // it is refused, and no second request follows it.
+    let first = "https://www.dropbox.com/scl/fi/zzpathzz/game.bin?rlkey=MARK123&dl=1";
+    let again = format!("{first}#again");
+    let (result, seen) = fetch_run(LINK, ok(vec![redirect(302, &again)]));
+    assert_refused(result);
+    assert_eq!(seen.len(), 1);
+
+    let (result, seen) = read_run(LINK, ok(vec![redirect(302, &again)]));
+    assert_refused(result);
+    assert_eq!(seen.len(), 1);
 }
 
 #[test]
