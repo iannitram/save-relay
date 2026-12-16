@@ -12,6 +12,8 @@ use quick_xml::name::ResolveResult;
 use quick_xml::reader::NsReader;
 use zeroize::Zeroizing;
 
+mod public;
+pub use public::PublicShare;
 mod upload;
 pub use upload::{
     upload_folder, Uploaded, MAX_CHUNK, MAX_CHUNKS, MIN_CHUNK, PLAIN_PUT_MAX, UPLOAD_CHUNK,
