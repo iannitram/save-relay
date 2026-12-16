@@ -281,9 +281,10 @@ impl Dropbox {
     /// `resume` carries on from it (the bytes before it are read again to hash them, not sent).
     /// When Dropbox says the session holds a different offset (`incorrect_offset`: a retried
     /// request that had already landed), the upload moves on from Dropbox's offset when it lies
-    /// within what was sent, and starts a new session from byte 0 otherwise. A lost session
-    /// (expired, closed or unknown) also starts over, at most twice; a `finish` whose session is
-    /// gone first checks whether the file it was committing is already there.
+    /// within what was sent. On the first resumed request, a stale cursor is reconciled to
+    /// any server-confirmed offset within the file; other inconsistent offsets start over.
+    /// A lost session (expired, closed or unknown) also starts over, at most twice. A `finish`
+    /// whose session is gone first checks whether the file it was committing is already there.
     ///
     /// The committed file must be the size and `content_hash` of the bytes read, else
     /// `Error::Server` names both: the file changed while it was read, or the service holds
@@ -336,6 +337,7 @@ impl Dropbox {
         progress: &mut dyn FnMut(&UploadCursor),
     ) -> Result<Option<Uploaded>> {
         let mut hasher = ContentHasher::new();
+        let mut reconcile = resume.is_some();
         source.seek(SeekFrom::Start(0))?;
         let mut session = match resume {
             Some(cursor) => {
@@ -388,11 +390,26 @@ impl Dropbox {
             if response.status == 409 {
                 match session_error(&response.text()) {
                     // Some of what was sent landed (a retry of a request that had gone
-                    // through): hash that much and carry on from the server's offset. Any
-                    // other offset cannot be squared with the bytes here: start over.
+                    // through): hash that much and carry on from the server's offset. A
+                    // saved cursor can also need reconciliation outside the current chunk.
                     SessionError::IncorrectOffset(server) if session.is_some() => {
                         let landed = server.saturating_sub(offset);
                         if landed == 0 || landed > take as u64 {
+                            if reconcile && server != offset && server <= size {
+                                // The saved cursor may lag an accepted request, or lead the
+                                // server. Rehash its confirmed prefix without starting over.
+                                hasher = ContentHasher::new();
+                                source.seek(SeekFrom::Start(0))?;
+                                hash_prefix(source, server, &mut hasher)?;
+                                buffer.clear();
+                                buf_start = server;
+                                if let Some(cursor) = session.as_mut() {
+                                    cursor.offset = server;
+                                    progress(cursor);
+                                }
+                                reconcile = false;
+                                continue;
+                            }
                             return Ok(None);
                         }
                         hasher.update(&buffer[..landed as usize]);
@@ -400,6 +417,7 @@ impl Dropbox {
                             cursor.offset = server;
                             progress(cursor);
                         }
+                        reconcile = false;
                         continue;
                     }
                     SessionError::IncorrectOffset(_) => {
@@ -448,6 +466,7 @@ impl Dropbox {
                     SessionError::Other(_) => return Err(Error::Server("dropbox 409".into())),
                 }
             }
+            reconcile = false;
             match endpoint {
                 "start" => {
                     let id = serde_json::from_slice::<Value>(&response.body)

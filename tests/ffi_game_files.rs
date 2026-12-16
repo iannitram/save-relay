@@ -1272,6 +1272,20 @@ fn ffi_installed_matches_the_engine_for_ready_truncated_and_busy() {
 }
 
 #[test]
+fn ffi_installed_answers_verified_false_for_a_ready_install() {
+    let rig = rig("ffi-installed-verified-field");
+    let (dest_c, state_c) = rig.folders("ios-two");
+    let done = rig.download("ios-two");
+    assert_eq!(done["data"]["state"], "complete", "{done}");
+    let app = c("ios-two");
+    let answer = installed_envelope(&app, &dest_c, &state_c);
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(answer["data"]["ready"], true, "{answer}");
+    assert_eq!(answer["data"]["verified"], false, "{answer}");
+    assert!(answer["data"].get("changed").is_none(), "{answer}");
+}
+
+#[test]
 fn ffi_installed_recovers_an_interrupted_update_like_the_engine() {
     let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     let root = folder("ffi-installed-interrupted");

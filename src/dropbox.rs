@@ -398,7 +398,9 @@ impl Dropbox {
                 Outcome::Retry if retries < max_retries => {
                     let seconds = response
                         .header_value("Retry-After")
-                        .and_then(|s| s.parse::<u64>().ok())
+                        .and_then(|value| {
+                            crate::http::retry_after_seconds(value, crate::stamp::now())
+                        })
                         .unwrap_or(1 << retries)
                         .min(MAX_RETRY_WAIT_SECS);
                     (self.sleep)(Duration::from_secs(seconds));
@@ -410,10 +412,9 @@ impl Dropbox {
                 Outcome::Retry => {
                     let message = format!("dropbox {}", response.status);
                     return Err(
-                        match response
-                            .header_value("Retry-After")
-                            .and_then(|s| s.trim().parse::<u64>().ok())
-                        {
+                        match response.header_value("Retry-After").and_then(|value| {
+                            crate::http::retry_after_seconds(value, crate::stamp::now())
+                        }) {
                             Some(seconds) => Error::RateLimited {
                                 message,
                                 retry_after_secs: Some(seconds),
@@ -659,6 +660,24 @@ impl Remote for Dropbox {
         self.parent(path)?;
         let uploaded =
             self.upload_large(path, source, pre, self.upload_chunk, None, &mut |_| {})?;
+        if uploaded.size != len {
+            return Err(Error::Io(format!(
+                "{path} changed size while it was uploaded"
+            )));
+        }
+        Ok(uploaded.rev)
+    }
+    fn publish_file(&self, path: &str, source: &mut dyn ReadSeek, len: u64) -> Result<String> {
+        checked(path)?;
+        self.parent(path)?;
+        let uploaded = self.upload_large(
+            path,
+            source,
+            &Precondition::Any,
+            self.upload_chunk,
+            None,
+            &mut |_| {},
+        )?;
         if uploaded.size != len {
             return Err(Error::Io(format!(
                 "{path} changed size while it was uploaded"

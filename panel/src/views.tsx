@@ -20,6 +20,7 @@ import { Control } from "./control.tsx";
 import { useFocusScope } from "./focus.ts";
 import { playtime, when } from "./format.ts";
 import { MirrorRow } from "./MirrorRow.tsx";
+import { SLOTS, type Slot } from "./slot.ts";
 
 /** A view's root: the heading, the focus scope (arrows, Escape) and the focus ring's home. */
 export function Screen(props: {
@@ -421,6 +422,38 @@ export function PendingView(props: {
   );
 }
 
+export function SlotPicker(props: {
+  slot: Slot | null;
+  onChange: (slot: Slot | null) => void;
+  disabled?: boolean;
+}) {
+  const button = (target: Slot | null, label: string, focus: string) => (
+    <Control
+      key={focus}
+      type="button"
+      data-focus={props.disabled ? undefined : focus}
+      tabIndex={props.disabled ? -1 : undefined}
+      className={props.slot === target ? "btn btn-primary" : "btn"}
+      aria-pressed={props.slot === target}
+      disabled={props.disabled}
+      onClick={() => props.onChange(target)}
+    >
+      {label}
+    </Control>
+  );
+  return (
+    <div
+      className="slot-picker"
+      role="group"
+      aria-label="Save slot"
+      style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-4)" }}
+    >
+      {button(null, "Default", "slot:default")}
+      {SLOTS.map((slot) => button(slot, String(slot), `slot:${slot}`))}
+    </div>
+  );
+}
+
 export function TimelineView(props: {
   history: HistoryData;
   pictureUrl: (game: string, entry: string, file: string) => string | null;
@@ -430,6 +463,8 @@ export function TimelineView(props: {
   notice: string | null;
   restoring?: boolean;
   initial?: string;
+  slot?: Slot | null;
+  onSlotChange?: (slot: Slot | null) => void;
   onAsk: (entry: string) => void;
   onConfirm: () => void;
   onCancel: () => void;
@@ -497,6 +532,15 @@ export function TimelineView(props: {
           );
         })}
       </ul>
+      {props.onSlotChange && (
+        <div {...(confirm ? { inert: "" } : {})}>
+          <SlotPicker
+            slot={props.slot ?? null}
+            onChange={props.onSlotChange}
+            disabled={Boolean(confirm)}
+          />
+        </div>
+      )}
       {confirm && (
         <div className="scrim">
           <div className="dialog" role="dialog" aria-modal="true" aria-label="Restore these saves?">

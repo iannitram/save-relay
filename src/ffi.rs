@@ -2584,8 +2584,10 @@ pub unsafe extern "C" fn save_relay_game_files_download(
 
 /// Whether `app_id` is installed in `dest_dir` with its state in `state_dir`: the envelope
 /// `game-files-installed` whose `data` is the engine's `Installed` (`app_id`, `ready`, `busy`,
-/// the first missing or wrong-size file as `missing`, and the adopt `hint`). Offline: it reads
-/// the state and game folders only and makes no network request. It takes the state lock, so it
+/// `verified`, the first missing or wrong-size file as `missing`, the first file whose SHA-256
+/// differs from the record as `changed`, and the adopt `hint`). This call is size-only: it never
+/// runs the hash pass, so `verified` is false and `changed` is absent. Offline: it reads the
+/// state and game folders only and makes no network request. It takes the state lock, so it
 /// may block while it finishes an interrupted update; a download in this process holding the
 /// lock answers `busy` without waiting. Without an interrupted update it checks sizes only and
 /// never a file's contents, so it is safe on a UI thread. This differs from the compatibility

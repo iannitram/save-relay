@@ -436,6 +436,13 @@ pub struct UninstallData {
     pub message: String,
 }
 
+/// `data` of `forget`: the game whose local records were removed and the kinds removed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgetData {
+    pub game: String,
+    pub removed: Vec<String>,
+}
+
 /// `data` of `answer`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnswerData {
