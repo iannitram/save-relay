@@ -307,6 +307,83 @@ fn a_commit_without_sha256_is_read_back_and_hashed() {
 }
 
 #[test]
+fn publisher_uploads_check_the_committed_checksum() {
+    let fake = Arc::new(FakeDrive::new());
+    let drive = drive(&fake);
+    folder(&drive, "game-files/demo/linux/files");
+    let bytes = data(23);
+    fake.corrupt_next_upload();
+    let error = drive
+        .publish_file(
+            "game-files/demo/linux/files/p.bin",
+            &mut Cursor::new(&bytes),
+            bytes.len() as u64,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&error, Error::Server(message) if message.contains("md5")),
+        "{error}"
+    );
+    assert_eq!(opens(&fake), 1);
+}
+
+#[test]
+fn a_checksum_readback_streams_through_a_bounded_hashing_sink() {
+    struct Streaming {
+        inner: Arc<FakeDrive>,
+        streamed: Mutex<bool>,
+    }
+
+    impl Transport for Streaming {
+        fn send(&self, request: &Request) -> save_relay::Result<Response> {
+            assert!(!request.url.contains("alt=media"), "media must stream");
+            self.inner.send(request)
+        }
+
+        fn send_to(
+            &self,
+            request: &Request,
+            sink: &mut dyn std::io::Write,
+            max: u64,
+        ) -> save_relay::Result<Response> {
+            assert!(request.url.contains("alt=media"));
+            assert_eq!(
+                request.max_response_bytes,
+                Some(save_relay::http::ERROR_BODY_BYTES)
+            );
+            let mut response = self.inner.send(request)?;
+            assert_eq!(response.body.len() as u64, max);
+            for chunk in response.body.chunks(3) {
+                sink.write_all(chunk)?;
+            }
+            response.body.clear();
+            *self.streamed.lock().unwrap() = true;
+            Ok(response)
+        }
+    }
+
+    let fake = Arc::new(FakeDrive::new());
+    fake.omit_sha256_checksum();
+    let wire = Arc::new(Streaming {
+        inner: fake,
+        streamed: Mutex::new(false),
+    });
+    let transport: Arc<dyn Transport> = wire.clone();
+    let drive = Drive::new(tokens(transport), wire.clone(), clock)
+        .with_wait(Arc::new(|_| panic!("unexpected retry")));
+    folder(&drive, "game-files/demo/linux/files");
+    let bytes = data(23);
+    drive
+        .publish_file(
+            "game-files/demo/linux/files/p.bin",
+            &mut Cursor::new(&bytes),
+            bytes.len() as u64,
+        )
+        .unwrap();
+    assert!(*wire.streamed.lock().unwrap());
+}
+
+#[test]
 fn a_saved_cursor_for_another_host_is_not_used_and_gets_no_token() {
     let fake = Arc::new(FakeDrive::new());
     let drive = drive(&fake);

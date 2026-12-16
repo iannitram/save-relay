@@ -399,3 +399,48 @@ fn publish_ignores_publishing_record_with_different_manifest_digest() {
     assert_eq!(published.files_skipped, 0);
     assert_eq!(published.bytes_uploaded, manifest.total_bytes);
 }
+
+#[test]
+fn publish_revalidates_mutated_payload_paths_before_any_remote_call() {
+    let dir = temp_dir("mutated-path");
+    let prepared = dir.join("prepared");
+    write_prepared(&prepared, &[("a.bin", b"hello")]);
+    let original = Manifest::scan(&prepared, APP, None, None).unwrap();
+    for layout in [
+        Layout::Standard,
+        Layout::Legacy {
+            root: "demo-universal-game/linux".into(),
+        },
+    ] {
+        for path in [
+            "user/save.bin",
+            "root/user/save.bin",
+            "root/config.ini",
+            "ROOT/USER/save.bin",
+            "../escape.bin",
+            "/escape.bin",
+        ] {
+            let mut manifest = original.clone();
+            manifest.files[0].path = path.into();
+            let remote = CountingRemote::new();
+            let error = publish(
+                &remote,
+                &prepared,
+                &manifest,
+                &layout,
+                HostOs::Linux,
+                &mut |_| {},
+            )
+            .unwrap_err();
+            assert!(
+                matches!(error, Error::ManifestInvalid(_)),
+                "{path}: {error}"
+            );
+            assert_eq!(
+                remote.calls(),
+                0,
+                "{path}: validate before touching the service"
+            );
+        }
+    }
+}

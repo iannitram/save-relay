@@ -10,6 +10,7 @@ use crate::webdav::strong_etag;
 /// `extra` headers in order, and `Authorization: <auth>` when `auth` is given. An
 /// `Authorization` entry in `extra` is ignored: only `auth` can set it. 401/403 is
 /// `AuthFailed`, 404 is `NotFound(path)`, 412 is `RemoteRevised`, 429 and 5xx are
+/// `RateLimited("<label> <status>")` when a `Retry-After` parses, else
 /// `Server("<label> <status>")` (retryable), and a body past `max` is `over_bound`'s
 /// `RangeUnsupported`. Any other status is returned for the caller to judge. No response text
 /// reaches an error.
@@ -44,7 +45,19 @@ pub(crate) fn game_get(
         412 => Err(Error::RemoteRevised(format!(
             "{path} has another ETag on the server now"
         ))),
-        status @ (429 | 500..=599) => Err(Error::Server(format!("{label} {status}"))),
+        status @ (429 | 500..=599) => {
+            let message = format!("{label} {status}");
+            match response
+                .header_value("Retry-After")
+                .and_then(|value| crate::http::retry_after_seconds(value, crate::stamp::now()))
+            {
+                Some(seconds) => Err(Error::RateLimited {
+                    message,
+                    retry_after_secs: Some(seconds),
+                }),
+                None => Err(Error::Server(message)),
+            }
+        }
         _ => Ok(response),
     }
 }

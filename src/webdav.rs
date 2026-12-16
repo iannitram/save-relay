@@ -590,6 +590,31 @@ impl crate::remote::Remote for WebDav {
         let response = Self::judge("PUT", path, response, &[200, 201, 204])?;
         self.put_etag(path, response)
     }
+    fn publish_file(
+        &self,
+        path: &str,
+        source: &mut dyn crate::remote::ReadSeek,
+        len: u64,
+    ) -> Result<String> {
+        let uploaded = self.upload_large(
+            path,
+            source,
+            &crate::remote::Precondition::Any,
+            UPLOAD_CHUNK,
+            &mut |_, _| {},
+        )?;
+        if uploaded.size != len {
+            return Err(Error::Io(format!(
+                "{path} changed size while it was uploaded"
+            )));
+        }
+        // A resumed Nextcloud upload may read only missing chunks after hashing the whole
+        // source. Give the publisher's hashing reader one complete final pass as well.
+        source.seek(std::io::SeekFrom::Start(0))?;
+        std::io::copy(source, &mut std::io::sink())?;
+        Ok(uploaded.etag)
+    }
+
     fn mkcol(&self, dir: &str) -> Result<()> {
         self.send("MKCOL", dir, &[], vec![], &[201, 405])?;
         Ok(())
