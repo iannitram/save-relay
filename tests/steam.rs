@@ -336,16 +336,16 @@ fn screenshot_file_selects_the_newest_app_screenshot_from_a_steam_folder() {
     let other_app = steam::screenshot_dir(&temp.0, "12345", 43);
     fs::create_dir_all(&selected).unwrap();
     fs::create_dir_all(&other_app).unwrap();
+    let before = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
     fs::write(selected.join("older.jpg"), [0xff, 0xd8, 0xff]).unwrap();
     fs::write(selected.join("newest.PNG"), b"png ignored").unwrap();
     fs::write(selected.join("z-latest.JPG"), [0xff, 0xd8, 0xff, 1]).unwrap();
     fs::write(other_app.join("other.jpg"), [0xff, 0xd8, 0xff]).unwrap();
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-        + 10;
-    let start = now.saturating_sub(10);
+    let start = before.saturating_sub(5);
+    let now = before + 10;
 
     assert_eq!(
         steam::screenshot_file(&temp.0, 42, start, now),
