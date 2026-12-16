@@ -128,12 +128,12 @@ fn store_user_id_translates_when_userdata_has_an_old_second_account() {
     let root = std::env::temp_dir().join(format!("ludusavi-two-users-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let _guard = Guard(root.clone());
-    std::fs::create_dir_all(root.join("userdata/22687237")).unwrap();
-    std::fs::create_dir_all(root.join("userdata/28937765")).unwrap();
+    std::fs::create_dir_all(root.join("userdata/10000001")).unwrap();
+    std::fs::create_dir_all(root.join("userdata/10000002")).unwrap();
     std::fs::create_dir_all(root.join("config")).unwrap();
     std::fs::write(
         root.join("config/loginusers.vdf"),
-        "\"users\" { \"76561197982952965\" { \"AutoLogin\" \"1\" } }",
+        "\"users\" { \"76561197970265729\" { \"AutoLogin\" \"1\" } }",
     )
     .unwrap();
     let selected = save_relay::steam::choose_user(&root, 42).unwrap().unwrap();
@@ -143,7 +143,7 @@ fn store_user_id_translates_when_userdata_has_an_old_second_account() {
     let entry = entry(json!({
         "<winDocuments>/Marvel's Spider-Man 2/<storeUserId>": {"tags": ["save"]}
     }));
-    let folder = "fixture/documents/Marvel's Spider-Man 2/22687237";
+    let folder = "fixture/documents/Marvel's Spider-Man 2/10000001";
     let located = locate(&entry, &facts, &[folder], &[folder]).unwrap();
     assert_eq!(located.saves_dir, Path::new(folder));
 }
@@ -152,13 +152,13 @@ fn store_user_id_translates_when_userdata_has_an_old_second_account() {
 fn store_user_id_refusal_names_the_steam_accounts() {
     let mut facts = facts(Platform::Windows);
     facts.user_id = None;
-    facts.ambiguous_users = vec!["22687237".into(), "28937765".into()];
+    facts.ambiguous_users = vec!["10000001".into(), "10000002".into()];
     let entry = entry(json!({
         "<winDocuments>/Marvel's Spider-Man 2/<storeUserId>": {"tags": ["save"]}
     }));
     let error = locate(&entry, &facts, &[], &[]).unwrap_err().to_string();
     assert!(
-        error.contains("more than one Steam account found (22687237, 28937765)"),
+        error.contains("more than one Steam account found (10000001, 10000002)"),
         "{error}"
     );
 }
@@ -167,7 +167,7 @@ fn store_user_id_refusal_names_the_steam_accounts() {
 fn several_accounts_do_not_change_the_text_for_another_unresolved_placeholder() {
     let mut facts = facts(Platform::Windows);
     facts.user_id = None;
-    facts.ambiguous_users = vec!["22687237".into(), "28937765".into()];
+    facts.ambiguous_users = vec!["10000001".into(), "10000002".into()];
     let entry = entry(json!({
         "<winDocuments>/Game/<storeUserId>": {"tags": ["save"]},
         "<winDocuments>/Game/<notAPlaceholder>": {"tags": ["save"]}

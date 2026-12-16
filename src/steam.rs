@@ -336,14 +336,18 @@ pub fn screenshot_file(root: &Path, app_id: u32, session_start: u64, now: u64) -
 #[cfg(test)]
 mod user_choice_tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
     struct Temp(PathBuf);
     impl Temp {
         fn new() -> Self {
             let path = std::env::temp_dir().join(format!(
-                "save-relay-user-choice-{}-{}",
+                "save-relay-user-choice-{}-{}-{}",
                 std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed),
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap()
@@ -372,34 +376,39 @@ mod user_choice_tests {
     #[test]
     fn chooses_autologin_and_most_recent_precedes_it() {
         let temp = Temp::new();
-        temp.user("22687237");
-        temp.user("28937765");
-        login(&temp, &vdf("\"76561197982952965\" { \"AutoLogin\" \"1\" }"));
+        temp.user("10000001");
+        temp.user("10000002");
+        login(&temp, &vdf("\"76561197970265729\" { \"AutoLogin\" \"1\" }"));
         assert_eq!(
             choose_user(&temp.0, 42).unwrap(),
-            Ok(Some("22687237".into()))
+            Ok(Some("10000001".into()))
         );
-        login(&temp, &vdf("\"76561197982952965\" { \"AutoLogin\" \"1\" } \"76561197989203493\" { \"AutoLogin\" \"1\" \"MostRecent\" \"1\" }"));
+        login(
+            &temp,
+            &vdf(
+                "\"76561197970265729\" { \"AutoLogin\" \"1\" } \"76561197970265730\" { \"AutoLogin\" \"1\" \"MostRecent\" \"1\" }",
+            ),
+        );
         assert_eq!(
             choose_user(&temp.0, 42).unwrap(),
-            Ok(Some("28937765".into()))
+            Ok(Some("10000002".into()))
         );
     }
 
     #[test]
     fn app_evidence_and_ambiguity_and_single_user() {
         let temp = Temp::new();
-        temp.user("22687237");
-        temp.user("28937765");
-        std::fs::create_dir_all(temp.0.join("userdata/28937765/42")).unwrap();
+        temp.user("10000001");
+        temp.user("10000002");
+        std::fs::create_dir_all(temp.0.join("userdata/10000002/42")).unwrap();
         assert_eq!(
             choose_user(&temp.0, 42).unwrap(),
-            Ok(Some("28937765".into()))
+            Ok(Some("10000002".into()))
         );
-        std::fs::create_dir_all(temp.0.join("userdata/22687237/42")).unwrap();
+        std::fs::create_dir_all(temp.0.join("userdata/10000001/42")).unwrap();
         assert_eq!(
             choose_user(&temp.0, 42).unwrap(),
-            Err(vec!["22687237".into(), "28937765".into()])
+            Err(vec!["10000001".into(), "10000002".into()])
         );
         let single = Temp::new();
         single.user("123");
@@ -409,12 +418,12 @@ mod user_choice_tests {
     #[test]
     fn ignores_login_users_that_have_no_userdata_folder() {
         let temp = Temp::new();
-        temp.user("22687237");
-        temp.user("28937765");
-        login(&temp, &vdf("\"76561197989203494\" { \"AutoLogin\" \"1\" }"));
+        temp.user("10000001");
+        temp.user("10000002");
+        login(&temp, &vdf("\"76561197970265731\" { \"AutoLogin\" \"1\" }"));
         assert_eq!(
             choose_user(&temp.0, 42).unwrap(),
-            Err(vec!["22687237".into(), "28937765".into()])
+            Err(vec!["10000001".into(), "10000002".into()])
         );
     }
 }
