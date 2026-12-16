@@ -179,6 +179,8 @@ pub struct Facts {
     pub install_dir: Option<PathBuf>,
     /// The Steam user id (`<storeUserId>`), when exactly one user is known.
     pub user_id: Option<String>,
+    /// The userdata account ids when several remain and none could be chosen (user_id is None).
+    pub ambiguous_users: Vec<String>,
     /// `<osUserName>`.
     pub os_user: String,
     /// Linux, a Windows game run through Proton, as this launch says (Steam sets
@@ -346,9 +348,17 @@ pub fn translate(
     is_dir: &dyn Fn(&Path) -> bool,
 ) -> Result<Located> {
     let (candidates, dropped) = named_candidates(entry, facts, Some(name));
+    let (candidates, also_tried) =
+        choose_user_form(entry, facts, name, candidates, exists, is_dir)?;
     let (mut folders, guessed, any_guess) = folder_map(&candidates, exists, is_dir);
     let named = folders.keys().cloned().collect::<Vec<_>>();
-    let tried = named.join(", ");
+    let mut tried_all = named.clone();
+    for path in also_tried {
+        if !tried_all.contains(&path) {
+            tried_all.push(path);
+        }
+    }
+    let tried = tried_all.join(", ");
     // A lone folder that a glob names need not exist yet: `pull` makes it when the server has
     // saves. A path with no glob that is not on disk could be a folder or a file, so it never
     // qualifies. Otherwise only the folders that exist count.
@@ -371,6 +381,17 @@ pub fn translate(
         return Err(Error::SaveLocationUnclear(format!(
             "{name}: saves exist both under Proton and natively ({other:?} is the other way's \
              folder; this launch names {tried}); say which with your own manifest"
+        )));
+    }
+    if dropped > 0 && !facts.ambiguous_users.is_empty() && facts.user_id.is_none() && {
+        // Only when the missing user is the whole cause: with one supplied, nothing is dropped.
+        let mut with_user = facts.clone();
+        with_user.user_id = Some(String::new());
+        named_candidates(entry, &with_user, Some(name)).1 == 0
+    } {
+        return Err(Error::SaveLocationUnclear(format!(
+            "{name}: more than one Steam account found ({}); pass --saves-dir or write a manifest",
+            facts.ambiguous_users.join(", ")
         )));
     }
     if dropped > 0 {
@@ -427,6 +448,198 @@ pub fn translate(
         manifest,
         existed,
     })
+}
+
+/// The 64-bit form of a 32-bit Steam account id (`76561197960265728` + the id), when the id is
+/// all digits and the sum fits.
+fn steam64(user_id: &str) -> Option<String> {
+    const BASE: u64 = 76_561_197_960_265_728;
+    if user_id.is_empty() || !user_id.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    user_id
+        .parse::<u64>()
+        .ok()?
+        .checked_add(BASE)
+        .map(|id| id.to_string())
+}
+
+/// Per save template that uses `<storeUserId>`: its path with the chosen (32-bit) user and with
+/// the 64-bit form of that user. Empty when no user was chosen or the id has no 64-bit form.
+fn user_pairs(entry: &Entry, facts: &Facts, name: &str) -> Vec<(String, String)> {
+    let Some(wide) = facts.user_id.as_deref().and_then(steam64) else {
+        return Vec::new();
+    };
+    let wide_facts = Facts {
+        user_id: Some(wide),
+        ..facts.clone()
+    };
+    let mut pairs = Vec::new();
+    for (template, rule) in &entry.files {
+        if !template.contains("<storeUserId>") {
+            continue;
+        }
+        let single = Entry {
+            files: BTreeMap::from([(template.clone(), rule.clone())]),
+            ..Entry::default()
+        };
+        let (narrow, _) = named_candidates(&single, facts, Some(name));
+        let (wide, _) = named_candidates(&single, &wide_facts, Some(name));
+        if let ([narrow], [wide]) = (narrow.as_slice(), wide.as_slice()) {
+            pairs.push((narrow.clone(), wide.clone()));
+        }
+    }
+    pairs
+}
+
+/// The folder the id segment of a candidate path names: the path text up to and including the
+/// segment equal to the Steam id. `None` when the id is not a whole segment (`<storeUserId>*`
+/// makes the segment `123*`) or the prefix holds a glob character (a `*` before the id): the
+/// 64-bit try does not apply to that template, and the 32-bit form stands alone (#827 review).
+fn user_folder(path: &str, user_id: &str) -> Option<String> {
+    let mut prefix = String::new();
+    for (index, segment) in path.split('/').enumerate() {
+        if index > 0 {
+            prefix.push('/');
+        }
+        prefix.push_str(segment);
+        if segment == user_id {
+            return (!prefix.contains(['*', '?', '['])).then_some(prefix);
+        }
+    }
+    None
+}
+
+/// A game that names its saves folder with the 64-bit Steam id while ludusavi's `<storeUserId>`
+/// is the 32-bit one (#827). For each template with `<storeUserId>`, the probe looks at the id
+/// segment's own folder, not the leaf the path may name: the 64-bit path replaces the 32-bit one
+/// when only its folder exists; the 32-bit one stays when only it exists, or when neither does
+/// (the names of both then go to the refusal's "folders tried"). Both existing is
+/// `Error::SaveLocationUnclear` naming both. A template whose id is not a whole folder segment
+/// (a glob before or joined to the id) gets no 64-bit try and keeps the 32-bit form alone.
+/// Returns the candidates and those extra names.
+fn choose_user_form(
+    entry: &Entry,
+    facts: &Facts,
+    name: &str,
+    mut candidates: Vec<String>,
+    exists: &dyn Fn(&Path) -> bool,
+    is_dir: &dyn Fn(&Path) -> bool,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let mut also_tried = Vec::new();
+    let Some(narrow_id) = facts.user_id.as_deref() else {
+        return Ok((candidates, also_tried));
+    };
+    let Some(wide_id) = steam64(narrow_id) else {
+        return Ok((candidates, also_tried));
+    };
+    for (narrow, wide) in user_pairs(entry, facts, name) {
+        // The rule is about the id FOLDER existing, not the leaf: a file template such as
+        // `<winDocuments>/Game/<storeUserId>/save.dat` is probed at its id folder, so an
+        // existing 64-bit folder without that file still counts. A glob before or inside the id
+        // would make both forms probe the same folder, so that pair is skipped (#827 review).
+        let (Some(narrow_folder), Some(wide_folder)) = (
+            user_folder(&narrow, narrow_id),
+            user_folder(&wide, &wide_id),
+        ) else {
+            continue;
+        };
+        let present = |folder: &str| exists(Path::new(folder)) || is_dir(Path::new(folder));
+        match (present(&narrow_folder), present(&wide_folder)) {
+            (true, true) => {
+                return Err(Error::SaveLocationUnclear(format!(
+                    "{name}: both the folder for the 32-bit Steam id ({narrow_folder}) and the \
+                     folder for the 64-bit Steam id ({wide_folder}) exist; pass --saves-dir or \
+                     write a manifest"
+                )));
+            }
+            (false, true) => {
+                candidates.retain(|path| *path != narrow);
+                candidates.push(wide);
+            }
+            (true, false) => {}
+            (false, false) => {
+                also_tried.push(narrow_folder);
+                also_tried.push(wide_folder);
+            }
+        }
+    }
+    candidates.sort();
+    candidates.dedup();
+    Ok((candidates, also_tried))
+}
+
+/// The manifest for a game whose saves folder the person gave (`--saves-dir`) when `translate`
+/// cannot place it: the entry's name, and one include pattern per candidate (either Steam id
+/// form) that lies under `saves_dir`, relative to it (a path with no glob also as a folder:
+/// `<path>/**`). With no candidate under the folder, everything in it (`**`). The folder itself
+/// is not resolved or checked.
+pub fn manifest_for_folder(
+    name: &str,
+    entry: &Entry,
+    facts: &Facts,
+    saves_dir: &Path,
+) -> Result<Manifest> {
+    let folder = saves_dir.to_string_lossy().replace('\\', "/");
+    let folder = folder.trim_end_matches('/').to_owned();
+    let windows = facts.platform == Platform::Windows;
+    let same = |left: &str, right: &str| {
+        if windows {
+            left.eq_ignore_ascii_case(right)
+        } else {
+            left == right
+        }
+    };
+    let (mut paths, _) = named_candidates(entry, facts, Some(name));
+    paths.extend(
+        user_pairs(entry, facts, name)
+            .into_iter()
+            .map(|(_, wide)| wide),
+    );
+    let mut include = Vec::new();
+    for path in &paths {
+        let Some(head) = path.get(..folder.len()) else {
+            continue;
+        };
+        let rest = &path[folder.len()..];
+        if !same(head, &folder) || !(rest.is_empty() || rest.starts_with('/')) {
+            continue;
+        }
+        let rest = rest.trim_start_matches('/');
+        if rest.is_empty() {
+            include.push("**".to_owned());
+        } else if rest.contains(['*', '?']) {
+            include.push(rest.to_owned());
+        } else {
+            include.push(format!("{rest}/**"));
+            include.push(rest.to_owned());
+        }
+    }
+    if include.is_empty() {
+        include.push("**".to_owned());
+    }
+    include.sort();
+    include.dedup();
+    if let Some(pattern) = include
+        .iter()
+        .find(|pattern| pattern.split('/').any(windows_reserved_name))
+    {
+        return Err(Error::ManifestInvalid(format!(
+            "include: {pattern:?} uses a name Windows reserves"
+        )));
+    }
+    let manifest = Manifest {
+        format: crate::manifest::FORMAT,
+        id: crate::steam::game_id(facts.app_id),
+        name: name.to_owned(),
+        saves: BTreeMap::from([(facts.platform, folder)]),
+        include,
+        exclude: Vec::new(),
+        strict_scope: false,
+        saves_from: None,
+    };
+    manifest.validate()?;
+    Ok(manifest)
 }
 
 /// The folder an existing save of the other way of running the game would be in: on Linux, the
