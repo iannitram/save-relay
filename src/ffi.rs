@@ -2906,7 +2906,7 @@ pub extern "C" fn save_relay_interface_version() -> c_int {
     INTERFACE_VERSION
 }
 
-/// The version of the game-files functions (`GAME_FILES_ABI_VERSION`, 3 today): a host built
+/// The version of the game-files functions (`GAME_FILES_ABI_VERSION`, 4 today): a host built
 /// against one header can check at start-up that the library it loaded speaks the same one.
 #[no_mangle]
 pub extern "C" fn save_relay_game_files_version() -> c_int {
