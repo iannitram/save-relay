@@ -324,3 +324,143 @@ fn an_oversized_answer_keeps_its_bound_text() {
         error
     );
 }
+
+#[cfg(feature = "http")]
+mod real_transport {
+    use super::*;
+    use save_relay::gamefiles::range_response_bound;
+    use save_relay::http::UreqTransport;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::thread;
+    use std::time::Duration;
+
+    const TIMEOUT: Duration = Duration::from_secs(2);
+
+    /// Start a one-connection fake server; returns its port and its thread.
+    fn serve(answer: impl FnOnce(TcpStream) + Send + 'static) -> (u16, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            answer(stream);
+        });
+        (port, handle)
+    }
+
+    fn read_request(stream: &TcpStream) {
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim_end().is_empty() {
+                break;
+            }
+        }
+    }
+
+    fn new_share(port: u16) -> PublicShare {
+        PublicShare::new(
+            &format!("http://127.0.0.1:{port}/"),
+            TOKEN,
+            Box::new(UreqTransport::new()),
+        )
+    }
+
+    fn assert_no_leak(case: &str, op: &str, port: u16, result: Result<()>) {
+        let error = result.expect_err(&format!("{case} {op}"));
+        let text = error.to_string();
+        let debug = format!("{error:?}");
+        let port = port.to_string();
+        for secret in ["127.0.0.1", "tok123", "public.php", port.as_str()] {
+            assert!(!text.contains(secret), "{case} {op}: {text}");
+            assert!(!debug.contains(secret), "{case} {op}: {debug}");
+        }
+    }
+
+    fn check_case(case: &str, start: impl Fn() -> (u16, thread::JoinHandle<()>)) {
+        let (port, server) = start();
+        let result = new_share(port)
+            .read_bounded("a/f", MANIFEST_MAX_BYTES)
+            .map(|_| ());
+        server.join().unwrap();
+        assert_no_leak(case, "read_bounded", port, result);
+
+        let (port, server) = start();
+        let result = new_share(port).fetch("a/f", 0, 16).map(|_| ());
+        server.join().unwrap();
+        assert_no_leak(case, "fetch", port, result);
+    }
+
+    #[test]
+    fn the_real_transport_never_puts_the_host_or_token_in_an_error() {
+        check_case("closes at once", || {
+            serve(|stream| {
+                let _ = stream.set_read_timeout(Some(TIMEOUT));
+                let _ = stream.set_write_timeout(Some(TIMEOUT));
+                drop(stream);
+            })
+        });
+
+        check_case("short body", || {
+            serve(|mut stream| {
+                let _ = stream.set_read_timeout(Some(TIMEOUT));
+                let _ = stream.set_write_timeout(Some(TIMEOUT));
+                read_request(&stream);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n0123456789",
+                );
+                let _ = stream.flush();
+            })
+        });
+
+        check_case("over the bound", || {
+            serve(|mut stream| {
+                let _ = stream.set_read_timeout(Some(TIMEOUT));
+                let _ = stream.set_write_timeout(Some(TIMEOUT));
+                read_request(&stream);
+                let total = MANIFEST_MAX_BYTES.max(range_response_bound(16)) + 1;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let chunk = vec![b'x'; 64 * 1024];
+                let mut left = total;
+                while left > 0 {
+                    let n = left.min(chunk.len());
+                    if stream.write_all(&chunk[..n]).is_err() {
+                        break;
+                    }
+                    left -= n;
+                }
+                let _ = stream.flush();
+            })
+        });
+
+        for status in [500u16, 404, 403] {
+            let case = format!("status {status}");
+            check_case(&case, move || {
+                serve(move |mut stream| {
+                    let _ = stream.set_read_timeout(Some(TIMEOUT));
+                    let _ = stream.set_write_timeout(Some(TIMEOUT));
+                    read_request(&stream);
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.flush();
+                })
+            });
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let result = new_share(port)
+            .read_bounded("a/f", MANIFEST_MAX_BYTES)
+            .map(|_| ());
+        assert_no_leak("nothing listening", "read_bounded", port, result);
+        let result = new_share(port).fetch("a/f", 0, 16).map(|_| ());
+        assert_no_leak("nothing listening", "fetch", port, result);
+    }
+}
