@@ -63,6 +63,7 @@ fn facts(root: &Path) -> Facts {
         library: root.join("library"),
         install_dir: Some(root.join("library/steamapps/common/Hades")),
         user_id: Some("123".into()),
+        ambiguous_users: Vec::new(),
         os_user: "player".into(),
         proton: false,
     }

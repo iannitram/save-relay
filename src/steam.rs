@@ -199,6 +199,73 @@ pub fn user_ids(root: &Path) -> Result<Vec<String>> {
     Ok(ids)
 }
 
+/// Select the Steam account that owns `app_id`, refusing when several accounts remain plausible.
+/// `Ok(None)` means there are no numeric userdata folders.
+pub fn choose_user(
+    root: &Path,
+    app_id: u32,
+) -> Result<std::result::Result<Option<String>, Vec<String>>> {
+    let users = user_ids(root)?;
+    if users.len() == 1 {
+        return Ok(Ok(users.into_iter().next()));
+    }
+    if users.is_empty() {
+        return Ok(Ok(None));
+    }
+    if let Some(signalled) = login_user_candidates(root, &users) {
+        return Ok(Ok(Some(signalled)));
+    }
+    let with_app: Vec<_> = users
+        .iter()
+        .filter(|id| {
+            root.join("userdata")
+                .join(id)
+                .join(app_id.to_string())
+                .is_dir()
+        })
+        .cloned()
+        .collect();
+    if with_app.len() == 1 {
+        return Ok(Ok(with_app.into_iter().next()));
+    }
+    Ok(Err(users))
+}
+
+fn login_user_candidates(root: &Path, users: &[String]) -> Option<String> {
+    const STEAM64_BASE: u64 = 76_561_197_960_265_728;
+    let text = std::fs::read_to_string(root.join("config/loginusers.vdf")).ok()?;
+    let parsed = vdf::parse(&text).ok()?;
+    let account_map = parsed.get("users")?;
+    let vdf::Vdf::Map(accounts) = account_map else {
+        return None;
+    };
+    let matches = |field: &str| -> Vec<String> {
+        accounts
+            .iter()
+            .filter_map(|(steam64, data)| {
+                if data.get(field).and_then(vdf::Vdf::as_str) != Some("1") {
+                    return None;
+                }
+                let id = steam64
+                    .parse::<u64>()
+                    .ok()?
+                    .checked_sub(STEAM64_BASE)?
+                    .to_string();
+                users.contains(&id).then_some(id)
+            })
+            .collect()
+    };
+    let recent = matches("MostRecent");
+    if recent.len() == 1 {
+        return recent.into_iter().next();
+    }
+    let autologin = matches("AutoLogin");
+    if autologin.len() == 1 {
+        return autologin.into_iter().next();
+    }
+    None
+}
+
 /// `<root>/userdata/<user id>/760/remote/<app id>/screenshots/thumbnails`: Steam's small
 /// copies of the screenshots taken in that game.
 pub fn screenshot_dir(root: &Path, user_id: &str, app_id: u32) -> PathBuf {
@@ -264,4 +331,99 @@ pub fn screenshot_file(root: &Path, app_id: u32, session_start: u64, now: u64) -
         .into_iter()
         .find(|(name, _, _)| *name == chosen)
         .map(|(_, _, path)| path)
+}
+
+#[cfg(test)]
+mod user_choice_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    struct Temp(PathBuf);
+    impl Temp {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "save-relay-user-choice-{}-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+        fn user(&self, id: &str) {
+            std::fs::create_dir_all(self.0.join("userdata").join(id)).unwrap();
+        }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    fn login(temp: &Temp, body: &str) {
+        std::fs::create_dir_all(temp.0.join("config")).unwrap();
+        std::fs::write(temp.0.join("config/loginusers.vdf"), body).unwrap();
+    }
+    fn vdf(accounts: &str) -> String {
+        format!("\"users\" {{ {accounts} }}")
+    }
+
+    #[test]
+    fn chooses_autologin_and_most_recent_precedes_it() {
+        let temp = Temp::new();
+        temp.user("10000001");
+        temp.user("10000002");
+        login(&temp, &vdf("\"76561197970265729\" { \"AutoLogin\" \"1\" }"));
+        assert_eq!(
+            choose_user(&temp.0, 42).unwrap(),
+            Ok(Some("10000001".into()))
+        );
+        login(
+            &temp,
+            &vdf(
+                "\"76561197970265729\" { \"AutoLogin\" \"1\" } \"76561197970265730\" { \"AutoLogin\" \"1\" \"MostRecent\" \"1\" }",
+            ),
+        );
+        assert_eq!(
+            choose_user(&temp.0, 42).unwrap(),
+            Ok(Some("10000002".into()))
+        );
+    }
+
+    #[test]
+    fn app_evidence_and_ambiguity_and_single_user() {
+        let temp = Temp::new();
+        temp.user("10000001");
+        temp.user("10000002");
+        std::fs::create_dir_all(temp.0.join("userdata/10000002/42")).unwrap();
+        assert_eq!(
+            choose_user(&temp.0, 42).unwrap(),
+            Ok(Some("10000002".into()))
+        );
+        std::fs::create_dir_all(temp.0.join("userdata/10000001/42")).unwrap();
+        assert_eq!(
+            choose_user(&temp.0, 42).unwrap(),
+            Err(vec!["10000001".into(), "10000002".into()])
+        );
+        let single = Temp::new();
+        single.user("123");
+        assert_eq!(choose_user(&single.0, 42).unwrap(), Ok(Some("123".into())));
+    }
+
+    #[test]
+    fn ignores_login_users_that_have_no_userdata_folder() {
+        let temp = Temp::new();
+        temp.user("10000001");
+        temp.user("10000002");
+        login(&temp, &vdf("\"76561197970265731\" { \"AutoLogin\" \"1\" }"));
+        assert_eq!(
+            choose_user(&temp.0, 42).unwrap(),
+            Err(vec!["10000001".into(), "10000002".into()])
+        );
+    }
 }
