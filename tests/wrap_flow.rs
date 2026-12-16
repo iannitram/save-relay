@@ -1151,3 +1151,180 @@ fn wrap_remembers_the_ludusavi_game_after_sync() {
     assert_eq!(record.saves_dir, Some(ludusavi_saves));
     assert_eq!(store.list_games().unwrap(), vec!["steam-1000001"]);
 }
+
+// ---- the 64-bit Steam id folder, and --saves-dir before the lookup refuses (#827) ------------
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+const SPIDER_YAML: &str = "Spider Quest:\n  files:\n    <home>/Spider Quest/<storeUserId>:\n      tags: [save]\n  steam:\n    id: 1000007\n";
+
+/// What one `wrap steam-1000007` left behind.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+struct SpiderRun {
+    code: i32,
+    stdout: String,
+    store: LocalStore,
+    remote: MemoryRemote,
+    _fx: Fixture,
+}
+
+/// `wrap --game steam-1000007` for a game whose only ludusavi path is
+/// `<home>/Spider Quest/<storeUserId>`, signed in as Steam user 22687237 (64-bit form
+/// 76561197982952965). `prepare` gets the two folders (32-bit, 64-bit) and the home folder before
+/// the run; `saves_dir` is the `--saves-dir` argument, if any.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn spider_wrap(
+    name: &str,
+    saves_dir: Option<&std::path::Path>,
+    prepare: &dyn Fn(&std::path::Path, &std::path::Path),
+) -> SpiderRun {
+    let fx = Fixture::new(name);
+    let vars = PathVars {
+        home: fx.root.join("home"),
+        data: fx.root.join("data"),
+        config: fx.root.join("config"),
+        documents: Some(fx.root.join("documents")),
+    };
+    let steam = fx.root.join("steam");
+    let steamapps = steam.join("steamapps");
+    fs::create_dir_all(&steamapps).unwrap();
+    fs::create_dir_all(steam.join("userdata/22687237")).unwrap();
+    fs::write(
+        steamapps.join("libraryfolders.vdf"),
+        format!(
+            "\"libraryfolders\"\n{{\n\t\"0\"\n\t{{\n\t\t\"path\"\t\t\"{}\"\n\t\t\"apps\"\n\t\t{{\n\t\t\t\"1000007\"\t\t\"1\"\n\t\t}}\n\t}}\n}}\n",
+            steam.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        steamapps.join("appmanifest_1000007.acf"),
+        "\"AppState\"\n{\n\t\"appid\"\t\t\"1000007\"\n\t\"installdir\"\t\t\"SpiderQuest\"\n}\n",
+    )
+    .unwrap();
+    fs::create_dir_all(&vars.home).unwrap();
+    prepare(
+        &vars.home.join("Spider Quest/22687237"),
+        &vars.home.join("Spider Quest/76561197982952965"),
+    );
+    let cached = ludusavi::Cache::new(&AppDirs::from_vars(&vars))
+        .refresh(&Canned(SPIDER_YAML.as_bytes().to_vec()), T0, false)
+        .unwrap();
+    assert!(cached);
+
+    let store = LocalStore::new(AppDirs::from_vars(&vars));
+    store
+        .save_config(&Config {
+            format: 1,
+            server: SERVER.into(),
+            user: USER.into(),
+            root: "save-relay".into(),
+            device: "this-pc".into(),
+        })
+        .unwrap();
+    let creds = MemoryStore::new();
+    creds
+        .set(
+            &creds::account(SERVER, USER).unwrap(),
+            &Secret::new(PASSWORD),
+        )
+        .unwrap();
+    let remote = MemoryRemote::new();
+    let dir_text = saves_dir.map(|dir| dir.to_string_lossy().into_owned());
+    let mut head = vec!["--game", "steam-1000007"];
+    if let Some(dir) = dir_text.as_deref() {
+        head.extend(["--saves-dir", dir]);
+    }
+    let args = wrap_args(&head, child("child_exits_7"));
+    let old_app_id = std::env::var_os("SteamAppId");
+    let old_steam_dir = std::env::var_os("SAVE_RELAY_STEAM_DIR");
+    std::env::set_var("SteamAppId", "1000007");
+    std::env::set_var("SAVE_RELAY_STEAM_DIR", &steam);
+    let mut stdin = Cursor::new(Vec::<u8>::new());
+    let mut stdout = Vec::<u8>::new();
+    let code = run_with(
+        &args,
+        &mut stdin,
+        &mut stdout,
+        &remote,
+        &creds,
+        &store,
+        &vars,
+        T0,
+    );
+    match old_app_id {
+        Some(value) => std::env::set_var("SteamAppId", value),
+        None => std::env::remove_var("SteamAppId"),
+    }
+    match old_steam_dir {
+        Some(value) => std::env::set_var("SAVE_RELAY_STEAM_DIR", value),
+        None => std::env::remove_var("SAVE_RELAY_STEAM_DIR"),
+    }
+    SpiderRun {
+        code,
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        store,
+        remote,
+        _fx: fx,
+    }
+}
+
+/// Only the 64-bit folder exists: `wrap` syncs it and remembers it.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[test]
+fn wrap_uses_the_64_bit_steam_id_folder_when_only_it_exists() {
+    let _serial = serial();
+    let wide = std::cell::RefCell::new(PathBuf::new());
+    let run = spider_wrap("steam64-only", None, &|_, wide_dir| {
+        fs::create_dir_all(wide_dir).unwrap();
+        fs::write(wide_dir.join("slot.sav"), "wide save").unwrap();
+        *wide.borrow_mut() = wide_dir.to_path_buf();
+    });
+    assert_eq!(run.code, 7, "{}", run.stdout);
+    let paths = run.remote.file_paths();
+    assert!(
+        paths.iter().any(|path| path.ends_with("slot.sav")),
+        "{paths:?}"
+    );
+    let record = run
+        .store
+        .load_game("steam-1000007")
+        .unwrap()
+        .expect("remembered");
+    assert_eq!(record.saves_dir, Some(wide.into_inner()));
+}
+
+/// The ludusavi data cannot place the folder (neither id's folder exists), and the person gave
+/// `--saves-dir`: that folder is used and remembered, with the entry's name and `**` under it.
+/// Without the flag the refusal is unchanged: nothing synced, nothing remembered.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[test]
+fn wrap_honours_saves_dir_when_the_ludusavi_data_cannot_place_the_folder() {
+    let _serial = serial();
+    let given =
+        std::env::temp_dir().join(format!("save-relay-spider-given-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&given);
+    fs::create_dir_all(&given).unwrap();
+    fs::write(given.join("slot.sav"), "given save").unwrap();
+
+    let run = spider_wrap("steam64-given", Some(&given), &|_, _| {});
+    assert_eq!(run.code, 7, "{}", run.stdout);
+    let paths = run.remote.file_paths();
+    assert!(
+        paths.iter().any(|path| path.ends_with("slot.sav")),
+        "{paths:?}"
+    );
+    let record = run
+        .store
+        .load_game("steam-1000007")
+        .unwrap()
+        .expect("remembered");
+    assert_eq!(record.saves_dir, Some(given.clone()));
+    assert_eq!(record.manifest.name, "Spider Quest");
+    assert_eq!(record.manifest.include, ["**"]);
+    let _ = fs::remove_dir_all(&given);
+
+    let run = spider_wrap("steam64-refused", None, &|_, _| {});
+    assert_eq!(run.code, 7, "the game still starts: {}", run.stdout);
+    assert!(run.remote.file_paths().is_empty());
+    assert!(run.store.load_game("steam-1000007").unwrap().is_none());
+}

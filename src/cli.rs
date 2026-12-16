@@ -2156,7 +2156,21 @@ fn ludusavi_game(arg: &GameArg, app_id: u32, cx: &Context) -> Result<Game> {
     if let Err(error) = cache.refresh(&*cx.net.transport, cx.now, false) {
         eprintln!("save-relay: ludusavi data not refreshed: {error}");
     }
-    let (_, located) = ludusavi_located(app_id, cx, &cache)?;
+    let (name, entry, facts) = ludusavi_lookup(app_id, cx, &cache)?;
+    let located = match ludusavi_translate(&name, &entry, &facts) {
+        Ok(located) => located,
+        // `--saves-dir` is the person's word for where the saves are: when the data cannot
+        // place the folder, that folder stands, with the entry's include rules under it.
+        Err(Error::SaveLocationUnclear(_)) if arg.saves_dir.is_some() => {
+            let saves_dir = arg.saves_dir.clone().unwrap_or_default();
+            ludusavi::Located {
+                manifest: ludusavi::manifest_for_folder(&name, &entry, &facts, &saves_dir)?,
+                existed: saves_dir.exists(),
+                saves_dir,
+            }
+        }
+        Err(error) => return Err(error),
+    };
     let existed = located.existed;
     let saves_dir = arg.saves_dir.clone().unwrap_or(located.saves_dir);
     // A folder that was not on disk when it was located is not remembered: the next launch
@@ -2180,16 +2194,35 @@ fn ludusavi_located(
     cx: &Context,
     cache: &ludusavi::Cache,
 ) -> Result<(String, ludusavi::Located)> {
+    let (name, entry, facts) = ludusavi_lookup(app_id, cx, cache)?;
+    let located = ludusavi_translate(&name, &entry, &facts)?;
+    Ok((name, located))
+}
+
+/// The game's name, its ludusavi entry and this machine's facts about it.
+fn ludusavi_lookup(
+    app_id: u32,
+    cx: &Context,
+    cache: &ludusavi::Cache,
+) -> Result<(String, ludusavi::Entry, Facts)> {
     let (name, entry) = cache.lookup(app_id)?;
     let facts = steam_facts(app_id, cx)?;
-    let located = ludusavi::translate(
-        &name,
-        &entry,
-        &facts,
+    Ok((name, entry, facts))
+}
+
+/// `ludusavi::translate` against the real disk.
+fn ludusavi_translate(
+    name: &str,
+    entry: &ludusavi::Entry,
+    facts: &Facts,
+) -> Result<ludusavi::Located> {
+    ludusavi::translate(
+        name,
+        entry,
+        facts,
         &|path: &std::path::Path| path.exists(),
         &|path: &std::path::Path| path.is_dir(),
-    )?;
-    Ok((name, located))
+    )
 }
 
 /// The engine a `wrap` runs for one game: `sync::pull` and `sync::push` (or `mirror::run` when a
