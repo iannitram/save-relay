@@ -3,9 +3,10 @@
 //! mapping and the 206 answer match WebDAV's, and no error names the host, base or token.
 //! Each test uses a fake `Transport` that records every request.
 
+use save_relay::creds::Secret;
 use save_relay::gamefiles::{GameSource, MANIFEST_MAX_BYTES};
 use save_relay::http::{Request, Response, Transport};
-use save_relay::webdav::PublicShare;
+use save_relay::webdav::{PublicShare, WebDav};
 use save_relay::{Error, Result};
 use std::sync::{Arc, Mutex};
 
@@ -262,10 +263,16 @@ fn read_bounded_is_bounded() {
 #[test]
 fn no_error_names_the_host_base_or_token() {
     let base = "http://127.0.0.1:9/";
-    let answers: [(&str, Result<Response>); 4] = [
+    let answers: [(&str, Result<Response>); 5] = [
         (
             "unreachable",
-            Err(Error::Unreachable("connection refused".into())),
+            Err(Error::Unreachable("127.0.0.1: ConnectionFailed".into())),
+        ),
+        (
+            "unreachable with token",
+            Err(Error::Unreachable(
+                "127.0.0.1: reading the answer: tok123".into(),
+            )),
         ),
         ("404", Ok(Response::new(404, ""))),
         ("403", Ok(Response::new(403, ""))),
@@ -289,6 +296,31 @@ fn no_error_names_the_host_base_or_token() {
 fn answer_clone(answer: &Result<Response>) -> Result<Response> {
     match answer {
         Ok(response) => Ok(Response::new(response.status, "")),
-        Err(_) => Err(Error::Unreachable("connection refused".into())),
+        Err(error) => Err(error.clone()),
     }
+}
+
+#[test]
+fn an_oversized_answer_keeps_its_bound_text() {
+    let bound = Err(Error::Unreachable(
+        "the answer is larger than allowed".into(),
+    ));
+    let (share, _) = share_with(bound.clone());
+    let error = share.read_bounded("a/f", MANIFEST_MAX_BYTES).unwrap_err();
+    assert_eq!(error, Error::ManifestInvalid("longer than 4 MiB".into()));
+
+    let fake = Arc::new(Fake {
+        seen: Arc::new(Mutex::new(Vec::new())),
+        answer: Mutex::new(Some(bound)),
+    });
+    let webdav = WebDav::new(
+        "https://cloud.test/remote.php/dav/files/tok123/",
+        "tok123",
+        Secret::new("app-password"),
+        fake,
+    );
+    assert_eq!(
+        webdav.read_bounded("a/f", MANIFEST_MAX_BYTES).unwrap_err(),
+        error
+    );
 }

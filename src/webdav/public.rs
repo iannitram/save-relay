@@ -44,7 +44,14 @@ impl PublicShare {
     /// A GET of `path` in the share, with no `Authorization`, bounded to `max` bytes.
     fn get(&self, path: &str, extra: &[(&str, String)], max: usize) -> Result<Response> {
         let url = format!("{}/{}", self.files_url, encode_path(path));
-        game_get(&*self.transport, &url, None, LABEL, path, extra, max)
+        game_get(&*self.transport, &url, None, LABEL, path, extra, max).map_err(|error| match error
+        {
+            Error::Unreachable(message) if message.contains("larger than allowed") => {
+                Error::Unreachable(message)
+            }
+            Error::Unreachable(_) => Error::Unreachable("the share did not answer".into()),
+            other => other,
+        })
     }
 }
 
