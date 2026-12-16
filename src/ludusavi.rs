@@ -492,29 +492,32 @@ fn user_pairs(entry: &Entry, facts: &Facts, name: &str) -> Vec<(String, String)>
     pairs
 }
 
-/// The folder one candidate path names (as `folder_map` splits it) and whether it is on disk.
-/// A path that is only a guess (no glob, not a folder, not on disk) is not on disk, and is
-/// named whole.
-fn probe_folder(
-    path: &str,
-    exists: &dyn Fn(&Path) -> bool,
-    is_dir: &dyn Fn(&Path) -> bool,
-) -> (String, bool) {
-    let (folders, guessed, _) = folder_map(&[path.to_owned()], exists, is_dir);
-    let folder = folders.into_keys().next().unwrap_or_default();
-    if guessed.contains(&folder) {
-        (path.to_owned(), false)
-    } else {
-        let present = exists(Path::new(&folder));
-        (folder, present)
+/// The folder the id segment of a candidate path names: the path text up to and including the
+/// segment equal to the Steam id. `None` when the id is not a whole segment (`<storeUserId>*`
+/// makes the segment `123*`) or the prefix holds a glob character (a `*` before the id): the
+/// 64-bit try does not apply to that template, and the 32-bit form stands alone (#827 review).
+fn user_folder(path: &str, user_id: &str) -> Option<String> {
+    let mut prefix = String::new();
+    for (index, segment) in path.split('/').enumerate() {
+        if index > 0 {
+            prefix.push('/');
+        }
+        prefix.push_str(segment);
+        if segment == user_id {
+            return (!prefix.contains(['*', '?', '['])).then_some(prefix);
+        }
     }
+    None
 }
 
 /// A game that names its saves folder with the 64-bit Steam id while ludusavi's `<storeUserId>`
-/// is the 32-bit one (#827). For each template with `<storeUserId>`, the 64-bit path replaces the
-/// 32-bit one when only its folder exists; the 32-bit one stays when only it exists, or when
-/// neither does (the names of both then go to the refusal's "folders tried"). Both existing is
-/// `Error::SaveLocationUnclear` naming both. Returns the candidates and those extra names.
+/// is the 32-bit one (#827). For each template with `<storeUserId>`, the probe looks at the id
+/// segment's own folder, not the leaf the path may name: the 64-bit path replaces the 32-bit one
+/// when only its folder exists; the 32-bit one stays when only it exists, or when neither does
+/// (the names of both then go to the refusal's "folders tried"). Both existing is
+/// `Error::SaveLocationUnclear` naming both. A template whose id is not a whole folder segment
+/// (a glob before or joined to the id) gets no 64-bit try and keeps the 32-bit form alone.
+/// Returns the candidates and those extra names.
 fn choose_user_form(
     entry: &Entry,
     facts: &Facts,
@@ -524,10 +527,25 @@ fn choose_user_form(
     is_dir: &dyn Fn(&Path) -> bool,
 ) -> Result<(Vec<String>, Vec<String>)> {
     let mut also_tried = Vec::new();
+    let Some(narrow_id) = facts.user_id.as_deref() else {
+        return Ok((candidates, also_tried));
+    };
+    let Some(wide_id) = steam64(narrow_id) else {
+        return Ok((candidates, also_tried));
+    };
     for (narrow, wide) in user_pairs(entry, facts, name) {
-        let (narrow_folder, narrow_present) = probe_folder(&narrow, exists, is_dir);
-        let (wide_folder, wide_present) = probe_folder(&wide, exists, is_dir);
-        match (narrow_present, wide_present) {
+        // The rule is about the id FOLDER existing, not the leaf: a file template such as
+        // `<winDocuments>/Game/<storeUserId>/save.dat` is probed at its id folder, so an
+        // existing 64-bit folder without that file still counts. A glob before or inside the id
+        // would make both forms probe the same folder, so that pair is skipped (#827 review).
+        let (Some(narrow_folder), Some(wide_folder)) = (
+            user_folder(&narrow, narrow_id),
+            user_folder(&wide, &wide_id),
+        ) else {
+            continue;
+        };
+        let present = |folder: &str| exists(Path::new(folder)) || is_dir(Path::new(folder));
+        match (present(&narrow_folder), present(&wide_folder)) {
             (true, true) => {
                 return Err(Error::SaveLocationUnclear(format!(
                     "{name}: both the folder for the 32-bit Steam id ({narrow_folder}) and the \

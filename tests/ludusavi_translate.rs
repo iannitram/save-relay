@@ -809,6 +809,97 @@ fn a_huge_or_non_numeric_user_id_has_no_64_bit_form() {
 }
 
 #[test]
+fn a_file_template_probes_the_id_folder_not_the_leaf() {
+    let entry = entry(json!({
+        "<winDocuments>/Game/<storeUserId>/save.dat": {"tags": ["save"]}
+    }));
+    let facts = spider_facts();
+    let wide_folder = "fixture/documents/Game/76561197982952965";
+    // Only the 64-bit folder exists, with no save.dat in it: the rule is about the id FOLDER,
+    // so the 64-bit candidate is the one that stands, and the refusal names its folder alone
+    // (the old probe asked for the whole leaf and named both id forms as tried).
+    let message = unclear(locate(&entry, &facts, &[wide_folder], &[wide_folder]));
+    assert!(message.contains(wide_folder), "{message}");
+    assert!(!message.contains("Game/22687237"), "{message}");
+}
+
+#[test]
+fn a_file_template_with_both_id_folders_existing_refuses_naming_both() {
+    let entry = entry(json!({
+        "<winDocuments>/Game/<storeUserId>/save.dat": {"tags": ["save"]}
+    }));
+    let facts = spider_facts();
+    let narrow_folder = "fixture/documents/Game/22687237";
+    let wide_folder = "fixture/documents/Game/76561197982952965";
+    // Both id folders exist; only the 32-bit one holds save.dat. The rule is about the folders:
+    // this refuses naming both, instead of silently picking the 32-bit one.
+    let message = unclear(locate(
+        &entry,
+        &facts,
+        &[
+            narrow_folder,
+            wide_folder,
+            "fixture/documents/Game/22687237/save.dat",
+        ],
+        &[narrow_folder, wide_folder],
+    ));
+    assert!(
+        message.contains(narrow_folder) && message.contains(wide_folder),
+        "{message}"
+    );
+    assert!(
+        message.contains("both the folder for the 32-bit Steam id"),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_wildcard_before_the_steam_id_keeps_the_32_bit_form_alone() {
+    let entry = entry(json!({
+        "<winDocuments>/Game/*/<storeUserId>": {"tags": ["save"]}
+    }));
+    let facts = spider_facts();
+    let folder = "fixture/documents/Game";
+    // Before the 64-bit try such a template worked with the 32-bit id only: the glob splits the
+    // folder off, and both id forms would probe the same folder, so the try does not apply.
+    let located = locate(&entry, &facts, &[], &[]).unwrap();
+    assert_eq!(located.saves_dir, PathBuf::from(folder));
+    assert_eq!(located.manifest.include, ["*/22687237"]);
+    // Both id folders on disk change nothing: no "both ... exist" refusal naming one folder twice.
+    let located = locate(
+        &entry,
+        &facts,
+        &[
+            folder,
+            "fixture/documents/Game/22687237",
+            "fixture/documents/Game/76561197982952965",
+        ],
+        &[
+            folder,
+            "fixture/documents/Game/22687237",
+            "fixture/documents/Game/76561197982952965",
+        ],
+    )
+    .unwrap();
+    assert_eq!(located.saves_dir, PathBuf::from(folder));
+}
+
+#[test]
+fn a_glob_joined_to_the_steam_id_keeps_the_32_bit_form_alone() {
+    let entry = entry(json!({
+        "<winDocuments>/Game/<storeUserId>*": {"tags": ["save"]}
+    }));
+    let facts = spider_facts();
+    let folder = "fixture/documents/Game";
+    // `<storeUserId>*` makes the segment `22687237*`, not the id itself: no whole id segment,
+    // so the 64-bit try does not apply and the template stays 32-bit-only, as before. With the
+    // folder on disk the old probe refused "both ... exist" naming it twice; this does not.
+    let located = locate(&entry, &facts, &[folder], &[folder]).unwrap();
+    assert_eq!(located.saves_dir, PathBuf::from(folder));
+    assert_eq!(located.manifest.include, ["22687237*"]);
+}
+
+#[test]
 fn manifest_for_folder_names_the_entry_and_keeps_its_rules_under_the_folder() {
     let entry = entry(json!({
         "<winDocuments>/Marvel's Spider-Man 2/<storeUserId>/*.sav": {"tags": ["save"]}
