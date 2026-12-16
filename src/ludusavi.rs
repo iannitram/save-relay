@@ -179,6 +179,8 @@ pub struct Facts {
     pub install_dir: Option<PathBuf>,
     /// The Steam user id (`<storeUserId>`), when exactly one user is known.
     pub user_id: Option<String>,
+    /// The userdata account ids when several remain and none could be chosen (user_id is None).
+    pub ambiguous_users: Vec<String>,
     /// `<osUserName>`.
     pub os_user: String,
     /// Linux, a Windows game run through Proton, as this launch says (Steam sets
@@ -371,6 +373,12 @@ pub fn translate(
         return Err(Error::SaveLocationUnclear(format!(
             "{name}: saves exist both under Proton and natively ({other:?} is the other way's \
              folder; this launch names {tried}); say which with your own manifest"
+        )));
+    }
+    if dropped > 0 && !facts.ambiguous_users.is_empty() && facts.user_id.is_none() {
+        return Err(Error::SaveLocationUnclear(format!(
+            "{name}: more than one Steam account found ({}); pass --saves-dir or write a manifest",
+            facts.ambiguous_users.join(", ")
         )));
     }
     if dropped > 0 {

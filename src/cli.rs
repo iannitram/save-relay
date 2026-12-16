@@ -4278,8 +4278,10 @@ fn steam_facts(app_id: u32, cx: &Context) -> Result<Facts> {
     .ok()
     .and_then(|text| steam::parse_install_dir(&text))
     .map(|dir| library.join("steamapps/common").join(dir));
-    let mut users = steam::user_ids(&root)?;
-    let user_id = if users.len() == 1 { users.pop() } else { None };
+    let (user_id, ambiguous_users) = match steam::choose_user(&root, app_id)? {
+        Ok(user_id) => (user_id, Vec::new()),
+        Err(ids) => (None, ids),
+    };
     let proton = cx.platform == Platform::Linux
         && env("STEAM_COMPAT_DATA_PATH").is_some_and(|path| !path.is_empty());
     Ok(Facts {
@@ -4290,6 +4292,7 @@ fn steam_facts(app_id: u32, cx: &Context) -> Result<Facts> {
         library,
         install_dir,
         user_id,
+        ambiguous_users,
         os_user: os_user_name(),
         proton,
     })
