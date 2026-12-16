@@ -693,7 +693,7 @@ fn progress_belongs_to_the_run_and_ends_terminal_after_an_early_failure() {
     assert_eq!(failed["data"]["state"], "error", "{failed}");
 
     // The version of the game-files interface is exported.
-    assert_eq!(save_relay_game_files_version(), 3);
+    assert_eq!(save_relay_game_files_version(), 4);
 }
 
 #[test]
@@ -1183,6 +1183,22 @@ fn installed_envelope(app: &CString, dest: &CString, state: &CString) -> Value {
     })
 }
 
+fn installed_with_verify_envelope(
+    app: &CString,
+    dest: &CString,
+    state: &CString,
+    verify: bool,
+) -> Value {
+    envelope(unsafe {
+        save_relay_game_files_installed_with_verify(
+            app.as_ptr(),
+            dest.as_ptr(),
+            state.as_ptr(),
+            i32::from(verify),
+        )
+    })
+}
+
 #[test]
 fn ffi_installed_refuses_null_non_utf8_and_invalid_app_ids() {
     let rig = rig("ffi-installed-arguments");
@@ -1283,6 +1299,131 @@ fn ffi_installed_answers_verified_false_for_a_ready_install() {
     assert_eq!(answer["data"]["ready"], true, "{answer}");
     assert_eq!(answer["data"]["verified"], false, "{answer}");
     assert!(answer["data"].get("changed").is_none(), "{answer}");
+}
+
+#[test]
+fn game_files_version_is_4() {
+    assert_eq!(save_relay_game_files_version(), 4);
+}
+
+#[test]
+fn installed_with_verify_zero_is_the_size_only_answer() {
+    let rig = rig("ffi-installed-verify-zero");
+    let (dest_c, state_c) = rig.folders("ios-two");
+    let done = rig.download("ios-two");
+    assert_eq!(done["data"]["state"], "complete", "{done}");
+    let app = c("ios-two");
+
+    let plain = installed_envelope(&app, &dest_c, &state_c);
+    assert_eq!(plain["data"]["ready"], true, "{plain}");
+    assert_eq!(plain["data"]["verified"], false, "{plain}");
+    assert!(plain["data"].get("changed").is_none(), "{plain}");
+
+    // verify 0 asks for the same size-only check, so the answer is the plain one, byte for byte.
+    let off = installed_with_verify_envelope(&app, &dest_c, &state_c, false);
+    assert_eq!(off["ok"], true, "{off}");
+    assert_eq!(off["command"], "game-files-installed", "{off}");
+    assert_eq!(off["data"], plain["data"], "{off}");
+    let engine_answer =
+        engine::installed("ios-two", &rig.root.join("game"), &rig.root.join("state")).unwrap();
+    assert_eq!(
+        off["data"],
+        serde_json::to_value(&engine_answer).unwrap(),
+        "{off}"
+    );
+}
+
+#[test]
+fn installed_with_verify_passes_an_untouched_install() {
+    let rig = rig("ffi-installed-verify-pass");
+    let (dest_c, state_c) = rig.folders("ios-two");
+    let done = rig.download("ios-two");
+    assert_eq!(done["data"]["state"], "complete", "{done}");
+    let app = c("ios-two");
+
+    let answer = installed_with_verify_envelope(&app, &dest_c, &state_c, true);
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(answer["data"]["ready"], true, "{answer}");
+    assert_eq!(answer["data"]["verified"], true, "{answer}");
+    assert!(answer["data"].get("changed").is_none(), "{answer}");
+    assert!(answer["data"].get("missing").is_none(), "{answer}");
+    let engine_answer =
+        engine::installed_verified("ios-two", &rig.root.join("game"), &rig.root.join("state"))
+            .unwrap();
+    assert_eq!(
+        answer["data"],
+        serde_json::to_value(&engine_answer).unwrap(),
+        "{answer}"
+    );
+}
+
+#[test]
+fn installed_with_verify_catches_a_flipped_byte() {
+    let rig = rig("ffi-installed-verify-flipped");
+    let (dest_c, state_c) = rig.folders("ios-two");
+    let done = rig.download("ios-two");
+    assert_eq!(done["data"]["state"], "complete", "{done}");
+    let app = c("ios-two");
+
+    // Flip one byte in the middle of `big.bin`, leaving its size unchanged.
+    let path = rig.root.join("game/big.bin");
+    let mut bytes = std::fs::read(&path).unwrap();
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0x80;
+    std::fs::write(&path, &bytes).unwrap();
+
+    // The size-only call still says ready: only the hash pass can see the difference.
+    let plain = installed_envelope(&app, &dest_c, &state_c);
+    assert_eq!(plain["data"]["ready"], true, "{plain}");
+    assert_eq!(plain["data"]["verified"], false, "{plain}");
+
+    let changed = installed_with_verify_envelope(&app, &dest_c, &state_c, true);
+    assert_eq!(changed["ok"], true, "{changed}");
+    assert_eq!(changed["data"]["ready"], false, "{changed}");
+    assert_eq!(changed["data"]["verified"], false, "{changed}");
+    assert_eq!(changed["data"]["changed"], "big.bin", "{changed}");
+    let engine_answer =
+        engine::installed_verified("ios-two", &rig.root.join("game"), &rig.root.join("state"))
+            .unwrap();
+    assert_eq!(
+        changed["data"],
+        serde_json::to_value(&engine_answer).unwrap(),
+        "{changed}"
+    );
+}
+
+#[test]
+fn installed_with_verify_refuses_null_pointers() {
+    let rig = rig("ffi-installed-verify-arguments");
+    let (dest, state) = rig.folders("ios-two");
+    let app = c("ios-two");
+    let valid = [app.as_ptr(), dest.as_ptr(), state.as_ptr()];
+    let non_utf8 = CString::new(vec![0xff]).unwrap();
+    for (index, name) in ["app_id", "dest_dir", "state_dir"].into_iter().enumerate() {
+        for (bad, problem) in [
+            (std::ptr::null(), "is null"),
+            (non_utf8.as_ptr(), "is not valid UTF-8"),
+        ] {
+            let mut args = valid;
+            args[index] = bad;
+            let answer = envelope(unsafe {
+                save_relay_game_files_installed_with_verify(args[0], args[1], args[2], 1)
+            });
+            assert_eq!(answer["ok"], false, "{answer}");
+            assert_eq!(answer["command"], "game-files-installed", "{answer}");
+            assert_eq!(answer["error"]["code"], "usage", "{answer}");
+            assert_eq!(answer["error"]["class"], "fatal", "{answer}");
+            assert_eq!(answer["error"]["message"], format!("{name} {problem}"));
+        }
+    }
+    for bad_id in ["", "Bad/Id", "../escape", &"a".repeat(129)] {
+        let answer = installed_with_verify_envelope(&c(bad_id), &dest, &state, true);
+        assert_eq!(answer["ok"], false, "{answer}");
+        assert_eq!(answer["error"]["code"], "usage", "{answer}");
+        assert_eq!(answer["error"]["class"], "fatal", "{answer}");
+    }
+    assert!(!rig.root.join("game").exists());
+    assert!(!rig.root.join("state").exists());
 }
 
 #[test]
