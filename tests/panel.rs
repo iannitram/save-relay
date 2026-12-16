@@ -374,6 +374,50 @@ fn each_command_becomes_its_command_line_with_json_last() {
 }
 
 #[test]
+fn slot_is_passed_to_the_commands_that_take_it() {
+    assert_eq!(
+        args("status", r#"{"game":"g","slot":3}"#),
+        ["status", "g", "--slot", "3", "--json"]
+    );
+    assert_eq!(
+        args("history", r#"{"game":"g","slot":10}"#),
+        ["history", "g", "--slot", "10", "--json"]
+    );
+    assert_eq!(
+        args("restore", r#"{"game":"g","entry":"e","slot":1}"#),
+        ["restore", "g", "e", "--slot", "1", "--json"]
+    );
+    assert_eq!(
+        args("pull", r#"{"game":"g","anyway":true,"slot":2}"#),
+        ["pull", "g", "--anyway", "--slot", "2", "--json"]
+    );
+    assert_eq!(
+        args("answer", r#"{"game":"g","answer":"wait","slot":4}"#),
+        ["answer", "g", "wait", "--slot", "4", "--json"]
+    );
+}
+
+#[test]
+fn slot_is_refused_outside_one_to_ten_and_outside_the_commands_that_take_it() {
+    refused("where", r#"{"slot":1}"#);
+    refused("steam-games", r#"{"slot":1}"#);
+    refused(
+        "setup",
+        r#"{"service":"gdrive","no-browser":true,"slot":1}"#,
+    );
+    refused("status", r#"{"game":"g","slot":"3"}"#);
+    refused("history", r#"{"game":"g","slot":0}"#);
+    refused("restore", r#"{"game":"g","entry":"e","slot":11}"#);
+    refused("pull", r#"{"game":"g","slot":-1}"#);
+    refused("answer", r#"{"game":"g","answer":"wait","slot":1.5}"#);
+    refused("status", r#"{"game":"g","slot":true}"#);
+    refused("history", r#"{"game":"g","slot":null}"#);
+    refused("status", r#"{"game":"g","slot":[1]}"#);
+    refused("pull", r#"{"game":"g","anyway":1}"#);
+    refused("launch-option", r#"{"appid":42,"current":1}"#);
+}
+
+#[test]
 fn every_panel_command_is_accepted_by_its_own_shape() {
     for command in API_COMMANDS {
         let line = match command {

@@ -20,6 +20,7 @@
 
 pub mod engine;
 pub(crate) mod fsx;
+pub(crate) mod http_get;
 pub mod manifest;
 pub mod mirror;
 pub mod publish;

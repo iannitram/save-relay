@@ -18,6 +18,7 @@ use super::{outcome, Command, Context, Outcome};
 use crate::error::{Error, Result};
 use crate::gamefiles::engine::{self, Options};
 use crate::gamefiles::{self, manifest, HostOs, Layout, Progress, State, DEFAULT_CHUNK, MAX_CHUNK};
+use crate::http::IDLE_TIMEOUT;
 use crate::local::LocalStore;
 use crate::platform::AppDirs;
 use crate::remote::Remote;
@@ -27,6 +28,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 /// The exit code of a download that stopped on Ctrl-C after a durable checkpoint: nothing is
 /// wrong, nothing is finished; run the same command again to continue.
@@ -58,11 +60,12 @@ pub enum GameFilesCommand {
         expect_build_ids: Vec<String>,
         expect_abi: Option<String>,
     },
-    /// `game-files installed <app-id> --dest <dir> --state <dir>`
+    /// `game-files installed <app-id> --dest <dir> --state <dir> [--verify]`
     Installed {
         app_id: String,
         dest: PathBuf,
         state: PathBuf,
+        verify: bool,
     },
     /// `game-files cleanup --state <dir>`
     Cleanup { state: PathBuf },
@@ -196,12 +199,13 @@ pub(super) fn parse(args: &[&str]) -> Result<GameFilesCommand> {
             })
         }
         "installed" => {
-            let flags = super::split(rest, &["--dest", "--state"], &[])?;
+            let flags = super::split(rest, &["--dest", "--state"], &["--verify"])?;
             super::require(&flags.positionals, 1, &["<app-id>"])?;
             Ok(GameFilesCommand::Installed {
                 app_id: app_id(flags.positionals[0])?,
                 dest: folder(&flags, "--dest")?,
                 state: folder(&flags, "--state")?,
+                verify: flags.has("--verify"),
             })
         }
         "cleanup" => {
@@ -770,6 +774,25 @@ fn publish_data(
     }
 }
 
+/// The one line printed before a retry wait. `Unreachable` is the idle timeout (no answer
+/// within `IDLE_TIMEOUT`); a rate limit and any other retryable error are answers from the
+/// server. The error's `Display` text is already safe to print.
+pub(super) fn retry_line(attempt: u32, limit: u32, delay: Duration, error: &Error) -> String {
+    let wait = delay.as_secs();
+    match error {
+        Error::Unreachable(_) => format!(
+            "save-relay: no answer for {} s; trying again in {wait} s (attempt {attempt} of {limit})",
+            IDLE_TIMEOUT.as_secs()
+        ),
+        Error::RateLimited { .. } => format!(
+            "save-relay: the server asked us to wait; trying again in {wait} s (attempt {attempt} of {limit})"
+        ),
+        other => format!(
+            "save-relay: the server answered with an error ({other}); trying again in {wait} s (attempt {attempt} of {limit})"
+        ),
+    }
+}
+
 fn options(
     chunk: Option<u64>,
     retries: Option<u32>,
@@ -810,8 +833,8 @@ fn with_source<T>(
     service::storing_game_rotation(&opened, cx.creds, || work(opened.source.as_ref()))
 }
 
-/// Run `work` with a `Remote` for the configured service: an upload goes through the same
-/// `put_file` a save sync does. A set-up machine opens its service from the config (a rotated
+/// Run `work` with a `Remote` for the configured service: the publisher uses its checked
+/// `publish_file` helper. A set-up machine opens its service from the config (a rotated
 /// refresh token is stored the moment it is issued); after "turn off save sync" the game-files
 /// record and its own account are used, as the game-file downloads do.
 fn with_publish_remote<T>(cx: &Context, work: impl FnOnce(&dyn Remote) -> Result<T>) -> Result<T> {
@@ -922,6 +945,7 @@ pub(super) fn execute(
     command: &GameFilesCommand,
     json: bool,
     stdout: &mut dyn Write,
+    mut stderr: Option<&mut dyn Write>,
     cx: &Context,
 ) -> Result<Outcome> {
     match command {
@@ -990,28 +1014,57 @@ pub(super) fn execute(
             // an early Ctrl-C must survive until here. Embedded runs start clean.
             let interrupt = prepare_interrupt();
             let mut shown = Shown::default();
+            let mut run_options = options(
+                *chunk,
+                *retries,
+                legacy_root,
+                expect_build_ids.clone(),
+                expect_abi.clone(),
+                protected,
+            );
+            // The engine's callback must be `'static`, so a caller's writer cannot be reached from
+            // it: with a writer the lines queue up and go out at the next progress line and when
+            // the run ends; with none they go straight to the process's standard error.
+            let queued = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            if !json {
+                let queued = std::sync::Arc::clone(&queued);
+                let direct = stderr.is_none();
+                run_options.retry_notice =
+                    Some(std::sync::Arc::new(move |attempt, limit, delay, error| {
+                        let line = retry_line(attempt, limit, delay, error);
+                        if direct {
+                            let _ = writeln!(std::io::stderr().lock(), "{line}");
+                        } else if let Ok(mut lines) = queued.lock() {
+                            lines.push(line);
+                        }
+                    }));
+            }
+            let flush = |stderr: &mut Option<&mut dyn Write>| {
+                let lines = queued.lock().map(|mut l| std::mem::take(&mut *l));
+                if let (Some(out), Ok(lines)) = (stderr.as_mut(), lines) {
+                    for line in lines {
+                        let _ = writeln!(out, "{line}");
+                    }
+                }
+            };
             let report = with_source(cx, |source| {
                 engine::run_report(
                     source,
                     app_id,
                     dest,
                     state,
-                    &options(
-                        *chunk,
-                        *retries,
-                        legacy_root,
-                        expect_build_ids.clone(),
-                        expect_abi.clone(),
-                        protected,
-                    ),
+                    &run_options,
                     interrupt,
                     &mut |progress| {
                         if !json {
+                            flush(&mut stderr);
                             shown.line(progress, stdout);
                         }
                     },
                 )
-            })?;
+            });
+            flush(&mut stderr);
+            let report = report?;
             let (text, code) = match report.progress.state {
                 State::Cancelled => (
                     format!(
@@ -1046,17 +1099,35 @@ pub(super) fn execute(
             app_id,
             dest,
             state,
+            verify,
         } => {
             // An offline answer: the engine reads the state folder and the game folder only.
             refuse_overlaps(Some(dest), state, cx.store, cx)?;
-            let installed = engine::installed(app_id, dest, state)?;
+            let installed = if *verify {
+                engine::installed_verified(app_id, dest, state)?
+            } else {
+                engine::installed(app_id, dest, state)?
+            };
             let text = if installed.busy {
                 format!(
                     "{}: busy: another download is using this state folder; ask again when it finishes.",
                     installed.app_id
                 )
+            } else if installed.ready && installed.verified {
+                format!(
+                    "{}: ready (every file verified against the install record).",
+                    installed.app_id
+                )
             } else if installed.ready {
-                format!("{}: ready.", installed.app_id)
+                format!(
+                    "{}: ready (sizes checked; file contents not verified; use --verify to check them).",
+                    installed.app_id
+                )
+            } else if let Some(path) = installed.changed.as_deref() {
+                format!(
+                    "{}: not ready: {path} has changed (its SHA-256 differs from the install record); run the download again.",
+                    installed.app_id
+                )
             } else if let Some(path) = installed.missing.as_deref() {
                 format!(
                     "{}: not ready: {path} is missing or the wrong size.",
@@ -1272,6 +1343,30 @@ impl From<GameFilesCommand> for Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_line_words_the_three_cases() {
+        let wait = Duration::from_secs(4);
+        assert_eq!(
+            retry_line(1, 5, wait, &Error::Unreachable("secret detail".into())),
+            "save-relay: no answer for 60 s; trying again in 4 s (attempt 1 of 5)"
+        );
+        let busy = Error::RateLimited {
+            message: "slow down".into(),
+            retry_after_secs: Some(4),
+        };
+        assert_eq!(
+            retry_line(2, 5, wait, &busy),
+            "save-relay: the server asked us to wait; trying again in 4 s (attempt 2 of 5)"
+        );
+        let broken = Error::Server("dropbox 503".into());
+        assert_eq!(
+            retry_line(3, 5, wait, &broken),
+            format!(
+                "save-relay: the server answered with an error ({broken}); trying again in 4 s (attempt 3 of 5)"
+            )
+        );
+    }
 
     #[test]
     fn a_ctrl_c_before_install_is_cleared_and_one_after_survives() {
