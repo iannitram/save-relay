@@ -19,6 +19,7 @@ fn facts(platform: Platform) -> Facts {
         library: "fixture/library".into(),
         install_dir: Some("fixture/library/steamapps/common/Hades".into()),
         user_id: Some("123".into()),
+        ambiguous_users: Vec::new(),
         os_user: "player".into(),
         proton: false,
     }
@@ -114,6 +115,66 @@ fn hades() -> Entry {
     entry(json!({
         "<winDocuments>/Saved Games/Hades": {"tags": ["save"], "when": [{"os": "windows"}]}
     }))
+}
+
+#[test]
+fn store_user_id_translates_when_userdata_has_an_old_second_account() {
+    struct Guard(std::path::PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let root = std::env::temp_dir().join(format!("ludusavi-two-users-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let _guard = Guard(root.clone());
+    std::fs::create_dir_all(root.join("userdata/10000001")).unwrap();
+    std::fs::create_dir_all(root.join("userdata/10000002")).unwrap();
+    std::fs::create_dir_all(root.join("config")).unwrap();
+    std::fs::write(
+        root.join("config/loginusers.vdf"),
+        "\"users\" { \"76561197970265729\" { \"AutoLogin\" \"1\" } }",
+    )
+    .unwrap();
+    let selected = save_relay::steam::choose_user(&root, 42).unwrap().unwrap();
+    let mut facts = facts(Platform::Windows);
+    facts.app_id = 42;
+    facts.user_id = selected;
+    let entry = entry(json!({
+        "<winDocuments>/Marvel's Spider-Man 2/<storeUserId>": {"tags": ["save"]}
+    }));
+    let folder = "fixture/documents/Marvel's Spider-Man 2/10000001";
+    let located = locate(&entry, &facts, &[folder], &[folder]).unwrap();
+    assert_eq!(located.saves_dir, Path::new(folder));
+}
+
+#[test]
+fn store_user_id_refusal_names_the_steam_accounts() {
+    let mut facts = facts(Platform::Windows);
+    facts.user_id = None;
+    facts.ambiguous_users = vec!["10000001".into(), "10000002".into()];
+    let entry = entry(json!({
+        "<winDocuments>/Marvel's Spider-Man 2/<storeUserId>": {"tags": ["save"]}
+    }));
+    let error = locate(&entry, &facts, &[], &[]).unwrap_err().to_string();
+    assert!(
+        error.contains("more than one Steam account found (10000001, 10000002)"),
+        "{error}"
+    );
+}
+
+#[test]
+fn several_accounts_do_not_change_the_text_for_another_unresolved_placeholder() {
+    let mut facts = facts(Platform::Windows);
+    facts.user_id = None;
+    facts.ambiguous_users = vec!["10000001".into(), "10000002".into()];
+    let entry = entry(json!({
+        "<winDocuments>/Game/<storeUserId>": {"tags": ["save"]},
+        "<winDocuments>/Game/<notAPlaceholder>": {"tags": ["save"]}
+    }));
+    let error = locate(&entry, &facts, &[], &[]).unwrap_err().to_string();
+    assert!(error.contains("could not be resolved here"), "{error}");
+    assert!(!error.contains("more than one Steam account"), "{error}");
 }
 
 #[test]
