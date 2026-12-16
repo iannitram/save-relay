@@ -258,9 +258,9 @@ pub fn too_large(error: Error, what: &str, limit: u64) -> Error {
     }
 }
 
-/// The default idle timeout: each read or write step may wait this long.
-#[cfg(feature = "http")]
-const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// The default idle timeout: each read or write step may wait this long before the request
+/// fails as unreachable. The CLI's retry notice quotes it.
+pub const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The real transport: ureq with rustls (pure Rust TLS). The connect timeout is 5 s; reads and
 /// writes each time out after 60 s of no progress, so a slow upload of a large save finishes
@@ -572,14 +572,28 @@ pub fn trace_on(value: Option<&str>) -> bool {
 }
 
 /// The path part of `url`: no scheme, userinfo, host, port, query or fragment. The trace prints
-/// this and never the server, so a request line cannot name the host it went to (#801).
+/// this and never the server, so a request line cannot name the host it went to (#801). Any
+/// `scheme://` prefix (a letter followed by letters, digits, `+`, `-` or `.`, in any case) and
+/// any scheme-relative `//` prefix drop their whole authority, so a userinfo `u:p` is never
+/// printed (#804).
 fn path_of(url: &str) -> &str {
-    let rest = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-        .unwrap_or(url);
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let after = &rest[authority_end..];
+    let bytes = url.as_bytes();
+    let mut body = url;
+    if bytes.first().is_some_and(u8::is_ascii_alphabetic) {
+        let mut i = 1;
+        while i < bytes.len()
+            && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'+' | b'-' | b'.'))
+        {
+            i += 1;
+        }
+        if bytes[i..].starts_with(b"://") {
+            body = &body[i + 3..];
+        }
+    } else if bytes.starts_with(b"//") {
+        body = &body[2..];
+    }
+    let authority_end = body.find(['/', '?', '#']).unwrap_or(body.len());
+    let after = &body[authority_end..];
     if !after.starts_with('/') {
         return "";
     }
@@ -873,5 +887,29 @@ mod wipe_tests {
         assert!(!line.contains("secret"));
         assert!(!line.contains("token=abc"));
         assert!(!line.contains("host"));
+    }
+
+    #[test]
+    fn path_of_drops_any_scheme_authority_and_userinfo() {
+        for url in [
+            "ftp://u:p@h/x",
+            "//u:p@h/y",
+            "HTTPS://u:p@h/z",
+            "http://h:8080/a/b?q#f",
+            "/plain/path?x",
+            "https://host",
+        ] {
+            let expected = match url {
+                "ftp://u:p@h/x" => "/x",
+                "//u:p@h/y" => "/y",
+                "HTTPS://u:p@h/z" => "/z",
+                "http://h:8080/a/b?q#f" => "/a/b",
+                "/plain/path?x" => "/plain/path",
+                "https://host" => "",
+                other => panic!("untested URL {other}"),
+            };
+            assert_eq!(path_of(url), expected);
+            assert!(!path_of(url).contains("u:p"), "{url} kept the userinfo");
+        }
     }
 }
