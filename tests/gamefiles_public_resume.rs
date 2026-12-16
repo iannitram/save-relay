@@ -3,7 +3,9 @@
 //! through the C fallback (`MirrorSource`), and pins what a resume protects and what only the
 //! engine's final size and SHA-256 check does. Each test cuts its first run deterministically by
 //! cancelling at the first durable checkpoint (no sleeps, no real network) and asserts the exact
-//! byte ranges the transport was asked for.
+//! byte ranges the transport was asked for. Built with the `http` feature, like `LinkSource`.
+
+#![cfg(feature = "http")]
 
 mod support_gamefiles;
 
@@ -403,19 +405,42 @@ fn a_changed_content_range_total_restarts_the_file() {
     assert_eq!(first.state, State::Cancelled);
     assert_eq!(ranges(&handle), vec![(0, 999)]);
 
-    // Between the runs the file is a different revision with a different total, and the
-    // manifest describes the new content.
+    // Between the runs the file is a different revision with a different total, but the
+    // manifest still describes the old content: only the `Content-Range` total differs.
     set_file(&handle, BIG, &new);
+    clear_log(&handle);
+
+    // The engine refuses to extend bytes it cannot bind to the manifest's total: the resume is
+    // attempted from the checkpoint, then the answer's total (3500) is judged against the
+    // manifest's size (2500) and the file is not resumed (`remote_changed`, class `fatal`, so a
+    // rerun reads the same answer). Nothing of the old partial is published.
+    let second = run_to_end(&source, &root);
+    assert!(
+        matches!(second, Err(Error::RemoteChanged(_))),
+        "a changed total is refused, never resumed: {second:?}"
+    );
+    assert_eq!(
+        ranges(&handle),
+        vec![(1000, 1999)],
+        "the resume reached the checkpoint before the total was judged"
+    );
+    assert!(
+        !root.join("game").join(BIG).exists(),
+        "no mixed file is published"
+    );
+
+    // Once the manifest describes the new content, the file is fetched again from the start: the
+    // stale partial no longer matches, so it is dropped and the whole file is asked for. A full
+    // file is still requested with a `Range` from byte 0 (`bytes=0-...`), never with no `Range`.
     set_manifest(&handle, &[(BIG, &new)]);
     clear_log(&handle);
 
-    let second = run_to_end(&source, &root).unwrap();
-    assert_eq!(second.state, State::Complete);
-    let asked = ranges(&handle);
+    let third = run_to_end(&source, &root).unwrap();
+    assert_eq!(third.state, State::Complete);
     assert_eq!(
-        asked.first().copied(),
-        Some((0, 999)),
-        "a changed total restarts the file from byte 0, not the checkpoint"
+        ranges(&handle),
+        vec![(0, 999), (1000, 1999), (2000, 2999), (3000, 3499)],
+        "a full restart asks from byte 0, not from the checkpoint"
     );
     assert_file(&root, &new);
 }
@@ -594,6 +619,7 @@ fn fallback_continues_the_same_partial() {
     // The link serves the manifest and the first chunk, then stops answering past it.
     let links = Links::new(&[("manifest.json", &descriptor), ("big.bin", &content)]);
     links.state.lock().unwrap().fail_from = Some(CHUNK);
+    let link_handle = links.clone();
     let primary = LinkSource::new(link_map(), links);
 
     let share = Share::new();
@@ -618,12 +644,18 @@ fn fallback_continues_the_same_partial() {
     );
 
     clear_log(&handle);
+    clear_link_log(&link_handle);
     let second = run_to_end(&mirror, &root).unwrap();
     assert_eq!(second.state, State::Complete);
     assert_eq!(
         ranges(&handle),
         vec![(1000, 1999), (2000, 2499)],
         "the fallback source is asked only for the ranges after the checkpoint"
+    );
+    assert_eq!(
+        content_ranges(&link_handle),
+        vec![(1000, 1999), (2000, 2499)],
+        "the link source is asked to resume at the partial's length (1000), never from byte 0"
     );
     assert_file(&root, &content);
     assert_eq!(
