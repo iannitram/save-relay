@@ -258,9 +258,9 @@ pub fn too_large(error: Error, what: &str, limit: u64) -> Error {
     }
 }
 
-/// The default idle timeout: each read or write step may wait this long.
-#[cfg(feature = "http")]
-const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// The default idle timeout: each read or write step may wait this long before the request
+/// fails as unreachable. The CLI's retry notice quotes it.
+pub const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The real transport: ureq with rustls (pure Rust TLS). The connect timeout is 5 s; reads and
 /// writes each time out after 60 s of no progress, so a slow upload of a large save finishes

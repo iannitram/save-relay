@@ -394,6 +394,7 @@ fn run_with_paths(
                 &vars,
                 now,
                 &net,
+                None,
             )
         }
         None => run_with_net_inner(
@@ -408,6 +409,7 @@ fn run_with_paths(
             &vars,
             now,
             &net,
+            None,
         ),
     }
 }
@@ -466,6 +468,39 @@ pub fn run_with_net(
         vars,
         now,
         net,
+        None,
+    )
+}
+
+/// `run_with_net` with a writer for the notices that must not mix with the answer (the
+/// game-files retry lines), so a test can read them apart from `stdout`. `run_with_net` sends
+/// them to the process's standard error.
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_net_and_stderr(
+    args: &[String],
+    stdin: &mut dyn Read,
+    stdout: &mut dyn Write,
+    remote: &dyn Remote,
+    creds: &dyn CredentialStore,
+    store: &LocalStore,
+    vars: &PathVars,
+    now: u64,
+    net: &Net<'_>,
+    stderr: &mut dyn Write,
+) -> i32 {
+    run_with_net_inner(
+        args,
+        stdin,
+        stdout,
+        remote,
+        creds,
+        #[cfg(feature = "hub")]
+        None,
+        store,
+        vars,
+        now,
+        net,
+        Some(stderr),
     )
 }
 
@@ -483,6 +518,7 @@ fn run_with_net_inner(
     vars: &PathVars,
     now: u64,
     net: &Net<'_>,
+    stderr: Option<&mut dyn Write>,
 ) -> i32 {
     let parsed = match parse(args) {
         Ok(parsed) => parsed,
@@ -554,7 +590,7 @@ fn run_with_net_inner(
         return uninstall_command(*forget, *yes, *dry_run, json, stdin, stdout, &context);
     }
     if let Command::GameFiles(game_files) = &command {
-        return match game_files::execute(game_files, json, stdout, &context) {
+        return match game_files::execute(game_files, json, stdout, stderr, &context) {
             Ok(done) => {
                 let shown = if json { &done.json } else { &done.text };
                 let _ = writeln!(stdout, "{}", shown.trim_end());
@@ -634,7 +670,14 @@ fn print_failure(stdout: &mut dyn Write, json: bool, command: &str, error: &Erro
         };
         let _ = writeln!(stdout, "{line}");
     } else {
-        let _ = writeln!(stdout, "save-relay: {error}");
+        if command == "game-files-download" && error.class() == crate::error::Class::Retryable {
+            let _ = writeln!(
+                stdout,
+                "save-relay: {error}. Run the same command again to continue; what was fetched is kept."
+            );
+        } else {
+            let _ = writeln!(stdout, "save-relay: {error}");
+        }
         if matches!(error, Error::Usage(_)) {
             let _ = writeln!(stdout, "Run `save-relay help` for the commands.");
         }

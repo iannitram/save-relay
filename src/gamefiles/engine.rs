@@ -109,6 +109,8 @@ pub struct Options {
     /// slices and the run's cancel flag ends the wait. A custom function is called once per
     /// wait and the flag is checked after it.
     pub sleep: Arc<dyn Fn(Duration) + Send + Sync>,
+    /// Called before each retry wait with the attempt, retry limit, wait, and failure.
+    pub retry_notice: Option<RetryNoticeFn>,
     /// Folders that must never be the destination or the state folder, nor hold or sit
     /// inside one (the configured save folders). The service or FFI layer fills this; an
     /// empty list checks nothing.
@@ -128,6 +130,9 @@ pub struct Options {
 
 type SleepFn = Arc<dyn Fn(Duration) + Send + Sync>;
 
+/// Optional observer for a retry before the engine waits.
+pub type RetryNoticeFn = Arc<dyn Fn(u32, u32, Duration, &Error) + Send + Sync>;
+
 /// See `Options::free_space`.
 pub type FreeSpaceFn = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
 
@@ -145,6 +150,7 @@ impl Default for Options {
             os: HostOs::current(),
             free_space: None,
             sleep: default_sleep().clone(),
+            retry_notice: None,
             protected: Vec::new(),
             expect_build_ids: Vec::new(),
             expect_abi: None,
@@ -773,7 +779,11 @@ fn retrying<T>(
                     return Err(error);
                 }
                 attempt += 1;
-                if wait(options, stop, retry_wait(&error, attempt)) {
+                let delay = retry_wait(&error, attempt);
+                if let Some(notice) = &options.retry_notice {
+                    notice(attempt, options.retries, delay, &error);
+                }
+                if wait(options, stop, delay) {
                     return Ok(None);
                 }
             }
