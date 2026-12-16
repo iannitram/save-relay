@@ -13,8 +13,11 @@ use save_relay::platform::{AppDirs, PathVars};
 use save_relay::sync::Resolve;
 use save_relay::wrap::{self, Engine, STOP_WAIT_SECS};
 use std::fs;
+use std::io::Write;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -23,7 +26,9 @@ const GAME_GATE: &str = "SAVE_RELAY_SIGNAL_GAME";
 const DIR: &str = "SAVE_RELAY_SIGNAL_DIR";
 const SLOW_PUSH: &str = "SAVE_RELAY_SIGNAL_SLOW_PUSH";
 const IGNORE_STOP: &str = "SAVE_RELAY_SIGNAL_IGNORE_STOP";
+const RECORD_STOP: &str = "SAVE_RELAY_SIGNAL_RECORD_STOP";
 const SIGHUP: i32 = 1;
+const SIGINT: i32 = 2;
 const SIGTERM: i32 = 15;
 
 extern "C" {
@@ -36,6 +41,14 @@ fn send(pid: u32, sig: i32) {
         unsafe { kill(pid as i32, sig) },
         0,
         "kill({pid}, {sig}) failed"
+    );
+}
+
+fn send_group(pgid: u32, sig: i32) {
+    assert_eq!(
+        unsafe { kill(-(pgid as i32), sig) },
+        0,
+        "kill(-{pgid}, {sig}) failed"
     );
 }
 
@@ -72,6 +85,12 @@ impl Engine for Scripted {
     }
     fn push(&self, _resolve: Option<Resolve>) -> Result<SyncReport, Error> {
         touch(&self.dir.join("pushing"));
+        let mut pushes = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.dir.join("pushes"))
+            .expect("record the push");
+        writeln!(pushes, "push").expect("record the push");
         if self.slow {
             thread::sleep(Duration::from_secs(60));
         }
@@ -114,6 +133,12 @@ fn signal_host() {
     std::process::exit(code);
 }
 
+static GAME_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn record_signal(sig: i32) {
+    GAME_SIGNAL.store(sig, Ordering::SeqCst);
+}
+
 #[test]
 #[ignore = "run as the wrapped game by the wrap host"]
 fn signal_game() {
@@ -123,10 +148,21 @@ fn signal_game() {
     let dir = PathBuf::from(std::env::var_os(DIR).expect("the scratch folder"));
     if std::env::var_os(IGNORE_STOP).is_some() {
         // SIG_IGN (1): the stop is ignored, so only `wrap`'s bounded wait can end this game.
-        // SAFETY: `signal` only sets the disposition of these two signals.
+        // SAFETY: `signal` only sets the disposition of these signals.
         unsafe {
+            signal(SIGINT, 1);
             signal(SIGTERM, 1);
             signal(SIGHUP, 1);
+        }
+    }
+    if std::env::var_os(RECORD_STOP).is_some() {
+        // Record the signal and exit from the main loop, so the test can see what arrived.
+        let handler = record_signal as extern "C" fn(i32) as usize;
+        // SAFETY: `record_signal` only stores an atomic.
+        unsafe {
+            signal(SIGINT, handler);
+            signal(SIGTERM, handler);
+            signal(SIGHUP, handler);
         }
     }
     // The game's pid, written whole before `started` (no /proc on macOS to find it by).
@@ -136,6 +172,19 @@ fn signal_game() {
     // Bounded, so a game the signal never reached does not outlive the test.
     let until = Instant::now() + Duration::from_secs(60);
     while Instant::now() < until {
+        let sig = GAME_SIGNAL.load(Ordering::SeqCst);
+        if sig != 0 {
+            fs::write(dir.join("received.tmp"), sig.to_string()).expect("write the signal");
+            fs::rename(dir.join("received.tmp"), dir.join("received")).expect("publish the signal");
+            // Die by the signal, as a game with a terminal Ctrl-C trap does.
+            // SAFETY: restore the default disposition and send the signal to ourselves.
+            unsafe {
+                signal(sig, 0);
+                kill(std::process::id() as i32, sig);
+            }
+            thread::sleep(Duration::from_secs(1));
+            std::process::exit(128 + sig);
+        }
         thread::sleep(Duration::from_millis(50));
     }
 }
@@ -181,6 +230,16 @@ fn spawn_host(dir: &Path, slow: bool) -> Child {
 }
 
 fn spawn_host_with(dir: &Path, slow: bool, ignore_stop: bool) -> Child {
+    spawn_host_env(dir, slow, ignore_stop, false, false)
+}
+
+fn spawn_host_env(
+    dir: &Path,
+    slow: bool,
+    ignore_stop: bool,
+    record_stop: bool,
+    own_group: bool,
+) -> Child {
     let mut host = Command::new(exe());
     host.args(["--exact", "signal_host", "--ignored"])
         .env(HOST_GATE, "1")
@@ -190,6 +249,12 @@ fn spawn_host_with(dir: &Path, slow: bool, ignore_stop: bool) -> Child {
     }
     if ignore_stop {
         host.env(IGNORE_STOP, "1");
+    }
+    if record_stop {
+        host.env(RECORD_STOP, "1");
+    }
+    if own_group {
+        host.process_group(0);
     }
     host.spawn().expect("start the wrap host")
 }
@@ -338,5 +403,144 @@ fn a_second_signal_during_the_exit_push_exits_at_once_and_leaves_the_mark() {
     assert!(
         dir.join("mark").exists(),
         "the mark must stay for the next launch"
+    );
+}
+
+#[test]
+fn sigint_is_forwarded_and_the_exit_push_runs() {
+    let dir = scratch("int-forward");
+    let mut host = spawn_host_env(&dir, false, false, true, false);
+    assert!(wait_for(&dir.join("started"), 20), "the game did not start");
+    let pid: u32 = fs::read_to_string(dir.join("game.pid"))
+        .expect("the game's pid")
+        .parse()
+        .expect("a pid");
+    send(host.id(), SIGINT);
+    let status = wait_exit(&mut host, 20);
+    assert_eq!(
+        status.code(),
+        Some(128 + SIGINT),
+        "the exit code after SIGINT"
+    );
+    assert!(dir.join("pushed").exists(), "the exit push did not run");
+    assert!(
+        wait_for(&dir.join("received"), 10),
+        "the game did not receive SIGINT"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("received")).unwrap(),
+        SIGINT.to_string(),
+        "the signal the game received"
+    );
+    let until = Instant::now() + Duration::from_secs(10);
+    while !process_gone(pid) && Instant::now() < until {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        process_gone(pid),
+        "the game {pid} is still running after SIGINT"
+    );
+}
+
+#[test]
+fn sigint_clears_the_open_elsewhere_mark() {
+    let dir = scratch("int-mark");
+    let mut host = spawn_host(&dir, false);
+    assert!(wait_for(&dir.join("started"), 20), "the game did not start");
+    send(host.id(), SIGINT);
+    let status = wait_exit(&mut host, 20);
+    assert_eq!(
+        status.code(),
+        Some(128 + SIGINT),
+        "the exit code after SIGINT"
+    );
+    assert!(dir.join("pushed").exists(), "the exit push did not run");
+    assert!(!dir.join("mark").exists(), "playing.json mark is still set");
+}
+
+#[test]
+fn a_second_sigint_ends_wrap_at_once_and_leaves_the_mark() {
+    let dir = scratch("int-second");
+    let mut host = spawn_host(&dir, true);
+    assert!(wait_for(&dir.join("started"), 20), "the game did not start");
+    send(host.id(), SIGINT);
+    assert!(
+        wait_for(&dir.join("pushing"), 20),
+        "the exit push did not start"
+    );
+    send(host.id(), SIGINT);
+    let status = wait_exit(&mut host, 5);
+    assert_eq!(
+        status.code(),
+        Some(128 + SIGINT),
+        "the exit code after two SIGINTs"
+    );
+    assert!(
+        !dir.join("pushed").exists(),
+        "the push finished after the second signal"
+    );
+    assert!(
+        dir.join("mark").exists(),
+        "the mark must stay for the next launch"
+    );
+}
+
+#[test]
+fn sigint_to_the_whole_process_group_behaves_like_a_terminal_ctrl_c() {
+    let dir = scratch("int-group");
+    let mut host = spawn_host_env(&dir, false, false, true, true);
+    assert!(wait_for(&dir.join("started"), 20), "the game did not start");
+    send_group(host.id(), SIGINT);
+    let status = wait_exit(&mut host, 20);
+    assert_eq!(
+        status.code(),
+        Some(128 + SIGINT),
+        "the exit code after Ctrl-C"
+    );
+    assert!(
+        wait_for(&dir.join("received"), 10),
+        "the game did not receive SIGINT"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("received")).unwrap(),
+        SIGINT.to_string(),
+        "the signal the game received"
+    );
+    let pushes = fs::read_to_string(dir.join("pushes")).unwrap_or_default();
+    assert_eq!(
+        pushes.lines().count(),
+        1,
+        "the exit push must run exactly once"
+    );
+    assert!(dir.join("pushed").exists(), "the exit push did not run");
+    assert!(!dir.join("mark").exists(), "playing.json mark is still set");
+}
+
+#[test]
+fn the_game_that_ignores_sigint_is_killed_after_three_seconds() {
+    let dir = scratch("int-ignore");
+    let mut host = spawn_host_with(&dir, false, true);
+    assert!(wait_for(&dir.join("started"), 20), "the game did not start");
+    let pid: u32 = fs::read_to_string(dir.join("game.pid"))
+        .expect("the game's pid")
+        .parse()
+        .expect("a pid");
+    let asked = Instant::now();
+    send(host.id(), SIGINT);
+    let status = wait_exit(&mut host, STOP_WAIT_SECS + 20);
+    assert_eq!(
+        status.code(),
+        Some(128 + SIGINT),
+        "the exit code after SIGINT"
+    );
+    assert!(
+        asked.elapsed() >= Duration::from_secs(STOP_WAIT_SECS),
+        "the game was ended before the bounded wait"
+    );
+    assert!(dir.join("pushed").exists(), "the exit push did not run");
+    assert!(!dir.join("mark").exists(), "playing.json mark is still set");
+    assert!(
+        process_gone(pid),
+        "the game {pid} still runs after the exit push"
     );
 }

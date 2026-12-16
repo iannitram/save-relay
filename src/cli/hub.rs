@@ -156,12 +156,20 @@ fn check_peer_name(label: &str, name: &str) -> Result<String> {
 }
 
 fn check_hub_address(text: &str) -> Result<SocketAddr> {
+    check_hub_address_port(text, false)
+}
+
+fn check_serve_address(text: &str) -> Result<SocketAddr> {
+    check_hub_address_port(text, true)
+}
+
+fn check_hub_address_port(text: &str, allow_zero_port: bool) -> Result<SocketAddr> {
     let address = text.parse::<SocketAddr>().map_err(|_| {
         Error::Usage(format!(
             "--address must be an <ip:port> socket address (got '{text}')"
         ))
     })?;
-    if address.port() == 0 {
+    if !allow_zero_port && address.port() == 0 {
         return Err(Error::Usage(
             "--address port must be from 1 to 65535 (got 0)".into(),
         ));
@@ -340,7 +348,7 @@ pub(super) fn parse(args: &[&str]) -> Result<HubCommand> {
                 None => return super::missing("--name"),
             };
             let address = match flags.flag("--address") {
-                Some(text) => check_hub_address(text)?,
+                Some(text) => check_serve_address(text)?,
                 None => return super::missing("--address"),
             };
             let pair = flags.has("--pair");

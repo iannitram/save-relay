@@ -185,6 +185,58 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertNotIn("shell", self.spawn.call_args.kwargs)
 
+    async def test_slot_flag_is_passed_to_the_commands_that_take_it(self):
+        cases = [
+            ("status", {"game": "g", "slot": 3}, ["status", "g", "--slot", "3"]),
+            ("history", {"game": "g", "slot": 10}, ["history", "g", "--slot", "10"]),
+            (
+                "restore",
+                {"game": "g", "entry": "e", "slot": 1},
+                ["restore", "g", "e", "--slot", "1"],
+            ),
+            (
+                "pull",
+                {"game": "g", "anyway": True, "slot": 2},
+                ["pull", "g", "--anyway", "--slot", "2"],
+            ),
+            (
+                "answer",
+                {"game": "g", "answer": "wait", "slot": 4},
+                ["answer", "g", "wait", "--slot", "4"],
+            ),
+        ]
+        for command, args, expected in cases:
+            with self.subTest(command=command, args=args):
+                self.process.communicate.return_value = (
+                    json.dumps({"ok": True, "command": command, "data": {}}).encode(),
+                    None,
+                )
+                await self.plugin.run(command, args)
+                self.assertEqual(
+                    self.spawn.call_args.args, ("/fake/save-relay", *expected, "--json")
+                )
+
+    async def test_invalid_slot_never_spawns(self):
+        for command, args in [
+            ("where", {"slot": 1}),
+            ("steam-games", {"slot": 1}),
+            ("setup", {"service": "gdrive", "no-browser": True, "slot": 1}),
+            ("status", {"game": "g", "slot": "3"}),
+            ("status", {"game": "g", "slot": "--slot=-1"}),
+            ("history", {"game": "g", "slot": 0}),
+            ("restore", {"game": "g", "entry": "e", "slot": 11}),
+            ("pull", {"game": "g", "slot": -1}),
+            ("answer", {"game": "g", "answer": "wait", "slot": 1.5}),
+            ("status", {"game": "g", "slot": True}),
+            ("history", {"game": "g", "slot": None}),
+            ("status", {"game": "g", "slot": [1]}),
+            ("pull", {"game": "g", "anyway": 1}),
+            ("launch-option", {"appid": 42, "current": 1}),
+        ]:
+            with self.subTest(command=command, args=args):
+                self.assert_error(await self.plugin.run(command, args), "usage")
+        self.spawn.assert_not_awaited()
+
     async def test_bundled_binary_precedes_path(self):
         with patch.object(backend.os, "access", return_value=True):
             await self.plugin.run("where", {})

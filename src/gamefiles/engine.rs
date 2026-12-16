@@ -1117,14 +1117,21 @@ pub fn plan(
 pub struct Installed {
     pub app_id: String,
     /// Every file the record names is a plain file at its recorded size, and no unfinished run of
-    /// that same manifest is recorded.
+    /// that same manifest is recorded. With `verified`, every recorded file also hashes to the
+    /// `sha256` in the install record.
     pub ready: bool,
     /// A download in this process holds the state lock; the question was not answered, so ask
     /// again when it finishes.
     pub busy: bool,
+    /// True only when the hash pass ran and every recorded file matched its record.
+    pub verified: bool,
     /// The first recorded file that is missing or the wrong size, when one is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub missing: Option<String>,
+    /// The first recorded file whose SHA-256 differs from the install record, when the hash pass
+    /// ran and found one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed: Option<String>,
     /// Why the answer is not ready, for a person.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
@@ -1151,12 +1158,33 @@ const ADOPT_HINT: &str =
 /// probe, never through a link), and no unfinished run of that same manifest recorded in
 /// `session.json`. An older record left whole by an interrupted update still answers ready.
 pub fn installed(app_id: &str, dest: &Path, state_dir: &Path) -> Result<Installed> {
+    installed_checked(app_id, dest, state_dir, false)
+}
+
+/// Whether `app_id` is installed in `dest` with its state in `state_dir`, then hashes every
+/// recorded file that passed the size check (SHA-256, streamed, through the no-follow probe,
+/// never through a link) and compares it with the `sha256` in the install record. The first file
+/// whose hash differs is named in `changed` and makes `ready` false; `verified` is true only when
+/// the hash pass ran and every file matched. Offline and under the state lock, like `installed`.
+/// Files that already failed the kind or size check are not hashed.
+pub fn installed_verified(app_id: &str, dest: &Path, state_dir: &Path) -> Result<Installed> {
+    installed_checked(app_id, dest, state_dir, true)
+}
+
+fn installed_checked(
+    app_id: &str,
+    dest: &Path,
+    state_dir: &Path,
+    verify: bool,
+) -> Result<Installed> {
     manifest::check_app_id(app_id)?;
     let mut answer = Installed {
         app_id: app_id.to_string(),
         ready: false,
         busy: false,
+        verified: false,
         missing: None,
+        changed: None,
         hint: None,
     };
     let canonical_state = match std::fs::canonicalize(state_dir) {
@@ -1225,7 +1253,54 @@ pub fn installed(app_id: &str, dest: &Path, state_dir: &Path) -> Result<Installe
             && s.manifest_sha256 == record.manifest_sha256
     });
     answer.ready = answer.missing.is_none() && !pending_same_manifest;
+    if verify && answer.missing.is_none() {
+        if let Some(dir) = &dest_dir {
+            for file in &record.files {
+                let matched = hash_recorded(dir, &file.path)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|(len, sha)| len == file.sig.size && sha == file.sig.sha256);
+                if !matched {
+                    answer.changed = Some(file.path.clone());
+                    answer.ready = false;
+                    break;
+                }
+            }
+            if answer.changed.is_none() && answer.ready {
+                answer.verified = true;
+            }
+        } else {
+            answer.ready = false;
+        }
+    }
     Ok(answer)
+}
+
+/// SHA-256 and length of the plain file at `rel` under `dest`, reached without following a link
+/// at any path component or the leaf. `None` when a component or the file is missing or is not a
+/// plain entry.
+fn hash_recorded(dest: &Dir, rel: &str) -> Result<Option<(u64, String)>> {
+    let (folders, leaf) = segments(rel);
+    let mut current: Option<Dir> = None;
+    for folder in folders {
+        let base = current.as_ref().unwrap_or(dest);
+        match base.sub(folder, false) {
+            Ok(next) => current = Some(next),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if is_not_plain(&e) => return Ok(None),
+            Err(e) => return Err(io_in("cannot read", folder, e)),
+        }
+    }
+    let base = match &current {
+        Some(dir) => dir,
+        None => dest,
+    };
+    match sha256_named(base, leaf) {
+        Ok(pair) => Ok(Some(pair)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) if is_not_plain(&e) => Ok(None),
+        Err(e) => Err(io_in("cannot read", leaf, e)),
+    }
 }
 
 /// Remove this library's staging for a state folder (the `.part` files and checkpoints), never
@@ -2167,13 +2242,13 @@ impl Run<'_> {
                 return Err(conflict(
                     &entry.path,
                     "a different file is there, and not the one the earlier install left",
-                ))
+                ));
             }
             Look::Other => {
                 return Err(conflict(
                     &entry.path,
                     "something that is not a file is there",
-                ))
+                ));
             }
         };
         for attempt in 0..2 {
@@ -2185,7 +2260,7 @@ impl Run<'_> {
                     return Err(Error::IntegrityFailed(format!(
                         "{} does not match the manifest's size and SHA-256",
                         entry.path
-                    )))
+                    )));
                 }
             }
         }

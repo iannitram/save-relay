@@ -513,10 +513,9 @@ impl Drive {
                         format!("drive: HTTP {}", response.status)
                     };
                     return Err(
-                        match response
-                            .header_value("Retry-After")
-                            .and_then(|value| value.trim().parse::<u64>().ok())
-                        {
+                        match response.header_value("Retry-After").and_then(|value| {
+                            crate::http::retry_after_seconds(value, crate::stamp::now())
+                        }) {
                             Some(seconds) => Error::RateLimited {
                                 message,
                                 retry_after_secs: Some(seconds),
@@ -527,7 +526,7 @@ impl Drive {
                 }
                 let seconds = response
                     .header_value("Retry-After")
-                    .and_then(|value| value.parse::<u64>().ok())
+                    .and_then(|value| crate::http::retry_after_seconds(value, crate::stamp::now()))
                     .unwrap_or(1 << retries)
                     .min(60);
                 (self.wait)(seconds);
@@ -1007,20 +1006,20 @@ impl Drive {
     /// The SHA-256 of the file `id` read back from Drive, for a commit Drive gave no
     /// `sha256Checksum` for.
     fn read_back_sha256(&self, id: &str, path: &str, len: u64) -> Result<String> {
-        let bound = usize::try_from(len)
-            .map_err(|_| Error::TooLarge("the uploaded file is too large to read back".into()))?;
-        let response = self.send(
+        let mut sink = crate::scan::HashingWriter::new(std::io::sink());
+        self.exchange(
             Request::new(
                 "GET",
                 &format!("{API}/files/{}?alt=media", encode_segment(id)),
             )
-            .max_response_bytes(bound),
+            .max_response_bytes(crate::http::ERROR_BODY_BYTES),
             path,
             None,
+            &[],
+            SYNC_RETRIES,
+            Some((&mut sink, len)),
         )?;
-        let mut hasher = Sha256::new();
-        hasher.update(&response.body);
-        Ok(hex(&hasher.finalize()))
+        Ok(sink.finish().1)
     }
 
     fn guarded_put(
@@ -1687,6 +1686,22 @@ impl Remote for Drive {
             return self.put(path, &bytes, pre);
         }
         self.write(path, Body::Stream(source, len), pre)
+    }
+
+    fn publish_file(
+        &self,
+        path: &str,
+        source: &mut dyn crate::remote::ReadSeek,
+        len: u64,
+    ) -> Result<String> {
+        let uploaded = self.upload_large(path, source, self.upload_chunk, None, &mut |_| {})?;
+        if uploaded.size != len {
+            return Err(Error::Io(format!(
+                "{path} changed size while it was uploaded"
+            )));
+        }
+        self.metadata(&uploaded.id, path)
+            .map(|file| guard::make_etag(file.version, file.claim.as_deref().unwrap_or("")))
     }
 
     fn mkcol(&self, dir: &str) -> Result<()> {

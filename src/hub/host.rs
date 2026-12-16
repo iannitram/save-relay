@@ -188,7 +188,7 @@ impl HostConfig {
 /// A failure to bind `tailnet` is never fatal: when the second address cannot be bound, the hub
 /// still serves `primary` (#528).
 pub fn bind_listeners(primary: SocketAddr, tailnet: Option<IpAddr>) -> Result<Vec<TcpListener>> {
-    if primary.port() == 0 || primary.ip().is_unspecified() || !is_home_network(primary.ip()) {
+    if primary.ip().is_unspecified() || !is_home_network(primary.ip()) {
         return Err(Error::Hub(format!(
             "listener address {primary} is outside the home network"
         )));

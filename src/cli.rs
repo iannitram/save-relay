@@ -7,6 +7,7 @@
 //! save-relay push    <game> --checkpoint [...]   (the game goes on: keep the open-elsewhere mark)
 //! save-relay status  <game> [--manifest <file>] [--saves-dir <dir>] [--slot <n>] [--json]
 //! save-relay remark  <game> [--slot <n>] [--json]   (retry a mark a checkpoint could not write)
+//! save-relay forget <game> [--json]                  (remove this machine's local records for one game)
 //! save-relay history <game> [--slot <n>] [--json]
 //! save-relay restore <game> <entry> [--manifest <file>] [--saves-dir <dir>] [--slot <n>] [--json]
 //! save-relay pull    <game> --anyway [...]       (play past another machine's open-elsewhere mark)
@@ -31,7 +32,7 @@
 //!                    (no --service, --server or --user: asks which service on standard input)
 //! save-relay game-files plan     <app-id> --dest <dir> --state <dir> [--legacy-root <root>] [--json]
 //! save-relay game-files download <app-id> --dest <dir> --state <dir> [--chunk <bytes>] [--retries <n>] [--legacy-root <root>] [--json]
-//! save-relay game-files installed <app-id> --dest <dir> --state <dir> [--json]
+//! save-relay game-files installed <app-id> --dest <dir> --state <dir> [--verify] [--json]
 //! save-relay game-files cleanup  --state <dir> [--json]
 //! save-relay game-files manifest <app-id> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>] [--json]
 //! save-relay game-files publish  <app-id> <os> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>] [--json]
@@ -95,7 +96,7 @@ pub use hub::{answer_waiting, ask_yes_no, HubCommand};
 pub use parse::{command_name, parse, usage, Args, Command, GameArg, SignInStep};
 pub use threeds::ThreeDsCommand;
 
-use parse::{missing, require, split, split_with, Flags};
+use parse::{is_game_id, missing, require, split, split_with, Flags};
 
 /// The default server folder that holds every game.
 pub const DEFAULT_ROOT: &str = "save-relay";
@@ -702,12 +703,13 @@ fn guess_command(args: &[String]) -> String {
     {
         return hub::guess_name(args);
     }
-    const NAMES: [&str; 23] = [
+    const NAMES: [&str; 24] = [
         "pull",
         "push",
         "status",
         "mirror",
         "remark",
+        "forget",
         "history",
         "repair",
         "restore",
@@ -797,6 +799,7 @@ fn execute(command: Command, stdin: &mut dyn Read, cx: &Context) -> Result<Outco
             sync_command("checkpoint", &game, resolve, false, cx)
         }
         Command::Remark { game } => remark_command(&game, cx),
+        Command::Forget { game } => forget_command(&game, cx),
         Command::Status { game } => status(&game, cx),
         Command::GlobalStatus => global_status(cx),
         Command::MirrorStatus => mirror::status(cx),
@@ -1316,6 +1319,39 @@ fn remark_command(game: &str, cx: &Context) -> Result<Outcome> {
         }
     };
     Ok(outcome("remark", &data, text, 0))
+}
+
+/// `forget <game>` (#637): remove this machine's local records for one game. The `<game>` is the
+/// record key verbatim. The per-game lock is taken first; a held lock is `Error::Busy` (exit 1)
+/// and changes nothing. On success the lock file is removed best effort.
+fn forget_command(game: &str, cx: &Context) -> Result<Outcome> {
+    if !is_game_id(game) {
+        return Err(Error::Usage(format!(
+            "<game> must be 1-64 lowercase letters, digits, or hyphens, not '{}'",
+            game
+        )));
+    }
+    let data_dir = cx.store.dirs().data.clone();
+    let removed = {
+        let guard = crate::lock::acquire_with_wait(&data_dir, game, std::time::Duration::ZERO)?;
+        let removed = cx.store.forget_game(game)?;
+        drop(guard);
+        removed
+    };
+    let _ = std::fs::remove_file(crate::lock::path(&data_dir, game));
+    let data = api::ForgetData {
+        game: game.to_string(),
+        removed,
+    };
+    let text = if data.removed.is_empty() {
+        format!("No local records for {game}.")
+    } else {
+        format!(
+            "Forgot local records for {game}: {}.",
+            data.removed.join(", ")
+        )
+    };
+    Ok(outcome("forget", &data, text, 0))
 }
 
 /// `status`'s `mirror`: the second cloud's service, its user and whether its token is in the

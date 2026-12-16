@@ -130,6 +130,11 @@ pub enum Command {
     Remark {
         game: String,
     },
+    /// `forget <game>` (#637): remove this machine's local records for one game; the server,
+    /// save files, config, credentials and other games are left alone.
+    Forget {
+        game: String,
+    },
     Status {
         game: GameArg,
     },
@@ -409,6 +414,13 @@ pub fn parse(args: &[String]) -> Result<Args> {
             }
             Command::Remark {
                 game: selected_game(flags.positionals[0], &flags)?,
+            }
+        }
+        "forget" => {
+            let flags = split(&args[1..], &[], &[])?;
+            require(&flags.positionals, 1, &["<game>"])?;
+            Command::Forget {
+                game: flags.positionals[0].to_string(),
             }
         }
         "status" => {
@@ -1065,7 +1077,7 @@ fn resolve(flags: &Flags<'_>) -> Result<Option<Resolve>> {
 }
 
 /// A game id as the manifest id rule has it (`manifest::check_id`).
-fn is_game_id(id: &str) -> bool {
+pub(super) fn is_game_id(id: &str) -> bool {
     crate::manifest::check_id(id).is_ok()
 }
 
@@ -1078,6 +1090,7 @@ pub fn command_name(command: &Command) -> &'static str {
         Command::Pull { .. } | Command::PullAnyway { .. } => "pull",
         Command::Push { .. } | Command::Checkpoint { .. } => "push",
         Command::Remark { .. } => "remark",
+        Command::Forget { .. } => "forget",
         Command::Status { .. } | Command::GlobalStatus => "status",
         Command::MirrorStatus
         | Command::MirrorSync { .. }
@@ -1126,6 +1139,7 @@ Commands:
   push    <game> [--manifest <file>] [--saves-dir <dir>] [--slot <n>] [--resolve keep-server|keep-local] [--checkpoint]
   status  [<game> [--manifest <file>] [--saves-dir <dir>] [--slot <n>]]
   remark  <game> [--slot <n>]
+  forget <game>
   sign-out [--mirror]
   sync-off
   history <game> [--slot <n>]
@@ -1149,7 +1163,8 @@ Commands:
   mirror  copy [--from primary|secondary] [--root <folder>] [--dry-run]
   game-files plan     <app-id> --dest <dir> --state <dir> [--legacy-root <root>]
   game-files download <app-id> --dest <dir> --state <dir> [--chunk <bytes>] [--retries <n>] [--legacy-root <root>]
-  game-files installed <app-id> --dest <dir> --state <dir>
+  game-files installed <app-id> --dest <dir> --state <dir> [--verify]
+          (default checks sizes only, not contents; --verify hashes every recorded file)
   game-files cleanup  --state <dir>
   game-files manifest <app-id> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>]
   game-files publish  <app-id> <os> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>] [--mirror]
