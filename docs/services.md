@@ -155,3 +155,13 @@ Prepared game-file downloads are implemented for Dropbox, Nextcloud over WebDAV 
 Downloads resume from durable checkpoints, check exact size and SHA-256 before publication, and refuse to overwrite a different existing file. Cancel keeps the checkpoint; calling download again resumes. The current installer contract is game-files interface version 4 (PM ruling 2026-12-15, #818 adds the hash-pass companion of the offline installed check; #502 added that check); version 2 introduced the OS layout and legacy calls. Use a release containing the interface your host requires. Code and fake/local-server tests are not evidence of a real-account or phone run.
 
 Google Drive's `drive.file` scope limits downloads to already accessible files: placing existing files in a folder alone does not make each descendant accessible. Use `save-relay game-files publish` (with `--mirror` when mirroring) or `save-relay mirror copy` so files on Google Drive are created under save-relay's `drive.file` grant; no interactive Drive file picker is implemented here. See [game-file downloads](assets.md) for layout, bounded transfers, C calls, tests and current limits.
+
+### Public sources
+
+A public source is a read-only, no-sign-in `GameSource` for prepared game files: `webdav::PublicShare` reads a Nextcloud public share (`<base>/public.php/dav/files/<token>/`, always built) and `dropbox::LinkSource` reads public Dropbox shared links (one link per file path, built with the `http` feature). Neither is a save-sync service: they cannot upload, list, or sync saves, hold no account credential or refresh token, and send no `Authorization` header. A host can pair two sources behind `MirrorSources` (which delegates to `MirrorSource`) so a primary failure falls back to the second source.
+
+- A revoked or private share (`AuthFailed`, and `ReauthNeeded`) silently falls through and serves the second source.
+- A mirror's identity is `mirror:<total>` and `If-Match` is not forwarded, so the final size and SHA-256 check is the guard.
+- Neither source stores a secret, but every link and share token is still a secret — treat them like credentials (never log or commit them; error text omits the host, link, and token).
+
+See [public sources](assets.md#public-sources) for the Dropbox redirect rules, Range evidence, and transport details.
