@@ -20,7 +20,7 @@ Nextcloud takes an address and user name as flags and reads an app password from
 
 ## Using two clouds
 
-Status: **implemented on `main`** (roadmap X3–X16, X19–X23, X26; [ADR 0012](adr/0012-saves-and-installs-on-two-clouds.md)), **awaiting the owner's SPEC M22 confirmation (#710) and live device verification (#735, #736)**.
+Status: **implemented on `main`** (roadmap X3–X16, X19–X23, X26; [ADR 0012](adr/0012-saves-and-installs-on-two-clouds.md)), **SPEC M22 confirmed (#710); awaiting live device verification (#735, #736)**.
 
 You can mirror both game saves and prepared game-file libraries across Dropbox and Google Drive so save-relay pushes saves to both and pulls saves or installs prepared game files from either when one cloud cannot be reached. Set up your primary service first (`config.json`), then add the second cloud (`<config>/mirror.json`, holding only the service and account name — never a password or token) with `setup --service <gdrive|dropbox> --mirror` and finish sign-in the same way (`--no-browser` and `--finish` work with `--mirror` too). The second cloud must be a different service from the primary (Dropbox and Google Drive in 1.0; Nextcloud on the 3DS console is after 1.0, #398). Each cloud keeps its own refresh token in the credential store under `service::token_account`, and `save-relay status` names both clouds.
 
