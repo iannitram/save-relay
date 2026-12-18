@@ -1170,3 +1170,108 @@ fn a_retried_guarded_write_whose_claim_committed_is_its_own_claim() {
     assert_eq!(backend.get("g/state.json").unwrap().0, b"two");
     assert_eq!(backend.get("g/entry/a.sav").unwrap().0, b"saves");
 }
+
+#[test]
+fn get_and_guarded_put_survive_background_version_bumps() {
+    let fake = fake();
+    let backend = drive(&fake);
+    let first = backend.put("a.txt", b"A", ANY).unwrap();
+
+    // Model Drive incrementing `version` asynchronously between resolve() and metadata() in get().
+    let bump_target = fake.clone();
+    let bumped = Rc::new(Cell::new(false));
+    let did_bump = bumped.clone();
+    fake.set_hook(Some(Box::new(move |request| {
+        if request.method == "GET" && request.url.contains("alt=media") && !did_bump.replace(true) {
+            bump_target.bump_file_versions();
+        }
+    })));
+    let (bytes, etag) = backend.get("a.txt").unwrap();
+    fake.set_hook(None);
+    assert!(bumped.get());
+    assert_eq!((bytes, etag), (b"A".to_vec(), first.clone()));
+
+    // Same for get_to().
+    let bump_target = fake.clone();
+    let bumped = Rc::new(Cell::new(false));
+    let did_bump = bumped.clone();
+    fake.set_hook(Some(Box::new(move |request| {
+        if request.method == "GET" && request.url.contains("alt=media") && !did_bump.replace(true) {
+            bump_target.bump_file_versions();
+        }
+    })));
+    let mut out = Vec::new();
+    let streamed_etag = backend.get_to("a.txt", &mut out, 1024).unwrap();
+    fake.set_hook(None);
+    assert!(bumped.get());
+    assert_eq!((out, streamed_etag), (b"A".to_vec(), first.clone()));
+
+    // Model Drive bumping `version` right after put(), before a conditional put(..., Match(etag)),
+    // and again between the guarded PATCH upload and check_written() metadata readback.
+    let second = backend.put("a.txt", b"B", ANY).unwrap();
+    assert_ne!(first, second);
+    fake.bump_file_versions();
+    let bump_target = fake.clone();
+    let uploaded = Rc::new(Cell::new(false));
+    let bumped_after_upload = Rc::new(Cell::new(false));
+    let did_bump = bumped_after_upload.clone();
+    fake.set_hook(Some(Box::new(move |request| {
+        if request.method == "PATCH" {
+            uploaded.set(true);
+        } else if uploaded.get() && request.method == "GET" && !did_bump.replace(true) {
+            bump_target.bump_file_versions();
+        }
+    })));
+    let third = backend
+        .put("a.txt", b"C", &Precondition::Match(second))
+        .unwrap();
+    fake.set_hook(None);
+    assert!(bumped_after_upload.get());
+    assert_eq!(backend.get("a.txt").unwrap(), (b"C".to_vec(), third));
+}
+
+#[test]
+fn real_content_change_without_claim_change_is_still_detected() {
+    let fake = fake();
+    let backend = drive(&fake);
+    let etag = backend.put("a.txt", b"A", ANY).unwrap();
+    let (_, claim) = guard::parse_etag(&etag).unwrap();
+
+    // Simulate a manual Drive edit: new content (new headRevisionId), same appProperties claim.
+    let list = raw(
+        &fake,
+        "GET",
+        "files?q=%27root%27+in+parents+and+trashed+%3D+false+and+name+%3D+%27a.txt%27",
+        json!({}),
+    );
+    let id = serde_json::from_slice::<Value>(&list.body).unwrap()["files"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let token_req = Request::new("POST", GOOGLE.token_url)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(format!("grant_type=refresh_token&refresh_token={REFRESH_TOKEN}").into_bytes());
+    let access =
+        serde_json::from_slice::<Value>(&Transport::send(&*fake, &token_req).unwrap().body)
+            .unwrap()["access_token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    let manual_edit = Request::new(
+        "PATCH",
+        &format!("https://www.googleapis.com/upload/drive/v3/files/{id}?uploadType=media"),
+    )
+    .header("Authorization", &format!("Bearer {access}"))
+    .body(b"manual-edit".to_vec());
+    assert_eq!(Transport::send(&*fake, &manual_edit).unwrap().status, 200);
+
+    // Claim is unchanged, but headRevisionId changed -> Match(etag) must still return Changed.
+    let (bytes, new_etag) = backend.get("a.txt").unwrap();
+    assert_eq!(bytes, b"manual-edit");
+    assert_eq!(guard::parse_etag(&new_etag).unwrap().1, claim);
+    assert_ne!(new_etag, etag);
+    assert_eq!(
+        backend.put("a.txt", b"B", &Precondition::Match(etag)),
+        Err(Error::Changed)
+    );
+}

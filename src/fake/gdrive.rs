@@ -71,6 +71,9 @@ struct Node {
     bytes: Vec<u8>,
     parents: Vec<String>,
     version: u64,
+    /// Content revision counter (`headRevisionId`); grows only when bytes are uploaded,
+    /// not on metadata-only updates or background `version` bumps.
+    head_revision: u64,
     created: u64,
     modified: u64,
     app_properties: BTreeMap<String, String>,
@@ -496,6 +499,9 @@ fn node_json(node: &Node) -> Value {
         "modifiedTime": rfc3339(node.modified),
         "size": if node.is_dir { "0".to_string() } else { node.bytes.len().to_string() },
     });
+    if !node.is_dir {
+        object["headRevisionId"] = json!(format!("rev-{}", node.head_revision));
+    }
     if !node.app_properties.is_empty() {
         object["appProperties"] = json!(&node.app_properties);
     }
@@ -938,6 +944,7 @@ impl Inner {
             bytes: if is_dir { Vec::new() } else { content },
             parents,
             version: 1,
+            head_revision: u64::from(!is_dir),
             created: self.clock,
             modified: self.clock,
             app_properties,
@@ -1069,6 +1076,7 @@ impl Inner {
                 return bad_request("fake drive: a folder cannot have content");
             }
             node.bytes = bytes;
+            node.head_revision += 1;
         }
         node.version += 1;
         node.modified = self.clock;
@@ -1240,6 +1248,7 @@ impl Inner {
             bytes: source.bytes,
             parents,
             version: 1,
+            head_revision: 1,
             created: self.clock,
             modified: self.clock,
             app_properties,
@@ -1470,6 +1479,17 @@ impl FakeDrive {
     pub fn expire_access_tokens(&self) {
         for token in self.lock().tokens.values_mut() {
             token.expired = true;
+        }
+    }
+
+    /// Increment Drive's `version` counter on every non-folder file without changing its
+    /// content, `headRevisionId`, or `appProperties`, modeling Google Drive's asynchronous
+    /// post-upload metadata/indexing updates (#844).
+    pub fn bump_file_versions(&self) {
+        for node in self.lock().nodes.values_mut() {
+            if !node.is_dir {
+                node.version += 1;
+            }
         }
     }
 

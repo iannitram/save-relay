@@ -16,6 +16,7 @@ fn f(id: &str, name: &str, created: &str) -> DriveFile {
         is_dir: false,
         size: 0,
         version: 1,
+        head_revision: None,
         created: created.into(),
         claim: None,
     }
