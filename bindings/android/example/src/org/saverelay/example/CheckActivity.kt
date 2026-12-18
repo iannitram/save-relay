@@ -6,7 +6,10 @@ import android.content.Intent
 import android.os.Bundle
 import android.util.Log
 import java.io.File
+import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import org.saverelay.FileCredentialStore
 import org.saverelay.GameFilesDownload
 import org.saverelay.GameFilesProgressSink
@@ -32,33 +35,47 @@ import org.saverelay.hubPull
  * from the `password` extra and never written to a result or a log line.
  */
 class CheckActivity : Activity() {
+    private val inFlight = AtomicInteger(0)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        dispatch(intent, finishWhenDone = true)
+        if (savedInstanceState != null) {
+            return
+        }
+        dispatch(intent)
     }
 
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
         setIntent(intent)
-        dispatch(intent, finishWhenDone = false)
+        dispatch(intent)
     }
 
-    private fun dispatch(intent: Intent?, finishWhenDone: Boolean) {
+    private fun dispatch(intent: Intent?) {
+        if (intent?.action == Intent.ACTION_MAIN && intent.getStringExtra("check") == null) {
+            return
+        }
         val check = intent?.getStringExtra("check") ?: "list"
         val extras = extrasFrom(intent)
         if (check == "gameFilesDownloadJob") {
             startDownloadJob(extras)
             return
         }
+        inFlight.incrementAndGet()
         Thread {
-            val envelope = try {
-                envelopeFor(check, extras)
-            } catch (t: Throwable) {
-                errorEnvelope("internal", "the ${safeName(check)} check failed: ${t.javaClass.simpleName}")
-            }
-            publish(applicationContext, check, envelope)
-            if (finishWhenDone) {
-                runOnUiThread { finish() }
+            try {
+                val envelope = try {
+                    envelopeFor(check, extras)
+                } catch (t: Throwable) {
+                    errorEnvelope("internal", "the ${safeName(check)} check failed: ${t.javaClass.simpleName}")
+                }
+                publish(applicationContext, check, envelope)
+            } finally {
+                if (inFlight.decrementAndGet() == 0 && !downloadJobActive.get()) {
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) finish()
+                    }
+                }
             }
         }.start()
     }
@@ -137,64 +154,95 @@ class CheckActivity : Activity() {
         val app = extras.app
         if (app == null) {
             publish(applicationContext, "gameFilesDownloadJob", missingExtra("gameFilesDownloadJob", "app"))
-            finish()
+            finishIfIdle()
             return
         }
         if (!GAME_ID.matches(app)) {
             publish(applicationContext, "gameFilesDownloadJob", invalidIdEnvelope("gameFilesDownloadJob", "app"))
-            finish()
+            finishIfIdle()
+            return
+        }
+        if (!downloadJobActive.compareAndSet(false, true)) {
+            publish(
+                applicationContext,
+                "gameFilesDownloadJob",
+                errorEnvelope("busy", "a game-files download job is already active"),
+            )
             return
         }
         val appCtx = applicationContext
-        val (destDir, stateDir) = downloadDirs(appCtx, "cloud", app)
-        destDir.mkdirs()
-        stateDir.mkdirs()
-        val relay = sharedRelay(appCtx)
-        val engine = SaveRelayGameFilesEngine(relay, app, destDir.path, stateDir.path)
-        var lastLoggedBytes = -1L
-        val sink = object : GameFilesProgressSink {
-            override fun onProgress(done: Long, total: Long) {
-                if (done != lastLoggedBytes) {
-                    lastLoggedBytes = done
-                    Log.i("SaveRelayCheck", "PROGRESS gameFilesDownloadJob done=$done total=$total")
+        val activityRef = WeakReference(this)
+        try {
+            val (destDir, stateDir) = downloadDirs(appCtx, "cloud", app)
+            destDir.mkdirs()
+            stateDir.mkdirs()
+            val relay = sharedRelay(appCtx)
+            val engine = SaveRelayGameFilesEngine(relay, app, destDir.path, stateDir.path)
+            val lastLoggedBytes = AtomicLong(-1L)
+            val sink = object : GameFilesProgressSink {
+                override fun onProgress(done: Long, total: Long) {
+                    if (lastLoggedBytes.getAndSet(done) != done) {
+                        Log.i("SaveRelayCheck", "PROGRESS gameFilesDownloadJob done=$done total=$total")
+                    }
                 }
-            }
 
-            override fun onFinish(fail: String?, interrupted: Boolean) {
-                Log.i(
-                    "SaveRelayCheck",
-                    "FINISH gameFilesDownloadJob interrupted=$interrupted fail=${fail ?: "none"}",
-                )
-                if (interrupted) return
-                val envelope = if (fail != null) {
-                    errorEnvelope("download", fail)
-                } else {
-                    relay.gameFilesInstalledWithVerify(app, destDir.path, stateDir.path, true)
-                }
-                publish(appCtx, "gameFilesDownloadJob", envelope)
-                runOnUiThread {
-                    if (!isFinishing && !isDestroyed) finish()
+                override fun onFinish(fail: String?, interrupted: Boolean) {
+                    Log.i(
+                        "SaveRelayCheck",
+                        "FINISH gameFilesDownloadJob interrupted=$interrupted fail=${fail ?: "none"}",
+                    )
+                    if (interrupted) return
+                    downloadJobActive.set(false)
+                    val envelope = if (fail != null) {
+                        errorEnvelope("download", fail)
+                    } else {
+                        relay.gameFilesInstalledWithVerify(app, destDir.path, stateDir.path, true)
+                    }
+                    publish(appCtx, "gameFilesDownloadJob", envelope)
+                    activityRef.get()?.let { act ->
+                        act.runOnUiThread {
+                            if (act.inFlight.get() == 0 && !act.isFinishing && !act.isDestroyed) {
+                                act.finish()
+                            }
+                        }
+                    }
                 }
             }
+            val host = object : GameFilesWorkerHost {
+                override val notificationTitle = "save-relay check"
+                override val notificationText = "Downloading test files"
+                override val notificationIcon = ""
+                override val tapScreen = ""
+                override val pauseMessage = "Download paused"
+                override fun sink(): GameFilesProgressSink = sink
+            }
+            GameFilesDownload.install(appCtx, engine, host)
+            GameFilesDownload.start(appCtx)
+            Log.i("SaveRelayCheck", "STARTED gameFilesDownloadJob app=$app")
+        } catch (t: Throwable) {
+            downloadJobActive.set(false)
+            publish(
+                appCtx,
+                "gameFilesDownloadJob",
+                errorEnvelope("internal", "the gameFilesDownloadJob check failed: ${t.javaClass.simpleName}"),
+            )
+            finishIfIdle()
         }
-        val host = object : GameFilesWorkerHost {
-            override val notificationTitle = "save-relay check"
-            override val notificationText = "Downloading test files"
-            override val notificationIcon = ""
-            override val tapScreen = CheckActivity::class.java.name
-            override val pauseMessage = "Download paused"
-            override fun sink(): GameFilesProgressSink = sink
+    }
+
+    private fun finishIfIdle() {
+        if (inFlight.get() == 0 && !downloadJobActive.get() && !isFinishing && !isDestroyed) {
+            finish()
         }
-        GameFilesDownload.install(appCtx, engine, host)
-        GameFilesDownload.start(appCtx)
-        Log.i("SaveRelayCheck", "STARTED gameFilesDownloadJob app=$app")
     }
 
     private fun gameFilesInstalledEnvelope(extras: Extras): String {
         val app = extras.app ?: return missingExtra("gameFilesInstalled", "app")
         if (!GAME_ID.matches(app)) return invalidIdEnvelope("gameFilesInstalled", "app")
-        val kind = extras.kind ?: "cloud"
-        val verify = extras.verify?.equals("false", ignoreCase = true)?.not() ?: true
+        val kind = parseKind(extras.kind)
+            ?: return errorEnvelope("usage", "the gameFilesInstalled check kind must be cloud or hub")
+        val verify = parseVerify(extras.verify)
+            ?: return errorEnvelope("usage", "the gameFilesInstalled check verify must be true or false")
         val (destDir, stateDir) = downloadDirs(applicationContext, kind, app)
         return sharedRelay(applicationContext)
             .gameFilesInstalledWithVerify(app, destDir.path, stateDir.path, verify)
@@ -203,9 +251,22 @@ class CheckActivity : Activity() {
     private fun gameFilesCleanupEnvelope(extras: Extras): String {
         val app = extras.app ?: return missingExtra("gameFilesCleanup", "app")
         if (!GAME_ID.matches(app)) return invalidIdEnvelope("gameFilesCleanup", "app")
-        val kind = extras.kind ?: "cloud"
+        val kind = parseKind(extras.kind)
+            ?: return errorEnvelope("usage", "the gameFilesCleanup check kind must be cloud or hub")
         val (_, stateDir) = downloadDirs(applicationContext, kind, app)
         return sharedRelay(applicationContext).gameFilesCleanup(stateDir.path)
+    }
+
+    private fun parseKind(raw: String?): String? = when (raw) {
+        null, "cloud" -> "cloud"
+        "hub" -> "hub"
+        else -> null
+    }
+
+    private fun parseVerify(raw: String?): Boolean? = when (raw?.lowercase()) {
+        null, "true" -> true
+        "false" -> false
+        else -> null
     }
 
     private fun hubDiscoverEnvelope(extras: Extras): String {
@@ -288,24 +349,6 @@ class CheckActivity : Activity() {
             "the $check check needs a $field of 1 to 64 letters, digits or dashes, starting with a letter or digit",
         )
 
-    private fun errorEnvelope(code: String, message: String): String =
-        "{\"ok\":false,\"error\":{\"code\":${jsonString(code)},\"message\":${jsonString(message)}}}"
-
-    private fun jsonString(text: String): String {
-        val out = StringBuilder("\"")
-        for (c in text) {
-            when (c) {
-                '\\' -> out.append("\\\\")
-                '"' -> out.append("\\\"")
-                '\n' -> out.append("\\n")
-                '\r' -> out.append("\\r")
-                '\t' -> out.append("\\t")
-                else -> if (c < ' ') out.append(String.format("\\u%04x", c.code)) else out.append(c)
-            }
-        }
-        return out.append('"').toString()
-    }
-
     /** The extras `onCreate` reads, by name. A plain class: `toString` never prints a value. */
     private class Extras(
         val server: String?,
@@ -343,10 +386,12 @@ class CheckActivity : Activity() {
 
     private companion object {
         private val relayLock = Any()
+        private val publishLock = Any()
+        private val downloadJobActive = AtomicBoolean(false)
         @Volatile
         private var relayInstance: SaveRelay? = null
 
-        /** One process-wide [SaveRelay] over the app's private folders, as `docs/android.md` shows. */
+        /** One process-wide [SaveRelay] over the app's private folders, cached only when ready. */
         fun sharedRelay(context: Context): SaveRelay {
             relayInstance?.let { return it }
             return synchronized(relayLock) {
@@ -356,27 +401,55 @@ class CheckActivity : Activity() {
                     FileCredentialStore(File(files, "save-relay-credentials")),
                     log = { line -> Log.w("SaveRelayCheck", line) },
                 )
-                SaveRelay(files.path, "$files/relay-data", "$files/relay-config", null, host).also {
-                    relayInstance = it
+                val created = SaveRelay(files.path, "$files/relay-data", "$files/relay-config", null, host)
+                if (created.isReady) {
+                    relayInstance = created
                 }
+                created
             }
         }
 
-        /** Writes `<filesDir>/results/<check>.json` (overwrite) and logs one `RESULT` line. */
+        /** Writes `<filesDir>/results/<check>.json` atomically under a lock and logs one `RESULT` line. */
         fun publish(context: Context, check: String, envelope: String) {
             val name = safeName(check)
-            try {
-                val results = File(context.filesDir, "results")
-                results.mkdirs()
-                File(results, "$name.json").writeText(envelope)
-            } catch (t: Throwable) {
-                Log.w("SaveRelayCheck", "could not write the $name result: ${t.javaClass.simpleName}")
+            synchronized(publishLock) {
+                try {
+                    val results = File(context.filesDir, "results")
+                    results.mkdirs()
+                    val target = File(results, "$name.json")
+                    val tmp = File(results, "$name.json.tmp")
+                    tmp.writeText(envelope)
+                    if (!tmp.renameTo(target)) {
+                        target.writeText(envelope)
+                        tmp.delete()
+                    }
+                } catch (t: Throwable) {
+                    Log.w("SaveRelayCheck", "could not write the $name result: ${t.javaClass.simpleName}")
+                }
             }
             Log.i("SaveRelayCheck", "RESULT $name $envelope")
         }
 
         /** A check name is a file name and a log token: keep to the known names. */
         fun safeName(check: String): String = if (check in CHECKS) check else "unknown"
+
+        fun errorEnvelope(code: String, message: String): String =
+            "{\"ok\":false,\"error\":{\"code\":${jsonString(code)},\"message\":${jsonString(message)}}}"
+
+        private fun jsonString(text: String): String {
+            val out = StringBuilder("\"")
+            for (c in text) {
+                when (c) {
+                    '\\' -> out.append("\\\\")
+                    '"' -> out.append("\\\"")
+                    '\n' -> out.append("\\n")
+                    '\r' -> out.append("\\r")
+                    '\t' -> out.append("\\t")
+                    else -> if (c < ' ') out.append(String.format("\\u%04x", c.code)) else out.append(c)
+                }
+            }
+            return out.append('"').toString()
+        }
 
         val CHECKS = setOf(
             "interfaceVersion",
