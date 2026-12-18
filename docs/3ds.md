@@ -26,6 +26,30 @@ The Android app in [Azahar-Universal](https://github.com/iannitram/Azahar-Univer
 | `SaveRelay.history(game)` | List the server's history of the relay game, newest first. |
 | `SaveRelay.restore(manifestJson, savesDir, entry)` | Bring a history entry back as the newest revision; unsynced local changes are kept first as an entry. |
 
+**Two-cloud mirror calls (`#732` / X24).** Once a primary cloud is signed in, the fork adds and maintains a second cloud through the same `.aar` (see also `docs/android.md` § Two clouds):
+
+| Call | When the fork uses it |
+|---|---|
+| `SaveRelay.mirrorSignInStart(service, redirectUri, device = null, root = null)` / `SaveRelay.mirrorSignInFinish(redirectUrl)` | Start and finish browser sign-in for a second cloud (a service different from the primary; `mirrorSignInFinish` writes `mirror.json` without touching `config.json`). On Android 15+, return the app to the foreground before `mirrorSignInFinish`. |
+| `SaveRelay.mirrorStatus()` | Read-only two-cloud status for the Save sync screen (`data.primary`, `data.secondary`, `data.games[]`, and `data.pending`). Answers error code `usage` when no second cloud is set up. |
+| `SaveRelay.mirrorSync()` | Call off the main thread when the app returns to the foreground (or when the user taps catch-up) to reconcile any games whose second cloud is behind (`data.synced`, `data.pending`). |
+| `SaveRelay.mirrorOff()` | Turn off the second cloud (`sign-out --mirror`): removes its credential and `mirror.json` while keeping the primary cloud and local saves intact. |
+
+After `SaveRelay.push` or `SaveRelay.checkpoint` (and `SaveRelay.pull`) when a second cloud is configured, the fork reads `data.mirror.pending` from the returned JSON envelope; when `true`, the second cloud is behind and the fork prompts or runs `SaveRelay.mirrorSync()` once back in the foreground.
+
+**Game-library calls, in order (`#733` / X25).** The fork installs prepared 3DS library entries from whichever configured cloud is reachable (automatically using the mirrored source when both clouds are signed in, X14) under the `3ds` folder/app-id convention agreed in `#710` Q3 (`game-files/<appId>/3ds/manifest.json` and `files/`, mapped into the fork's games folder):
+
+| Call | When the fork uses it |
+|---|---|
+| `SaveRelay.gameFilesPlan(appId, destDir, stateDir)` | Inspect what a download would fetch and check `data.bytes_free` / `data.bytes_to_fetch` before writing anything. |
+| `SaveRelay.gameFilesInstalled(appId, destDir, stateDir)` | Offline check (sizes only, safe before showing the library state) for whether `appId` is already installed in `destDir`; use `SaveRelay.gameFilesInstalledWithVerify(appId, destDir, stateDir, verify)` when a full SHA-256 pass is requested. |
+| `GameFilesWorker` / `GameFilesDownloadJob` (`SaveRelay.gameFilesDownload(appId, destDir, stateDir)`) | Run the resumable, verified download off the main thread over the mirrored source (`GameFilesDownload.install` / `GameFilesDownload.start` schedules `GameFilesDownloadJob` on Android 14+ or `GameFilesDownloadService` earlier, driving `GameFilesWorker` around `gameFilesDownload`). |
+| `SaveRelay.gameFilesProgress()` | Poll from another thread while a download runs (`state`, `app_id`, `files_done`, `files_total`, `bytes_done`, `bytes_total`, `current`). |
+| `SaveRelay.gameFilesCancel()` | Pause/stop the running download after the current chunk is durable, keeping checkpoints and `.part` files so a later `gameFilesDownload` resumes. |
+| `SaveRelay.gameFilesCleanup(stateDir)` | Discard checkpoints and `.part` files in `stateDir` when abandoning an incomplete download (never touches `destDir`). |
+
+Removing an installed game in the fork deletes **only** its install folder (`destDir`) and **never** touches saves (`savedata/` or `extdata/`).
+
 **Game id and folders.** Every synced title is one relay game, `3ds-<title id>`, with the title id as 16 lowercase hex digits (`3ds-00040000e00abc00`); only application titles (high half `00040000`) get one. Save data is `savedata/<path>` and extdata is `extdata/<extdata id, 8 lowercase hex>/<path>` in the set. On Azahar under the Storage Access Framework user folder:
 
 - save data: `sdmc/Nintendo 3DS/<32 zeros>/<32 zeros>/title/00040000/<title id low>/data/00000001/<path>`;
@@ -37,7 +61,7 @@ Archive metadata (`data/00000001.metadata`, and the extdata folder's `metadata`,
 
 **No game data.** No game files, saves from real games, `boot9.bin`, `movable.sed`, `seeddb.bin`, `aes_keys.txt`, seeds or other keys or dumps go into the fork, this repo, a PR, CI, a release, a log or an issue. Tests and build checks use invented title ids (unique ids `0xE00000` to `0xEFFFFF`) and synthetic bytes only. The owner's own dumps stay on the owner's storage for the device gate.
 
-**Fork state and open issues.** The fork's open issues carry the remaining work: the sync hooks and save map ([#25](https://github.com/iannitram/Azahar-Universal/issues/25), [#23](https://github.com/iannitram/Azahar-Universal/issues/23)), the sign-in screens ([#27 Dropbox](https://github.com/iannitram/Azahar-Universal/issues/27), [#28 Drive](https://github.com/iannitram/Azahar-Universal/issues/28), [#29 Nextcloud](https://github.com/iannitram/Azahar-Universal/issues/29)), the Nextcloud WebDAV host ([#30](https://github.com/iannitram/Azahar-Universal/issues/30)), the conflict rule ([#6](https://github.com/iannitram/Azahar-Universal/issues/6)), the background checkpoint ([#12](https://github.com/iannitram/Azahar-Universal/issues/12)), the per-game switch ([#17](https://github.com/iannitram/Azahar-Universal/issues/17)), the follow-ups ([#26](https://github.com/iannitram/Azahar-Universal/issues/26), [#31](https://github.com/iannitram/Azahar-Universal/issues/31), [#32](https://github.com/iannitram/Azahar-Universal/issues/32)) and the device gate ([#9](https://github.com/iannitram/Azahar-Universal/issues/9)). The fork's hooks, sign-in screens and device gate stay in the fork; this repo ships only the `.aar` and this guide.
+**Fork state and open issues.** Merged in the fork: save map ([#23](https://github.com/iannitram/Azahar-Universal/issues/23)), Nextcloud WebDAV host ([#30](https://github.com/iannitram/Azahar-Universal/issues/30)), sync-hook follow-ups ([#26](https://github.com/iannitram/Azahar-Universal/issues/26), [#31](https://github.com/iannitram/Azahar-Universal/issues/31), [#32](https://github.com/iannitram/Azahar-Universal/issues/32)), and Wave 3 PRs #62 (fixes #61 extdata pending overwrite), #63 ([#28 Drive](https://github.com/iannitram/Azahar-Universal/issues/28) merged + [#29 Nextcloud](https://github.com/iannitram/Azahar-Universal/issues/29) implemented, live container check owed), #64 (#57 Android SDK 37.0 local workaround doc), #65 (#55 checkpoint-failed flag durability and tests), and #66 ([#17 per-game switch](https://github.com/iannitram/Azahar-Universal/issues/17) merged + #36 Sign in again re-auth flow, tablet check owed). Two-cloud mirror (`#732` / X24) and game-library installs (`#733` / X25) are in implementation in the fork pending fork PRs and the X27 Galaxy Tab S12+ device check. Remaining open in the fork: sync hooks ([#25](https://github.com/iannitram/Azahar-Universal/issues/25)), Dropbox sign-in ([#27](https://github.com/iannitram/Azahar-Universal/issues/27)), the conflict rule ([#6](https://github.com/iannitram/Azahar-Universal/issues/6)), the background checkpoint ([#12](https://github.com/iannitram/Azahar-Universal/issues/12)), and the device gate ([#9](https://github.com/iannitram/Azahar-Universal/issues/9)). The fork's hooks, sign-in screens and device gate stay in the fork; this repo ships only the `.aar` and this guide.
 
 ## Signing in on the console
 
