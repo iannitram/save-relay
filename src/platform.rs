@@ -200,7 +200,7 @@ impl AppDirs {
 }
 
 /// This machine's name, for `setup` when no `--device` is given: `HOSTNAME` or `COMPUTERNAME`,
-/// then `/proc/sys/kernel/hostname` and `/etc/hostname` on Unix (minimal Linux images such as
+/// then `/proc/sys/kernel/hostname` and `/etc/hostname` on Linux (minimal Linux images such as
 /// SteamOS do not export `HOSTNAME` and omit `hostname(1)`), then the `hostname` command (macOS
 /// and most Linux shells do not export `HOSTNAME`), with only the part before the first dot kept
 /// (a Mac's host name is `Name.local`). When all are empty it is `device-` and six random hex
@@ -216,7 +216,7 @@ pub fn machine_name() -> String {
             .iter()
             .find_map(|name| std::env::var(name).ok().filter(|v| !v.trim().is_empty())),
         || {
-            if cfg!(unix) {
+            if cfg!(target_os = "linux") {
                 hostname_from_files(&[
                     Path::new("/proc/sys/kernel/hostname"),
                     Path::new("/etc/hostname"),
@@ -233,12 +233,24 @@ pub fn machine_name() -> String {
 fn hostname_from_files(paths: &[&Path]) -> Option<String> {
     paths.iter().find_map(|path| {
         let content = std::fs::read_to_string(path).ok()?;
-        content
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty() && !line.starts_with('#'))
-            .map(short_host_name)
-            .find(|name| !name.is_empty())
+        hostname_from_file_content(&content)
+    })
+}
+
+fn hostname_from_file_content(content: &str) -> Option<String> {
+    content.lines().find_map(|raw| {
+        let line = raw.split('#').next().unwrap_or(raw).trim();
+        if line.is_empty() || line.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return None;
+        }
+        let name = short_host_name(line);
+        if name.is_empty()
+            || name.eq_ignore_ascii_case("(none)")
+            || name.eq_ignore_ascii_case("localhost")
+        {
+            return None;
+        }
+        Some(name)
     })
 }
 
@@ -311,34 +323,64 @@ mod tests {
         )));
         std::fs::create_dir_all(&dir.0).unwrap();
         let missing = dir.0.join("missing");
-        let empty = dir.0.join("empty");
-        let etc_hostname = dir.0.join("hostname");
-        std::fs::write(&empty, "\n# comment only\n.local\n").unwrap();
-        std::fs::write(&etc_hostname, "# system hostname\n\nhandheld.local\n").unwrap();
+        let sentinel = dir.0.join("proc_hostname");
+        let etc_hostname = dir.0.join("etc_hostname");
+        std::fs::write(&sentinel, "(none)\n").unwrap();
+        std::fs::write(
+            &etc_hostname,
+            "# system hostname\n\nhandheld.local # primary unit\n",
+        )
+        .unwrap();
 
         let name = super::machine_name_from(
             None,
-            || super::hostname_from_files(&[&missing, &empty, &etc_hostname]),
+            || super::hostname_from_files(&[&missing, &sentinel, &etc_hostname]),
             || panic!("command not needed"),
             || panic!("no suffix"),
         );
         assert_eq!(name, "handheld");
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn machine_name_resolves_linux_hostname_file_without_env_or_command() {
-        let read_linux_files = || {
-            super::hostname_from_files(&[
-                std::path::Path::new("/proc/sys/kernel/hostname"),
-                std::path::Path::new("/etc/hostname"),
-            ])
-        };
-        let first = super::machine_name_from(None, read_linux_files, || None, || "aaaaaa".into());
-        let second = super::machine_name_from(None, read_linux_files, || None, || "bbbbbb".into());
-        assert_eq!(first, second);
-        assert_ne!(first, "device-aaaaaa");
-        assert!(!first.is_empty());
+    fn hostname_file_parser_filters_sentinels_comments_whitespace_and_control_chars() {
+        for rejected in [
+            "",
+            "   \n# comment only\n",
+            ".local\n",
+            "(none)\n",
+            "(NONE)\n",
+            "(None).local\n",
+            "localhost\n",
+            "LOCALHOST\n",
+            "localhost.localdomain\n",
+            "two words\n",
+            "tab\tname\n",
+            "bell\x07host\n",
+            "nul\x00host\n",
+            "esc\x1bhost\n",
+        ] {
+            assert_eq!(
+                super::hostname_from_file_content(rejected),
+                None,
+                "expected rejection for {rejected:?}"
+            );
+        }
+        assert_eq!(
+            super::hostname_from_file_content("handheld.local # inline comment\n"),
+            Some("handheld".into())
+        );
+        assert_eq!(
+            super::hostname_from_file_content("(none)\nlocalhost\nbox-1.lan # note\n"),
+            Some("box-1".into())
+        );
+        // When every hostname file is a sentinel, fall back to command / random suffix.
+        let fallback = super::machine_name_from(
+            None,
+            || super::hostname_from_file_content("(none)\nlocalhost.localdomain\n"),
+            || None,
+            || "123456".into(),
+        );
+        assert_eq!(fallback, "device-123456");
     }
 
     #[test]
