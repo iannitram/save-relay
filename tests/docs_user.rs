@@ -216,5 +216,16 @@ fn security_has_private_advisory_route_and_source_backed_threats() {
         assert!(!read(source).is_empty());
     }
     // The existing CI runs every integration test, including this file.
-    assert!(read(".github/workflows/check.yml").contains("- run: cargo test\n"));
+    let check_yml = read(".github/workflows/check.yml");
+    let runs_direct = check_yml.contains("- run: cargo test\n");
+    let runs_logged = check_yml
+        .contains("run: bash .github/scripts/run-logged.sh \"cargo test\" cargo test\n")
+        && {
+            let wrapper = read(".github/scripts/run-logged.sh");
+            wrapper.contains("\"$@\" 2>&1 | tee") && wrapper.contains("exit \"${PIPESTATUS[0]}\"")
+        };
+    assert!(
+        runs_direct || runs_logged,
+        ".github/workflows/check.yml must run unfiltered `cargo test`"
+    );
 }

@@ -17,6 +17,7 @@ on:
 
 permissions:
   contents: read
+  pull-requests: write
 
 # A newer push to a pull request cancels that pull request's running check. Nothing else is ever
 # cancelled: a push to `main`, a manual run and the weekly run each get a group of their own
@@ -64,6 +65,11 @@ jobs:
             echo "::error::the no-game-data check passed a planted movable.sed"
             exit 1
           fi
+      - name: Post CI failure summary comment
+        if: failure() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: ./.github/actions/ci-failure-comment
+        with:
+          job-label: no-game-data
 
   rust:
     # Linux, Windows and macOS are all 1.0 platforms (macOS is a Must, M17), so each one builds
@@ -83,29 +89,48 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           cache-bin: false
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo clippy --all-targets --no-default-features -- -D warnings
-      - run: cargo clippy --all-targets --features ffi -- -D warnings
-      - run: cargo build
-      - run: cargo test
-      - run: cargo test --features ffi
+      - shell: bash
+        run: bash .github/scripts/run-logged.sh "cargo fmt --check" cargo fmt --check
+      - shell: bash
+        run: bash .github/scripts/run-logged.sh "cargo clippy --all-targets -- -D warnings" cargo clippy --all-targets -- -D warnings
+      - shell: bash
+        run: bash .github/scripts/run-logged.sh "cargo clippy --all-targets --no-default-features -- -D warnings" cargo clippy --all-targets --no-default-features -- -D warnings
+      - shell: bash
+        run: bash .github/scripts/run-logged.sh "cargo clippy --all-targets --features ffi -- -D warnings" cargo clippy --all-targets --features ffi -- -D warnings
+      - shell: bash
+        run: bash .github/scripts/run-logged.sh "cargo build" cargo build
+      - shell: bash
+        run: bash .github/scripts/run-logged.sh "cargo test" cargo test
+      - shell: bash
+        run: bash .github/scripts/run-logged.sh "cargo test --features ffi" cargo test --features ffi
       # The configuration a phone build uses (no `http`, no `keyring`), run on the host: the
       # whole suite, not only the two files the `bindings` job runs.
-      - run: cargo test --no-default-features --features ffi
+      - shell: bash
+        run: bash .github/scripts/run-logged.sh "cargo test --no-default-features --features ffi" cargo test --no-default-features --features ffi
       # The home-network hub (#433): its own feature, so its lint and tests run here too.
-      - run: cargo clippy --all-targets --features hub -- -D warnings
-      - run: cargo clippy --all-targets --features ffi,hub -- -D warnings
-      - run: 'cargo test --features hub --lib hub::'
-      - run: cargo test --features hub --test hub_channel --test hub_discover --test hub_home_network --test hub_pair --test hub_pair_followups --test hub_publish --test hub_peers --test hub_service --test cli_hub --test cli_hub_serve --test docs_hub
-      - run: cargo test --features ffi,hub --test ffi_hub
-      - run: cargo test --no-default-features --features ffi,hub --test ffi_hub
+      - shell: bash
+        run: bash .github/scripts/run-logged.sh "cargo clippy --all-targets --features hub -- -D warnings" cargo clippy --all-targets --features hub -- -D warnings
+      - shell: bash
+        run: bash .github/scripts/run-logged.sh "cargo clippy --all-targets --features ffi,hub -- -D warnings" cargo clippy --all-targets --features ffi,hub -- -D warnings
+      - shell: bash
+        run: 'bash .github/scripts/run-logged.sh "cargo test --features hub --lib hub::" cargo test --features hub --lib hub::'
+      - shell: bash
+        run: bash .github/scripts/run-logged.sh "cargo test --features hub (integration)" cargo test --features hub --test hub_channel --test hub_discover --test hub_home_network --test hub_pair --test hub_pair_followups --test hub_publish --test hub_peers --test hub_service --test cli_hub --test cli_hub_serve --test docs_hub
+      - shell: bash
+        run: bash .github/scripts/run-logged.sh "cargo test --features ffi,hub --test ffi_hub" cargo test --features ffi,hub --test ffi_hub
+      - shell: bash
+        run: bash .github/scripts/run-logged.sh "cargo test --no-default-features --features ffi,hub --test ffi_hub" cargo test --no-default-features --features ffi,hub --test ffi_hub
       # Every hub test file must be named in the step above (or in a later PR's list): this
       # fails on an unlisted one, so a new tests/hub_*.rs or tests/cli_hub*.rs cannot go unrun.
       - name: Every hub test file is run
         if: runner.os == 'Linux'
         shell: bash
-        run: bash scripts/check-hub-tests.sh
+        run: bash .github/scripts/run-logged.sh "bash scripts/check-hub-tests.sh" bash scripts/check-hub-tests.sh
+      - name: Post CI failure summary comment
+        if: failure() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: ./.github/actions/ci-failure-comment
+        with:
+          job-label: rust (${{ matrix.os }})
 
   memcheck:
     # K13: the C interface (`src/ffi.rs`) and the installer's file code (`src/gamefiles/fsx.rs`)
@@ -140,8 +165,8 @@ jobs:
         # follow-up.
         run: |
           set -euo pipefail
-          cargo miri test --locked --lib --no-default-features --features ffi ffi::
-          cargo miri test --locked --lib --no-default-features --features ffi gamefiles::fsx::
+          bash .github/scripts/run-logged.sh "cargo miri test (ffi)" cargo miri test --locked --lib --no-default-features --features ffi ffi::
+          bash .github/scripts/run-logged.sh "cargo miri test (gamefiles::fsx)" cargo miri test --locked --lib --no-default-features --features ffi gamefiles::fsx::
       - name: AddressSanitizer over the C interface tests
         # `tests/ffi.rs` and `tests/ffi_game_files.rs`: the C functions against the app's
         # callbacks and a local server. Leak detection is off: the tests leak their app state on
@@ -151,7 +176,12 @@ jobs:
         env:
           RUSTFLAGS: -Zsanitizer=address
           ASAN_OPTIONS: detect_leaks=0
-        run: cargo test --locked --features ffi --target x86_64-unknown-linux-gnu --test ffi --test ffi_game_files
+        run: bash .github/scripts/run-logged.sh "cargo test (ASan ffi)" cargo test --locked --features ffi --target x86_64-unknown-linux-gnu --test ffi --test ffi_game_files
+      - name: Post CI failure summary comment
+        if: failure() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: ./.github/actions/ci-failure-comment
+        with:
+          job-label: memcheck
 
   msrv:
     # `rust-version` in Cargo.toml is the oldest toolchain the crate builds with. This job reads
@@ -178,9 +208,14 @@ jobs:
         with:
           cache-bin: false
           key: msrv
-      - run: cargo check --locked --all-targets --features ffi
-      - run: cargo check --locked --all-targets --no-default-features --features ffi
-      - run: cargo check --locked --all-targets --no-default-features --features ffi,hub
+      - run: bash .github/scripts/run-logged.sh "cargo check --locked --all-targets --features ffi" cargo check --locked --all-targets --features ffi
+      - run: bash .github/scripts/run-logged.sh "cargo check --locked --all-targets --no-default-features --features ffi" cargo check --locked --all-targets --no-default-features --features ffi
+      - run: bash .github/scripts/run-logged.sh "cargo check --locked --all-targets --no-default-features --features ffi,hub" cargo check --locked --all-targets --no-default-features --features ffi,hub
+      - name: Post CI failure summary comment
+        if: failure() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: ./.github/actions/ci-failure-comment
+        with:
+          job-label: msrv
 
   bindings:
     # The platform wrappers (#254): the Kotlin `SaveRelay` over its JNI shim on Android, and the
@@ -216,8 +251,8 @@ jobs:
         # compilers run, both without and with the `hub` feature (#532, #534, #535).
         run: |
           set -euo pipefail
-          cargo test --locked --no-default-features --features ffi --test ffi_header --test ffi_bindings
-          cargo test --locked --no-default-features --features ffi,hub --test ffi_header --test ffi_bindings
+          bash .github/scripts/run-logged.sh "cargo test (ffi_header/ffi_bindings)" cargo test --locked --no-default-features --features ffi --test ffi_header --test ffi_bindings
+          bash .github/scripts/run-logged.sh "cargo test (ffi,hub bindings)" cargo test --locked --no-default-features --features ffi,hub --test ffi_header --test ffi_bindings
       - name: Build the Rust library (Android)
         if: matrix.name == 'android'
         run: |
@@ -227,7 +262,7 @@ jobs:
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$bin/aarch64-linux-android24-clang"
           export CC_aarch64_linux_android="$bin/aarch64-linux-android24-clang"
           export AR_aarch64_linux_android="$bin/llvm-ar"
-          cargo build --locked --lib --target aarch64-linux-android --no-default-features --features ffi,hub
+          bash .github/scripts/run-logged.sh "cargo build (aarch64-linux-android)" cargo build --locked --lib --target aarch64-linux-android --no-default-features --features ffi,hub
       - name: Compile the JNI shim (Android)
         if: matrix.name == 'android'
         run: |
@@ -373,7 +408,7 @@ jobs:
             bash bindings/android/example/build.sh
       - name: Build the Rust library (iOS)
         if: matrix.name == 'ios'
-        run: cargo build --locked --lib --target aarch64-apple-ios --no-default-features --features ffi
+        run: bash .github/scripts/run-logged.sh "cargo build (aarch64-apple-ios)" cargo build --locked --lib --target aarch64-apple-ios --no-default-features --features ffi
       - name: Compile the Swift wrapper (iOS)
         if: matrix.name == 'ios'
         run: |
@@ -389,8 +424,13 @@ jobs:
         run: |
           set -euo pipefail
           sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
-          swiftc -target arm64-apple-ios15.0 -sdk "$sdk" -parse-as-library \
+          bash .github/scripts/run-logged.sh "swiftc -typecheck (iOS)" swiftc -target arm64-apple-ios15.0 -sdk "$sdk" -parse-as-library \
             -I bindings/ios -typecheck bindings/ios/SaveRelay.swift bindings/ios/example/RelayCheck.swift
+      - name: Post CI failure summary comment
+        if: failure() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: ./.github/actions/ci-failure-comment
+        with:
+          job-label: bindings (${{ matrix.name }})
 
   threeds-host:
     # The 3DS platform layer (#341, #614), its own workspace, so no other job builds it. Host
@@ -421,9 +461,14 @@ jobs:
         with:
           cache-bin: false
           workspaces: 3ds
-      - run: cargo fmt --check --manifest-path 3ds/Cargo.toml
-      - run: cargo clippy --locked --manifest-path 3ds/Cargo.toml --all-targets -- -D warnings
-      - run: cargo test --locked --manifest-path 3ds/Cargo.toml
+      - run: bash .github/scripts/run-logged.sh "cargo fmt --check --manifest-path 3ds/Cargo.toml" cargo fmt --check --manifest-path 3ds/Cargo.toml
+      - run: bash .github/scripts/run-logged.sh "cargo clippy --locked --manifest-path 3ds/Cargo.toml --all-targets -- -D warnings" cargo clippy --locked --manifest-path 3ds/Cargo.toml --all-targets -- -D warnings
+      - run: bash .github/scripts/run-logged.sh "cargo test --locked --manifest-path 3ds/Cargo.toml" cargo test --locked --manifest-path 3ds/Cargo.toml
+      - name: Post CI failure summary comment
+        if: failure() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: ./.github/actions/ci-failure-comment
+        with:
+          job-label: threeds-host (${{ matrix.os }})
 
   # Console builds (#341, #623, #667): builds both `save-relay-3ds.3dsx` (also packed as a release
   # asset in `release.yml`, #667) and `save-relay-tls-proof.3dsx` (a CI artifact only for the
@@ -511,8 +556,8 @@ jobs:
         working-directory: 3ds
         run: |
           set -euo pipefail
-          cargo 3ds build --release --bin save-relay-3ds --config 'patch.crates-io.libz-sys.path="patches/libz-sys"'
-          cargo 3ds build --release --bin save-relay-tls-proof --config 'patch.crates-io.libz-sys.path="patches/libz-sys"'
+          bash ../.github/scripts/run-logged.sh "cargo 3ds build (save-relay-3ds)" cargo 3ds build --release --bin save-relay-3ds --config 'patch.crates-io.libz-sys.path="patches/libz-sys"'
+          bash ../.github/scripts/run-logged.sh "cargo 3ds build (save-relay-tls-proof)" cargo 3ds build --release --bin save-relay-tls-proof --config 'patch.crates-io.libz-sys.path="patches/libz-sys"'
       - name: Hash the artifacts
         run: |
           sha256sum \
@@ -530,6 +575,11 @@ jobs:
           path: 3ds/target/armv6k-nintendo-3ds/release/save-relay-tls-proof.3dsx
           retention-days: 14
           if-no-files-found: error
+      - name: Post CI failure summary comment
+        if: failure() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: ./.github/actions/ci-failure-comment
+        with:
+          job-label: threeds-console
 
   release-gates:
     # The release workflow's gate scripts (#374): shellcheck, then their tests, with a stub `gh`
@@ -538,8 +588,13 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - run: shellcheck scripts/*.sh
-      - run: bash scripts/test-release-gates.sh
+      - run: bash .github/scripts/run-logged.sh "shellcheck scripts/*.sh" bash -c 'shellcheck scripts/*.sh'
+      - run: bash .github/scripts/run-logged.sh "bash scripts/test-release-gates.sh" bash scripts/test-release-gates.sh
+      - name: Post CI failure summary comment
+        if: failure() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: ./.github/actions/ci-failure-comment
+        with:
+          job-label: release-gates
 
   audit:
     # The dependency audit (#376, K16): the root Cargo.lock and the 3ds crate's own Cargo.lock
@@ -562,6 +617,11 @@ jobs:
           command: check advisories
           arguments: --all-features
           manifest-path: 3ds/Cargo.toml
+      - name: Post CI failure summary comment
+        if: failure() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: ./.github/actions/ci-failure-comment
+        with:
+          job-label: audit
 
   frontend:
     # The panel (shared views and the desktop page) and the Decky plugin, as one pnpm
@@ -577,11 +637,11 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm -r typecheck
-      - run: pnpm -r test
-      - run: pnpm -r build
-      - run: python3 decky/test_main.py -v
+      - run: bash .github/scripts/run-logged.sh "pnpm install --frozen-lockfile" pnpm install --frozen-lockfile
+      - run: bash .github/scripts/run-logged.sh "pnpm -r typecheck" pnpm -r typecheck
+      - run: bash .github/scripts/run-logged.sh "pnpm -r test" pnpm -r test
+      - run: bash .github/scripts/run-logged.sh "pnpm -r build" pnpm -r build
+      - run: bash .github/scripts/run-logged.sh "python3 decky/test_main.py -v" python3 decky/test_main.py -v
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
@@ -589,9 +649,14 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           cache-bin: false
-      - run: cargo build --features panel-dist
-      - run: cargo clippy --all-targets --features panel-dist -- -D warnings
-      - run: cargo test --features panel-dist --test panel
+      - run: bash .github/scripts/run-logged.sh "cargo build --features panel-dist" cargo build --features panel-dist
+      - run: bash .github/scripts/run-logged.sh "cargo clippy --all-targets --features panel-dist -- -D warnings" cargo clippy --all-targets --features panel-dist -- -D warnings
+      - run: bash .github/scripts/run-logged.sh "cargo test --features panel-dist --test panel" cargo test --features panel-dist --test panel
+      - name: Post CI failure summary comment
+        if: failure() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: ./.github/actions/ci-failure-comment
+        with:
+          job-label: frontend
 
   integration:
     # The built CLI against a real WebDAV server (tests/cli_webdav.rs, ignored by `cargo test`).
@@ -658,21 +723,21 @@ jobs:
           } >> "$GITHUB_ENV"
       - name: Integration tests (Linux, Nextcloud)
         if: runner.os == 'Linux'
-        run: cargo test --locked --test cli_webdav -- --ignored --test-threads=1
+        run: bash .github/scripts/run-logged.sh "cargo test --locked --test cli_webdav" cargo test --locked --test cli_webdav -- --ignored --test-threads=1
       - name: Game files against Nextcloud (Linux)
         # Linux only: rclone, the Windows and macOS server, ignores If-Match.
         if: runner.os == 'Linux'
-        run: cargo test --locked --test gamefiles_nextcloud_live -- --ignored --test-threads=1 --nocapture
+        run: bash .github/scripts/run-logged.sh "cargo test --locked --test gamefiles_nextcloud_live" cargo test --locked --test gamefiles_nextcloud_live -- --ignored --test-threads=1 --nocapture
       - name: Game files CLI against Nextcloud (Linux)
         # The installer's game-files command line against the real server (SR-GF-CI-1).
         if: runner.os == 'Linux'
-        run: cargo test --locked --test cli_game_files_webdav -- --ignored --test-threads=1
+        run: bash .github/scripts/run-logged.sh "cargo test --locked --test cli_game_files_webdav" cargo test --locked --test cli_game_files_webdav -- --ignored --test-threads=1
       - name: Chunked upload against Nextcloud (Linux)
         # The publisher's Nextcloud upload (#385): chunked upload v2, multi-chunk and resumed.
         if: runner.os == 'Linux'
         env:
           SR_WEBDAV_CHUNKED: "1"
-        run: cargo test --locked --test webdav_chunked_live -- --ignored --test-threads=1 --nocapture
+        run: bash .github/scripts/run-logged.sh "cargo test --locked --test webdav_chunked_live" cargo test --locked --test webdav_chunked_live -- --ignored --test-threads=1 --nocapture
       - name: Integration tests (Windows, rclone)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -701,14 +766,23 @@ jobs:
               if ($LASTEXITCODE -eq 0) { break }
               Start-Sleep -Seconds 1
             }
-            cargo test --locked --test cli_webdav -- --ignored --test-threads=1
+            $logFile = Join-Path $env:RUNNER_TEMP 'ci-last-step.log'
+            $nameFile = Join-Path $env:RUNNER_TEMP 'ci-last-step.name'
+            Set-Content -Path $nameFile -Value 'cargo test --locked --test cli_webdav'
+            cargo test --locked --test cli_webdav -- --ignored --test-threads=1 *>&1 | Tee-Object -FilePath $logFile
             $code = $LASTEXITCODE
             # The publisher's upload falls back to one PUT on rclone, which has no chunked upload (#385).
-            cargo test --locked --test webdav_chunked_live -- --ignored --test-threads=1 --nocapture
-            if ($code -eq 0) { $code = $LASTEXITCODE }
+            if ($code -eq 0) {
+              Set-Content -Path $nameFile -Value 'cargo test --locked --test webdav_chunked_live'
+              cargo test --locked --test webdav_chunked_live -- --ignored --test-threads=1 --nocapture *>&1 | Tee-Object -FilePath $logFile
+              $code = $LASTEXITCODE
+            }
             # The installer's game-files command line against the real server (SR-GF-CI-1).
-            cargo test --locked --test cli_game_files_webdav -- --ignored --test-threads=1
-            if ($code -eq 0) { $code = $LASTEXITCODE }
+            if ($code -eq 0) {
+              Set-Content -Path $nameFile -Value 'cargo test --locked --test cli_game_files_webdav'
+              cargo test --locked --test cli_game_files_webdav -- --ignored --test-threads=1 *>&1 | Tee-Object -FilePath $logFile
+              $code = $LASTEXITCODE
+            }
           } finally {
             Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
           }
@@ -748,11 +822,16 @@ jobs:
             cat "$dir/rclone.log"
             exit 1
           fi
-          cargo test --locked --test cli_webdav -- --ignored --test-threads=1
+          bash .github/scripts/run-logged.sh "cargo test --locked --test cli_webdav" cargo test --locked --test cli_webdav -- --ignored --test-threads=1
           # The publisher's upload falls back to one PUT on rclone, which has no chunked upload (#385).
-          cargo test --locked --test webdav_chunked_live -- --ignored --test-threads=1 --nocapture
+          bash .github/scripts/run-logged.sh "cargo test --locked --test webdav_chunked_live" cargo test --locked --test webdav_chunked_live -- --ignored --test-threads=1 --nocapture
           # The installer's game-files command line against the real server (SR-GF-CI-1).
-          cargo test --locked --test cli_game_files_webdav -- --ignored --test-threads=1
+          bash .github/scripts/run-logged.sh "cargo test --locked --test cli_game_files_webdav" cargo test --locked --test cli_game_files_webdav -- --ignored --test-threads=1
+      - name: Post CI failure summary comment
+        if: failure() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: ./.github/actions/ci-failure-comment
+        with:
+          job-label: integration (${{ matrix.os }})
 
   keyring:
     # Exercise `KeyringStore` against each OS's real credential store (#617): Windows Credential
@@ -798,11 +877,12 @@ jobs:
             printf "%s" probe | secret-tool store --label "save-relay ci probe" ci probe \
               || { echo "::error::no usable Secret Service default collection on this runner"; exit 1; }
             secret-tool clear ci probe
-            cargo test --locked --features keyring --lib -- --ignored keyring_round_trip
+            bash .github/scripts/run-logged.sh "cargo test (keyring_round_trip)" cargo test --locked --features keyring --lib -- --ignored keyring_round_trip
           '
       - name: Run the keyring round trip (Windows, Credential Manager)
         if: runner.os == 'Windows'
-        run: cargo test --locked --features keyring --lib -- --ignored keyring_round_trip
+        shell: bash
+        run: bash .github/scripts/run-logged.sh "cargo test (keyring_round_trip)" cargo test --locked --features keyring --lib -- --ignored keyring_round_trip
       - name: Create a throwaway keychain (macOS)
         if: runner.os == 'macOS'
         shell: bash
@@ -826,7 +906,7 @@ jobs:
           security default-keychain -d user -s "$keychain"
       - name: Run the keyring round trip (macOS, the throwaway keychain)
         if: runner.os == 'macOS'
-        run: cargo test --locked --features keyring --lib -- --ignored keyring_round_trip
+        run: bash .github/scripts/run-logged.sh "cargo test (keyring_round_trip)" cargo test --locked --features keyring --lib -- --ignored keyring_round_trip
       - name: Restore the user keychain and delete the throwaway (macOS)
         # Hosted runners are disposable, but put things back anyway. Runs even when an earlier step failed or was cancelled. Nothing here may stop the rest:
         # the search list goes back first (the default must be in it), then the default, and the
@@ -857,3 +937,8 @@ jobs:
             security delete-keychain "$keychain" || status=1
           fi
           exit "$status"
+      - name: Post CI failure summary comment
+        if: failure() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: ./.github/actions/ci-failure-comment
+        with:
+          job-label: keyring (${{ matrix.os }})
