@@ -351,7 +351,8 @@ Before `pushBounded` spawns its worker (and before `push` or `checkpoint` sends 
 Never shipped in a release; debug key; the first device run is recorded on #484.
 
 ```sh
-# Install it over an arm64 device, then run one check; the activity finishes by itself.
+# Install it over an arm64 device, then run one check; the activity finishes by itself
+# (`gameFilesDownloadJob` once its job finishes).
 adb install -r save-relay-check.apk
 adb shell am start -n org.saverelay.example/.CheckActivity --es check interfaceVersion
 
@@ -360,7 +361,9 @@ adb logcat -d -s SaveRelayCheck
 adb shell run-as org.saverelay.example cat files/results/interfaceVersion.json
 ```
 
-Checks: `interfaceVersion`, `status`, `where`, `syncOff`, `setup`, `pull`, `push`, `list`.
+Checks: `interfaceVersion`, `status`, `where`, `syncOff`, `setup`, `pull`, `push`, `gameFilesDownloadJob`, `gameFilesInstalled`, `gameFilesCleanup`, `hubVersion`, `hubDiscover`, `hubPaired`, `hubPairStart`, `hubPairFinish`, `hubPull`, `hubProgress`, `hubCancel`, `list`.
+
+All checks share one process-wide `SaveRelay`, and `.CheckActivity` is `singleTop`, so a second `am start` (`hubPairFinish` after `hubPairStart`, `hubProgress` or `hubCancel` while `hubPull` runs) reaches the same native host. The manifest declares the download job, its service and the seven permissions of the download section above, plus `CHANGE_WIFI_MULTICAST_STATE` for the hub (#518, #536).
 
 The harness builds `CleartextTestHost`, so an `http://` URL goes out over a plain socket with any method (WebDAV's PROPFIND, MKCOL, MOVE and COPY included); every other URL still goes through `HttpUrlConnectionHost`. It is for a local test container only.
 
@@ -375,6 +378,15 @@ Each check returns the library's own JSON envelope and writes it to `<filesDir>/
   `adb` itself records the whole `am start ... --es password ...` command line in the device's log (`adbd` in logcat), so use a throwaway account and a throwaway app password only.
 - `pull`: `SaveRelay.pull(manifestJson, savesDir, resolve)` for the `--es game` id and optional `--es resolve` (`keep-server` or `keep-local`). The harness builds the manifest and uses `<filesDir>/saves/<game>` (created if missing). The id is 1 to 64 characters of `a-z`, `0-9` and `-`, starting with a letter or digit; anything else answers `usage` without calling the library. `adb shell am start -n org.saverelay.example/.CheckActivity --es check pull --es game demo --es resolve keep-server`
 - `push`: `SaveRelay.push(manifestJson, savesDir, resolve)` with the same `--es game` and `--es resolve` and the same manifest and saves folder as `pull`. `adb shell am start -n org.saverelay.example/.CheckActivity --es check push --es game demo`
+- `gameFilesDownloadJob` (#518): `GameFilesDownload.install` with a `SaveRelayGameFilesEngine` for `--es app` (same id rule as `game`), then `GameFilesDownload.start` (the job on Android 14+, else the service) into `<filesDir>/game-files/<app>/dest` and `state`. The activity stays open while the job runs; logcat shows `STARTED`, `PROGRESS ... done=N total=N` and `FINISH ... interrupted=... fail=...` lines. An interrupted run (Wi-Fi off) writes nothing and waits for the system to run the job again; a finished run writes `gameFilesInstalledWithVerify(verify = true)`'s envelope, or `download` with the failure. A second start while one is active answers `busy`.
+- `gameFilesInstalled`: `SaveRelay.gameFilesInstalledWithVerify` for `--es app`, optional `--es kind` (`cloud`, the default, or `hub` for `hubPull`'s folders) and `--es verify` (`true`, the default, or `false`).
+- `gameFilesCleanup`: `SaveRelay.gameFilesCleanup(stateDir)` for `--es app` and optional `--es kind`.
+- `hubVersion`: `{"ok":true,"command":"hub-version","data":{"version":N}}` from `SaveRelay.hubVersion()`.
+- `hubDiscover`: `relay.hubDiscover(context, app, timeoutMs)` (holds the `MulticastLock`) for `--es app` and optional `--es timeoutMs` (default 3000).
+- `hubPaired`: `SaveRelay.hubPaired(app)` for `--es app`.
+- `hubPairStart` / `hubPairFinish`: `SaveRelay.hubPairStart(app, address, hub)` from `--es app`, `--es address` and `--es hub` (all required) answers the digits; compare them with the hub's, then `hubPairFinish` with `--es accept true` or `false`.
+- `hubPull`: `relay.hubPull(context, app, address, destDir, stateDir)` for `--es app` and optional `--es address` (none: live mDNS, then the paired `hub.json`) into `<filesDir>/hub-files/<app>/dest` and `state`, logging a `PROGRESS hubPull <json>` line whenever `hubProgress` changes.
+- `hubProgress` / `hubCancel`: `SaveRelay.hubProgress()` / `SaveRelay.hubCancel()`, for a `hubPull` running from an earlier `am start`; `hubPull` again resumes.
 - `list`: names the checks, as `{"ok":true,"command":"list","data":{"checks":[...]}}`.
 
 An unknown check answers `{"ok":false,"error":{"code":"usage",...}}`. A missing required extra answers `usage` naming the extra, never its value. The extra `arg` is reserved and ignored. No secret is written to a result or a log line.
