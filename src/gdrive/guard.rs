@@ -7,6 +7,9 @@
 //! so creating a file with that id is a one-winner step. A conditional write of a file read
 //! at version `V` with claim `C` (its etag is `make_etag(V, C)`):
 //!
+//! (`V` is the file's revision tag, `DriveFile::etag_version`: a hash of `headRevisionId`,
+//! not Drive's `version` counter, which Drive also bumps by itself after an upload; #844.)
+//!
 //! 1. Read the file's metadata; a `version` other than `V` is `Error::Changed`.
 //! 2. Claim: `files.create` a small file `.claim-<C>` with id `C` beside it, whose own
 //!    `appProperties` hold a fresh `NEXT_PROPERTY` id. 201 is `Claim::Won`; 409 means another

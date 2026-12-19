@@ -12,7 +12,7 @@ The `Remote` trait (`src/remote.rs`: list, get, put with a `Precondition`, mkcol
 |---|---|---|---|---|
 | Nextcloud (WebDAV) | `webdav::WebDav` | app password, HTTP Basic | create `rev/<n+1>` with `If-None-Match: *`, then `If-Match` on state (412 is `Changed`; #149) | the server's ETag |
 | Dropbox (HTTP API v2) | `dropbox::Dropbox` | OAuth, App folder | `files/upload` with `mode: {".tag": "update", "update": <rev>}` and `strict_conflict: true`; `mode: add` for `Absent` (409 `path/conflict` is `Changed`) | the file's `rev` |
-| Google Drive (REST v3) | `gdrive::Drive` | OAuth, `drive.file` | the claim guard below (`gdrive::guard`) | `v<version>.<claim id>` |
+| Google Drive (REST v3) | `gdrive::Drive` | OAuth, `drive.file` | the claim guard below (`gdrive::guard`) | `v<revision tag>.<claim id>` |
 
 All three send HTTP through one seam, `http::Transport`. The real transport (`http::UreqTransport`, ureq with rustls) is the only code behind a feature (`http`); the backends are plain Rust and always built. So CI tests them against in-memory fakes of the Dropbox and Drive APIs (`fake::FakeDropbox`, `fake::FakeDrive`), the M9 suite runs the same tests against every backend, and a mobile build (2.0) brings its own transport. The core keeps no platform-only dependency.
 
@@ -72,6 +72,8 @@ Drive v3 has no conditional upload (no `If-Match`), so "a push never replaces sa
 5. reads the metadata again: version and claim must be the ones just written (`check_written`), else `Server("state changed during the write")`.
 
 Claim files are kept for a day, so an id is never free again while a slow machine may still hold an etag that names it.
+
+The version `V` here is the file's revision tag, `DriveFile::etag_version`: the first 64 bits of SHA-256 of Drive's `headRevisionId`, which changes only when content is uploaded. Drive's own `version` counter also moves by itself right after an upload (background indexing, #844), so it is used only for an answer without `headRevisionId`.
 
 **The risk that remains, stated plainly.**
 

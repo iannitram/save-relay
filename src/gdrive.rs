@@ -36,7 +36,7 @@ pub const UPLOAD: &str = "https://www.googleapis.com/upload/drive/v3";
 pub const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
 /// The `fields` every list asks for.
 pub const LIST_FIELDS: &str =
-    "nextPageToken,files(id,name,mimeType,size,version,createdTime,appProperties)";
+    "nextPageToken,files(id,name,mimeType,size,version,headRevisionId,createdTime,appProperties)";
 
 /// One Drive file or folder, as save-relay needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,8 +47,12 @@ pub struct DriveFile {
     pub is_dir: bool,
     /// Bytes (`size`, sent as a string); 0 for a folder or when absent.
     pub size: u64,
-    /// Drive's change counter (`version`, sent as a string); grows on every change.
+    /// Drive's change counter (`version`, sent as a string); grows on every change, including
+    /// Drive's own asynchronous post-upload metadata/indexing updates.
     pub version: u64,
+    /// Drive's content revision id (`headRevisionId`); changes only when content is uploaded,
+    /// not on background `version` bumps. `None` for folders or answers that omit it.
+    pub head_revision: Option<String>,
     /// `createdTime`, RFC 3339 as Drive sends it (sorting the text sorts by time).
     pub created: String,
     /// `appProperties[guard::CLAIM_PROPERTY]`: the claim id for the next write (`guard`).
@@ -56,15 +60,32 @@ pub struct DriveFile {
 }
 
 impl DriveFile {
+    /// The stable content-revision tag encoded in `guard::make_etag(v, claim)`.
+    ///
+    /// Google Drive increments its `version` counter asynchronously after uploads (for
+    /// background indexing/scanning) with no concurrent writer. `headRevisionId` only changes
+    /// when content is uploaded, so when present we hash it into the `u64` tag; when absent
+    /// (folders or metadata without `headRevisionId`) we fall back to `version`.
+    pub fn etag_version(&self) -> u64 {
+        match self.head_revision.as_deref().filter(|id| !id.is_empty()) {
+            Some(rev) => {
+                let digest = Sha256::digest(rev.as_bytes());
+                u64::from_be_bytes(digest[..8].try_into().expect("sha256 is 32 bytes"))
+            }
+            None => self.version,
+        }
+    }
+
     /// As a `Remote` listing row: name, `is_dir`, size, and etag
-    /// `guard::make_etag(version, claim or "")` for a file, `None` for a folder.
+    /// `guard::make_etag(etag_version, claim or "")` for a file, `None` for a folder.
     pub fn entry(&self) -> RemoteEntry {
         RemoteEntry {
             name: self.name.clone(),
             is_dir: self.is_dir,
             size: if self.is_dir { 0 } else { self.size },
-            etag: (!self.is_dir)
-                .then(|| guard::make_etag(self.version, self.claim.as_deref().unwrap_or(""))),
+            etag: (!self.is_dir).then(|| {
+                guard::make_etag(self.etag_version(), self.claim.as_deref().unwrap_or(""))
+            }),
         }
     }
 }
@@ -131,12 +152,18 @@ fn parse_drive_file(value: &serde_json::Value) -> Option<DriveFile> {
         .and_then(|properties| properties.get(claim_key))
         .and_then(serde_json::Value::as_str)
         .map(str::to_owned);
+    let head_revision = object
+        .get("headRevisionId")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     Some(DriveFile {
         id,
         name,
         is_dir: mime_type == Some(FOLDER_MIME),
         size,
         version,
+        head_revision,
         created,
         claim,
     })
@@ -230,10 +257,10 @@ const MAX_STALLS: u32 = 3;
 /// How many times one upload may start a new session after the old one was lost.
 const MAX_RESTARTS: u32 = 2;
 
-const FILE_FIELDS: &str = "id,name,mimeType,size,version,createdTime,appProperties";
+const FILE_FIELDS: &str = "id,name,mimeType,size,version,headRevisionId,createdTime,appProperties";
 /// The fields a resumable upload asks for, with the checksums the commit is checked against.
 const UPLOAD_FIELDS: &str =
-    "id,name,mimeType,size,version,createdTime,appProperties,md5Checksum,sha256Checksum";
+    "id,name,mimeType,size,version,headRevisionId,createdTime,appProperties,md5Checksum,sha256Checksum";
 /// The fields the post-commit check reads.
 const CHECKSUM_FIELDS: &str = "id,size,md5Checksum,sha256Checksum";
 
@@ -349,6 +376,7 @@ fn root() -> DriveFile {
         is_dir: true,
         size: 0,
         version: 0,
+        head_revision: None,
         created: String::new(),
         claim: None,
     }
@@ -1035,7 +1063,7 @@ impl Drive {
             return Err(Error::Changed);
         }
         let initial = self.metadata(&file.id, &file.name)?;
-        if initial.version != expected || initial.claim.as_deref() != Some(&claim_id) {
+        if initial.etag_version() != expected || initial.claim.as_deref() != Some(&claim_id) {
             return Err(Error::Changed);
         }
         let mut hops = 0;
@@ -1073,7 +1101,7 @@ impl Drive {
                     .map_err(|error| match error {
                         Error::NotFound(_) => match self.metadata(&file.id, path) {
                             Ok(current)
-                                if current.version == expected
+                                if current.etag_version() == expected
                                     && current.claim.as_deref() == Some(&claim_id) =>
                             {
                                 Error::MissingDriveClaim {
@@ -1113,7 +1141,7 @@ impl Drive {
             let current = self.metadata(&file.id, &file.name)?;
             match guard::decide(
                 expected,
-                current.version,
+                current.etag_version(),
                 &claim,
                 (self.clock)().saturating_sub(started),
                 hops,
@@ -1133,13 +1161,13 @@ impl Drive {
                     )?;
                     let seen = self.metadata(&file.id, &file.name)?;
                     guard::check_written(
-                        written.version,
+                        written.etag_version(),
                         &fresh,
-                        seen.version,
+                        seen.etag_version(),
                         seen.claim.as_deref(),
                     )?;
                     self.clean_claims(parent, now)?;
-                    return Ok(guard::make_etag(written.version, &fresh));
+                    return Ok(guard::make_etag(written.etag_version(), &fresh));
                 }
             }
         }
@@ -1575,7 +1603,7 @@ impl Remote for Drive {
             return Err(Error::Changed);
         }
         let before = self.metadata(&state.id, path)?;
-        if before.version != version || before.claim.as_deref() != Some(&claim) {
+        if before.etag_version() != version || before.claim.as_deref() != Some(&claim) {
             return Err(Error::Changed);
         }
         match self.metadata(&claim, path) {
@@ -1594,12 +1622,15 @@ impl Remote for Drive {
             path,
         )?;
         let after = self.metadata(&state.id, path)?;
-        if after.version <= version || after.claim.as_deref() != Some(&fresh) {
+        if after.version <= before.version
+            || after.etag_version() != version
+            || after.claim.as_deref() != Some(&fresh)
+        {
             return Err(Error::Changed);
         }
         let (after_bytes, after_etag) = self.get(path)?;
         if after_bytes != bytes
-            || guard::parse_etag(&after_etag).map(|(v, _)| v) != Some(after.version)
+            || guard::parse_etag(&after_etag) != Some((after.etag_version(), fresh.clone()))
         {
             return Err(Error::Changed);
         }
@@ -1633,12 +1664,12 @@ impl Remote for Drive {
         )?;
         // A concurrent writer must not make us return newer bytes with an older etag.
         let seen = self.metadata(&file.id, path)?;
-        if file.version != seen.version || file.claim != seen.claim {
+        if file.etag_version() != seen.etag_version() || file.claim != seen.claim {
             return Err(Error::Changed);
         }
         Ok((
             response.body,
-            guard::make_etag(file.version, file.claim.as_deref().unwrap_or("")),
+            guard::make_etag(file.etag_version(), file.claim.as_deref().unwrap_or("")),
         ))
     }
 
@@ -1661,11 +1692,11 @@ impl Remote for Drive {
         )?;
         // As in `get`: the bytes and the etag must be of one version.
         let seen = self.metadata(&file.id, path)?;
-        if file.version != seen.version || file.claim != seen.claim {
+        if file.etag_version() != seen.etag_version() || file.claim != seen.claim {
             return Err(Error::Changed);
         }
         Ok(guard::make_etag(
-            file.version,
+            file.etag_version(),
             file.claim.as_deref().unwrap_or(""),
         ))
     }
@@ -1701,7 +1732,7 @@ impl Remote for Drive {
             )));
         }
         self.metadata(&uploaded.id, path)
-            .map(|file| guard::make_etag(file.version, file.claim.as_deref().unwrap_or("")))
+            .map(|file| guard::make_etag(file.etag_version(), file.claim.as_deref().unwrap_or("")))
     }
 
     fn mkcol(&self, dir: &str) -> Result<()> {
@@ -1855,7 +1886,7 @@ impl Drive {
             }
         }
         self.clean_claims(&parent.id, now)?;
-        Ok(guard::make_etag(written.version, &fresh))
+        Ok(guard::make_etag(written.etag_version(), &fresh))
     }
 }
 
