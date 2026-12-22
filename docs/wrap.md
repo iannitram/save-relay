@@ -65,6 +65,8 @@ When the server has saves this machine does not, or another machine still has th
 
 With no answer in 120 seconds the game starts on this machine's saves, and nothing on the server is overwritten. `answer` with no pending choice exits 2.
 
+A choice still pending after the wait (the exit push asks this way) is applied by `answer` itself, at once. While `wrap` still runs the game, `answer` applies nothing and exits 1 (`busy`), so the running game's saves are not replaced; answer after the game quits.
+
 ```text
 save-relay answer steam-1234560 keep-server
 save-relay answer steam-1234560 play-anyway

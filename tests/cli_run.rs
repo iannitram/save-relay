@@ -1359,3 +1359,97 @@ fn literal_slot_suffix_id_and_explicit_desktop_slot_are_distinct() {
     assert_eq!(code, 2, "{mismatch}");
     assert_eq!(mismatch["error"]["code"], "usage");
 }
+
+/// #853: `wrap` stopped waiting and runs the game; the choice is still pending. A late answer
+/// leaves the running game's saves alone, and the exit push still asks.
+#[cfg(unix)]
+#[test]
+fn a_late_answer_while_wrap_runs_the_game_changes_nothing() {
+    let remote = Arc::new(MemoryRemote::new());
+    let first = pushed_machine(&remote, "device-a");
+    let second = Machine::new(&remote);
+    second.setup("device-b");
+    let started = first.root.join("started");
+    let quit = first.root.join("quit");
+    let save = first.root.join("saves/slot1.sav");
+    // The game: says it runs, waits to be quit, then saves what it had in memory.
+    let script = format!(
+        "touch '{}'; while [ ! -e '{}' ]; do sleep 0.02; done; printf 'older progress' > '{}'",
+        started.display(),
+        quit.display(),
+        save.display()
+    );
+    let mut wrap: Vec<String> = format!(
+        "wrap --game {GAME} --manifest {} --saves-dir {} -- sh -c",
+        first.root.join("demo.json").display(),
+        first.root.join("saves").display()
+    )
+    .split_whitespace()
+    .map(String::from)
+    .collect();
+    wrap.push(script);
+
+    std::thread::scope(|scope| {
+        // Lets the game quit even when an assertion below fails.
+        struct Quit<'a>(&'a Path);
+        impl Drop for Quit<'_> {
+            fn drop(&mut self) {
+                let _ = fs::write(self.0, "");
+            }
+        }
+        let running = scope.spawn(|| first.run_args(&wrap, "", T0 + 10));
+        let release = Quit(&quit);
+        for _ in 0..1000 {
+            if started.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(started.exists(), "the game never started");
+
+        let (code, out) = second.json(&format!("pull {} --anyway", second.game_flags()), T0 + 30);
+        assert_eq!(code, 0, "{out}");
+        second.write_save("slot1.sav", "device-b progress");
+        let (code, out) = second.json(&format!("push {}", second.game_flags()), T0 + 60);
+        assert_eq!(out["data"]["action"], "pushed", "{code} {out}");
+        first.store.save_pending(&waiting_held()).unwrap();
+
+        let (code, envelope) = first.json(&format!("answer {GAME} play-anyway"), T0 + 90);
+        assert_eq!(code, 1, "{envelope}");
+        assert_eq!(envelope["error"]["code"], "busy");
+        assert_eq!(fs::read_to_string(&save).unwrap(), "chapter one");
+        assert_eq!(
+            first.store.load_pending(GAME).unwrap(),
+            Some(waiting_held())
+        );
+
+        drop(release);
+        assert_eq!(running.join().unwrap().0, 0);
+    });
+
+    // Both sides changed: the exit push asks, and device-b's save is still the server's.
+    let choice = first.store.load_pending(GAME).unwrap().unwrap();
+    assert_eq!(choice.kind, ChoiceKind::Conflict);
+    assert_eq!(choice.server.unwrap().device, "device-b");
+    assert_eq!(fs::read_to_string(&save).unwrap(), "older progress");
+}
+
+/// #853: a `waiting` flag left by a killed `wrap` does not swallow the answer.
+#[test]
+fn an_answer_after_a_killed_wrap_applies_itself() {
+    let remote = Arc::new(MemoryRemote::new());
+    let first = pushed_machine(&remote, "device-a");
+    first.store.save_pending(&waiting_conflict()).unwrap();
+    first.store.set_waiting(GAME, true).unwrap();
+
+    let (code, envelope) = first.json(&format!("answer {GAME} keep-server"), T0 + 90);
+    assert_eq!(code, 0, "{envelope}");
+    assert!(
+        envelope["data"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("Applied keep-server"),
+        "{envelope}"
+    );
+    assert!(first.store.load_pending(GAME).unwrap().is_none());
+}

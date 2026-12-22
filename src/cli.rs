@@ -145,7 +145,10 @@ pub fn connect_before_via(
     connect: &Connector,
 ) -> Result<Box<dyn Remote>> {
     if let Command::Answer { game, .. } = command {
-        return if store.is_waiting(game)? || store.load_pending(game)?.is_none() {
+        // A `wrap` that runs the game takes the answer itself or refuses it: no server needed.
+        return if store.load_pending(game)?.is_none()
+            || crate::lock::no_wrap(&store.dirs().data, game)?.is_none()
+        {
             Ok(Box::new(NoRemote))
         } else {
             Ok(wrap_remote(store, creds))
@@ -940,6 +943,9 @@ fn wrap_command(
         Ok(id) => id,
         Err(error) => return start_unsynced(Some(&error), command),
     };
+    // Held to the end, synced or not: a late `answer` must not replace the saves under the game.
+    // The game is never refused, and an `answer` that cannot lock either applies nothing.
+    let _running = crate::lock::wrap_running(&cx.store.dirs().data, &id).ok();
     let config = match load_config(cx) {
         Ok(config) => config,
         Err(error) => return start_unsynced(Some(&error), command),
@@ -1717,12 +1723,23 @@ fn where_command(cx: &Context) -> Result<Outcome> {
 }
 
 /// `answer <game> <answer>` (M12): record an answer for a waiting `wrap`, or resolve a late
-/// answer immediately when no `wrap` is waiting.
+/// answer immediately when no `wrap` runs the game. While one runs it and no longer waits, nothing
+/// is applied (`Error::Busy`): the saves are the game's until it quits.
 fn answer_command(game: &str, answer: Answer, cx: &Context) -> Result<Outcome> {
-    if cx.store.load_pending(game)?.is_none() {
+    let Some(before) = cx.store.load_pending(game)? else {
         return Err(Error::NoPendingChoice(game.into()));
+    };
+    // Refuse before anything is written, the lock file included.
+    pending::check(&before, game, answer)?;
+    // Held until the late answer is applied, so no `wrap` starts the game meanwhile.
+    let idle = crate::lock::no_wrap(&cx.store.dirs().data, game)?;
+    // The waiting flag alone may be left over from a `wrap` that was killed.
+    let waiting = idle.is_none() && cx.store.is_waiting(game)?;
+    if idle.is_none() && !waiting {
+        return Err(Error::Busy(format!(
+            "{game} is running under wrap (or another answer is being applied): nothing was applied and the choice stays pending; answer again after the game quits"
+        )));
     }
-    let waiting = cx.store.is_waiting(game)?;
     let loaded = if waiting {
         None
     } else {
@@ -1761,40 +1778,7 @@ fn answer_command(game: &str, answer: Answer, cx: &Context) -> Result<Outcome> {
         Answer::PlayAnyway => (None, true),
         Answer::Wait => (None, false),
     };
-    let mirror_cfg = cx.store.load_mirror()?;
-    let report = match &mirror_cfg {
-        Some(mirror_cfg) => {
-            let layout = Layout::new(&config.root)?;
-            let scratch = mirror::scratch_dir(cx);
-            std::fs::create_dir_all(&scratch)?;
-            mirror::with_optional_mirror(cx, &config, Some(mirror_cfg), |primary, secondary| {
-                match secondary {
-                    Some(secondary) => {
-                        let pair = run::Pair { primary, secondary };
-                        let ctx = run::Ctx {
-                            layout: &layout,
-                            device: &config.device,
-                            now: cx.now,
-                            game: &game_data,
-                            store: cx.store,
-                            scratch: &scratch,
-                        };
-                        Ok(run::pull_mirrored(&pair, &ctx, resolve, anyway)?.report)
-                    }
-                    None => {
-                        let s = session(&config, primary, cx)?;
-                        let r = sync::pull(&s, &game_data, cx.store, resolve, anyway)?;
-                        let _ = cx.store.mark_mirror_pending(&game_data.manifest.id);
-                        Ok(r)
-                    }
-                }
-            })?
-        }
-        None => with_remote(&config, cx, |remote| {
-            let s = session(&config, remote, cx)?;
-            sync::pull(&s, &game_data, cx.store, resolve, anyway)
-        })?,
-    };
+    let report = apply_answer(&config, &game_data, resolve, anyway, cx)?;
     let message = if let Some(pending) = wrap::choice_for(game, &report, cx.now) {
         cx.store.save_pending(&pending)?;
         format!(
@@ -1817,6 +1801,50 @@ fn answer_command(game: &str, answer: Answer, cx: &Context) -> Result<Outcome> {
     };
     let code = api::exit_code_for(report.sync.action);
     Ok(outcome("answer", &data, message, code))
+}
+
+/// The pull a late answer asks for, on one cloud or both.
+fn apply_answer(
+    config: &Config,
+    game_data: &Game,
+    resolve: Option<Resolve>,
+    anyway: bool,
+    cx: &Context,
+) -> Result<SyncReport> {
+    let mirror_cfg = cx.store.load_mirror()?;
+    Ok(match &mirror_cfg {
+        Some(mirror_cfg) => {
+            let layout = Layout::new(&config.root)?;
+            let scratch = mirror::scratch_dir(cx);
+            std::fs::create_dir_all(&scratch)?;
+            mirror::with_optional_mirror(cx, config, Some(mirror_cfg), |primary, secondary| {
+                match secondary {
+                    Some(secondary) => {
+                        let pair = run::Pair { primary, secondary };
+                        let ctx = run::Ctx {
+                            layout: &layout,
+                            device: &config.device,
+                            now: cx.now,
+                            game: game_data,
+                            store: cx.store,
+                            scratch: &scratch,
+                        };
+                        Ok(run::pull_mirrored(&pair, &ctx, resolve, anyway)?.report)
+                    }
+                    None => {
+                        let s = session(config, primary, cx)?;
+                        let r = sync::pull(&s, game_data, cx.store, resolve, anyway)?;
+                        let _ = cx.store.mark_mirror_pending(&game_data.manifest.id);
+                        Ok(r)
+                    }
+                }
+            })?
+        }
+        None => with_remote(config, cx, |remote| {
+            let s = session(config, remote, cx)?;
+            sync::pull(&s, game_data, cx.store, resolve, anyway)
+        })?,
+    })
 }
 
 /// What `answer` says back: the answer on record, and what the waiting `wrap` does with it.

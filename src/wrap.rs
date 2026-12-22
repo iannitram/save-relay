@@ -9,6 +9,8 @@
 //! choice (`pending`), answered from the panel or with `save-relay answer`; with no answer
 //! within `pending::ANSWER_WAIT_SECS` the game starts on the local saves and nothing on the
 //! server is overwritten. wrap never guesses. Its own notes go to standard error, one line each.
+//! `cli` holds `lock::wrap_running` around the whole run, so a late `answer` leaves a running
+//! game's saves alone.
 //!
 //! The game id is `--game`, else `steam::game_id` of the app id Steam passed
 //! (`steam::app_id_from_env`); the saves folder is `--manifest` or a manifest remembered for
