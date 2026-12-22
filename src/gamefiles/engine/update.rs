@@ -15,6 +15,9 @@
 //!                  and folder, then one per file, synced before that file moves into place
 //! update.json      the journal of an update being committed (absent otherwise)
 //! old/<id>         a replaced or retired file between its move out and the end of the commit
+//! update.aside.json, kept/<n>/
+//!                  the journal and `old/` of an update whose game folder is gone, on their
+//!                  way to `kept/<n>/` and there: never deleted by the library
 //! ```
 
 use super::*;
@@ -23,6 +26,8 @@ pub(super) const RECORD: &str = "installed.json";
 pub(super) const JOURNAL: &str = "update.json";
 pub(super) const OLD: &str = "old";
 pub(super) const PLACED: &str = "placed.jsonl";
+pub(super) const ASIDE: &str = "update.aside.json";
+pub(super) const KEPT: &str = "kept";
 /// The record and the journal list every file of a manifest: bounded like one, with room for
 /// the JSON around each path.
 const LIST_MAX: usize = 4 * MANIFEST_MAX_BYTES;
@@ -979,14 +984,92 @@ fn bad_journal(path: &str) -> Error {
     ))
 }
 
+/// What `recover` found.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Recovery {
+    /// No unfinished update is left.
+    Done,
+    /// There is one, and its game folder is not there: deleted, or on a drive that is away.
+    /// Nothing was touched.
+    DestMissing,
+}
+
+/// Move an unfinished update whose game folder is gone to `kept/<n>/`, so a download can
+/// install again. Nothing is deleted. The journal is renamed first, in one step, so a kill
+/// from there on leaves `recover` to finish the move and never to commit half of it.
+pub(super) fn keep_aside(state: &Dir, crash_at: &Hook) -> Result<()> {
+    state
+        .publish(JOURNAL, state, ASIDE)
+        .and_then(|_| state.sync())
+        .map_err(|e| io_in("cannot move aside", JOURNAL, e))?;
+    if let Some(hook) = crash_at {
+        if hook(Boundary::SettingAside) {
+            return Err(Error::Io(format!(
+                "crash injected at {:?}",
+                Boundary::SettingAside
+            )));
+        }
+    }
+    finish_keep_aside(state)
+}
+
+/// Finish what `keep_aside` began, if it began.
+fn finish_keep_aside(state: &Dir) -> Result<()> {
+    let fail = |e| io_in("cannot keep", ASIDE, e);
+    if state.stat(ASIDE).map_err(fail)?.is_none() {
+        return Ok(());
+    }
+    // The hard-link fallback of the rename was killed between link and unlink.
+    if state.stat(JOURNAL).map_err(fail)?.is_some() {
+        state.remove(JOURNAL).map_err(fail)?;
+    }
+    let kept = state.sub(KEPT, true).map_err(fail)?;
+    // The first place without a journal: a new one, or the one a kill left half filled.
+    let mut n = 1u32;
+    let slot = loop {
+        let slot = kept.sub(&n.to_string(), true).map_err(fail)?;
+        if slot.stat(JOURNAL).map_err(fail)?.is_none() {
+            break slot;
+        }
+        n += 1;
+    };
+    match state.sub(OLD, false) {
+        Ok(old) => {
+            let to = slot.sub(OLD, true).map_err(fail)?;
+            for name in old.names().map_err(fail)? {
+                match old.publish(&name, &to, &name) {
+                    Ok(()) => {}
+                    // Again the hard-link fallback: the file is in both places.
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        old.remove(&name).map_err(fail)?;
+                    }
+                    Err(e) => return Err(fail(e)),
+                }
+            }
+            to.sync().map_err(fail)?;
+            drop(old);
+            remove_empty_old(state)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(fail(e)),
+    }
+    slot.sync()
+        .and_then(|_| kept.sync())
+        .and_then(|_| state.publish(ASIDE, &slot, JOURNAL))
+        .and_then(|_| slot.sync())
+        .and_then(|_| state.sync())
+        .map_err(fail)
+}
+
 /// Finish or undo an update a kill interrupted. Runs before the manifest read and any download
 /// in a run, and before staging removal in a cleanup; `app_id` is the run's (a cleanup has
 /// none). Without a journal, removes any leftover empty owned `old/` folder (for example after
 /// a kill between journal removal and `old/` removal).
-pub(super) fn recover(state: &Dir, app_id: Option<&str>, crash_at: &Hook) -> Result<()> {
+pub(super) fn recover(state: &Dir, app_id: Option<&str>, crash_at: &Hook) -> Result<Recovery> {
+    finish_keep_aside(state)?;
     let bytes = match state.read_small(JOURNAL, LIST_MAX) {
         Ok(Some(bytes)) => bytes,
-        Ok(None) => return remove_empty_old(state),
+        Ok(None) => return remove_empty_old(state).map(|_| Recovery::Done),
         Err(e) => return Err(io_in("cannot read", JOURNAL, e)),
     };
     let journal: Journal = serde_json::from_slice(&bytes)
@@ -1004,8 +1087,11 @@ pub(super) fn recover(state: &Dir, app_id: Option<&str>, crash_at: &Hook) -> Res
             journal.app_id
         )));
     }
-    let dest = Dir::open(Path::new(&journal.to.dest))
-        .map_err(|e| io("cannot open", Path::new(&journal.to.dest), e))?;
+    let dest = match Dir::open(Path::new(&journal.to.dest)) {
+        Ok(dest) => dest,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Recovery::DestMissing),
+        Err(e) => return Err(io("cannot open", Path::new(&journal.to.dest), e)),
+    };
     let parts = state
         .sub("parts", true)
         .map_err(|e| io_in("cannot open", "parts", e))?;
@@ -1021,11 +1107,11 @@ pub(super) fn recover(state: &Dir, app_id: Option<&str>, crash_at: &Hook) -> Res
     if read_record(state, &journal.app_id, &journal.to.dest)
         .is_some_and(|r| r.manifest_sha256 == journal.to.manifest_sha256)
     {
-        return swap.finish_recorded(&journal);
-    }
-    if swap.can_finish(&journal)? {
-        swap.forward(&journal)
+        swap.finish_recorded(&journal)?;
+    } else if swap.can_finish(&journal)? {
+        swap.forward(&journal)?;
     } else {
-        swap.back(&journal)
+        swap.back(&journal)?;
     }
+    Ok(Recovery::Done)
 }

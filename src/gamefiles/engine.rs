@@ -15,6 +15,7 @@
 //! installed.json     what a complete run installed (`update`)
 //! placed.jsonl       what a first install has put in place so far (`update`)
 //! update.json, old/  an update being committed (`update`)
+//! kept/<n>/          the journal and `old/` of an update whose game folder is gone (`update`)
 //! ```
 //!
 //! The library deletes inside a state folder only when it carries the ownership marker (or is
@@ -88,6 +89,9 @@ pub enum Boundary {
     Recorded,
     /// An update: the old files are deleted; the journal is not.
     OldRemoved,
+    /// The game folder is gone: the unfinished update's journal is renamed, not yet moved to
+    /// `kept/`.
+    SettingAside,
 }
 
 /// How a run behaves; `Options::default()` is what the C interface uses.
@@ -321,6 +325,8 @@ pub(crate) fn is_state_name(name: &str) -> bool {
             | "installed.json.tmp"
             | update::PLACED
             | "placed.jsonl.tmp"
+            | update::ASIDE
+            | update::KEPT
             | update::JOURNAL
             | "update.json.tmp"
             | update::OLD
@@ -1169,7 +1175,7 @@ const ADOPT_HINT: &str =
 ///
 /// The state lock is taken first; a download in this process holding it answers `busy` without
 /// waiting. An interrupted update (`update.json`) is finished or undone before the answer, as at
-/// the start of every run. `ready` requires the record for this app id and destination, every
+/// the start of every run; while its game folder is missing it is left as it is. `ready` requires the record for this app id and destination, every
 /// recorded file a plain file at its recorded size (reached through the engine's no-follow
 /// probe, never through a link), and no unfinished run of that same manifest recorded in
 /// `session.json`. An older record left whole by an interrupted update still answers ready.
@@ -1323,7 +1329,8 @@ fn hash_recorded(dest: &Dir, rel: &str) -> Result<Option<(u64, String)>> {
 /// anything in the game folder and never in a folder the library does not own (one without its
 /// ownership marker is refused with `destination_conflict`). The next run starts every
 /// unfinished file again. An update a kill interrupted is finished or undone first; the
-/// ownership record (`installed.json`, `placed.jsonl`) stays.
+/// ownership record (`installed.json`, `placed.jsonl`) stays. While that update's game folder is
+/// missing (deleted, or on a drive that is away) nothing is removed: it may still need it all.
 pub fn cleanup(state_dir: &Path) -> Result<()> {
     let Ok(canonical) = std::fs::canonicalize(state_dir) else {
         return Ok(());
@@ -1334,7 +1341,9 @@ pub fn cleanup(state_dir: &Path) -> Result<()> {
     }
     let _lock = acquire(&state)?;
     // An update a kill interrupted is finished (or undone) before its staged files go.
-    update::recover(&state, None, &None)?;
+    if update::recover(&state, None, &None)? == update::Recovery::DestMissing {
+        return Ok(());
+    }
     match state.sub("parts", false) {
         Ok(parts) => {
             let names = parts
@@ -1835,6 +1844,7 @@ pub fn run_report(
     // lock through the run. Read and check the manifest before any download or root creation.
     judge_roots(dest, state_dir, &options.layout, &options.protected)?;
     let mut lock = None;
+    let mut unfinished = update::Recovery::Done;
     let recovery = (|| {
         let canonical = match std::fs::canonicalize(state_dir) {
             Ok(path) => path,
@@ -1846,7 +1856,8 @@ pub fn run_report(
             return Err(not_owned());
         }
         lock = Some(acquire(&state)?);
-        update::recover(&state, Some(app_id), &options.crash_at)
+        unfinished = update::recover(&state, Some(app_id), &options.crash_at)?;
+        Ok(())
     })();
     if let Err(error) = recovery {
         let mut progress = Progress::new(app_id);
@@ -1882,6 +1893,9 @@ pub fn run_report(
         Some(lock) => lock,
         None => acquire(&dirs.state)?,
     };
+    if unfinished == update::Recovery::DestMissing {
+        update::keep_aside(&dirs.state, &options.crash_at)?;
+    }
     let mut run = Run {
         source,
         app_id,

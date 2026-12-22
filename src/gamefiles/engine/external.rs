@@ -84,6 +84,7 @@ impl External {
         judge_roots(dest, state_dir, &options.layout, &options.protected)?;
         // Recover an interrupted update under its lock before anything else, like `run_report`.
         let mut lock = None;
+        let mut unfinished = update::Recovery::Done;
         match std::fs::canonicalize(state_dir) {
             Ok(canonical) => {
                 let state = Dir::open(&canonical).map_err(|e| io("cannot open", &canonical, e))?;
@@ -91,7 +92,7 @@ impl External {
                     return Err(not_owned());
                 }
                 lock = Some(acquire(&state)?);
-                update::recover(&state, Some(&app_id), &options.crash_at)?;
+                unfinished = update::recover(&state, Some(&app_id), &options.crash_at)?;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(io("cannot resolve", state_dir, e)),
@@ -102,6 +103,9 @@ impl External {
             Some(lock) => lock,
             None => acquire(&dirs.state)?,
         };
+        if unfinished == update::Recovery::DestMissing {
+            update::keep_aside(&dirs.state, &options.crash_at)?;
+        }
         let place = place();
         let layout = place.key();
         if let Some(old) = read_session(&dirs.state) {

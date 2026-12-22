@@ -136,6 +136,11 @@ impl Game {
     fn staged(&self, rel: &str) -> Option<Vec<u8>> {
         fs::read(self.state.join("parts").join(part_name(rel))).ok()
     }
+    fn assert_nothing_in_the_state_folder_is_stuck(&self) {
+        assert!(!self.state.join("update.json").exists());
+        assert!(!self.state.join("update.aside.json").exists());
+        assert!(!self.state.join("old").exists());
+    }
     fn assert_player_untouched(&self) {
         for (path, bytes) in PLAYER {
             assert_eq!(self.read(path).as_deref(), Some(bytes), "{path} changed");
@@ -1686,4 +1691,87 @@ fn a_torn_line_in_the_record_of_placed_files_is_ignored() {
     .unwrap_err();
     game.run(&game.b.v2(), &game.options).unwrap();
     game.assert_v2_and_clean();
+}
+
+/// The journal and moved-out files kept in `kept/<n>`.
+fn kept(state: &Path, n: u32) -> Vec<Vec<u8>> {
+    let slot = state.join("kept").join(n.to_string());
+    assert!(slot.join("update.json").is_file(), "no kept journal {n}");
+    match fs::read_dir(slot.join("old")) {
+        Ok(entries) => entries
+            .flatten()
+            .map(|e| fs::read(e.path()).unwrap())
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// #864: an update is killed and the game folder deleted. `installed` and `cleanup` answer and
+/// touch nothing; the next download installs again and keeps the journal and the old files.
+#[test]
+fn a_deleted_game_folder_with_an_unfinished_update_installs_again() {
+    for (at, n) in [
+        (Boundary::JournalWritten, 1),
+        (Boundary::MovedOut, 3),
+        (Boundary::MovedIn, 1),
+        (Boundary::Recorded, 1),
+    ] {
+        let game = installed_v1(&format!("gone-{at:?}"));
+        let v2 = game.b.v2();
+        game.run(&v2, &crash_at(&game.options, at, n)).unwrap_err();
+        let old = game.old_copies();
+        let journal = fs::read(game.state.join("update.json")).unwrap();
+        fs::remove_dir_all(&game.dest).unwrap();
+
+        engine::cleanup(&game.state).unwrap();
+        let answer = engine::installed(APP, &game.dest, &game.state).unwrap();
+        assert!(!answer.ready, "{at:?}");
+        assert_eq!(fs::read(game.state.join("update.json")).unwrap(), journal);
+        assert_eq!(game.old_copies().len(), old.len());
+        assert!(!game.dest.exists());
+
+        let done = game.run(&v2, &game.options).unwrap();
+        assert_eq!(done.state, State::Complete, "{at:?}");
+        assert_eq!(game.read("change.bin"), Some(game.b.change2.clone()));
+        assert_eq!(game.read("keep.bin"), Some(game.b.keep.clone()));
+        assert!(!game.state.join("update.json").exists());
+        let held = kept(&game.state, 1);
+        assert_eq!(held.len(), old.len(), "{at:?}");
+        assert!(old.iter().all(|bytes| held.contains(bytes)), "{at:?}");
+        assert!(
+            engine::installed(APP, &game.dest, &game.state)
+                .unwrap()
+                .ready
+        );
+    }
+}
+
+/// #864: the folder is only away (renamed, as an unmounted drive looks): nothing in it or in
+/// the state folder is lost, also when keeping the journal aside is itself killed, and a
+/// second loss gets its own place.
+#[test]
+fn keeping_an_unfinished_update_aside_survives_a_kill_and_happens_again() {
+    let game = installed_v1("gone-aside");
+    let v2 = game.b.v2();
+    game.run(&v2, &crash_at(&game.options, Boundary::MovedOut, 3))
+        .unwrap_err();
+    let away = game.dest.with_file_name("away");
+    fs::rename(&game.dest, &away).unwrap();
+    let there = |p: &str| fs::read(away.join(p)).ok();
+    let before = there("keep.bin");
+    game.run(&v2, &crash_at(&game.options, Boundary::SettingAside, 1))
+        .unwrap_err();
+    game.run(&v2, &game.options).unwrap();
+    assert_eq!(there("keep.bin"), before);
+    let first = kept(&game.state, 1);
+    assert_eq!(first.len(), 3);
+
+    let v1 = game.b.v1();
+    game.run(&v1, &crash_at(&game.options, Boundary::MovedOut, 1))
+        .unwrap_err();
+    fs::remove_dir_all(&game.dest).unwrap();
+    game.run(&v1, &game.options).unwrap();
+    assert_eq!(kept(&game.state, 1), first);
+    assert_eq!(kept(&game.state, 2).len(), 1);
+    game.assert_nothing_in_the_state_folder_is_stuck();
 }
