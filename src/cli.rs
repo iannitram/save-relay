@@ -1188,9 +1188,17 @@ impl wrap::Engine for SyncEngine<'_> {
                 store: self.store,
                 scratch,
             };
-            return Ok(run::pull_mirrored(&pair, &ctx, resolve, anyway)?.report);
+            let done = match resolve {
+                Some(_) => run::pull_mirrored_chosen(&pair, &ctx, resolve, anyway)?,
+                None => run::pull_mirrored(&pair, &ctx, None, anyway)?,
+            };
+            return Ok(done.report);
         }
-        let report = sync::pull(&self.session()?, self.game, self.store, resolve, anyway)?;
+        let s = self.session()?;
+        let report = match resolve {
+            Some(_) => sync::pull_chosen(&s, self.game, self.store, resolve, anyway)?,
+            None => sync::pull(&s, self.game, self.store, None, anyway)?,
+        };
         if self.mirror_unauthenticated {
             let _ = self.store.mark_mirror_pending(self.id);
         }
@@ -1824,11 +1832,19 @@ fn answer_command(game: &str, answer: Answer, cx: &Context) -> Result<Outcome> {
         )
     } else {
         cx.store.clear_pending(game)?;
-        format!(
-            "Applied {} for {game}: {}",
-            answer.key(),
-            report.sync.message
-        )
+        if answer == Answer::KeepServer && report.sync.action == Action::Adopted {
+            // Two clouds that came back together can settle on this machine's save.
+            format!(
+                "Nothing to take for {game}: the server now holds the same saves as this machine; a replaced one is in the history. {}",
+                report.sync.message
+            )
+        } else {
+            format!(
+                "Applied {} for {game}: {}",
+                answer.key(),
+                report.sync.message
+            )
+        }
     };
     let data = AnswerData {
         game: choice.game,

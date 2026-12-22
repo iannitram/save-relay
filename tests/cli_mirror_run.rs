@@ -103,6 +103,16 @@ fn wrap_child_helper() {
 
 impl Machine {
     fn new(name: &str, with_mirror: bool) -> Machine {
+        let router = Arc::new(Router {
+            dbx: FakeDropbox::new(),
+            drv: FakeDrive::new(),
+            dbx_down: AtomicBool::new(false),
+            drv_down: AtomicBool::new(false),
+        });
+        Machine::on(name, "desk", with_mirror, router)
+    }
+    /// A machine called `device` on the clouds behind `router`.
+    fn on(name: &str, device: &str, with_mirror: bool, router: Arc<Router>) -> Machine {
         let root = std::env::temp_dir().join(format!(
             "save-relay-cli-mirror-run-{}-{name}",
             std::process::id()
@@ -120,12 +130,6 @@ impl Machine {
             config: root.join("config/save-relay"),
             data: root.join("data/save-relay"),
         });
-        let router = Arc::new(Router {
-            dbx: FakeDropbox::new(),
-            drv: FakeDrive::new(),
-            dbx_down: AtomicBool::new(false),
-            drv_down: AtomicBool::new(false),
-        });
         let m = Machine {
             root,
             store,
@@ -135,13 +139,16 @@ impl Machine {
             now: AtomicU64::new(T0),
         };
         assert_eq!(
-            m.json("setup --service dropbox --no-browser --device desk", "")
-                .0,
+            m.json(
+                &format!("setup --service dropbox --no-browser --device {device}"),
+                ""
+            )
+            .0,
             0
         );
         assert_eq!(
             m.json(
-                "setup --service dropbox --finish --device desk",
+                &format!("setup --service dropbox --finish --device {device}"),
                 &format!("{SIGN_IN_CODE}\n")
             )
             .0,
@@ -150,15 +157,18 @@ impl Machine {
         if with_mirror {
             assert_eq!(
                 m.json(
-                    "setup --service gdrive --mirror --no-browser --device desk",
+                    &format!("setup --service gdrive --mirror --no-browser --device {device}"),
                     ""
                 )
                 .0,
                 0
             );
             assert_eq!(
-                m.json("setup --service gdrive --mirror --finish --device desk", "")
-                    .0,
+                m.json(
+                    &format!("setup --service gdrive --mirror --finish --device {device}"),
+                    ""
+                )
+                .0,
                 0
             );
         }
@@ -540,6 +550,156 @@ fn a_late_answer_with_two_clouds_needs_one_and_leaves_no_mark() {
     assert!(m.json("where", "").1["data"]["games"][0]["held"].is_null());
     m.router.dbx_down.store(true, Ordering::SeqCst);
     assert!(m.json("where", "").1["data"]["games"][0]["held"].is_null());
+}
+
+/// #852: `desk` pushed revision 2 to Dropbox while Drive was down, then `laptop` pushed its own
+/// revision 2 to Drive while Dropbox was down (it is down on return). `laptop_later` says whose
+/// save is the newer one.
+fn forked(name: &str, laptop_later: bool) -> (Machine, Machine) {
+    let desk = Machine::new(name, true);
+    let laptop = Machine::on(
+        &format!("{name}-laptop"),
+        "laptop",
+        true,
+        desk.router.clone(),
+    );
+    let (early, late) = (T0 + 10_000, T0 + 20_000);
+    desk.save("base");
+    assert_eq!(desk.json(&format!("push {}", desk.flags()), "").0, 0);
+    assert_eq!(laptop.json(&format!("pull {}", laptop.flags()), "").0, 0);
+    // Quit with both clouds up, so no open-elsewhere mark is left on either.
+    assert_eq!(laptop.json(&format!("push {}", laptop.flags()), "").0, 0);
+
+    desk.router.drv_down.store(true, Ordering::SeqCst);
+    desk.now
+        .store(if laptop_later { early } else { late }, Ordering::SeqCst);
+    desk.save("from desk");
+    let (code, out) = desk.json(&format!("push {}", desk.flags()), "");
+    assert_eq!(out["data"]["revision"], 2, "{code} {out}");
+
+    desk.router.dbx_down.store(true, Ordering::SeqCst);
+    desk.router.drv_down.store(false, Ordering::SeqCst);
+    laptop
+        .now
+        .store(if laptop_later { late } else { early }, Ordering::SeqCst);
+    laptop.save("from laptop");
+    let (code, out) = laptop.json(&format!("push {}", laptop.flags()), "");
+    assert_eq!(out["data"]["revision"], 2, "{code} {out}");
+    desk.now.store(T0 + 30_000, Ordering::SeqCst);
+    laptop.now.store(T0 + 90_000, Ordering::SeqCst);
+
+    // Remember the game, as `wrap` does.
+    desk.store
+        .save_game(&save_relay::local::GameRecord {
+            manifest: save_relay::manifest::Manifest::from_json(
+                &fs::read_to_string(desk.root.join("demo.json")).unwrap(),
+            )
+            .unwrap(),
+            saves_dir: Some(desk.root.join("saves")),
+        })
+        .unwrap();
+    (desk, laptop)
+}
+
+/// The conflict `desk` finds at launch, left pending as `wrap` leaves it.
+fn leave_pending(desk: &Machine) {
+    let (code, out) = desk.json(&format!("pull {} --anyway", desk.flags()), "");
+    assert_eq!(code, 3, "{out}");
+    let choice = save_relay::pending::PendingChoice::from_json(
+        r#"{"format":1,"game":"demo-game","kind":"conflict","server":null,"local":null,
+            "time":"2026-11-01T08:00:00Z"}"#,
+    )
+    .unwrap();
+    desk.store.save_pending(&choice).unwrap();
+}
+
+/// `desk` kept its save: it is on disk, it is what `laptop` gets from either cloud, and the save
+/// it replaced is still in the history.
+fn assert_desk_kept_its_save(desk: &Machine, laptop: &Machine) {
+    let on_disk = |m: &Machine| fs::read_to_string(m.root.join("saves/demo.sav")).unwrap();
+    assert_eq!(on_disk(desk), "from desk");
+    let (_, status) = desk.json("mirror status", "");
+    assert_eq!(status["data"]["games"][0]["verdict"], "in_sync", "{status}");
+    let (_, history) = desk.json("history demo-game", "");
+    assert!(history.to_string().contains("-laptop"), "{history}");
+    let (code, out) = laptop.json(&format!("pull {} --anyway", laptop.flags()), "");
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(on_disk(laptop), "from desk");
+}
+
+/// #852: the cloud that was down is back before the late answer, and the merge makes the other
+/// device's newer save the current one. `keep-local` still keeps this machine's.
+#[test]
+fn a_late_keep_local_holds_when_the_clouds_settled_on_the_other_save_meanwhile() {
+    let (desk, laptop) = forked("late-keep-local", true);
+    leave_pending(&desk);
+    desk.router.dbx_down.store(false, Ordering::SeqCst);
+
+    let (code, out) = desk.json("answer demo-game keep-local", "");
+    assert_eq!(code, 0, "{out}");
+    let message = out["data"]["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("Applied keep-local for demo-game: Pushed revision 4 from desk"),
+        "{message}"
+    );
+    assert_eq!(desk.store.load_pending("demo-game").unwrap(), None);
+    assert_desk_kept_its_save(&desk, &laptop);
+}
+
+/// #852, the other way round: the clouds settled on this machine's save, so there is no other
+/// save on the server to take, and `answer` does not say `keep-server` was applied.
+#[test]
+fn a_late_keep_server_says_when_the_clouds_settled_on_this_machines_save() {
+    let (desk, _laptop) = forked("late-keep-server", false);
+    leave_pending(&desk);
+    desk.router.dbx_down.store(false, Ordering::SeqCst);
+
+    let (code, out) = desk.json("answer demo-game keep-server", "");
+    assert_eq!(code, 0, "{out}");
+    let message = out["data"]["message"].as_str().unwrap();
+    assert!(message.starts_with("Nothing to take"), "{message}");
+    let (_, history) = desk.json("history demo-game", "");
+    assert!(history.to_string().contains("-laptop"), "{history}");
+}
+
+/// #852: the same when `wrap` still waits: the cloud comes back between the question and the
+/// answer.
+#[cfg(unix)]
+#[test]
+fn keep_local_holds_when_the_cloud_comes_back_while_wrap_waits() {
+    let (desk, laptop) = forked("waiting-keep-local", true);
+    let wrap: Vec<String> = format!(
+        "wrap --game demo-game --manifest {} --saves-dir {} -- true",
+        desk.root.join("demo.json").display(),
+        desk.root.join("saves").display()
+    )
+    .split_whitespace()
+    .map(String::from)
+    .collect();
+    // The player: the primary answers again, then the answer is given.
+    let (store, dbx_down) = (&desk.store, &desk.router.dbx_down);
+    std::thread::scope(|scope| {
+        let player = scope.spawn(move || {
+            for _ in 0..1000 {
+                if store.load_pending("demo-game").unwrap().is_some() {
+                    dbx_down.store(false, Ordering::SeqCst);
+                    save_relay::pending::answer(
+                        store,
+                        "demo-game",
+                        save_relay::pending::Answer::KeepLocal,
+                    )
+                    .unwrap();
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            false
+        });
+        assert_eq!(desk.run_args(&wrap, "").0, 0);
+        assert!(player.join().unwrap(), "wrap never asked");
+    });
+    assert_eq!(desk.store.load_pending("demo-game").unwrap(), None);
+    assert_desk_kept_its_save(&desk, &laptop);
 }
 
 #[test]

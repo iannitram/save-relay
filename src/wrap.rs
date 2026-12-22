@@ -46,7 +46,8 @@ pub fn game_id(explicit: Option<&str>, var: &dyn Fn(&str) -> Option<String>) -> 
 /// `cli::run` passes one built over `sync::pull` / `sync::push` for one game.
 pub trait Engine {
     fn game(&self) -> &str;
-    /// `sync::pull` with `resolve` and `anyway`.
+    /// `sync::pull` with `resolve` and `anyway`. `resolve` is only given as the player's answer
+    /// to the choice `wrap` asked, and holds even when the server changed since (#852).
     fn pull(&self, resolve: Option<Resolve>, anyway: bool) -> Result<SyncReport>;
     /// `sync::push` with `resolve`.
     fn push(&self, resolve: Option<Resolve>) -> Result<SyncReport>;

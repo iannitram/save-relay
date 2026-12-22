@@ -12,7 +12,7 @@ use crate::mirror::reconcile::{reconcile_game_with_store, MirrorReport};
 use crate::mirror::Which;
 use crate::presence::{self, Hold, Mark};
 use crate::remote::{ensure_dir, Precondition, Remote};
-use crate::sync::{self, Game, RemarkOutcome, Resolve, Session};
+use crate::sync::{self, Ending, Game, RemarkOutcome, Resolve, Session};
 use std::path::Path;
 
 /// The two clouds a mirrored command works on.
@@ -191,7 +191,18 @@ pub fn pull_mirrored(
     resolve: Option<Resolve>,
     anyway: bool,
 ) -> Result<Mirrored> {
-    pull_both(p, c, resolve, anyway, None)
+    pull_both(p, c, resolve, anyway, Ending::Quit)
+}
+
+/// `pull_mirrored` with the player's answer to the choice a waiting `wrap` asked
+/// (`sync::pull_chosen`).
+pub(crate) fn pull_mirrored_chosen(
+    p: &Pair,
+    c: &Ctx,
+    resolve: Option<Resolve>,
+    anyway: bool,
+) -> Result<Mirrored> {
+    pull_both(p, c, resolve, anyway, Ending::Chosen)
 }
 
 /// `pull_mirrored` for a late `answer` (`sync::pull_for_answer`): no mark is written or copied,
@@ -203,7 +214,7 @@ pub(crate) fn pull_mirrored_for_answer(
     anyway: bool,
     asked: u64,
 ) -> Result<Mirrored> {
-    pull_both(p, c, resolve, anyway, Some(asked))
+    pull_both(p, c, resolve, anyway, Ending::Answered { asked })
 }
 
 fn pull_both(
@@ -211,12 +222,9 @@ fn pull_both(
     c: &Ctx,
     resolve: Option<Resolve>,
     anyway: bool,
-    answered: Option<u64>,
+    ending: Ending,
 ) -> Result<Mirrored> {
-    let pull = |s: &sync::Session| match answered {
-        Some(asked) => sync::pull_for_answer_unlocked(s, c.game, c.store, resolve, anyway, asked),
-        None => sync::pull_unlocked(s, c.game, c.store, resolve, anyway),
-    };
+    let pull = |s: &sync::Session| sync::pull_unlocked(s, c.game, c.store, resolve, anyway, ending);
     let id = &c.game.manifest.id;
     let _lock = crate::lock::acquire(&c.store.dirs().data, id)?;
     // Bring the clouds level first so the pull reads the newer save. A failure only records the
@@ -269,14 +277,14 @@ fn pull_both(
         (mirror, reconciled)
     };
     if synced(report.sync.action) {
-        match answered {
+        match ending {
             // Best effort, as `copy_mark`: the engine cleared the served cloud's.
-            Some(asked) => {
+            Ending::Answered { asked } => {
                 for remote in [p.primary, p.secondary] {
                     let _ = sync::clear_ended_mark(&session(remote, c), id, asked);
                 }
             }
-            None => copy_mark(p, c, id, served_by),
+            _ => copy_mark(p, c, id, served_by),
         }
     }
     let pending = if !reconciled && report.sync.action != Action::Offline {

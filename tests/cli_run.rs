@@ -1619,3 +1619,59 @@ fn a_late_answer_clears_only_the_mark_of_the_session_that_ended() {
         assert_eq!(code == 6, held, "mark since {since}: {envelope}");
     }
 }
+
+/// #852 on one server: a late answer holds when only the other side changed since the last sync,
+/// where the plain rule would pull or push. A `pull --resolve` in the same state still pulls.
+#[test]
+fn a_late_answer_holds_when_only_the_other_side_changed() {
+    let save = |m: &Machine| fs::read_to_string(m.root.join("saves/slot1.sav")).unwrap();
+    let newer_elsewhere = |remote: &Arc<MemoryRemote>| {
+        let first = pushed_machine(remote, "device-a");
+        let second = Machine::new(remote);
+        second.setup("device-b");
+        second.run(&format!("pull {}", second.game_flags()), "", T0 + 30);
+        second.write_save("slot1.sav", "server changed");
+        let (code, out) = second.json(&format!("push {}", second.game_flags()), T0 + 60);
+        assert_eq!(code, 0, "{out}");
+        first.store.save_pending(&waiting_conflict()).unwrap();
+        first
+    };
+
+    // Only the server changed: keep-local publishes this machine's save.
+    let first = newer_elsewhere(&Arc::new(MemoryRemote::new()));
+    let (code, out) = first.json(&format!("answer {GAME} keep-local"), T0 + 200);
+    assert_eq!(code, 0, "{out}");
+    let message = out["data"]["message"].as_str().unwrap();
+    assert!(message.contains("Pushed revision 3"), "{message}");
+    assert_eq!(save(&first), "chapter one");
+
+    // No saves here: nothing to keep, so nothing is taken or published and the choice stays.
+    let first = newer_elsewhere(&Arc::new(MemoryRemote::new()));
+    fs::remove_file(first.root.join("saves/slot1.sav")).unwrap();
+    let (code, out) = first.json(&format!("answer {GAME} keep-local"), T0 + 200);
+    assert_eq!(code, 3, "{out}");
+    let message = out["data"]["message"].as_str().unwrap();
+    assert!(message.starts_with("Still unresolved"), "{message}");
+    assert!(!first.root.join("saves/slot1.sav").exists());
+    assert!(first.store.load_pending(GAME).unwrap().is_some());
+
+    // Not an answer to a pending choice: `--resolve` settles only a conflict.
+    let first = newer_elsewhere(&Arc::new(MemoryRemote::new()));
+    let (code, out) = first.json(
+        &format!("pull {} --resolve keep-local", first.game_flags()),
+        T0 + 200,
+    );
+    assert_eq!(out["data"]["action"], "pulled", "{code} {out}");
+
+    // Only this machine changed: keep-server takes the server's save and keeps this one there.
+    let first = pushed_machine(&Arc::new(MemoryRemote::new()), "device-a");
+    first.write_save("slot1.sav", "local changed");
+    first.store.save_pending(&waiting_conflict()).unwrap();
+    let (code, out) = first.json(&format!("answer {GAME} keep-server"), T0 + 200);
+    assert_eq!(code, 0, "{out}");
+    let message = out["data"]["message"].as_str().unwrap();
+    assert!(message.contains("Pulled revision 1"), "{message}");
+    assert_eq!(save(&first), "chapter one");
+    let (_, history) = first.json(&format!("history {GAME}"), T0 + 260);
+    assert_eq!(history["data"]["entries"].as_array().unwrap().len(), 2);
+}

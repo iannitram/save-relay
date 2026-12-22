@@ -88,23 +88,37 @@ pub fn pull(
     )
 }
 
-/// Run `pull` while the caller holds the game's lock across a larger mirrored operation.
-pub(crate) fn pull_unlocked(
+/// `pull` with the player's answer to the choice a waiting `wrap` asked. `resolve` holds even
+/// when the server changed since the question (`Ending::holds_choice`).
+pub(crate) fn pull_chosen(
     s: &Session,
     game: &Game,
     store: &LocalStore,
     resolve: Option<Resolve>,
     anyway: bool,
 ) -> Result<SyncReport> {
-    sync_unlocked(
+    sync(
         s,
         game,
         store,
         resolve,
         Intent::Launch,
         anyway,
-        Ending::Quit,
+        Ending::Chosen,
     )
+}
+
+/// `pull` (`Ending::Quit`), `pull_chosen` (`Ending::Chosen`) or `pull_for_answer`
+/// (`Ending::Answered`) while the caller holds the game's lock across a larger mirrored operation.
+pub(crate) fn pull_unlocked(
+    s: &Session,
+    game: &Game,
+    store: &LocalStore,
+    resolve: Option<Resolve>,
+    anyway: bool,
+    ending: Ending,
+) -> Result<SyncReport> {
+    sync_unlocked(s, game, store, resolve, Intent::Launch, anyway, ending)
 }
 
 /// After the game quits (M2, M3, M5, M11). `plan::decide(Intent::Exit, ..)`, then: Push (upload,
@@ -181,7 +195,8 @@ pub(crate) fn checkpoint_unlocked(
 /// `pull` for a late `answer`, given while no `wrap` runs the game: it decides and transfers as
 /// `pull` does, but starts nothing, so no mark is written and no play session starts. The mark
 /// and session an ended session of this device left from before the choice (`asked`, seconds
-/// since the Unix epoch) are cleared; later ones stay.
+/// since the Unix epoch) are cleared; later ones stay. `resolve` holds even when the server
+/// changed since the question (`Ending::holds_choice`).
 pub(crate) fn pull_for_answer(
     s: &Session,
     game: &Game,
@@ -201,34 +216,27 @@ pub(crate) fn pull_for_answer(
     )
 }
 
-/// Run `pull_for_answer` while the caller holds the game's lock.
-pub(crate) fn pull_for_answer_unlocked(
-    s: &Session,
-    game: &Game,
-    store: &LocalStore,
-    resolve: Option<Resolve>,
-    anyway: bool,
-    asked: u64,
-) -> Result<SyncReport> {
-    sync_unlocked(
-        s,
-        game,
-        store,
-        resolve,
-        Intent::Launch,
-        anyway,
-        Ending::Answered { asked },
-    )
-}
-
 /// How an exit-side sync ends the play session: a quit clears the mark and the session start,
-/// a checkpoint keeps both. A launch ignores it, except a late answer's (`pull_for_answer`),
-/// which starts no game.
+/// a checkpoint keeps both. A launch ignores it, except one that carries the answer to a pending
+/// choice: `Chosen` before the game starts (`pull_chosen`), `Answered` when it is late and
+/// starts no game (`pull_for_answer`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Ending {
+pub(crate) enum Ending {
     Quit,
     Checkpoint,
+    Chosen,
     Answered { asked: u64 },
+}
+
+impl Ending {
+    /// Whether `resolve` is the player's answer to a pending choice. The server can change
+    /// between the question and the answer (a cloud that was down is back and the merge gave the
+    /// other device's save a higher revision), and the table then finds a plain pull or push
+    /// that would do the opposite of the answer (#852). Any other `resolve` only settles a
+    /// conflict the table finds, so a script that always passes one never drops a newer save.
+    fn holds_choice(self) -> bool {
+        matches!(self, Ending::Chosen | Ending::Answered { .. })
+    }
 }
 
 // The mark (M11) is read and written by `pull`, and cleared by `push`; the session start (M14)
@@ -325,6 +333,23 @@ fn sync_unlocked(
         &folder,
         &view,
     );
+    let mut resolve = resolve;
+    if ending.holds_choice() {
+        match (resolve, decision) {
+            (Some(Resolve::KeepLocal), Decision::Pull) => {
+                decision = Decision::Conflict;
+                // Nothing here to keep (a folder that is not mounted): ask again rather than
+                // take the server's saves or publish a deletion.
+                if !has_local {
+                    resolve = None;
+                }
+            }
+            (Some(Resolve::KeepServer), Decision::Push) if state.is_some() => {
+                decision = Decision::Conflict;
+            }
+            _ => {}
+        }
+    }
     if decision == Decision::Conflict {
         match resolve {
             Some(Resolve::KeepServer) => {
