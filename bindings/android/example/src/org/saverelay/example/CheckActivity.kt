@@ -67,11 +67,16 @@ class CheckActivity : Activity() {
     }
 
     private fun dispatch(intent: Intent?) {
-        // An intent without a check starts nothing: SignInReturn's forwarded link is one.
         if (intent?.data != null && intent.data?.scheme == RETURN_SCHEME) {
             Log.i("SaveRelayCheck", "RETURN signIn the browser's link reached the app")
         }
-        val check = intent?.getStringExtra("check") ?: return
+        // An intent without a check runs nothing: SignInReturn's forwarded link is one. With no
+        // sign-in, download or check left to wait for, no blank screen stays either.
+        val check = intent?.getStringExtra("check")
+        if (check == null) {
+            finishIfIdle()
+            return
+        }
         val extras = extrasFrom(intent)
         if (check == "gameFilesDownloadJob") {
             startDownloadJob(extras)

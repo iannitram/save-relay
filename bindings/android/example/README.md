@@ -61,7 +61,7 @@ adb shell am start -n org.saverelay.example/.CheckActivity --es check setup \
 adb shell run-as org.saverelay.example cat files/results/setup.json
 ```
 
-On the PC, use the CLI from the same release, with a separate configuration so your own setup is not touched (Linux shown; on another system use a user account with no save-relay setup). The password is read from standard input:
+On the PC, use the CLI from the same release, with a separate configuration (Linux shown; on another system use a PC user account with no save-relay setup). The two variables separate only save-relay's configuration and data folders, **not the sign-in**: that goes to the system's credential store, here under `USER@localhost:8080`. Pick a `USER` that no setup of your own on this PC uses at that address, because `setup` replaces that entry and `sign-out` deletes it. The password is read from standard input:
 
 ```sh
 export XDG_CONFIG_HOME="$PWD/pc-config" XDG_DATA_HOME="$PWD/pc-data"
@@ -107,6 +107,18 @@ sha256sum pc-saves/check.txt
 
 The device's envelope says `pushed`, the PC's says `pulled`, and the two hashes are the same. A `conflict`, a `held` or `"ok":false` is not a passing round trip.
 
+## Where the secret is kept
+
+Run this after the last check and before you clean up. It names the files in the app's private folder that hold the app password, and prints no password (run it in the PC shell of [Set up](#set-up), which has `APP_PASSWORD`):
+
+```sh
+adb shell run-as org.saverelay.example grep -rlF -e "$APP_PASSWORD" files
+```
+
+The only line must be `files/save-relay-credentials`, the file of the harness's credential callback. Any other file (the configuration, the data folder, a result) means the password leaked there. No line at all means the check did not work: that file percent-encodes its values, so use an app password made by Nextcloud (letters, digits and dashes), not one with other characters.
+
+Never post the contents of `files/save-relay-credentials`.
+
 ## Evidence
 
 Post on #389, with account names, addresses and passwords removed:
@@ -115,6 +127,7 @@ Post on #389, with account names, addresses and passwords removed:
 - the device and its Android version;
 - the `setup`, device `pull` and `push` envelopes, and the PC's `push` and `pull` envelopes;
 - all four hashes;
+- the output of [Where the secret is kept](#where-the-secret-is-kept);
 - that the server was a test server over `http://` through `adb reverse`.
 
 Afterwards: `save-relay sign-out` on the PC (in the same shell), `adb uninstall org.saverelay.example`, `adb reverse --remove tcp:8080`, and delete the app password.
@@ -122,6 +135,8 @@ Afterwards: `save-relay sign-out` on the PC (in the same shell), `adb uninstall 
 ## Dropbox and Google Drive sign-in
 
 The steps for #388, on top of the build and install above; the owner signs in. `https://` is fine here: these services need only methods `HttpURLConnection` can send.
+
+**Use a throwaway Dropbox or Google account**, on the device and on the PC. On the PC, `XDG_CONFIG_HOME` and `XDG_DATA_HOME` do not separate the sign-in: the system's credential store keeps one per service and account for the whole PC user. If you already use save-relay there with the same account, the test `setup` replaces your real sign-in, and the closing `sign-out` revokes and deletes it. A PC user account with no save-relay setup avoids the replaced entry, but not the revocation: revoking at the service can also end that account's save-relay sign-ins on other devices.
 
 **Google Drive needs the `.aar` of a tagged release**: only that build carries the Google client secrets. Do one service at a time, and start each from an empty app:
 
@@ -152,12 +167,25 @@ The result is `accountStatus()` with `"configured":true`. To give up on a waitin
 adb shell am start -n org.saverelay.example/.CheckActivity --es check signInCancel
 ```
 
-Then the round trip, both ways, with the PC set up on the same service, account and root. Work in a new, empty folder on the PC for each service, export `XDG_CONFIG_HOME` and `XDG_DATA_HOME` there as under [Set up](#set-up), and delete a `save-relay-android-check` folder that an earlier run left on the service:
+Then the round trip, both ways, with the PC set up on the same service, throwaway account and root. Work in a new, empty folder on the PC for each service, export `XDG_CONFIG_HOME` and `XDG_DATA_HOME` there as under [Set up](#set-up), and delete a `save-relay-android-check` folder that an earlier run left on the service:
 
 ```sh
 save-relay setup --service dropbox --root save-relay-android-check
 ```
 
-(or `--service gdrive`). Run [PC to Android](#pc-to-android) and [Android to PC](#android-to-pc) as written, with the same `pull` and `push` checks and hashes. Run `save-relay sign-out` on the PC only after the device's last check: signing out asks the service to revoke the sign-in, which can end the device's too.
+(or `--service gdrive`). Run [PC to Android](#pc-to-android) and [Android to PC](#android-to-pc) as written, with the same `pull` and `push` checks and hashes.
 
-Post on #388, for each service: the release tag, the device and Android version; how the redirect arrived (the `LOOPBACK` and `RETURN` lines, and whether the button was needed); whether Google accepted the desktop client from the device (a refusal is an owner step in the Google console); the consent screen's wording; the envelopes without account details; and the hashes in both directions.
+After the last sync, name the files that hold the device's refresh token. The script runs on the device and prints file names only; it searches for the end of the token, after any percent-encoded character:
+
+```sh
+adb shell run-as org.saverelay.example sh <<'SH'
+token=$(sed -n -e '/^dropbox%3A/!{/^gdrive%3A/!d;}' -e 's/^[^=]*=//' -e 's/.*%[0-9A-F][0-9A-F]//' -e p files/save-relay-credentials)
+grep -rlF -e "$token" files
+SH
+```
+
+The only line must be `files/save-relay-credentials`. A list of every file means no token was found, so the check did not work.
+
+Run `save-relay sign-out` on the PC only after the device's last check: signing out asks the service to revoke the sign-in, which can end the device's too.
+
+Post on #388, for each service: the release tag, the device and Android version; how the redirect arrived (the `LOOPBACK` and `RETURN` lines, and whether the button was needed); whether Google accepted the desktop client from the device (a refusal is an owner step in the Google console); the consent screen's wording; the envelopes without account details; the hashes in both directions; and the names of the files that hold the token (never the credential file's contents).

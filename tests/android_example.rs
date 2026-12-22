@@ -325,6 +325,32 @@ fn the_readme_builds_with_the_variables_the_script_reads() {
     );
 }
 
+/// #388, #389: the credential store is not separated by the XDG folders, so the sign-in steps ask
+/// for a throwaway account; and both device runs show which files hold the secret.
+#[test]
+fn the_readme_protects_real_sign_ins_and_checks_where_the_secret_is() {
+    let readme = read(README);
+    let (nextcloud, sign_in) = readme
+        .split_once("## Dropbox and Google Drive sign-in")
+        .expect("the README has the sign-in section");
+    assert!(!readme.contains("your own setup is not touched"));
+    assert!(nextcloud.contains("**not the sign-in**"));
+    let warning = sign_in
+        .find("**Use a throwaway Dropbox or Google account**")
+        .expect("the sign-in steps ask for a throwaway account");
+    let first_step = sign_in.find("```sh").expect("the sign-in steps");
+    assert!(warning < first_step, "the warning comes before the steps");
+    for section in [nextcloud, sign_in] {
+        assert!(
+            section.contains("grep -rlF"),
+            "no check of where the secret is"
+        );
+        assert!(section.contains("only line must be `files/save-relay-credentials`"));
+    }
+    let credentials = r#"FileCredentialStore(File(files, "save-relay-credentials"))"#;
+    assert!(read(ACTIVITY).contains(credentials));
+}
+
 const SIGN_IN_RETURN: &str = "bindings/android/example/src/org/saverelay/example/SignInReturn.kt";
 
 /// #388: the two sign-in checks are in `CHECKS`, the `list` envelope and the docs.
@@ -383,10 +409,19 @@ fn only_sign_in_return_can_be_opened_from_a_browser() {
     for word in ["putExtra", "getStringExtra", "putExtras", "Log."] {
         assert!(!forward.contains(word), "SignInReturn uses {word}");
     }
-    assert!(
-        read(ACTIVITY).contains(r#"intent?.getStringExtra("check") ?: return"#),
-        "an intent without a check extra must start nothing"
+    let activity = read(ACTIVITY);
+    let dispatch = declaration(&activity, "private fun dispatch", "\n    }\n");
+    let no_check = declaration(dispatch, "if (check == null) {", "\n        }\n");
+    let steps: Vec<&str> = no_check.lines().skip(1).map(str::trim).collect();
+    assert_eq!(
+        steps,
+        ["finishIfIdle()", "return"],
+        "an intent without a check extra starts nothing and leaves no blank activity"
     );
+    let idle = declaration(&activity, "private fun finishIfIdle", "\n    }\n");
+    for waiting in ["inFlight", "downloadJobActive", "signInActive"] {
+        assert!(idle.contains(waiting), "finishIfIdle ignores {waiting}");
+    }
     assert!(read(BUILD).contains("SignInReturn.kt"), "build.sh");
 }
 

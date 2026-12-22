@@ -393,4 +393,4 @@ Each check returns the library's own JSON envelope and writes it to `<filesDir>/
 - `signInCancel`: stops a waiting `signIn`, which then writes its own result.
 - `list`: names the checks, as `{"ok":true,"command":"list","data":{"checks":[...]}}`.
 
-An unknown check answers `{"ok":false,"error":{"code":"usage",...}}`. A missing required extra answers `usage` naming the extra, never its value. The extra `arg` is reserved and ignored. No secret is written to a result or a log line.
+A start without `check` runs nothing, writes no result, and closes the activity unless a check, a sign-in or a download is still waiting. An unknown check answers `{"ok":false,"error":{"code":"usage",...}}`. A missing required extra answers `usage` naming the extra, never its value. The extra `arg` is reserved and ignored. No secret is written to a result or a log line.
