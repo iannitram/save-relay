@@ -71,7 +71,7 @@ Drive v3 has no conditional upload (no `If-Match`), so "a push never replaces sa
 4. uploads the new content with a fresh claim id;
 5. reads the metadata again: version and claim must be the ones just written (`check_written`), else `Server("state changed during the write")`.
 
-Claim files are kept for a day, so an id is never free again while a slow machine may still hold an etag that names it.
+Claim files are kept for a day, so an id is never free again while a slow machine may still hold an etag that names it. A later write removes older ones after its own write is confirmed; that cleanup is best effort and its failure does not fail the write (#860).
 
 The version `V` here is the file's revision tag, `DriveFile::etag_version`: the first 64 bits of SHA-256 of Drive's `headRevisionId`, which changes only when content is uploaded. Drive's own `version` counter also moves by itself right after an upload (background indexing, #844), so it is used only for an answer without `headRevisionId`.
 

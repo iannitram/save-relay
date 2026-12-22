@@ -1166,13 +1166,16 @@ impl Drive {
                         seen.etag_version(),
                         seen.claim.as_deref(),
                     )?;
-                    self.clean_claims(parent, now)?;
+                    // The write is confirmed: a failed cleanup is not its failure (#860).
+                    let _ = self.clean_claims(parent, now);
                     return Ok(guard::make_etag(written.etag_version(), &fresh));
                 }
             }
         }
     }
 
+    /// Delete day-old claim files off the active chain. Callers run it after a write and ignore
+    /// its error: what stays is removed by a later write.
     fn clean_claims(&self, parent: &str, now: Option<u64>) -> Result<()> {
         let Some(now) = now else {
             return Ok(());
@@ -1885,7 +1888,8 @@ impl Drive {
                 return Err(Error::Changed);
             }
         }
-        self.clean_claims(&parent.id, now)?;
+        // The content is stored: a failed cleanup is not the write's failure (#860).
+        let _ = self.clean_claims(&parent.id, now);
         Ok(guard::make_etag(written.etag_version(), &fresh))
     }
 }

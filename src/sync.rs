@@ -1115,7 +1115,9 @@ fn claim_body(remote: &dyn Remote, layout: &Layout, id: &str, name: &str) -> Opt
 /// Moves `entry` back from `set-aside/` into `history/` when `repair` moved it while this push
 /// was paused (S2). `repair` checks `state.json` after its move and moves the entry back itself
 /// when the state moved; this check covers the other order, a publish after that check. A move
-/// that finds the entry already back is not an error.
+/// that finds the entry already back is not an error. `state.json` is already published here, so
+/// an error is returned only when `history/` was listed without the entry and the move failed:
+/// a listing or move that fails with the entry's place unknown is not the push's failure (#860).
 fn restore_set_aside_entry(
     remote: &dyn Remote,
     layout: &Layout,
@@ -1123,18 +1125,19 @@ fn restore_set_aside_entry(
     revision: u64,
     entry: &str,
 ) -> Result<()> {
+    // `None`: the listing failed, so the move is tried without knowing.
     let present = match remote.list(&layout.history_dir(id)) {
-        Ok(children) => children.iter().any(|child| child.name == entry),
-        Err(Error::NotFound(_)) => false,
-        Err(error) => return Err(error),
+        Ok(children) => Some(children.iter().any(|child| child.name == entry)),
+        Err(Error::NotFound(_)) => Some(false),
+        Err(_) => None,
     };
-    if present {
+    if present == Some(true) {
         return Ok(());
     }
     let from = layout.set_aside_path(id, revision, entry);
     match remote.move_to(&from, &layout.entry_dir(id, entry)) {
-        Ok(()) | Err(Error::NotFound(_)) => Ok(()),
-        Err(error) => Err(error),
+        Err(error) if present.is_some() && !matches!(error, Error::NotFound(_)) => Err(error),
+        _ => Ok(()),
     }
 }
 
@@ -1922,6 +1925,10 @@ mod repair_tests {
         inner: MemoryRemote,
         state_reads: AtomicUsize,
         publish_at: Option<usize>,
+        /// Listing `history/` fails, as a dropped link would.
+        history_list_fails: bool,
+        /// Every move fails.
+        moves_fail: bool,
     }
 
     impl MarkedRemote {
@@ -1930,6 +1937,8 @@ mod repair_tests {
                 inner: MemoryRemote::new(),
                 state_reads: AtomicUsize::new(0),
                 publish_at: None,
+                history_list_fails: false,
+                moves_fail: false,
             }
         }
 
@@ -1998,6 +2007,9 @@ mod repair_tests {
 
     impl Remote for MarkedRemote {
         fn list(&self, p: &str) -> Result<Vec<RemoteEntry>> {
+            if self.history_list_fails && p == "root/game/history" {
+                return Err(Error::Unreachable("cut".into()));
+            }
             self.inner.list(p)
         }
         fn get(&self, p: &str) -> Result<(Vec<u8>, String)> {
@@ -2019,6 +2031,9 @@ mod repair_tests {
             self.inner.copy(a, b)
         }
         fn move_to(&self, a: &str, b: &str) -> Result<()> {
+            if self.moves_fail {
+                return Err(Error::Unreachable("cut".into()));
+            }
             self.inner.move_to(a, b)
         }
         fn delete(&self, p: &str) -> Result<()> {
@@ -2137,6 +2152,57 @@ mod repair_tests {
             .is_ok());
         assert!(remote.inner.get(&set_aside_path()).is_err());
         assert!(remote.inner.get("root/game/rev/2").is_ok());
+    }
+
+    /// Publishes revision 2 naming `TAKEN`, as a push whose entry is (or was) in `history/`.
+    fn publish_taken(remote: &MarkedRemote) -> Result<()> {
+        let next = ServerState {
+            format: FORMAT,
+            game: "game".into(),
+            revision: 2,
+            device: "device".into(),
+            time: "2026-11-02T19:51:00Z".into(),
+            entry: TAKEN.into(),
+            files: vec![],
+        };
+        let (_, pre, _) = read_server(&session(remote), "game").unwrap();
+        remote.inner.delete("root/game/rev/2").unwrap();
+        write_state(&session(remote), None, "game", 2, TAKEN, &next, &pre)
+    }
+
+    /// #860: the check for a set-aside entry runs after `state.json` is published, so a
+    /// failure to list `history/` there is not the push's failure.
+    #[test]
+    fn a_listing_failure_after_publish_does_not_fail_the_write() {
+        let mut remote = MarkedRemote::new();
+        remote.seed(true);
+        remote.history_list_fails = true;
+        assert_eq!(publish_taken(&remote), Ok(()));
+    }
+
+    #[test]
+    fn a_set_aside_entry_is_moved_back_even_when_history_cannot_be_listed() {
+        let mut remote = MarkedRemote::new();
+        remote.seed(true);
+        remote.inner.mkcol("root/game/set-aside").unwrap();
+        remote
+            .inner
+            .move_to(&format!("root/game/history/{TAKEN}"), &set_aside_path())
+            .unwrap();
+        remote.history_list_fails = true;
+        assert_eq!(publish_taken(&remote), Ok(()));
+        assert!(remote
+            .inner
+            .get(&format!("root/game/history/{TAKEN}/{}", transfer::RECORD))
+            .is_ok());
+    }
+
+    #[test]
+    fn an_entry_known_to_be_missing_that_cannot_be_moved_back_fails_the_write() {
+        let mut remote = MarkedRemote::new();
+        remote.seed(false);
+        remote.moves_fail = true;
+        assert!(matches!(publish_taken(&remote), Err(Error::Unreachable(_))));
     }
 
     #[test]

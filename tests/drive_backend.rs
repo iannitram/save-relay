@@ -1275,3 +1275,40 @@ fn real_content_change_without_claim_change_is_still_detected() {
         Err(Error::Changed)
     );
 }
+
+/// #860: the old claim files are removed after the write is confirmed, so a failure there
+/// (here: another machine removed the same file first) is not the write's failure.
+#[test]
+fn a_claim_cleanup_failure_does_not_fail_a_published_write() {
+    for guarded in [true, false] {
+        let fake = fake();
+        let r = drive(&fake);
+        let old = r.put("state.json", b"one", ANY).unwrap();
+        // An abandoned claim, not on the active chain, over a day old.
+        raw_file(
+            &fake,
+            json!({"id": "stale-claim", "name": ".claim-stale-claim", "parents": ["root"]}),
+        );
+        advance(&fake, 86_401);
+        let weak = Arc::downgrade(&fake);
+        let done = Cell::new(false);
+        fake.set_hook(Some(Box::new(move |request| {
+            if request.method == "DELETE"
+                && request.url.contains("stale-claim")
+                && !done.replace(true)
+            {
+                let fake = weak.upgrade().unwrap();
+                raw(&fake, "DELETE", "files/stale-claim", json!({}));
+            }
+        })));
+        let pre = if guarded {
+            Precondition::Match(old)
+        } else {
+            Precondition::Any
+        };
+        let etag = r.put("state.json", b"two", &pre);
+        fake.set_hook(None);
+        let etag = etag.unwrap_or_else(|error| panic!("guarded {guarded}: {error}"));
+        assert_eq!(r.get("state.json").unwrap(), (b"two".to_vec(), etag));
+    }
+}
