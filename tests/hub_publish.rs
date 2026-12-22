@@ -1132,6 +1132,73 @@ mod hub_host_tests {
     }
 
     #[test]
+    fn every_window_of_one_run_gives_new_attempt_ids_and_an_old_answer_reaches_no_later_attempt() {
+        let folders = Folders::new();
+        let host_store = Arc::new(MemoryStore::new());
+        let host = HubHost::start(
+            vec![TcpListener::bind("127.0.0.1:0").unwrap()],
+            HostConfig {
+                app_id: APP.into(),
+                name: "hub".into(),
+                targets: vec![HostOs::Linux],
+                hub_dir: folders.path("hub"),
+                store: Arc::clone(&host_store) as _,
+                files: None,
+                pair: true,
+                announce: false,
+                on_request: None,
+            },
+        )
+        .unwrap();
+
+        // One attempt per window: a success spends it, so the next device gets a new window.
+        let mut ids = Vec::new();
+        for device in ["phone", "tablet", "handheld"] {
+            let client_dir = folders.path(device);
+            let client_store = MemoryStore::new();
+            thread::scope(|s| {
+                let attempt = s.spawn(|| {
+                    let peers = HubPeers {
+                        hub_dir: &client_dir,
+                        store: &client_store,
+                        app: APP,
+                    };
+                    pair_hub(
+                        host.address(),
+                        &RouteWire::for_app(APP),
+                        &PairWire::for_app(APP),
+                        device,
+                        HostOs::Linux,
+                        "hub",
+                        &peers,
+                        |_| Ok(true),
+                    )
+                });
+                let waiting = host
+                    .wait_for_pairing(Duration::from_secs(10))
+                    .expect("no device waited on the hub");
+                for old in &ids {
+                    assert!(
+                        !host.answer_pairing(*old, true),
+                        "an earlier attempt's answer reached {device}"
+                    );
+                }
+                assert!(!ids.contains(&waiting.id), "ids repeat: {ids:?}");
+                ids.push(waiting.id);
+                assert!(host.answer_pairing(waiting.id, true));
+                attempt.join().unwrap().unwrap();
+            });
+        }
+        assert_eq!(
+            read_peers(&folders.path("hub").join(APP), &*host_store, APP)
+                .unwrap()
+                .len(),
+            3
+        );
+        host.stop();
+    }
+
+    #[test]
     fn the_33rd_concurrent_connection_is_accepted_and_closed_without_an_answer() {
         let folders = Folders::new();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
