@@ -52,8 +52,9 @@ pub trait Stream: Read + Write {
 }
 
 /// The longest a single read or write may stall before the peer counts as gone. Five minutes,
-/// not less: the receiving side hashes a whole build after its last chunk and the sending side
-/// waits through that, so a shorter limit would fail large builds on slow disks.
+/// not less: a device hashes what it already has before it sends its have-list, and a shorter
+/// limit would cut more pulls of large builds on slow disks there (`files::pull_hub` then has to
+/// connect again).
 pub const IO_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// One deadline for a message an unauthenticated peer sends, however many reads it takes: a

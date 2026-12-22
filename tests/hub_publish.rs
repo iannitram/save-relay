@@ -669,6 +669,7 @@ mod hub_host_tests {
     use save_relay::creds::MemoryStore;
     use save_relay::error::{Error, PairFailure};
     use save_relay::hub::channel::{handshake_peer, ChannelWire};
+    use save_relay::hub::files::{pull_hub, serve_files, FilesWire, PullOptions};
     use save_relay::hub::host::{
         FilesHandler, HostConfig, HubHost, RequestHook, RequestRecord, MAX_CONNECTIONS,
         MAX_CONNECTIONS_PER_ADDRESS,
@@ -681,7 +682,7 @@ mod hub_host_tests {
     use save_relay::hub::stream::Stream;
     use std::io::{self, Read, Write};
     use std::net::{SocketAddr, TcpListener, TcpStream};
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
@@ -1391,6 +1392,129 @@ mod hub_host_tests {
         let mut again = TcpStream::connect(host.address()).unwrap();
         wait_for_active(&host, 1);
         assert!(!closed_by_hub(&mut again));
+        host.stop();
+    }
+
+    /// A hub stream whose transfer timeout is 300 ms instead of five minutes.
+    struct ShortTransfer<'a>(&'a mut dyn Stream);
+
+    impl Read for ShortTransfer<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+
+    impl Write for ShortTransfer<'_> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.flush()
+        }
+    }
+
+    impl Stream for ShortTransfer<'_> {
+        fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+            self.0.set_read_timeout(timeout)
+        }
+        fn read_timeout(&self) -> io::Result<Option<Duration>> {
+            self.0.read_timeout()
+        }
+        fn configure_transfer(&mut self) -> io::Result<()> {
+            self.0.set_read_timeout(Some(Duration::from_millis(300)))
+        }
+    }
+
+    #[test]
+    fn a_device_slow_to_hash_past_the_hubs_timeout_still_finishes_its_pull() {
+        let folders = Folders::new();
+        let install = install_folder(&folders, "install", 200_000, 7);
+        let hub_dir = folders.path("hub");
+        publish(&hub_dir, APP, HostOs::Linux, &install, None).unwrap();
+        let serve: FilesHandler = {
+            let hub_dir = hub_dir.clone();
+            Arc::new(move |stream, peer, target| {
+                let wire = FilesWire::for_app(APP);
+                serve_files(
+                    &mut ShortTransfer(stream),
+                    &wire,
+                    peer,
+                    &hub_dir,
+                    APP,
+                    target,
+                )
+            })
+        };
+        let host = HubHost::start(
+            vec![TcpListener::bind("127.0.0.1:0").unwrap()],
+            HostConfig {
+                app_id: APP.into(),
+                name: "hub".into(),
+                targets: vec![HostOs::Linux],
+                hub_dir,
+                store: Arc::new(MemoryStore::new()),
+                files: Some(serve),
+                pair: true,
+                announce: false,
+                on_request: None,
+            },
+        )
+        .unwrap();
+        let client_dir = folders.path("client");
+        let client_store = MemoryStore::new();
+        pair_attempt(
+            &host,
+            host.address(),
+            &client_dir,
+            &client_store,
+            "phone",
+            HostOs::Linux,
+            true,
+        )
+        .0
+        .unwrap();
+
+        // The device's work between the manifest and the have-list, slower than the hub waits.
+        let slow = Arc::new(AtomicUsize::new(0));
+        let cancel = AtomicBool::new(false);
+        let mut seen = Vec::new();
+        let mut progress = |done, total| seen.push((done, total));
+        let mut options = PullOptions::new(&cancel, &mut progress);
+        options.engine.free_space = Some(Arc::new({
+            let slow = Arc::clone(&slow);
+            move || {
+                if slow.fetch_add(1, Ordering::SeqCst) == 0 {
+                    thread::sleep(Duration::from_millis(1200));
+                }
+                None
+            }
+        }));
+        let (_, outcome) = pull_hub(
+            host.address(),
+            &RouteWire::for_app(APP),
+            &FilesWire::for_app(APP),
+            "phone",
+            HostOs::Linux,
+            Some("hub"),
+            &HubPeers {
+                hub_dir: &client_dir,
+                store: &client_store,
+                app: APP,
+            },
+            &folders.path("dest"),
+            &folders.path("state"),
+            &mut options,
+        )
+        .unwrap();
+        assert!(outcome.is_complete());
+        assert_eq!(
+            fs::read(folders.path("dest").join("lib/big.bin")).unwrap(),
+            vec![7u8; 200_000]
+        );
+        assert!(
+            seen.windows(2).all(|pair| pair[0].0 <= pair[1].0),
+            "{seen:?}"
+        );
         host.stop();
     }
 
