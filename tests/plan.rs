@@ -35,12 +35,22 @@ fn last(revision: u64, files: SaveSet) -> LastSynced {
         revision,
         time: "2026-10-31T19:51:00Z".into(),
         saves_folder: None,
+        entry: None,
         files: files.files,
     }
 }
 
+/// The entry name the server's revision `revision` holds in these tables.
+fn entry_of(revision: u64) -> String {
+    format!("entry-{revision}")
+}
+
 fn at(revision: u64, files: SaveSet) -> ServerView {
-    ServerView::At { revision, files }
+    ServerView::At {
+        revision,
+        entry: entry_of(revision),
+        files,
+    }
 }
 
 fn both(local: &SaveSet, last: Option<&LastSynced>, server: &ServerView) -> (Decision, Decision) {
@@ -178,4 +188,43 @@ fn both_changed_differently_is_conflict() {
     let l = last(5, v1());
     let other = set(&[("s/0.sav", H1, 100), ("s/1.sav", H1, 100)]);
     assert_eq!(both(&v2(), Some(&l), &at(6, other)), (Conflict, Conflict));
+}
+
+fn synced(revision: u64, entry: &str, files: SaveSet) -> LastSynced {
+    LastSynced {
+        entry: Some(entry.into()),
+        ..last(revision, files)
+    }
+}
+
+#[test]
+fn another_entry_under_the_same_revision_number_is_not_taken_unasked() {
+    // #852: each cloud counts on its own, so two revisions 2 are two different saves.
+    let l = synced(2, "mine", v1());
+    assert_eq!(both(&v1(), Some(&l), &at(2, v2())), (Conflict, Noop));
+    assert_eq!(both(&v2(), Some(&l), &at(2, v2())), (Adopt, Adopt));
+    let edited = set(&[("s/0.sav", H1, 100), ("s/1.sav", H2, 1)]);
+    assert_eq!(both(&edited, Some(&l), &at(2, v2())), (Conflict, Conflict));
+    assert_eq!(
+        both(&SaveSet::default(), Some(&l), &at(2, v2())),
+        (Pull, Pull)
+    );
+}
+
+#[test]
+fn the_same_entry_under_a_new_revision_number_is_not_a_server_change() {
+    // A two-cloud merge renumbers an entry this machine already has (#852).
+    let l = synced(2, &entry_of(3), v1());
+    assert_eq!(both(&v1(), Some(&l), &at(3, v1())), (Adopt, Adopt));
+    assert_eq!(both(&v2(), Some(&l), &at(3, v1())), (Push, Push));
+    let l = synced(2, &entry_of(2), v1());
+    assert_eq!(both(&v1(), Some(&l), &at(2, v1())), (Noop, Noop));
+}
+
+#[test]
+fn a_newer_entry_is_still_pulled_and_an_old_record_compares_revisions() {
+    let l = synced(2, "mine", v1());
+    assert_eq!(both(&v1(), Some(&l), &at(3, v2())), (Pull, Noop));
+    let old = last(2, v1());
+    assert_eq!(both(&v1(), Some(&old), &at(2, v2())), (Noop, Noop));
 }

@@ -230,3 +230,64 @@ fn clouds_that_diverged_while_apart_settle_on_the_newer_save_and_the_pull_gets_i
     assert_eq!(history_of(&a).len(), 2);
     assert_eq!(history_of(&b).len(), 2);
 }
+
+/// #852: each cloud counts revisions on its own, so two machines that each reach only one cloud
+/// both make revision 2. Without the entry name the first machine took the other's save for its
+/// own, pulled nothing and pushed over it.
+#[test]
+fn the_same_revision_number_from_another_cloud_is_a_conflict_not_a_save_already_synced() {
+    let (a, b) = (MemoryRemote::new(), MemoryRemote::new());
+    let (one, two, lay, s) = (
+        Machine::new("device-one"),
+        Machine::new("device-two"),
+        layout(),
+        scratch(),
+    );
+    let p = pair(&a, &b);
+    one.write("base");
+    push_mirrored(&p, &ctx(&one, &lay, &s), None).unwrap();
+    pull_mirrored(&p, &ctx(&two, &lay, &s), None, true).unwrap();
+    b.set_reachable(false);
+    one.write("from-one");
+    push_mirrored(&p, &ctx(&one, &lay, &s), None).unwrap();
+    a.set_reachable(false);
+    b.set_reachable(true);
+    two.write("from-two");
+    push_mirrored(&p, &ctx(&two, &lay, &s), None).unwrap();
+    let theirs = state_of(&b).unwrap();
+    assert_eq!(theirs.revision, 2);
+
+    let out = pull_mirrored(&p, &ctx(&one, &lay, &s), None, true).unwrap();
+    assert_eq!(out.report.sync.action, Action::Conflict);
+    assert_eq!(one.saves(), "from-one");
+    one.write("from-one, more");
+    let out = push_mirrored(&p, &ctx(&one, &lay, &s), None).unwrap();
+    assert_eq!(out.report.sync.action, Action::Conflict);
+    assert_eq!(state_of(&b).unwrap(), theirs);
+}
+
+/// #852: a merge gives the entry a machine already has a new revision number, on both clouds.
+/// That is not a server change: the machine's next edit is a plain push.
+#[test]
+fn a_merge_that_keeps_this_machines_entry_raises_no_conflict() {
+    let (a, b) = (MemoryRemote::new(), MemoryRemote::new());
+    let (one, two, lay, s) = (
+        Machine::new("device-one"),
+        Machine::new("device-two"),
+        layout(),
+        scratch(),
+    );
+    two.write("older");
+    two.push_to(&b);
+    one.clock.set(two.clock.get() + 3_600);
+    one.write("newer");
+    one.push_to(&a);
+    let report = save_relay::mirror::reconcile::reconcile_game(&a, &b, &lay, GAME, &s).unwrap();
+    assert!(report.kept_loser.is_some());
+    assert_eq!(state_of(&a).unwrap().revision, 2);
+
+    one.write("newest");
+    let out = push_mirrored(&pair(&a, &b), &ctx(&one, &lay, &s), None).unwrap();
+    assert_eq!(out.report.sync.action, Action::Pushed);
+    assert_eq!(state_of(&a), state_of(&b));
+}

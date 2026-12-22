@@ -20,8 +20,12 @@ pub enum ServerView {
     Unreachable,
     /// No `state.json` yet: nothing was ever pushed for this game.
     Empty,
-    /// The current revision and its files.
-    At { revision: u64, files: SaveSet },
+    /// The current revision, the history entry it names, and its files.
+    At {
+        revision: u64,
+        entry: String,
+        files: SaveSet,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,7 +49,8 @@ pub enum Decision {
 }
 
 /// The table (`local changed` = `!local.same_content(&last.save_set())`;
-/// `server changed` = `revision != last.revision`):
+/// `server changed` = `entry != last.entry`, or `revision != last.revision` for an older record
+/// without an entry):
 ///
 /// | server | last synced | condition | Launch | Exit |
 /// |---|---|---|---|---|
@@ -56,13 +61,19 @@ pub enum Decision {
 /// | At | none | local empty | Pull | Pull |
 /// | At | none | otherwise | Conflict | Conflict |
 /// | At | some | local empty and server non-empty | Pull | Pull |
-/// | At | some | neither changed | Noop | Noop |
+/// | At | some | neither changed, same revision | Noop | Noop |
+/// | At | some | neither changed, the revision number moved | Adopt | Adopt |
 /// | At | some | only local changed | Push | Push |
+/// | At | some | only server changed, same revision number, other files | Conflict | Noop |
 /// | At | some | only server changed | Pull | Noop |
 /// | At | some | both changed, local same content as server | Adopt | Adopt |
 /// | At | some | both changed, otherwise | Conflict | Conflict |
 ///
 /// Rows are checked top to bottom; the first that fits wins.
+///
+/// A two-cloud merge gives an entry this machine already has a new revision number; that is not a
+/// server change. Another entry under the number this machine last synced is not a newer
+/// revision but a different one (each cloud counts on its own), so neither is taken unasked.
 pub fn decide(
     intent: Intent,
     local: &SaveSet,
@@ -78,7 +89,11 @@ pub fn decide(
                 Decision::Push
             }
         }
-        ServerView::At { revision, files } => match last {
+        ServerView::At {
+            revision,
+            entry,
+            files,
+        } => match last {
             None => {
                 if local.same_content(files) {
                     Decision::Adopt
@@ -96,11 +111,19 @@ pub fn decide(
                     return Decision::Pull;
                 }
                 let local_changed = !local.same_content(&last.save_set());
-                let server_changed = *revision != last.revision;
+                let same_revision = *revision == last.revision;
+                let server_changed = match &last.entry {
+                    Some(synced) => synced != entry,
+                    None => !same_revision,
+                };
                 match (local_changed, server_changed) {
-                    (false, false) => Decision::Noop,
+                    (false, false) if same_revision => Decision::Noop,
+                    (false, false) => Decision::Adopt,
                     (true, false) => Decision::Push,
                     (false, true) => match intent {
+                        Intent::Launch if same_revision && !local.same_content(files) => {
+                            Decision::Conflict
+                        }
                         Intent::Launch => Decision::Pull,
                         Intent::Exit => Decision::Noop,
                     },

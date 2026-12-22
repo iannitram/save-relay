@@ -169,7 +169,7 @@ On each machine, with no password or token in any of them:
 | `<config>/save-relay/config.json` | server (an address, or `gdrive` / `dropbox`), user, root, device |
 | `<config>/save-relay/settings.json` | device-local session preferences (`SessionSettings`: `ask_off` for first-start "Not now" and sync-off, #491) |
 | `<config>/save-relay/mirror.json` | present (X3, #711): the second cloud (`MirrorConfig`: service key and user; no secret) |
-| `<data>/save-relay/last/<game>.json` | revision and file list last synced |
+| `<data>/save-relay/last/<game>.json` | revision, the history entry it named (absent in older records) and file list last synced |
 | `<data>/save-relay/mirror-pending.json` | present (X7, #716): games whose second cloud is behind, caught up by the next run or `mirror sync` |
 | `<data>/save-relay/games/<game>.json` | manifest and saves folder last used |
 | `<data>/save-relay/session/<game>.json` | when the last pull ran (card playtime) |

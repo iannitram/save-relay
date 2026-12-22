@@ -104,6 +104,7 @@ impl Fixture {
                 revision,
                 time: stamp::rfc3339(NOW - 200),
                 saves_folder: None,
+                entry: None,
                 files,
             })
             .unwrap();

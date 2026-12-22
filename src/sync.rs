@@ -350,7 +350,8 @@ fn sync_unlocked(
                 data.action = Action::Adopted;
                 local
             };
-            record_sync(s, store, id, state.revision, &files, &game.saves_dir)?;
+            let at = (state.revision, state.entry.as_str());
+            record_sync(s, store, id, at, &files, &game.saves_dir)?;
             data.revision = Some(state.revision);
             let verb = if decision == Decision::Pull {
                 "Pulled"
@@ -404,7 +405,8 @@ fn sync_unlocked(
                 return Err(error);
             }
             server_entry = Some(entry.clone());
-            record_sync(s, store, id, revision, &local, &game.saves_dir)?;
+            let at = (revision, entry.as_str());
+            record_sync(s, store, id, at, &local, &game.saves_dir)?;
             prune_after_publish(s, id, data.backup.as_deref(), &entry, revision);
             data.action = Action::Pushed;
             data.revision = Some(revision);
@@ -966,6 +968,7 @@ fn server_view(state: Option<&ServerState>, reachable: bool) -> ServerView {
     match state {
         Some(state) => ServerView::At {
             revision: state.revision,
+            entry: state.entry.clone(),
             files: transfer::without_reserved(&state.save_set()),
         },
         None if reachable => ServerView::Empty,
@@ -1290,7 +1293,7 @@ fn record_sync(
     s: &Session,
     store: &LocalStore,
     game: &str,
-    revision: u64,
+    (revision, entry): (u64, &str),
     files: &SaveSet,
     saves_dir: &Path,
 ) -> Result<()> {
@@ -1300,6 +1303,7 @@ fn record_sync(
         revision,
         time: stamp::rfc3339(s.now),
         saves_folder: Some(canonical_saves_folder(saves_dir)),
+        entry: Some(entry.into()),
         files: files.files.clone(),
     })
 }
@@ -1812,7 +1816,8 @@ pub(crate) fn restore_unlocked(
     counts.downloaded = downloaded.downloaded;
     counts.deleted = downloaded.deleted;
     notes.extend(leftovers);
-    record_sync(s, store, id, revision, &wanted, &game.saves_dir)?;
+    let at = (revision, new_entry.as_str());
+    record_sync(s, store, id, at, &wanted, &game.saves_dir)?;
     prune_after_publish(s, id, backup.as_deref(), &new_entry, revision);
     let mut message = format!("Restored {entry} as revision {revision}.");
     for note in &notes {
