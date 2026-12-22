@@ -1778,7 +1778,23 @@ fn answer_command(game: &str, answer: Answer, cx: &Context) -> Result<Outcome> {
         Answer::PlayAnyway => (None, true),
         Answer::Wait => (None, false),
     };
-    let report = apply_answer(&config, &game_data, resolve, anyway, cx)?;
+    // A choice that cannot be applied stays as it was.
+    let report = apply_answer(&config, &game_data, resolve, anyway, cx).and_then(|report| {
+        match report.sync.action {
+            Action::Offline => Err(Error::Unreachable(format!(
+                "{} was not applied; the choice for {game} stays pending",
+                answer.key()
+            ))),
+            _ => Ok(report),
+        }
+    });
+    let report = match report {
+        Ok(report) => report,
+        Err(error) => {
+            cx.store.save_pending(&before)?;
+            return Err(error);
+        }
+    };
     let message = if let Some(pending) = wrap::choice_for(game, &report, cx.now) {
         cx.store.save_pending(&pending)?;
         format!(

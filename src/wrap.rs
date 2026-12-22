@@ -707,9 +707,16 @@ fn after_play(engine: &dyn Engine, store: &LocalStore, game: &str, now: u64) {
     }
 }
 
-/// A report that is not a choice clears any pending choice for `game` (it is settled); a
-/// report that is one is written, left pending, and named on standard error.
+/// A report that is not a choice clears any pending choice for `game` (it is settled; an
+/// offline one settles no conflict); a report that is one is written, left pending, and named on standard error.
 fn settle(store: &LocalStore, game: &str, report: &SyncReport, now: u64) {
+    // An unreachable server settles nothing: a conflict that was waiting still is.
+    if matches!(report.sync.action, Action::Offline | Action::Deferred)
+        && matches!(store.load_pending(game), Ok(Some(choice)) if choice.kind == ChoiceKind::Conflict)
+    {
+        clear_answer(store, game);
+        return;
+    }
     match choice_for(game, report, now) {
         Some(choice) => match store.save_pending(&choice) {
             Ok(()) => note(choice_line(game, &choice)),

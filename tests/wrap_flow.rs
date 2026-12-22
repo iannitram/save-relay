@@ -366,6 +366,26 @@ fn a_conflict_with_no_answer_plays_the_local_saves_and_resolves_nothing() {
     assert_eq!(fx.store.load_pending(GAME).unwrap(), None);
 }
 
+/// #858: a push that cannot reach the server settles nothing, so a waiting conflict stays.
+#[test]
+fn a_conflict_is_still_pending_after_an_offline_exit() {
+    let _serial = serial();
+    let fx = Fixture::new("offline-exit");
+    let fake = Fake::new(
+        vec![
+            Ok(conflict()),
+            Ok(report(Action::Offline, "Playing offline")),
+        ],
+        vec![Ok(report(Action::Deferred, "kept here"))],
+    );
+    let sleep = answer_then_tick(&fx.store, Answer::KeepServer);
+    let code = wrap::run(&fake, &fx.store, &child("child_exits_7"), clock, &sleep);
+    assert_eq!(code, 7);
+    let choice = fx.store.load_pending(GAME).unwrap().expect("still pending");
+    assert_eq!(choice.kind, ChoiceKind::Conflict);
+    assert_eq!(choice.answer, None);
+}
+
 #[test]
 fn a_held_game_played_anyway_pulls_past_the_mark() {
     let _serial = serial();

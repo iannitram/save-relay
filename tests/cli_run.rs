@@ -1453,3 +1453,27 @@ fn an_answer_after_a_killed_wrap_applies_itself() {
     );
     assert!(first.store.load_pending(GAME).unwrap().is_none());
 }
+
+/// #858: nothing can be applied offline, so the answer fails and the choice stays.
+#[test]
+fn a_late_answer_while_offline_fails_and_keeps_the_choice_pending() {
+    let remote = Arc::new(MemoryRemote::new());
+    let first = pushed_machine(&remote, "device-a");
+    remote.set_reachable(false);
+    for (choice, answer) in [
+        (waiting_conflict(), "keep-server"),
+        (waiting_conflict(), "keep-local"),
+        (waiting_held(), "play-anyway"),
+    ] {
+        first.store.save_pending(&choice).unwrap();
+        let (code, envelope) = first.json(&format!("answer {GAME} {answer}"), T0 + 90);
+        assert_eq!(code, 5, "{envelope}");
+        assert_eq!(envelope["ok"], false);
+        assert_eq!(envelope["command"], "answer");
+        assert_eq!(envelope["error"]["code"], "server_unreachable");
+        let (code, out) = first.run(&format!("answer {GAME} {answer}"), "", T0 + 95);
+        assert_eq!(code, 5, "{out}");
+        assert!(!out.contains("Applied"), "{out}");
+        assert_eq!(first.store.load_pending(GAME).unwrap(), Some(choice));
+    }
+}
