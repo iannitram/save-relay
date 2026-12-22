@@ -2,7 +2,9 @@
 //! inputs stay what `docs/android.md` says. Text only; no Android tool runs here.
 
 fn read(path: &str) -> String {
-    std::fs::read_to_string(path).unwrap_or_else(|error| panic!("{path}: {error}"))
+    std::fs::read_to_string(path)
+        .unwrap_or_else(|error| panic!("{path}: {error}"))
+        .replace("\r\n", "\n")
 }
 
 const MANIFEST: &str = "bindings/android/example/AndroidManifest.xml";

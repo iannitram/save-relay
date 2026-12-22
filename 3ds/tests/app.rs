@@ -1597,7 +1597,7 @@ impl Transport for Blip {
     fn send(&self, request: &Request) -> save_relay::Result<Response> {
         let failing = self
             .left
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
         if failing.is_ok() {
             return Err(save_relay::error::Error::Unreachable("blip".into()));
         }
