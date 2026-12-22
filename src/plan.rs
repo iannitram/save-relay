@@ -76,6 +76,10 @@ pub enum Decision {
 /// is not a newer revision: it is a different one (each cloud counts on its own), or the cloud
 /// that answers is behind while the other is down. It is not taken unasked (#852). A fork that
 /// counted past this machine's number cannot be told from a newer revision here.
+///
+/// That row is `Conflict` at launch only: at exit the same state is `Noop`. A caller that settles
+/// conflicts by a rule instead of asking (the 3DS console app, `threeds::tie`) has to settle this
+/// one from a pull with the local saves staged; a push will not see it.
 pub fn decide(
     intent: Intent,
     local: &SaveSet,
