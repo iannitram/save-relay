@@ -631,29 +631,38 @@ fn add_archive(
     Ok(())
 }
 
-/// Pull one title before play. A skip-listed title (or any id outside the 3DS contract) is
-/// `Error::Usage` before any archive is read, any staging folder is created or any remote request
-/// is sent. Otherwise the staging folder starts empty and `save_relay::sync::pull` runs; when the
-/// report's action is `Pulled`, every archive that will change is snapshotted in memory before the
-/// first write, the staged files are written into `title`'s archives (adding or replacing each
-/// file, deleting archive files absent from a pulled archive, leaving open extdata archives
-/// untouched when the pulled set carries no files for them, and committing each modified archive
-/// once). On any write, delete or commit error every archive is restored to its pre-pull snapshot
-/// with no further commit, the local sync records and newly written mark are rolled back, and the
-/// error is returned. Any other action touches no archive. The staging folder is removed before
-/// returning.
+/// Pull one title before play. `saved_at` is as for [`push_title`]. A skip-listed title (or any
+/// id outside the 3DS contract) is `Error::Usage` before any archive is read, any staging folder
+/// is created or any remote request is sent. Otherwise the console's own files are staged, so
+/// `save_relay::sync::pull` decides with them in view: progress not yet synced is uploaded, not
+/// replaced, and a change on both sides is settled by `threeds::tie::resolve_conflict` with the
+/// losing copy kept in history. An archive that cannot be read is an error. When the report's
+/// action is `Pulled`, every archive that will change is snapshotted in memory before the first
+/// write, the staged files are written into `title`'s archives (adding or replacing each file,
+/// deleting archive files absent from a pulled archive, leaving open extdata archives untouched
+/// when the pulled set carries no files for them, and committing each modified archive once). On
+/// any write, delete or commit error every archive is restored to its pre-pull snapshot with no
+/// further commit, the local sync records and newly written mark are rolled back, and the error is
+/// returned. Any other action touches no archive. The staging folder is removed before returning.
 pub fn pull_title(
     s: &Session,
     store: &LocalStore,
     title: &TitleArchives,
     staging: &Path,
+    saved_at: u64,
     anyway: bool,
 ) -> save_relay::Result<SyncReport> {
     check_title_allowed(title)?;
     let _guard = fresh_staging(staging)?;
+    stage_for_pull(title, staging, saved_at)?;
     let game = title_game(title, staging);
     let local_snap = LocalPullSnapshot::capture(store, &game.manifest.id)?;
-    let report = pull(s, &game, store, None, anyway)?;
+    let mut report = pull(s, &game, store, None, anyway)?;
+    if report.sync.action == Action::Conflict {
+        if let Some(resolve) = tie::resolve_conflict(&report.sync) {
+            report = pull(s, &game, store, Some(resolve), anyway)?;
+        }
+    }
     if report.sync.action == Action::Pulled {
         if let Err(err) = write_staged_to_archives(staging, title) {
             local_snap.restore();
@@ -697,8 +706,9 @@ pub fn push_title(
 
 /// Pull one title across both clouds (X22, #730): reconciles the two clouds best-effort, pulls
 /// from `p.primary` or falls back to `p.secondary` when the primary is unreachable
-/// (`Mirrored::served_by`), stages first, commits each modified archive once, and restores every
-/// archive, local sync record and newly placed mark on any write, delete or commit failure.
+/// (`Mirrored::served_by`). As [`pull_title`], it stages the console's files first and settles a
+/// conflict, commits each modified archive once, and restores every archive, local sync record and
+/// newly placed mark on any write, delete or commit failure.
 #[allow(clippy::too_many_arguments)]
 pub fn pull_title_mirrored(
     p: &Pair,
@@ -708,12 +718,14 @@ pub fn pull_title_mirrored(
     store: &LocalStore,
     title: &TitleArchives,
     staging: &Path,
+    saved_at: u64,
     anyway: bool,
 ) -> save_relay::Result<Mirrored> {
     check_title_allowed(title)?;
     let _staging_guard = fresh_staging(staging)?;
     let mirror_scratch = store.dirs().data.join("mirror-scratch");
     let _scratch_guard = fresh_staging(&mirror_scratch)?;
+    stage_for_pull(title, staging, saved_at)?;
     let game = title_game(title, staging);
     let local_snap = LocalPullSnapshot::capture(store, &game.manifest.id)?;
     let ctx = Ctx {
@@ -724,7 +736,15 @@ pub fn pull_title_mirrored(
         store,
         scratch: &mirror_scratch,
     };
-    let out = pull_mirrored(p, &ctx, None, anyway)?;
+    let mut out = pull_mirrored(p, &ctx, None, anyway)?;
+    if out.report.sync.action == Action::Conflict {
+        if let Some(resolve) = tie::resolve_conflict(&out.report.sync) {
+            out = pull_mirrored(p, &ctx, Some(resolve), anyway)?;
+        }
+    }
+    if let Some(backup) = out.report.sync.backup.as_deref() {
+        replicate_backup_entry(p, &ctx, out.served_by, backup, &mut out.pending);
+    }
     if out.report.sync.action == Action::Pulled {
         if let Err(err) = write_staged_to_archives(staging, title) {
             local_snap.restore();
@@ -1021,6 +1041,17 @@ fn stage_archives(title: &TitleArchives, staging: &Path, saved_at: u64) -> save_
     stage_one_archive(title.save, layout::Archive::SaveData, staging, modified)?;
     for &(id, archive) in &title.extdata {
         stage_one_archive(archive, layout::Archive::ExtData(id), staging, modified)?;
+    }
+    Ok(())
+}
+
+/// [`stage_archives`] for a pull. A console with no save data file holds no save to protect, and
+/// its extdata alone is not a set the engine accepts, so nothing of it is staged.
+fn stage_for_pull(title: &TitleArchives, staging: &Path, saved_at: u64) -> save_relay::Result<()> {
+    stage_archives(title, staging, saved_at)?;
+    let extdata = staging.join("extdata");
+    if !staging.join("savedata").exists() && extdata.exists() {
+        fs::remove_dir_all(&extdata).map_err(|e| Error::Io(e.to_string()))?;
     }
     Ok(())
 }

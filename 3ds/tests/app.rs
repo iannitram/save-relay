@@ -41,11 +41,12 @@ use save_relay_3ds::sync::{
     FileInfo, SaveArchive, TitleArchives,
 };
 use sha2::{Digest, Sha256};
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const TITLE_A: u64 = 0x0004_0000_e012_3400;
@@ -55,14 +56,17 @@ const TITLE_C: u64 = 0x0004_0000_e012_3600;
 const TITLE_BIG: u64 = 0x0004_0000_e012_3700;
 const T0: u64 = 1_793_476_260;
 
-static CLOCK_NOW: AtomicU64 = AtomicU64::new(T0);
+thread_local! {
+    /// Per thread: the tests run in parallel and each sets its own time.
+    static CLOCK_NOW: Cell<u64> = const { Cell::new(T0) };
+}
 
 fn test_clock() -> u64 {
-    CLOCK_NOW.load(Ordering::Relaxed)
+    CLOCK_NOW.get()
 }
 
 fn set_clock(t: u64) {
-    CLOCK_NOW.store(t, Ordering::Relaxed);
+    CLOCK_NOW.set(t);
 }
 
 struct Scratch(PathBuf);
@@ -548,7 +552,7 @@ fn push_from_other_device(
             device: device.into(),
             now: saved_at.saturating_sub(1),
         };
-        let _ = pull_title(&pull_sess, &store, &sync_archives, &staging, true).unwrap();
+        let _ = pull_title(&pull_sess, &store, &sync_archives, &staging, saved_at, true).unwrap();
     }
     let archives = TitleArchives {
         title: tid,
@@ -1532,4 +1536,120 @@ fn app_persists_rotated_refresh_tokens_for_dropbox_and_google_drive_even_on_api_
         app.render().bottom.text()
     );
     assert!(!rendered.contains(rotated_dbx) && !rendered.contains(rotated_drv));
+}
+
+/// An app signed in to Dropbox whose one title (`TITLE_B`) holds `v1` and has pushed it.
+fn synced_title_b(dir: &Scratch, transport: Arc<dyn Transport>) -> (App, FakeBackend) {
+    set_clock(T0);
+    let mut backend = FakeBackend::new(transport, new_fake_drive());
+    backend.console.set_files(
+        ArchiveKind::SaveData { title_id: TITLE_B },
+        btree(&[("main", b"v1")]),
+    );
+    backend.titles = vec![ConsoleTitleEntry {
+        title_id: TITLE_B,
+        name: "demo-quest".into(),
+        extdata_ids: vec![],
+        saved_at: T0,
+    }];
+    let mut app = App::new(AppPaths::under(dir.path()), test_config(), &mut backend);
+    press_checked(&mut app, PadButton::L, &mut backend, "settings");
+    press_checked(&mut app, PadButton::A, &mut backend, "start signin");
+    app.set_auth_code(SIGN_IN_CODE);
+    press_checked(&mut app, PadButton::A, &mut backend, "finish signin");
+    press_checked(&mut app, PadButton::R, &mut backend, "titles");
+    press_checked(&mut app, PadButton::A, &mut backend, "push v1");
+    assert_eq!(app.selected_title().unwrap().status, TitleStatus::InSync);
+    (app, backend)
+}
+
+fn title_b_main(backend: &FakeBackend) -> Vec<u8> {
+    backend
+        .console
+        .files(ArchiveKind::SaveData { title_id: TITLE_B })["main"]
+        .clone()
+}
+
+/// Every `savedata/main` the service's history holds for `TITLE_B`.
+fn history_mains(fake: &Arc<FakeDropbox>) -> Vec<Vec<u8>> {
+    let dbx = open_test_dropbox(fake);
+    let layout = Layout::new("save-relay").unwrap();
+    let id = TitleId::new(TITLE_B).unwrap().game_id();
+    dbx.list(&layout.history_dir(&id))
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| {
+            let dir = layout.entry_dir(&id, &e.name);
+            dbx.get(&format!("{dir}/savedata/main"))
+                .ok()
+                .map(|(bytes, _)| bytes)
+        })
+        .collect()
+}
+
+/// Fails the first `left` requests once armed.
+struct Blip {
+    inner: Arc<FakeDropbox>,
+    left: AtomicUsize,
+}
+
+impl Transport for Blip {
+    fn send(&self, request: &Request) -> save_relay::Result<Response> {
+        let failing = self
+            .left
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+        if failing.is_ok() {
+            return Err(save_relay::error::Error::Unreachable("blip".into()));
+        }
+        self.inner.send(request)
+    }
+}
+
+#[test]
+fn a_pull_never_replaces_unsynced_play_whichever_of_its_first_requests_fail() {
+    for other_device_pushed in [false, true] {
+        for failed in 0..=10 {
+            let case = format!("other_device_pushed={other_device_pushed} failed={failed}");
+            let dir = Scratch::new("blip");
+            let fake = Arc::new(FakeDropbox::new());
+            let blip = Arc::new(Blip {
+                inner: fake.clone(),
+                left: AtomicUsize::new(0),
+            });
+            let (mut app, mut backend) = synced_title_b(&dir, blip.clone());
+            if other_device_pushed {
+                push_from_other_device(
+                    &fake,
+                    dir.path(),
+                    "tablet",
+                    TITLE_B,
+                    "demo-quest",
+                    btree(&[("main", b"tablet save")]),
+                    None,
+                    T0 + 500,
+                    T0 + 501,
+                );
+            }
+            backend.console.set_files(
+                ArchiveKind::SaveData { title_id: TITLE_B },
+                btree(&[("main", b"unsynced play")]),
+            );
+            set_clock(T0 + 900);
+            blip.left.store(failed, Ordering::Relaxed);
+            press_checked(&mut app, PadButton::Y, &mut backend, "pull");
+            blip.left.store(0, Ordering::Relaxed);
+
+            let now = title_b_main(&backend);
+            if other_device_pushed {
+                assert!(
+                    now == b"unsynced play"
+                        || history_mains(&fake).contains(&b"unsynced play".to_vec()),
+                    "{case}: unsynced play is gone ({:?})",
+                    app.notice()
+                );
+            } else {
+                assert_eq!(now, b"unsynced play".to_vec(), "{case}: {:?}", app.notice());
+            }
+        }
+    }
 }

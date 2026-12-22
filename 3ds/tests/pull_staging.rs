@@ -186,6 +186,7 @@ fn pull(
         &w.store,
         &title,
         &w.staging,
+        T0,
         false,
     )
 }
@@ -319,6 +320,7 @@ fn a_skip_listed_title_is_refused_before_any_archive_is_read_or_any_request_made
         &w.store,
         &title,
         &w.staging,
+        T0,
         false,
     )
     .unwrap_err();
@@ -431,6 +433,7 @@ fn preexisting_archive_files_are_restored_byte_for_byte_when_write_or_commit_fai
                 &w.store,
                 &title,
                 &w.staging,
+                T0,
                 false,
             )
             .is_err(),
@@ -467,6 +470,7 @@ fn preexisting_archive_files_are_restored_byte_for_byte_when_write_or_commit_fai
         &w.store,
         &title,
         &w.staging,
+        T0,
         false,
     )
     .is_err());
@@ -602,6 +606,7 @@ fn primary_down_on_mirrored_pull_is_served_by_secondary() {
         &w.store,
         &title,
         &w.staging,
+        T0,
         false,
     )
     .unwrap();
@@ -637,6 +642,7 @@ fn primary_down_on_mirrored_pull_is_served_by_secondary() {
         &w.store,
         &offline_title,
         &w.staging,
+        T0,
         false,
     )
     .unwrap();
@@ -677,6 +683,7 @@ fn mirrored_pull_write_byte_sweep_and_commit_failure_leave_no_partial_save() {
                 &w.store,
                 &title,
                 &w.staging,
+                T0,
                 false,
             )
             .is_err(),
@@ -716,6 +723,7 @@ fn mirrored_pull_write_byte_sweep_and_commit_failure_leave_no_partial_save() {
         &w.store,
         &title,
         &w.staging,
+        T0,
         false,
     )
     .is_err());
@@ -744,6 +752,7 @@ fn mirrored_pull_write_byte_sweep_and_commit_failure_leave_no_partial_save() {
         &w.store,
         &title,
         &w.staging,
+        T0,
         false,
     )
     .unwrap();
@@ -758,4 +767,56 @@ fn mirrored_pull_write_byte_sweep_and_commit_failure_leave_no_partial_save() {
     nothing_staged_at(&w.staging, &w.root.join("second"));
 
     std::fs::remove_dir_all(&w.root).unwrap();
+}
+
+#[test]
+fn a_pull_over_play_not_yet_synced_uploads_it_and_replaces_nothing() {
+    let w = world("t12c-unsynced", 41);
+    let (save, extdata) = empty_archives(&w, None, false);
+    pull(&w, &save, &extdata, T0 + 10).unwrap();
+    save.write_file("main", b"unsynced play").unwrap();
+    let report = pull(&w, &save, &extdata, T0 + 20).unwrap();
+    assert_eq!(report.sync.action, Action::Pushed);
+    assert_eq!(save.inner.files()["main"], b"unsynced play".to_vec());
+}
+
+#[test]
+fn a_pull_onto_extdata_with_no_save_data_file_still_pulls() {
+    let w = world("t12c-extdata-only", 42);
+    let (save, extdata) = empty_archives(&w, None, false);
+    for (_, archive) in &extdata {
+        archive.write_file("made-by-the-system", b"x").unwrap();
+    }
+    let report = pull(&w, &save, &extdata, T0 + 10).unwrap();
+    assert_eq!(report.sync.action, Action::Pulled);
+}
+
+#[test]
+fn a_mirrored_pull_with_the_primary_down_keeps_play_not_yet_synced() {
+    let w = mirrored_world("x22-pull-unsynced", 73);
+    let pair = ConsoleCloud::Dropbox.pair(&w.dropbox, &w.drive);
+    let lay = Layout::new("save-relay").unwrap();
+    let (save, extdata) = empty_mirrored_archives(&w, None, false);
+    let title = TitleArchives {
+        title: w.save.title,
+        name: w.save.name.clone(),
+        save: &save,
+        extdata: extdata
+            .iter()
+            .map(|(id, a)| (*id, a as &dyn SaveArchive))
+            .collect(),
+    };
+    let run = |now| {
+        pull_title_mirrored(
+            &pair, &lay, "second", now, &w.store, &title, &w.staging, T0, false,
+        )
+        .unwrap()
+    };
+    assert_eq!(run(T0 + 10).report.sync.action, Action::Pulled);
+    save.write_file("main", b"unsynced play").unwrap();
+    w.dropbox_fake.set_reachable(false);
+    let out = run(T0 + 20);
+    assert_eq!(out.served_by, Which::Secondary);
+    assert_eq!(out.report.sync.action, Action::Pushed);
+    assert_eq!(save.inner.files()["main"], b"unsynced play".to_vec());
 }

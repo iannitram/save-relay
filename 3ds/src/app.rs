@@ -1842,14 +1842,6 @@ impl App {
             }
         }
 
-        let use_push_conflict_settler = if kind == SyncKind::Pull {
-            open.with_rotation(|| {
-                self.pull_needs_conflict_settler(backend.console(), &row, &game_id, &open, &layout)
-            })
-        } else {
-            true
-        };
-
         let target_label = if open.both().is_some() {
             "Dropbox + Google Drive"
         } else if open.dropbox.is_some() {
@@ -1909,7 +1901,7 @@ impl App {
                         observer: &shared_obs,
                     };
                     let pair = self.clouds.primary.pair(&c_dbx, &c_drv);
-                    if use_push_conflict_settler {
+                    if kind == SyncKind::Push {
                         push_title_mirrored(
                             &pair,
                             &layout,
@@ -1930,6 +1922,7 @@ impl App {
                             &self.store,
                             &title_archives,
                             &staging,
+                            row.saved_at,
                             false,
                         )
                         .map(|m| m.report)
@@ -1948,7 +1941,7 @@ impl App {
                         device: self.config.device.clone(),
                         now,
                     };
-                    if use_push_conflict_settler {
+                    if kind == SyncKind::Push {
                         push_title(
                             &session,
                             &self.store,
@@ -1957,7 +1950,14 @@ impl App {
                             row.saved_at,
                         )
                     } else {
-                        pull_title(&session, &self.store, &title_archives, &staging, false)
+                        pull_title(
+                            &session,
+                            &self.store,
+                            &title_archives,
+                            &staging,
+                            row.saved_at,
+                            false,
+                        )
                     }
                 }
                 (None, Some(drv)) => {
@@ -1973,7 +1973,7 @@ impl App {
                         device: self.config.device.clone(),
                         now,
                     };
-                    if use_push_conflict_settler {
+                    if kind == SyncKind::Push {
                         push_title(
                             &session,
                             &self.store,
@@ -1982,7 +1982,14 @@ impl App {
                             row.saved_at,
                         )
                     } else {
-                        pull_title(&session, &self.store, &title_archives, &staging, false)
+                        pull_title(
+                            &session,
+                            &self.store,
+                            &title_archives,
+                            &staging,
+                            row.saved_at,
+                            false,
+                        )
                     }
                 }
                 (None, None) => Err(Error::NotSetUp),
@@ -2006,30 +2013,6 @@ impl App {
                 self.refresh_titles(backend);
             }
         }
-    }
-
-    /// Check whether a requested pull faces local-newer or both-changed saves so the 3DS mtime conflict settler should run.
-    fn pull_needs_conflict_settler(
-        &self,
-        console: &dyn Console,
-        row: &TitleRow,
-        game_id: &str,
-        open: &OpenClouds,
-        layout: &Layout,
-    ) -> bool {
-        let Ok(local_set) = local_save_set(console, row.title_id, &row.extdata_ids, row.saved_at)
-        else {
-            return false;
-        };
-        if local_set.is_empty() {
-            return false;
-        }
-        let last = self.store.load_last(game_id).ok().flatten();
-        let (view, _) = read_clouds_server_view(open, self.clouds.primary, layout, game_id);
-        matches!(
-            plan::decide(Intent::Launch, &local_set, last.as_ref(), &view),
-            Decision::Conflict | Decision::Push
-        )
     }
 
     /// Record per-title push/pull timestamps and update `self.notice` from a completed `SyncReport`.

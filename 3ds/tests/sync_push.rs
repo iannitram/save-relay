@@ -215,6 +215,7 @@ fn two_changed_copies_newest_wins_and_a_tie_goes_to_the_service_with_the_loser_k
             &second.store,
             &archives(&second, &save),
             &second.staging,
+            T0,
             false,
         )
         .unwrap();
@@ -300,6 +301,7 @@ fn the_open_elsewhere_mark_is_written_on_pull_and_cleared_on_push() {
         &second.store,
         &archives(&second, &save),
         &second.staging,
+        T0,
         false,
     )
     .unwrap();
@@ -434,6 +436,7 @@ fn a_pull_without_extdata_leaves_local_extdata_untouched() {
         &second_store,
         &title,
         &second_staging,
+        T0,
         false,
     )
     .unwrap();
@@ -607,6 +610,7 @@ fn loser_backup_exists_on_both_clouds_after_a_both_changed_mirrored_push() {
             &second.store,
             &archives(&second, &save),
             &second.staging,
+            T0,
             false,
         )
         .unwrap();
