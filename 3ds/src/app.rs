@@ -24,9 +24,9 @@ use crate::seen::SeenSaves;
 use crate::signin::{self, SignInSession, TokenStore, DEFAULT_TOKEN_PATH};
 use crate::skip;
 use crate::sync::{
-    self, collect_title_set, pull_title, pull_title_mirrored, push_title, push_title_mirrored,
-    retry_title_pending, ArchiveKind, CloudsSettings, Console, ConsoleCloud, FileInfo, SaveArchive,
-    TitleArchives, SDMC_CLOUDS_PATH,
+    self, collect_title_set, finish_interrupted_syncs, pull_title, pull_title_mirrored, push_title,
+    push_title_mirrored, retry_title_pending, ArchiveKind, CloudsSettings, Console, ConsoleCloud,
+    FileInfo, SaveArchive, TitleArchives, SDMC_CLOUDS_PATH,
 };
 use save_relay::api::{Action, SyncReport};
 use save_relay::clients::{self, Client, GOOGLE_DEVICE};
@@ -963,6 +963,12 @@ impl App {
         let seen_path = self.seen_saves_path();
         let mut seen = SeenSaves::load(&seen_path);
         let now = backend.now();
+
+        // A sync cut short by a power loss left records of a save the console never got: put the
+        // earlier records back before any title is compared with them.
+        if let Err(err) = finish_interrupted_syncs(&self.store) {
+            self.notice = Some(safe_error_message(&err));
+        }
 
         let mut rows = Vec::with_capacity(entries.len());
         for entry in entries {

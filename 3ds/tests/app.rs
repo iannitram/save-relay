@@ -1794,3 +1794,38 @@ fn a_save_with_no_trustworthy_time_does_not_win() {
         assert!(history_mains(&fake).contains(&b"console save".to_vec()));
     }
 }
+
+#[test]
+fn a_title_refresh_first_puts_back_the_records_of_a_sync_cut_short() {
+    let dir = Scratch::new("cut-short");
+    let fake = Arc::new(FakeDropbox::new());
+    let (mut app, mut backend) = synced_title_b(&dir, fake.clone());
+    console_plays(&backend);
+    press_checked(&mut app, PadButton::Select, &mut backend, "refresh");
+    assert_eq!(
+        app.selected_title().unwrap().status,
+        TitleStatus::NewerOnConsole
+    );
+
+    // What a sync that began with no last-synced record leaves on the card when the power goes.
+    let game_id = TitleId::new(TITLE_B).unwrap().game_id();
+    let unfinished = AppPaths::under(dir.path())
+        .store_data
+        .join("3ds-sync-unfinished")
+        .join(format!("{game_id}.json"));
+    fs::create_dir_all(unfinished.parent().unwrap()).unwrap();
+    fs::write(
+        &unfinished,
+        r#"{"format":1,"last":null,"session":null,"push_waiting":null}"#,
+    )
+    .unwrap();
+
+    let mut app = App::new(AppPaths::under(dir.path()), test_config(), &mut backend);
+    press_checked(&mut app, PadButton::Select, &mut backend, "restart");
+    assert_eq!(
+        app.selected_title().unwrap().status,
+        TitleStatus::BothChanged,
+        "the record from before the unfinished sync is the one compared"
+    );
+    assert!(!unfinished.exists());
+}

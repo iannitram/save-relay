@@ -781,14 +781,64 @@ fn a_pull_over_play_not_yet_synced_uploads_it_and_replaces_nothing() {
 }
 
 #[test]
-fn a_pull_onto_extdata_with_no_save_data_file_still_pulls() {
+fn a_pull_onto_extdata_with_no_save_data_file_pulls_and_keeps_what_it_replaces() {
     let w = world("t12c-extdata-only", 42);
     let (save, extdata) = empty_archives(&w, None, false);
-    for (_, archive) in &extdata {
-        archive.write_file("made-by-the-system", b"x").unwrap();
+    let (ext_id, ext) = &extdata[0];
+    let (pulled_path, pulled_bytes) = w
+        .save
+        .archive(Archive::ExtData(*ext_id))
+        .into_iter()
+        .next()
+        .unwrap();
+    // One file the pull deletes, one it replaces, and one it writes the same bytes over.
+    ext.write_file("made-by-the-system", b"only here").unwrap();
+    let mut other = pulled_bytes.clone();
+    other.push(0x5a);
+    ext.write_file(&pulled_path, &other).unwrap();
+
+    let report = pull(&w, &save, &extdata, T0 + 10).unwrap();
+    assert_eq!(report.sync.action, Action::Pulled);
+    assert_eq!(ext.inner.files(), w.save.archive(Archive::ExtData(*ext_id)));
+
+    let id = w.save.title.game_id();
+    let copies = w.store.safety_copies(&id).unwrap();
+    assert_eq!(copies.len(), 1, "one safety copy");
+    assert_eq!(
+        report.safety_copy.as_deref(),
+        Some(copies[0].display().to_string().as_str())
+    );
+    let kept = copies[0].join("extdata").join(ext_id.to_string());
+    assert_eq!(
+        std::fs::read(kept.join("made-by-the-system")).unwrap(),
+        b"only here".to_vec()
+    );
+    let mut kept_replaced = kept.clone();
+    kept_replaced.extend(pulled_path.split('/'));
+    assert_eq!(std::fs::read(kept_replaced).unwrap(), other);
+
+    // Now in step: a second pull replaces nothing and keeps nothing more.
+    let again = pull(&w, &save, &extdata, T0 + 20).unwrap();
+    assert_eq!(again.sync.action, Action::Noop);
+    assert_eq!(w.store.safety_copies(&id).unwrap().len(), 1);
+    std::fs::remove_dir_all(&w.root).unwrap();
+}
+
+#[test]
+fn a_pull_onto_extdata_the_pulled_save_already_matches_keeps_no_safety_copy() {
+    let w = world("t12c-extdata-same", 43);
+    let (save, extdata) = empty_archives(&w, None, false);
+    for (id, archive) in &extdata {
+        for (path, bytes) in w.save.archive(Archive::ExtData(*id)) {
+            archive.write_file(&path, &bytes).unwrap();
+        }
     }
     let report = pull(&w, &save, &extdata, T0 + 10).unwrap();
     assert_eq!(report.sync.action, Action::Pulled);
+    assert_eq!(report.safety_copy, None);
+    let id = w.save.title.game_id();
+    assert!(w.store.safety_copies(&id).unwrap().is_empty());
+    std::fs::remove_dir_all(&w.root).unwrap();
 }
 
 #[test]
@@ -819,4 +869,88 @@ fn a_mirrored_pull_with_the_primary_down_keeps_play_not_yet_synced() {
     assert_eq!(out.served_by, Which::Secondary);
     assert_eq!(out.report.sync.action, Action::Pushed);
     assert_eq!(save.inner.files()["main"], b"unsynced play".to_vec());
+}
+
+/// The revision `cloud`'s `state.json` names for the world's title.
+fn revision_on(cloud: &dyn Remote, w: &MirroredWorld) -> u64 {
+    let lay = Layout::new("save-relay").unwrap();
+    let (bytes, _) = cloud.get(&lay.state_path(&w.save.title.game_id())).unwrap();
+    let state: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    state["revision"].as_u64().unwrap()
+}
+
+#[test]
+fn a_mirrored_pull_that_uploads_brings_the_second_cloud_level() {
+    let w = mirrored_world("x22-pull-upload-level", 74);
+    let pair = ConsoleCloud::Dropbox.pair(&w.dropbox, &w.drive);
+    let lay = Layout::new("save-relay").unwrap();
+    let (save, extdata) = empty_mirrored_archives(&w, None, false);
+    let title = TitleArchives {
+        title: w.save.title,
+        name: w.save.name.clone(),
+        save: &save,
+        extdata: extdata
+            .iter()
+            .map(|(id, a)| (*id, a as &dyn SaveArchive))
+            .collect(),
+    };
+    let run = |now| {
+        pull_title_mirrored(
+            &pair, &lay, "second", now, &w.store, &title, &w.staging, T0, false,
+        )
+        .unwrap()
+    };
+    assert_eq!(run(T0 + 10).report.sync.action, Action::Pulled);
+    let before = revision_on(&w.dropbox, &w);
+
+    save.write_file("main", b"unsynced play").unwrap();
+    let out = run(T0 + 20);
+    assert_eq!(out.report.sync.action, Action::Pushed);
+    assert_eq!(out.served_by, Which::Primary);
+    assert!(out.pending.is_empty(), "{:?}", out.pending);
+    assert!(w.store.mirror_pending().unwrap().is_empty());
+    assert_eq!(revision_on(&w.dropbox, &w), before + 1);
+    assert_eq!(revision_on(&w.drive, &w), before + 1, "the second cloud");
+
+    // The primary goes away: the second cloud must not hand the older save back.
+    w.dropbox_fake.set_reachable(false);
+    let out = run(T0 + 30);
+    assert_eq!(out.served_by, Which::Secondary);
+    assert_eq!(out.report.sync.action, Action::Noop);
+    assert_eq!(save.inner.files()["main"], b"unsynced play".to_vec());
+    std::fs::remove_dir_all(&w.root).unwrap();
+}
+
+#[test]
+fn a_mirrored_pull_that_uploads_with_the_second_cloud_down_records_it_as_behind() {
+    let w = mirrored_world("x22-pull-upload-behind", 75);
+    let pair = ConsoleCloud::Dropbox.pair(&w.dropbox, &w.drive);
+    let lay = Layout::new("save-relay").unwrap();
+    let (save, extdata) = empty_mirrored_archives(&w, None, false);
+    let title = TitleArchives {
+        title: w.save.title,
+        name: w.save.name.clone(),
+        save: &save,
+        extdata: extdata
+            .iter()
+            .map(|(id, a)| (*id, a as &dyn SaveArchive))
+            .collect(),
+    };
+    let run = |now| {
+        pull_title_mirrored(
+            &pair, &lay, "second", now, &w.store, &title, &w.staging, T0, false,
+        )
+        .unwrap()
+    };
+    assert_eq!(run(T0 + 10).report.sync.action, Action::Pulled);
+    save.write_file("main", b"unsynced play").unwrap();
+    w.drive_fake.set_reachable(false);
+    let out = run(T0 + 20);
+    assert_eq!(out.report.sync.action, Action::Pushed);
+    assert_eq!(out.pending, vec![Which::Secondary]);
+    assert_eq!(
+        w.store.mirror_pending().unwrap(),
+        vec![w.save.title.game_id()]
+    );
+    std::fs::remove_dir_all(&w.root).unwrap();
 }
