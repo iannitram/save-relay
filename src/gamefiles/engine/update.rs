@@ -15,9 +15,10 @@
 //!                  and folder, then one per file, synced before that file moves into place
 //! update.json      the journal of an update being committed (absent otherwise)
 //! old/<id>         a replaced or retired file between its move out and the end of the commit
-//! update.aside.json, kept/<n>/
+//! update.aside.<n>.json, kept/<n>/
 //!                  the journal and `old/` of an update whose game folder is gone, on their
-//!                  way to `kept/<n>/` and there: never deleted by the library
+//!                  way to `kept/<n>/` and there: never deleted by the library, and read as
+//!                  proof of what the installer placed when that game folder comes back
 //! ```
 
 use super::*;
@@ -26,8 +27,23 @@ pub(super) const RECORD: &str = "installed.json";
 pub(super) const JOURNAL: &str = "update.json";
 pub(super) const OLD: &str = "old";
 pub(super) const PLACED: &str = "placed.jsonl";
-pub(super) const ASIDE: &str = "update.aside.json";
 pub(super) const KEPT: &str = "kept";
+
+/// The journal's name while it is on its way to `kept/<n>/`.
+fn aside_name(n: u32) -> String {
+    format!("update.aside.{n}.json")
+}
+
+/// The `n` in an `aside_name`.
+pub(super) fn aside_number(name: &str) -> Option<u32> {
+    let n = name
+        .strip_prefix("update.aside.")?
+        .strip_suffix(".json")?
+        .parse()
+        .ok()?;
+    (aside_name(n) == name).then_some(n)
+}
+
 /// The record and the journal list every file of a manifest: bounded like one, with room for
 /// the JSON around each path.
 const LIST_MAX: usize = 4 * MANIFEST_MAX_BYTES;
@@ -363,25 +379,197 @@ pub(super) fn forget_placed(state: &Dir) -> Result<()> {
 
 /// The earlier install a run of `manifest` updates over, if it is an update: the complete
 /// record when it names another manifest; with none, what an unfinished first install placed,
-/// when this manifest does not name every one of those files with the same bytes.
+/// when this manifest does not name every one of those files with the same bytes. Files that
+/// came back with a game folder that was away (`returned`) count as recorded too, and make a
+/// run an update even when the record names this very manifest.
+///
+/// `hash` is false for a plan, which judges files by size alone.
 pub(super) fn earlier_install(
     state: &Dir,
-    dest: &str,
+    dest: Option<&Dir>,
+    dest_id: &str,
     manifest: &Manifest,
+    case_insensitive: bool,
+    hash: bool,
 ) -> Result<Option<Record>> {
-    if let Some(record) = read_record(state, &manifest.app_id, dest) {
-        return Ok(Some(record).filter(|r| r.manifest_sha256 != manifest.digest));
+    let complete = read_record(state, &manifest.app_id, dest_id);
+    let is_complete = complete.is_some();
+    let mut base = match complete {
+        Some(record) => Some(record),
+        None => read_placed(state, &manifest.app_id, dest_id)?,
+    };
+    if let Some(dest) = dest {
+        let proof = kept_files(state, &manifest.app_id, dest_id);
+        if !proof.is_empty() {
+            let mut record = base.clone().unwrap_or(Record {
+                version: 1,
+                app_id: manifest.app_id.clone(),
+                dest: dest_id.to_string(),
+                manifest_sha256: String::new(),
+                files: Vec::new(),
+            });
+            if add_returned(
+                &mut record,
+                dest,
+                &proof,
+                manifest,
+                case_insensitive,
+                hash,
+                is_complete,
+            )? {
+                if record.manifest_sha256 == manifest.digest {
+                    // The folder does not hold this manifest, whatever the record says.
+                    record.manifest_sha256.clear();
+                }
+                base = Some(record);
+            }
+        }
+    }
+    if is_complete {
+        return Ok(base.filter(|r| r.manifest_sha256 != manifest.digest));
     }
     let wanted: HashMap<&str, Sig> = manifest
         .files
         .iter()
         .map(|e| (e.path.as_str(), Sig::of(e)))
         .collect();
-    Ok(read_placed(state, &manifest.app_id, dest)?.filter(|r| {
+    Ok(base.filter(|r| {
         r.files
             .iter()
             .any(|f| wanted.get(f.path.as_str()) != Some(&f.sig))
     }))
+}
+
+/// Every file the journals in `kept/` prove the installer placed in this game folder, before or
+/// after the update each one describes. A person may change anything in `kept/`, so what cannot
+/// be read there proves nothing and is no error.
+fn kept_files(state: &Dir, app_id: &str, dest: &str) -> HashMap<String, Vec<Sig>> {
+    let mut proof: HashMap<String, Vec<Sig>> = HashMap::new();
+    let Ok(kept) = state.sub(KEPT, false) else {
+        return proof;
+    };
+    for name in kept.names().unwrap_or_default() {
+        if name.parse::<u32>().is_err() {
+            continue;
+        }
+        let Some(journal) = kept
+            .sub(&name, false)
+            .and_then(|slot| slot.read_small(JOURNAL, LIST_MAX))
+            .ok()
+            .flatten()
+            .and_then(|bytes| serde_json::from_slice::<Journal>(&bytes).ok())
+            .filter(|j| j.version == 1 && j.app_id == app_id && j.to.dest == dest)
+        else {
+            continue;
+        };
+        let mut add = |path: &str, sig: &Sig| {
+            let sigs = proof.entry(path.to_string()).or_default();
+            if !sigs.contains(sig) {
+                sigs.push(sig.clone());
+            }
+        };
+        for step in &journal.steps {
+            if let Some(old) = &step.old {
+                add(step.old_path(), old);
+            }
+        }
+        for file in &journal.to.files {
+            add(&file.path, &file.sig);
+        }
+    }
+    proof
+}
+
+/// Put into `record` the files in the game folder that differ from it and that `proof` shows
+/// the installer placed; `false` when there are none, or when the folder is just what a
+/// complete record says: then a file `proof` knows was put there by somebody since.
+fn add_returned(
+    record: &mut Record,
+    dest: &Dir,
+    proof: &HashMap<String, Vec<Sig>>,
+    manifest: &Manifest,
+    case_insensitive: bool,
+    hash: bool,
+    complete: bool,
+) -> Result<bool> {
+    let recorded: HashMap<&str, &Sig> = record
+        .files
+        .iter()
+        .map(|f| (f.path.as_str(), &f.sig))
+        .collect();
+    let wanted: HashMap<&str, u64> = manifest
+        .files
+        .iter()
+        .map(|e| (e.path.as_str(), e.size))
+        .collect();
+    let mut returned = Vec::new();
+    for (path, sigs) in proof {
+        let Found::Entry(meta) = probe(dest, path)? else {
+            continue;
+        };
+        if meta.kind != Kind::File || !sigs.iter().any(|s| s.size == meta.len) {
+            continue;
+        }
+        if case_insensitive && !exact_leaf_present(dest, path)? {
+            continue;
+        }
+        let own = recorded.get(path.as_str());
+        let sig = if hash {
+            match look(dest, path)? {
+                Look::File(here) if own != Some(&&here) => sigs.iter().find(|s| **s == here),
+                _ => None,
+            }
+        } else if own.is_some_and(|s| s.size == meta.len)
+            || wanted.get(path.as_str()) == Some(&meta.len)
+        {
+            // By size alone this is the recorded or the wanted file.
+            None
+        } else {
+            sigs.iter().find(|s| s.size == meta.len)
+        };
+        if let Some(sig) = sig {
+            returned.push(Owned {
+                path: path.clone(),
+                sig: sig.clone(),
+            });
+        }
+    }
+    if returned.is_empty() {
+        return Ok(false);
+    }
+    // One entry on disk has one recorded file, also under another letter case.
+    let paths: HashSet<&str> = returned.iter().map(|f| f.path.as_str()).collect();
+    let folded: HashMap<String, &str> = if case_insensitive {
+        paths.iter().map(|p| (manifest::fold_path(p), *p)).collect()
+    } else {
+        HashMap::new()
+    };
+    let mut files = Vec::new();
+    let mut differs = !complete;
+    for file in &record.files {
+        let mut replaced = paths.contains(file.path.as_str());
+        if !replaced && case_insensitive {
+            if let Some(path) = folded.get(&manifest::fold_path(&file.path)) {
+                replaced = same_entry(dest, path, &file.path)?;
+            }
+        }
+        if replaced {
+            differs = true;
+            continue;
+        }
+        differs = differs
+            || !matches!(
+                probe(dest, &file.path)?,
+                Found::Entry(meta) if meta.kind == Kind::File && meta.len == file.sig.size
+            );
+        files.push(file.clone());
+    }
+    if !differs {
+        return Ok(false);
+    }
+    files.extend(returned);
+    record.files = files;
+    Ok(true)
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -989,62 +1177,70 @@ fn bad_journal(path: &str) -> Error {
 pub(super) enum Recovery {
     /// No unfinished update is left.
     Done,
-    /// There is one, and its game folder is not there: deleted, or on a drive that is away.
-    /// Nothing was touched.
+    /// There is one, and its game folder is not there (deleted, or on a drive that is away) or
+    /// is an empty one made in its place. Nothing was touched.
     DestMissing,
 }
 
 /// Move an unfinished update whose game folder is gone to `kept/<n>/`, so a download can
-/// install again. Nothing is deleted. The journal is renamed first, in one step, so a kill
-/// from there on leaves `recover` to finish the move and never to commit half of it.
+/// install again. Nothing is deleted. The journal is renamed first, in one step and to a name
+/// that says which place is its own, so a kill from there on leaves `recover` to finish the
+/// move and never to commit half of it. Runs before the game folder is made again.
 pub(super) fn keep_aside(state: &Dir, crash_at: &Hook) -> Result<()> {
-    state
-        .publish(JOURNAL, state, ASIDE)
-        .and_then(|_| state.sync())
-        .map_err(|e| io_in("cannot move aside", JOURNAL, e))?;
-    if let Some(hook) = crash_at {
-        if hook(Boundary::SettingAside) {
-            return Err(Error::Io(format!(
-                "crash injected at {:?}",
-                Boundary::SettingAside
-            )));
-        }
+    let boundary = |at: Boundary| match crash_at {
+        Some(hook) if hook(at) => Err(Error::Io(format!("crash injected at {at:?}"))),
+        _ => Ok(()),
+    };
+    let fail = |e| io_in("cannot move aside", JOURNAL, e);
+    let kept = state.sub(KEPT, true).map_err(fail)?;
+    let taken = kept.names().map_err(fail)?;
+    let mut n = 1u32;
+    // Only a place that is new, or empty (a kill right here leaves one), is ever chosen.
+    while taken.contains(&n.to_string())
+        && !kept
+            .sub(&n.to_string(), false)
+            .and_then(|slot| slot.names())
+            .is_ok_and(|names| names.is_empty())
+    {
+        n += 1;
     }
-    finish_keep_aside(state)
+    kept.sub(&n.to_string(), true)
+        .and_then(|_| kept.sync())
+        .and_then(|_| state.publish(JOURNAL, state, &aside_name(n)))
+        .and_then(|_| state.sync())
+        .map_err(fail)?;
+    boundary(Boundary::SettingAside)?;
+    finish_keep_aside(state)?;
+    boundary(Boundary::SetAside)
 }
 
 /// Finish what `keep_aside` began, if it began.
 fn finish_keep_aside(state: &Dir) -> Result<()> {
-    let fail = |e| io_in("cannot keep", ASIDE, e);
-    if state.stat(ASIDE).map_err(fail)?.is_none() {
+    let names = state
+        .names()
+        .map_err(|e| io_in("cannot list", "the state folder", e))?;
+    let Some(n) = names.iter().find_map(|name| aside_number(name)) else {
         return Ok(());
-    }
+    };
+    let aside = aside_name(n);
+    let fail = |e| io_in("cannot keep", &aside, e);
     // The hard-link fallback of the rename was killed between link and unlink.
     if state.stat(JOURNAL).map_err(fail)?.is_some() {
+        if look_in(state, JOURNAL)? != look_in(state, &aside)? {
+            return Err(conflict(
+                &aside,
+                "the state folder holds two different update journals; nothing is touched",
+            ));
+        }
         state.remove(JOURNAL).map_err(fail)?;
     }
     let kept = state.sub(KEPT, true).map_err(fail)?;
-    // The first place without a journal: a new one, or the one a kill left half filled.
-    let mut n = 1u32;
-    let slot = loop {
-        let slot = kept.sub(&n.to_string(), true).map_err(fail)?;
-        if slot.stat(JOURNAL).map_err(fail)?.is_none() {
-            break slot;
-        }
-        n += 1;
-    };
+    let slot = kept.sub(&n.to_string(), true).map_err(fail)?;
     match state.sub(OLD, false) {
         Ok(old) => {
             let to = slot.sub(OLD, true).map_err(fail)?;
             for name in old.names().map_err(fail)? {
-                match old.publish(&name, &to, &name) {
-                    Ok(()) => {}
-                    // Again the hard-link fallback: the file is in both places.
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                        old.remove(&name).map_err(fail)?;
-                    }
-                    Err(e) => return Err(fail(e)),
-                }
+                keep_file(&old, &name, &to, &name)?;
             }
             to.sync().map_err(fail)?;
             drop(old);
@@ -1053,12 +1249,76 @@ fn finish_keep_aside(state: &Dir) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(fail(e)),
     }
-    slot.sync()
-        .and_then(|_| kept.sync())
-        .and_then(|_| state.publish(ASIDE, &slot, JOURNAL))
-        .and_then(|_| slot.sync())
-        .and_then(|_| state.sync())
-        .map_err(fail)
+    slot.sync().and_then(|_| kept.sync()).map_err(fail)?;
+    keep_file(state, &aside, &slot, JOURNAL)?;
+    slot.sync().and_then(|_| state.sync()).map_err(fail)
+}
+
+/// Move `from` to `to`, or beside it when other bytes have that name. Only when both names
+/// hold the same bytes (the hard-link fallback killed between link and unlink) does the
+/// source go.
+fn keep_file(from_dir: &Dir, from: &str, to_dir: &Dir, to: &str) -> Result<()> {
+    let mut name = to.to_string();
+    for k in 2u32.. {
+        match from_dir.publish(from, to_dir, &name) {
+            Ok(()) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let source = look_in(from_dir, from)?;
+                if matches!(source, Look::File(_)) && source == look_in(to_dir, &name)? {
+                    from_dir
+                        .remove(from)
+                        .map_err(|e| io_in("cannot remove", from, e))?;
+                    break;
+                }
+                name = format!("{to}.{k}");
+            }
+            Err(e) => return Err(io_in("cannot keep", from, e)),
+        }
+    }
+    Ok(())
+}
+
+/// Whether `dest` is an empty folder that is not the one `journal` was committing into: a
+/// mount point whose drive is away, or a folder made again after it was deleted. The journal's
+/// own folder is empty only when every one of its files is out in `old/` or still staged.
+fn made_again(state: &Dir, dest: &Dir, journal: &Journal) -> Result<bool> {
+    if !dest
+        .names()
+        .map_err(|e| io_in("cannot list", "the game folder", e))?
+        .is_empty()
+    {
+        return Ok(false);
+    }
+    let moved: HashSet<&str> = journal
+        .steps
+        .iter()
+        .filter(|s| s.action != Action::Retire)
+        .map(|s| s.path.as_str())
+        .collect();
+    if journal
+        .to
+        .files
+        .iter()
+        .any(|f| !moved.contains(f.path.as_str()))
+    {
+        return Ok(true);
+    }
+    let old = match state.sub(OLD, false) {
+        Ok(old) => Some(old),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(io_in("cannot open", OLD, e)),
+    };
+    for step in journal.steps.iter().filter(|s| s.action != Action::Add) {
+        let want = step.old.as_ref().ok_or_else(|| bad_journal(&step.path))?;
+        let out = match &old {
+            Some(old) => look_in(old, &step.old_id())?.is(want),
+            None => false,
+        };
+        if !out {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Finish or undo an update a kill interrupted. Runs before the manifest read and any download
@@ -1092,6 +1352,13 @@ pub(super) fn recover(state: &Dir, app_id: Option<&str>, crash_at: &Hook) -> Res
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Recovery::DestMissing),
         Err(e) => return Err(io("cannot open", Path::new(&journal.to.dest), e)),
     };
+    // After step 4, `installed.json` already records `journal.to`: only finish step 5
+    // (deleting leftovers in `old/`, `update.json` and `old/`), never roll back.
+    let recorded = read_record(state, &journal.app_id, &journal.to.dest)
+        .is_some_and(|r| r.manifest_sha256 == journal.to.manifest_sha256);
+    if !recorded && made_again(state, &dest, &journal)? {
+        return Ok(Recovery::DestMissing);
+    }
     let parts = state
         .sub("parts", true)
         .map_err(|e| io_in("cannot open", "parts", e))?;
@@ -1102,11 +1369,7 @@ pub(super) fn recover(state: &Dir, app_id: Option<&str>, crash_at: &Hook) -> Res
         crash_at,
         case_insensitive: is_case_insensitive(state),
     };
-    // After step 4, `installed.json` already records `journal.to`: only finish step 5
-    // (deleting leftovers in `old/`, `update.json` and `old/`), never roll back.
-    if read_record(state, &journal.app_id, &journal.to.dest)
-        .is_some_and(|r| r.manifest_sha256 == journal.to.manifest_sha256)
-    {
+    if recorded {
         swap.finish_recorded(&journal)?;
     } else if swap.can_finish(&journal)? {
         swap.forward(&journal)?;

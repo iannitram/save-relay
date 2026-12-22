@@ -225,6 +225,7 @@ fn plan_download_cancel_resume_progress_and_cleanup_through_the_c_functions() {
     // Cleanup removes staging only.
     let cleaned = envelope(unsafe { save_relay_game_files_cleanup(state_c.as_ptr()) });
     assert_eq!(cleaned["ok"], true, "{cleaned}");
+    assert_eq!(cleaned["data"]["cleaned"], true, "{cleaned}");
     assert!(!state.join("parts").exists());
     assert!(dest.join("big.bin").exists());
 

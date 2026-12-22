@@ -137,8 +137,10 @@ impl Game {
         fs::read(self.state.join("parts").join(part_name(rel))).ok()
     }
     fn assert_nothing_in_the_state_folder_is_stuck(&self) {
-        assert!(!self.state.join("update.json").exists());
-        assert!(!self.state.join("update.aside.json").exists());
+        for entry in fs::read_dir(&self.state).unwrap() {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            assert!(!name.starts_with("update."), "{name}");
+        }
         assert!(!self.state.join("old").exists());
     }
     fn assert_player_untouched(&self) {
@@ -1723,7 +1725,7 @@ fn a_deleted_game_folder_with_an_unfinished_update_installs_again() {
         let journal = fs::read(game.state.join("update.json")).unwrap();
         fs::remove_dir_all(&game.dest).unwrap();
 
-        engine::cleanup(&game.state).unwrap();
+        assert!(!engine::cleanup(&game.state).unwrap(), "nothing removed");
         let answer = engine::installed(APP, &game.dest, &game.state).unwrap();
         assert!(!answer.ready, "{at:?}");
         assert_eq!(fs::read(game.state.join("update.json")).unwrap(), journal);
@@ -1774,4 +1776,217 @@ fn keeping_an_unfinished_update_aside_survives_a_kill_and_happens_again() {
     assert_eq!(kept(&game.state, 1), first);
     assert_eq!(kept(&game.state, 2).len(), 1);
     game.assert_nothing_in_the_state_folder_is_stuck();
+}
+
+/// v1 installed, v2 killed at `at`, the game folder away, v2 installed afresh, and then the
+/// first folder back in its place.
+fn returned(name: &str, at: Boundary, n: usize) -> Game {
+    let game = installed_v1(name);
+    let v2 = game.b.v2();
+    game.run(&v2, &crash_at(&game.options, at, n)).unwrap_err();
+    let away = game.dest.with_file_name("away");
+    fs::rename(&game.dest, &away).unwrap();
+    game.run(&v2, &game.options).unwrap();
+    assert!(game.state.join("kept/1/update.json").is_file());
+    fs::remove_dir_all(&game.dest).unwrap();
+    fs::rename(&away, &game.dest).unwrap();
+    game
+}
+
+/// #864: the folder was only away and comes back after a fresh install: the kept journal still
+/// proves which files are the installer's, so the next run updates it, wherever the kill was.
+#[test]
+fn a_game_folder_that_comes_back_after_a_fresh_install_is_updated() {
+    for (at, n) in [
+        (Boundary::JournalWritten, 1),
+        (Boundary::MovedOut, 1),
+        (Boundary::MovedOut, 2),
+        (Boundary::MovedOut, 3),
+        (Boundary::MovedIn, 1),
+        (Boundary::MovedIn, 2),
+        (Boundary::MovedIn, 3),
+        (Boundary::Recorded, 1),
+    ] {
+        let game = returned(&format!("back-{at:?}-{n}"), at, n);
+        let v2 = game.b.v2();
+        let plan = engine::plan(&*v2, APP, &game.dest, &game.state, &game.options).unwrap();
+        assert_eq!(plan.conflict_count, 0, "{at:?} {n}: {:?}", plan.conflicts);
+        let done = game.run(&v2, &game.options).unwrap();
+        assert_eq!(done.state, State::Complete, "{at:?} {n}");
+        game.assert_v2_and_clean();
+        assert!(
+            engine::installed_verified(APP, &game.dest, &game.state)
+                .unwrap()
+                .verified
+        );
+        // Nothing is left to do, and the kept journal does not start an update again.
+        let again = game.b.v2();
+        game.run(&again, &game.options).unwrap();
+        assert!(again.fetches().is_empty());
+        game.assert_v2_and_clean();
+    }
+}
+
+/// #864: that update is itself killed at every point. The record names the same build before
+/// and after it, which must not read as a finished commit.
+#[test]
+fn a_kill_while_a_returned_folder_is_updated_loses_nothing() {
+    let mut kills = 0;
+    for at in [
+        Boundary::Reopened,
+        Boundary::JournalWritten,
+        Boundary::MovedOut,
+        Boundary::MovedIn,
+        Boundary::Recorded,
+        Boundary::OldRemoved,
+    ] {
+        for n in 1.. {
+            let game = returned(
+                &format!("back-kill-{at:?}-{n}"),
+                Boundary::JournalWritten,
+                1,
+            );
+            let result = game.run(&game.b.v2(), &crash_at(&game.options, at, n));
+            if result.is_ok() {
+                game.assert_v2_and_clean();
+                break;
+            }
+            kills += 1;
+            game.assert_nothing_lost();
+            if at == Boundary::Reopened {
+                let answer = engine::installed(APP, &game.dest, &game.state).unwrap();
+                assert!(!answer.ready);
+            }
+            game.run(&game.b.v2(), &game.options).unwrap();
+            game.assert_v2_and_clean();
+        }
+    }
+    // Reopened, journal, 3 out, 3 in, recorded, old removed.
+    assert_eq!(kills, 10);
+}
+
+/// #864: a file the player changed in the folder that came back is still left alone, and so is
+/// an old file a person took back into a folder that is otherwise what the record says.
+#[test]
+fn a_kept_journal_claims_no_file_the_player_put_there() {
+    let game = returned("back-edited", Boundary::JournalWritten, 1);
+    fs::write(game.dest.join("change.bin"), b"the player's mod").unwrap();
+    let error = game.run(&game.b.v2(), &game.options).unwrap_err();
+    assert!(matches!(error, Error::DestinationConflict(_)), "{error:?}");
+    assert_eq!(game.read("change.bin"), Some(b"the player's mod".to_vec()));
+
+    let game = returned("back-taken", Boundary::MovedOut, 3);
+    game.run(&game.b.v2(), &game.options).unwrap();
+    fs::write(game.dest.join("drop.bin"), &game.b.dropped).unwrap();
+    game.run(&game.b.v2(), &game.options).unwrap();
+    assert_eq!(game.read("drop.bin"), Some(game.b.dropped.clone()));
+}
+
+/// #864: an empty folder where the game folder was (a mount point without its drive, or a kill
+/// right after it was made again) is not the folder the journal was committing into.
+#[test]
+fn an_empty_folder_in_place_of_the_game_folder_does_not_use_up_the_old_files() {
+    for (at, n) in [
+        (Boundary::MovedOut, 1),
+        (Boundary::MovedOut, 3),
+        (Boundary::MovedIn, 1),
+    ] {
+        let game = installed_v1(&format!("gone-empty-{at:?}-{n}"));
+        let v2 = game.b.v2();
+        game.run(&v2, &crash_at(&game.options, at, n)).unwrap_err();
+        let old = game.old_copies();
+        let away = game.dest.with_file_name("away");
+        fs::rename(&game.dest, &away).unwrap();
+        fs::create_dir(&game.dest).unwrap();
+        assert!(!engine::cleanup(&game.state).unwrap());
+        assert_eq!(game.old_copies(), old);
+        // With the folder back the first update is simply finished.
+        if n == 3 {
+            fs::remove_dir(&game.dest).unwrap();
+            fs::rename(&away, &game.dest).unwrap();
+            game.run(&v2, &game.options).unwrap();
+            game.assert_v2_and_clean();
+            assert!(!game.state.join("kept").exists());
+            continue;
+        }
+        game.run(&v2, &game.options).unwrap();
+        let held = kept(&game.state, 1);
+        assert_eq!(held.len(), old.len());
+        assert!(old.iter().all(|bytes| held.contains(bytes)));
+    }
+}
+
+/// The game's own folder can be empty in the middle of an update, when every file of it is
+/// out: that update is finished as before.
+#[test]
+fn an_update_that_emptied_its_own_game_folder_is_finished() {
+    let root = folder("gone-own-empty");
+    let (dest, state) = (root.join("game"), root.join("state"));
+    let options = Options {
+        sleep: Arc::new(|_| {}),
+        ..Options::default()
+    };
+    let run = |bytes: &[u8], options: &Options| {
+        let source = MemorySource::new(APP, &[("only.bin", bytes)]);
+        let stop = AtomicBool::new(false);
+        engine::run(&*source, APP, &dest, &state, options, &stop, &mut |_| {})
+    };
+    run(b"one", &options).unwrap();
+    run(b"two!", &crash_at(&options, Boundary::MovedOut, 1)).unwrap_err();
+    assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
+    assert!(engine::cleanup(&state).unwrap());
+    assert_eq!(fs::read(dest.join("only.bin")).unwrap(), b"two!");
+    assert!(!state.join("kept").exists());
+}
+
+/// #864: the journal is out of the way before the game folder is made again, so a kill between
+/// the two leaves nothing a recovery could commit into the empty folder.
+#[test]
+fn the_unfinished_update_is_kept_before_the_game_folder_is_made_again() {
+    for at in [Boundary::SettingAside, Boundary::SetAside] {
+        let game = installed_v1(&format!("gone-order-{at:?}"));
+        let v2 = game.b.v2();
+        game.run(&v2, &crash_at(&game.options, Boundary::MovedOut, 3))
+            .unwrap_err();
+        fs::remove_dir_all(&game.dest).unwrap();
+        game.run(&v2, &crash_at(&game.options, at, 1)).unwrap_err();
+        assert!(!game.dest.exists(), "{at:?}");
+        fs::create_dir(&game.dest).unwrap();
+        game.run(&v2, &game.options).unwrap();
+        assert_eq!(kept(&game.state, 1).len(), 3, "{at:?}");
+        assert!(!game.state.join("kept/2").exists());
+        game.assert_nothing_in_the_state_folder_is_stuck();
+    }
+}
+
+/// #864: a person took only the kept journal away. Its old files are not mistaken for a move a
+/// kill left half done: the next one gets a place of its own and every file survives.
+#[test]
+fn a_kept_place_without_its_journal_is_never_used_again() {
+    let game = installed_v1("gone-slot");
+    let (v1, v2) = (game.b.v1(), game.b.v2());
+    game.run(&v2, &crash_at(&game.options, Boundary::MovedOut, 3))
+        .unwrap_err();
+    fs::remove_dir_all(&game.dest).unwrap();
+    game.run(&v2, &game.options).unwrap();
+    let first = kept(&game.state, 1);
+    fs::remove_file(game.state.join("kept/1/update.json")).unwrap();
+
+    game.run(&v1, &crash_at(&game.options, Boundary::MovedOut, 3))
+        .unwrap_err();
+    let old = game.old_copies();
+    assert_eq!(old.len(), 3);
+    fs::remove_dir_all(&game.dest).unwrap();
+    game.run(&v1, &crash_at(&game.options, Boundary::SettingAside, 1))
+        .unwrap_err();
+    // Even a file somebody puts in the chosen place meanwhile costs nothing.
+    let id = part_name("change.bin").replace(".part", "");
+    fs::create_dir(game.state.join("kept/2/old")).unwrap();
+    fs::write(game.state.join("kept/2/old").join(id), b"somebody's").unwrap();
+    game.run(&v1, &game.options).unwrap();
+    let second = kept(&game.state, 2);
+    assert!(old.iter().all(|bytes| second.contains(bytes)));
+    assert!(second.contains(&b"somebody's".to_vec()));
+    fs::write(game.state.join("kept/1/update.json"), b"{}").unwrap();
+    assert_eq!(kept(&game.state, 1), first);
 }
