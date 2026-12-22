@@ -1919,6 +1919,53 @@ fn a_file_still_to_be_dropped_stays_in_a_folder_that_comes_back() {
     }
 }
 
+/// #864: the file that stayed in a returned folder is nobody's for certain, so a later build that
+/// brings its path back with other bytes is refused, on every run, until a person deletes it.
+#[test]
+fn a_file_that_stayed_in_a_returned_folder_blocks_other_bytes_at_its_path_until_it_is_deleted() {
+    let game = installed_v1("back-drop-conflict");
+    let b = &game.b;
+    let less = MemorySource::new(
+        APP,
+        &[
+            ("keep.bin", &b.keep),
+            ("change.bin", &b.change1),
+            ("dir/change2.bin", &b.deep1),
+        ],
+    );
+    game.run(&less, &crash_at(&game.options, Boundary::JournalWritten, 1))
+        .unwrap_err();
+    let away = game.dest.with_file_name("away");
+    fs::rename(&game.dest, &away).unwrap();
+    game.run(&less, &game.options).unwrap();
+    fs::remove_dir_all(&game.dest).unwrap();
+    fs::rename(&away, &game.dest).unwrap();
+    game.run(&less, &game.options).unwrap();
+    assert_eq!(game.read("drop.bin"), Some(b.dropped.clone()));
+
+    let other = b"another drop.bin".to_vec();
+    let again = MemorySource::new(
+        APP,
+        &[
+            ("keep.bin", &b.keep),
+            ("change.bin", &b.change1),
+            ("dir/change2.bin", &b.deep1),
+            ("drop.bin", &other),
+        ],
+    );
+    for _ in 0..2 {
+        assert!(matches!(
+            game.run(&again, &game.options),
+            Err(Error::DestinationConflict(message)) if message.contains("drop.bin")
+        ));
+        assert_eq!(game.read("drop.bin"), Some(b.dropped.clone()));
+    }
+
+    fs::remove_file(game.dest.join("drop.bin")).unwrap();
+    game.run(&again, &game.options).unwrap();
+    assert_eq!(game.read("drop.bin"), Some(other));
+}
+
 /// #864: an empty folder where the game folder was (a mount point without its drive, or a kill
 /// right after it was made again) is not the folder the journal was committing into.
 #[test]
