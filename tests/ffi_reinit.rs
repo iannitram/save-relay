@@ -21,7 +21,7 @@ unsafe extern "C" fn cred_get(
 }
 
 extern "C" {
-    fn strdup(text: *const c_char) -> *mut c_char;
+    fn malloc(size: usize) -> *mut c_void;
 }
 
 /// A scratch folder, removed when the test ends or panics.
@@ -35,7 +35,12 @@ impl Drop for Scratch {
 
 /// The player closes the first-start sign-in: the game starts with sync off.
 unsafe extern "C" fn ask_cancel(_: *mut c_void, _: *const c_char) -> *mut c_char {
-    strdup(c"{\"answer\":\"cancel\"}".as_ptr())
+    let bytes = br#"{"answer":"cancel"}"#;
+    let ptr = malloc(bytes.len() + 1).cast::<u8>();
+    assert!(!ptr.is_null(), "malloc failed");
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+    *ptr.add(bytes.len()) = 0;
+    ptr.cast::<c_char>()
 }
 
 unsafe extern "C" fn cred_set(_: *mut c_void, _: *const c_char, _: *const c_char) -> c_int {
