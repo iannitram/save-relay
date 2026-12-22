@@ -514,7 +514,7 @@ fn same_volume(a: &Path, b: &Path) -> bool {
 /// with anything else (the game folder, a home folder), so nothing foreign is ever swept or
 /// deleted. The names are the engine's own (`engine::is_state_name`, `engine::is_part_name`,
 /// `engine::is_old_name`: the ownership marker, `lock`, `session.json`, `installed.json`,
-/// `update.json`, `parts/<32 hex>.part` and `.json`, `old/<32 hex>`, and an interrupted atomic
+/// `placed.jsonl`, `update.json`, `parts/<32 hex>.part` and `.json`, `old/<32 hex>`, and an interrupted atomic
 /// write's `.tmp`), so this early refusal never contradicts the engine's ownership rules; it is
 /// stricter only in kind: `parts` and `old` must be real folders (not links or junctions) and
 /// every other name a plain file. The engine judges ownership again (marker or adoption) with the
@@ -1395,6 +1395,8 @@ mod tests {
             "installed.json.tmp",
             "update.json",
             "update.json.tmp",
+            "placed.jsonl",
+            "placed.jsonl.tmp",
             "old",
         ] {
             assert!(engine::is_state_name(name), "{name}");

@@ -207,6 +207,7 @@ impl External {
             skipped_files: 0,
             bytes_fetched: 0,
             watch: HostWatch::default(),
+            placed: None,
         };
         let progress = run.go(manifest)?;
         let report = Report {

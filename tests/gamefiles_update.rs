@@ -1593,3 +1593,97 @@ fn installed_answers_busy_without_waiting_while_a_download_holds_the_lock() {
     );
     drop(held);
 }
+
+/// A game folder with the player's files and nothing installed yet.
+fn fresh(name: &str) -> Game {
+    let game = installed_v1(name);
+    fs::remove_dir_all(&game.state).unwrap();
+    for rel in ["keep.bin", "change.bin", "dir/change2.bin", "drop.bin"] {
+        fs::remove_file(game.dest.join(rel)).unwrap();
+    }
+    game
+}
+
+/// A first install of v1 killed the `n`th time it reaches `at`.
+fn interrupted(name: &str, at: Boundary, n: usize) -> Game {
+    let game = fresh(name);
+    let error = game
+        .run(&game.b.v1(), &crash_at(&game.options, at, n))
+        .unwrap_err();
+    assert!(error.to_string().contains("crash injected"), "{error}");
+    assert!(!game.state.join("installed.json").exists());
+    game
+}
+
+/// #862: what a killed first install put in place is the installer's, so another build may
+/// replace or retire it, at every point the kill can land.
+#[test]
+fn a_new_build_takes_over_an_interrupted_first_install() {
+    for at in [Boundary::CheckpointRemoved, Boundary::Published] {
+        for n in 1..=4 {
+            let game = interrupted(&format!("placed-{at:?}-{n}"), at, n);
+            let done = game.run(&game.b.v2(), &game.options).unwrap();
+            assert_eq!(done.state, State::Complete, "{at:?} {n}");
+            game.assert_v2_and_clean();
+            assert!(!game.state.join("placed.jsonl").exists());
+        }
+    }
+}
+
+/// #862: the same, when the second build is itself killed and `cleanup` runs in between.
+#[test]
+fn the_record_of_placed_files_survives_cleanup_and_a_killed_takeover() {
+    let game = interrupted("placed-cleanup", Boundary::Published, 3);
+    engine::cleanup(&game.state).unwrap();
+    let v2 = game.b.v2();
+    game.run(&v2, &crash_at(&game.options, Boundary::MovedOut, 1))
+        .unwrap_err();
+    game.run(&v2, &game.options).unwrap();
+    game.assert_v2_and_clean();
+}
+
+/// #862: a file that was there before the install, even with the build's own bytes, and a
+/// placed file the player changed since are both left alone.
+#[test]
+fn a_takeover_never_touches_what_the_installer_did_not_place() {
+    let game = fresh("placed-foreign");
+    fs::write(game.dest.join("change.bin"), &game.b.change1).unwrap();
+    game.run(
+        &game.b.v1(),
+        &crash_at(&game.options, Boundary::Published, 2),
+    )
+    .unwrap_err();
+    let error = game.run(&game.b.v2(), &game.options).unwrap_err();
+    assert!(matches!(error, Error::DestinationConflict(_)), "{error:?}");
+    assert_eq!(game.read("change.bin"), Some(game.b.change1.clone()));
+
+    let game = interrupted("placed-edited", Boundary::Published, 4);
+    fs::write(game.dest.join("change.bin"), b"the player's mod").unwrap();
+    fs::write(game.dest.join("drop.bin"), b"the player's other mod").unwrap();
+    let error = game.run(&game.b.v2(), &game.options).unwrap_err();
+    assert!(matches!(error, Error::DestinationConflict(_)), "{error:?}");
+    assert_eq!(game.read("change.bin"), Some(b"the player's mod".to_vec()));
+    fs::remove_file(game.dest.join("change.bin")).unwrap();
+    game.run(&game.b.v2(), &game.options).unwrap();
+    assert_eq!(
+        game.read("drop.bin"),
+        Some(b"the player's other mod".to_vec())
+    );
+}
+
+/// #862: a torn last line (a kill during the append) costs nothing already recorded.
+#[test]
+fn a_torn_line_in_the_record_of_placed_files_is_ignored() {
+    let game = interrupted("placed-torn", Boundary::Published, 2);
+    let log = game.state.join("placed.jsonl");
+    let mut bytes = fs::read(&log).unwrap();
+    bytes.extend_from_slice(b"\n{\"path\":\"drop");
+    fs::write(&log, bytes).unwrap();
+    game.run(
+        &game.b.v1(),
+        &crash_at(&game.options, Boundary::Published, 1),
+    )
+    .unwrap_err();
+    game.run(&game.b.v2(), &game.options).unwrap();
+    game.assert_v2_and_clean();
+}

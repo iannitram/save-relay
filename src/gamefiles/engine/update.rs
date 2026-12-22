@@ -11,6 +11,8 @@
 //! ```text
 //! installed.json   the ownership record: the manifest a complete run installed, every file's
 //!                  path, size and SHA-256
+//! placed.jsonl     the same for a first install that has not completed: one line for the game
+//!                  and folder, then one per file, synced before that file moves into place
 //! update.json      the journal of an update being committed (absent otherwise)
 //! old/<id>         a replaced or retired file between its move out and the end of the commit
 //! ```
@@ -20,6 +22,7 @@ use super::*;
 pub(super) const RECORD: &str = "installed.json";
 pub(super) const JOURNAL: &str = "update.json";
 pub(super) const OLD: &str = "old";
+pub(super) const PLACED: &str = "placed.jsonl";
 /// The record and the journal list every file of a manifest: bounded like one, with room for
 /// the JSON around each path.
 const LIST_MAX: usize = 4 * MANIFEST_MAX_BYTES;
@@ -280,6 +283,102 @@ pub(super) fn read_record(state: &Dir, app_id: &str, dest: &str) -> Option<Recor
         .filter(|r| r.version == 1 && r.app_id == app_id && r.dest == dest)
 }
 
+/// The first line of `placed.jsonl`: whose files the lines after it name.
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+struct PlacedFor {
+    app_id: String,
+    dest: String,
+}
+
+/// What an unfinished first install of this game placed in this folder, as a record with no
+/// manifest digest. A line a kill tore is skipped: its file never moved.
+fn read_placed(state: &Dir, app_id: &str, dest: &str) -> Result<Option<Record>> {
+    let Some(bytes) = state
+        .read_small(PLACED, LIST_MAX)
+        .map_err(|e| io_in("cannot read", PLACED, e))?
+    else {
+        return Ok(None);
+    };
+    let mut lines = bytes.split(|b| *b == b'\n');
+    let ours = lines
+        .next()
+        .and_then(|line| serde_json::from_slice::<PlacedFor>(line).ok())
+        .is_some_and(|head| head.app_id == app_id && head.dest == dest);
+    if !ours {
+        return Ok(None);
+    }
+    let files: HashMap<String, Owned> = lines
+        .filter_map(|line| serde_json::from_slice::<Owned>(line).ok())
+        .map(|file| (file.path.clone(), file))
+        .collect();
+    Ok(Some(Record {
+        version: 1,
+        app_id: app_id.to_string(),
+        dest: dest.to_string(),
+        manifest_sha256: String::new(),
+        files: files.into_values().collect(),
+    }))
+}
+
+/// Open `placed.jsonl` to add to it, starting it over when it is another game's or folder's.
+pub(super) fn open_placed(state: &Dir, app_id: &str, dest: &str) -> Result<File> {
+    let write = |e| io_in("cannot write", PLACED, e);
+    if read_placed(state, app_id, dest)?.is_none() {
+        let head = PlacedFor {
+            app_id: app_id.to_string(),
+            dest: dest.to_string(),
+        };
+        write_json(state, PLACED, &head)?;
+    }
+    let mut file = state.open_rw(PLACED, false).map_err(write)?;
+    file.seek(SeekFrom::End(0)).map_err(write)?;
+    Ok(file)
+}
+
+/// Note, durably, that `entry` is about to be placed. Each line starts on its own, so one a
+/// kill tore does not take the next with it.
+pub(super) fn note_placed(mut log: &File, entry: &Entry) -> Result<()> {
+    let line = serde_json::to_vec(&Owned {
+        path: entry.path.clone(),
+        sig: Sig::of(entry),
+    })
+    .map_err(|e| Error::Io(e.to_string()))?;
+    log.write_all(&[b"\n", line.as_slice()].concat())
+        .and_then(|_| log.sync_data())
+        .map_err(|e| io_in("cannot write", PLACED, e))
+}
+
+/// The complete record has taken over.
+pub(super) fn forget_placed(state: &Dir) -> Result<()> {
+    state
+        .remove(PLACED)
+        .and_then(|_| state.sync())
+        .map_err(|e| io_in("cannot remove", PLACED, e))
+}
+
+/// The earlier install a run of `manifest` updates over, if it is an update: the complete
+/// record when it names another manifest; with none, what an unfinished first install placed,
+/// when this manifest does not name every one of those files with the same bytes.
+pub(super) fn earlier_install(
+    state: &Dir,
+    dest: &str,
+    manifest: &Manifest,
+) -> Result<Option<Record>> {
+    if let Some(record) = read_record(state, &manifest.app_id, dest) {
+        return Ok(Some(record).filter(|r| r.manifest_sha256 != manifest.digest));
+    }
+    let wanted: HashMap<&str, Sig> = manifest
+        .files
+        .iter()
+        .map(|e| (e.path.as_str(), Sig::of(e)))
+        .collect();
+    Ok(read_placed(state, &manifest.app_id, dest)?.filter(|r| {
+        r.files
+            .iter()
+            .any(|f| wanted.get(f.path.as_str()) != Some(&f.sig))
+    }))
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub(super) enum Action {
@@ -512,6 +611,7 @@ impl Swap<'_> {
             // folders open without `FILE_SHARE_DELETE`.
             drop(old);
         }
+        forget_placed(self.state)?;
         self.boundary(Boundary::OldRemoved)?;
         self.finish_journal()
     }

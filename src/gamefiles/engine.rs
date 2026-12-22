@@ -13,6 +13,7 @@
 //! parts/<id>.json    size, SHA-256, service identity (Dropbox rev, Nextcloud strong ETag,
 //!                    Drive `<id>:<version>`) and the last durable offset
 //! installed.json     what a complete run installed (`update`)
+//! placed.jsonl       what a first install has put in place so far (`update`)
 //! update.json, old/  an update being committed (`update`)
 //! ```
 //!
@@ -23,7 +24,8 @@
 //! file that is there must hash to the manifest's SHA-256 (it is then adopted) or the run stops
 //! with `destination_conflict`, and nothing in the destination is ever overwritten. The one
 //! exception is an update (`update`, #353): a file the record says an earlier complete run
-//! installed, and that still hashes to it, is swapped for the new manifest's under a journal.
+//! installed, or that an unfinished first install noted as placed by it, and that still hashes
+//! to that, is swapped for the new manifest's under a journal.
 //!
 //! Every destination and state path is traversed, created, opened and published through
 //! directory handles that never follow a link (`fsx` lists what each platform guarantees and
@@ -68,6 +70,8 @@ pub enum Boundary {
     Verified,
     /// The checkpoint is removed; the part is not published yet.
     CheckpointRemoved,
+    /// A first install: the file is recorded as placed; it is not in the destination yet.
+    Noted,
     /// The file is in the destination; its part is still in the state folder.
     Published,
     /// Every file is published; `session.json` does not say `ready` yet.
@@ -315,6 +319,8 @@ pub(crate) fn is_state_name(name: &str) -> bool {
             | MARKER
             | update::RECORD
             | "installed.json.tmp"
+            | update::PLACED
+            | "placed.jsonl.tmp"
             | update::JOURNAL
             | "update.json.tmp"
             | update::OLD
@@ -1002,10 +1008,10 @@ pub fn plan(
         .unwrap_or_default();
     let state = open_existing(state_dir);
     let case_insensitive = state.as_ref().is_some_and(update::is_case_insensitive);
-    let earlier = state
-        .as_ref()
-        .and_then(|s| update::read_record(s, app_id, &dest_id))
-        .filter(|r| r.manifest_sha256 != manifest.digest);
+    let earlier = match &state {
+        Some(s) => update::earlier_install(s, &dest_id, &manifest)?,
+        None => None,
+    };
     let dest = open_existing(dest);
     let recorded = earlier.as_ref().map(|r| r.lookup(case_insensitive));
     let wanted_exact: HashSet<&str> = manifest.files.iter().map(|e| e.path.as_str()).collect();
@@ -1317,7 +1323,7 @@ fn hash_recorded(dest: &Dir, rel: &str) -> Result<Option<(u64, String)>> {
 /// anything in the game folder and never in a folder the library does not own (one without its
 /// ownership marker is refused with `destination_conflict`). The next run starts every
 /// unfinished file again. An update a kill interrupted is finished or undone first; the
-/// ownership record (`installed.json`) stays.
+/// ownership record (`installed.json`, `placed.jsonl`) stays.
 pub fn cleanup(state_dir: &Path) -> Result<()> {
     let Ok(canonical) = std::fs::canonicalize(state_dir) else {
         return Ok(());
@@ -1375,6 +1381,8 @@ struct Run<'a> {
     bytes_fetched: u64,
     /// Consecutive content-host failures of this session.
     watch: HostWatch,
+    /// `placed.jsonl`, open while a first install publishes files one by one.
+    placed: Option<File>,
 }
 
 impl Run<'_> {
@@ -1764,6 +1772,11 @@ impl Run<'_> {
             let file = parts.open_read(&part_name(&entry.path)).map_err(mark)?;
             manifest::make_executable(&file).map_err(mark)?;
         }
+        // Durable before the move: a kill can never leave a placed file that is not noted.
+        if let Some(log) = &self.placed {
+            update::note_placed(log, entry)?;
+            self.boundary(Boundary::Noted)?;
+        }
         match parts.publish(&part_name(&entry.path), parent, leaf) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -1883,6 +1896,7 @@ pub fn run_report(
         skipped_files: 0,
         bytes_fetched: 0,
         watch,
+        placed: None,
     };
     let outcome = run.go(manifest);
     match &outcome {
@@ -1962,10 +1976,10 @@ pub fn matching_in_dest(manifest: &Manifest, dest: &Path, state_dir: &Path) -> R
         .unwrap_or_default();
     let state = open_existing(state_dir);
     let case_insensitive = state.as_ref().is_some_and(update::is_case_insensitive);
-    let earlier = state
-        .as_ref()
-        .and_then(|s| update::read_record(s, &manifest.app_id, &dest_id))
-        .filter(|r| r.manifest_sha256 != manifest.digest);
+    let earlier = match &state {
+        Some(s) => update::earlier_install(s, &dest_id, manifest)?,
+        None => None,
+    };
     let recorded = earlier.as_ref().map(|r| r.lookup(case_insensitive));
 
     let mut matched = Vec::new();
@@ -2049,9 +2063,9 @@ impl Run<'_> {
         };
         write_json(&self.dirs.state, "session.json", &session)?;
         self.notify(0);
-        // An earlier complete run's record for another manifest makes this run an update.
-        let earlier = update::read_record(&self.dirs.state, self.app_id, &self.dirs.dest_id)
-            .filter(|r| r.manifest_sha256 != manifest.digest);
+        // An earlier complete run's record for another manifest makes this run an update, and
+        // so do files an unfinished first install placed that this manifest does not name so.
+        let earlier = update::earlier_install(&self.dirs.state, &self.dirs.dest_id, &manifest)?;
         let case_insensitive = update::is_case_insensitive(&self.dirs.state);
         // Before the first byte: the whole of what is still to fetch must fit.
         self.require_space(
@@ -2060,6 +2074,13 @@ impl Run<'_> {
         )?;
         if let Some(earlier) = earlier {
             return self.update(&manifest, &earlier, case_insensitive);
+        }
+        if update::read_record(&self.dirs.state, self.app_id, &self.dirs.dest_id).is_none() {
+            self.placed = Some(update::open_placed(
+                &self.dirs.state,
+                self.app_id,
+                &self.dirs.dest_id,
+            )?);
         }
         for entry in &manifest.files {
             if self.stop.load(Ordering::SeqCst) || !self.install(entry)? {
@@ -2072,6 +2093,8 @@ impl Run<'_> {
             update::RECORD,
             &Record::of(self.app_id, &self.dirs.dest_id, &manifest),
         )?;
+        self.placed = None;
+        update::forget_placed(&self.dirs.state)?;
         write_json(
             &self.dirs.state,
             "session.json",
