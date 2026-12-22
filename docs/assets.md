@@ -180,7 +180,7 @@ Two read-only, no-sign-in `GameSource` implementations fetch prepared game files
 - **Dropbox Range test (2026-12-15):** in design evidence for #803, 14 public Dropbox links were tested on 2026-12-15 with `?dl=1` and `Range: bytes=0-15`: 13 of 14 returned HTTP 206 after 2–3 redirects (within the 4-hop cap) to `*.dl.dropboxusercontent.com`, and 1 removed link returned HTTP 200 `text/html`.
 - **Fallback and trust boundary (`MirrorSources` / `MirrorSource`):**
   - A share that answers 401 or 403 (`AuthFailed`), or a source that needs a new sign-in (`ReauthNeeded`), silently falls through and serves the second source.
-  - A removed Nextcloud public share answers neither: Nextcloud 33 answers 503, a retryable `Server`, which also falls through. Without a mirror the engine retries it like any busy server.
+  - A removed Nextcloud public share answers neither: Nextcloud 33 answers 503, a `Server`, which also falls through. Without a mirror the run stops at once with a `fatal` server error and is not retried: the `nextcloud-public` label is not among the status prefixes the retry class reads, so no 5xx from a public share is retried (a 429 or 5xx with a `Retry-After` is `RateLimited` and is).
   - A mirror's identity is `mirror:<total>` and `If-Match` is not forwarded, so the final size and SHA-256 check is the guard.
   - Neither source stores a secret, but every link and share token is still a secret — treat them like credentials (never log or commit them; error text omits the host, link, and token).
 
