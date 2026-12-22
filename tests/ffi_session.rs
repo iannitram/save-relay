@@ -503,12 +503,14 @@ fn first_start_sign_in_cancel_and_not_now_and_signed_in_follow_protocol() {
     assert_eq!(pre["data"]["ready"], "not_booted");
     assert_eq!(pre["data"]["ready_code"], 5);
 
-    // 1) Missing/NULL reply defaults to Cancel: sync stays off this start, asks again next start.
-    let ask_null = FakeAsk::new(vec![AskReply::Null]);
+    // 1) A NULL reply is not a choice, so it is asked again (#865). Cancel: sync stays off this
+    // start, asks again next start.
+    let ask_null = FakeAsk::new(vec![AskReply::Null, FakeAsk::answer("cancel")]);
     let res = phone.before_game(&ask_null);
     assert_eq!(res["ok"], true);
     assert_eq!(res["data"]["start"], "sync_off");
     assert_eq!(res["data"]["synced"], false);
+    assert_eq!(ask_null.kinds(), ["sign_in", "sign_in"]);
     let req = &ask_null.requests()[0];
     assert_eq!(req["kind"], "sign_in");
     assert_eq!(req["again"], false);
@@ -1011,4 +1013,193 @@ fn null_and_invalid_arguments_return_usage_envelopes_without_panicking() {
         assert_eq!(env["command"], cmd);
         assert_eq!(env["error"]["code"], "usage");
     }
+}
+
+/// A deck with the game open (its mark is up) and a phone that is held by it.
+fn held_pair(label: &str) -> (std::sync::Arc<ControllableRemote>, Device, Device) {
+    let remote = ControllableRemote::new(std::sync::Arc::new(MemoryRemote::new()));
+    let deck = Device::new(&format!("{label}-deck"));
+    deck.init(remote.clone());
+    deck.setup("steam-deck");
+    deck.write_save("deck-open-save");
+    let ask = FakeAsk::new(vec![]);
+    assert_eq!(deck.before_game(&ask)["data"]["start"], "synced");
+    let phone = Device::new(&format!("{label}-phone"));
+    phone.init(remote.clone());
+    phone.setup("android-phone");
+    (remote, deck, phone)
+}
+
+/// The launch ended without a sync: an error envelope, no play session, nothing pulled.
+fn assert_cancelled(phone: &Device, res: &Value) {
+    assert_eq!(res["ok"], false, "{res}");
+    assert_eq!(res["error"]["code"], "cancelled", "{res}");
+    assert!(!phone.saves().join("island.sav").exists(), "pulled");
+    assert_eq!(phone.session_status()["data"]["booted"], false);
+    assert_eq!(phone.after_game(0)["data"]["state"], "not_booted");
+}
+
+/// The open-elsewhere mark still names the deck: the phone never marked the game as open.
+fn assert_mark_is_the_decks(remote: &ControllableRemote) {
+    let layout = Layout::new("save-relay").unwrap();
+    let dir = layout.game_dir("session-game");
+    let (mark, _) = remote.inner.get(&format!("{dir}/playing.json")).unwrap();
+    let mark = String::from_utf8(mark).unwrap();
+    assert!(mark.contains("steam-deck"), "{mark}");
+    assert!(!mark.contains("android-phone"), "{mark}");
+}
+
+#[test]
+fn quit_reply_ends_before_game_without_a_sync_or_a_mark() {
+    let _serial = serial_slots();
+    let (remote, _deck, phone) = held_pair("quit");
+    let ask = FakeAsk::new(vec![FakeAsk::answer("quit")]);
+    let res = phone.before_game(&ask);
+    assert_cancelled(&phone, &res);
+    assert_eq!(ask.kinds(), ["held"]);
+    assert_mark_is_the_decks(&remote);
+
+    // Offline, then the network is back by the time the screen is torn down.
+    remote.offline.store(true, Ordering::SeqCst);
+    let back = remote.clone();
+    let ask = FakeAsk::new(vec![AskReply::Callback(Box::new(move |_| {
+        back.offline.store(false, Ordering::SeqCst);
+        Some(r#"{"answer":"quit"}"#.to_string())
+    }))]);
+    let res = phone.before_game(&ask);
+    assert_cancelled(&phone, &res);
+    assert_eq!(ask.kinds(), ["blocked"]);
+    assert_mark_is_the_decks(&remote);
+}
+
+#[test]
+fn ten_null_replies_in_a_row_end_before_game() {
+    let _serial = serial_slots();
+    let (remote, _deck, phone) = held_pair("nulls");
+    let mut replies: Vec<AskReply> = (0..10).map(|_| AskReply::Null).collect();
+    // Only reached if the nulls did not end the launch.
+    replies.push(FakeAsk::answer("play_anyway"));
+    let ask = FakeAsk::new(replies);
+    let res = phone.before_game(&ask);
+    assert_cancelled(&phone, &res);
+    assert_eq!(ask.kinds().len(), 10);
+    assert_mark_is_the_decks(&remote);
+}
+
+#[test]
+fn ten_null_replies_to_the_first_sign_in_do_not_start_the_game() {
+    let _serial = serial_slots();
+    let phone = Device::new("nulls-sign-in");
+    phone.init(ControllableRemote::new(std::sync::Arc::new(
+        MemoryRemote::new(),
+    )));
+    let ask = FakeAsk::new((0..10).map(|_| AskReply::Null).collect());
+    assert_cancelled(&phone, &phone.before_game(&ask));
+    assert_eq!(ask.kinds(), ["sign_in"; 10]);
+}
+
+/// The header's rule for an app that closes while a sync runs with no prompt up: `after_game`
+/// at once is too early, and a second one after `before_game` returned clears mark and session.
+#[test]
+fn after_game_once_before_game_returned_clears_a_launch_the_app_closed_on() {
+    let _serial = serial_slots();
+    let (remote, _deck, phone) = held_pair("closed-mid-sync");
+    let gated = remote.clone();
+    let ask = FakeAsk::new(vec![AskReply::Callback(Box::new(move |_| {
+        gated.arm_put_gate();
+        Some(r#"{"answer":"play_anyway"}"#.to_string())
+    }))]);
+    let started = std::thread::scope(|scope| {
+        let closing = scope.spawn(|| {
+            remote.wait_until_put_blocked();
+            let state = phone.after_game(3000)["data"]["state"].clone();
+            remote.release_put_gate();
+            state
+        });
+        let started = phone.before_game(&ask);
+        assert_eq!(closing.join().unwrap(), "not_booted");
+        started
+    });
+    assert_eq!(started["data"]["start"], "synced", "{started}");
+    let mark = format!(
+        "{}/playing.json",
+        Layout::new("save-relay").unwrap().game_dir("session-game")
+    );
+    let (up, _) = remote.inner.get(&mark).unwrap();
+    assert!(String::from_utf8(up).unwrap().contains("android-phone"));
+
+    assert_eq!(phone.after_game(0)["ok"], true);
+    assert!(remote.inner.get(&mark).is_err(), "the mark is still up");
+    let status = phone.session_status();
+    assert_eq!(status["data"]["booted"], false, "{status}");
+    assert_eq!(status["data"]["push_waiting"], false, "{status}");
+
+    // Only now the player presses Play again: that launch has its own play session and mark.
+    assert_eq!(phone.before_game(&FakeAsk::new(vec![]))["ok"], true);
+    assert_eq!(phone.session_status()["data"]["pulled"], true);
+    let (up, _) = remote.inner.get(&mark).unwrap();
+    assert!(String::from_utf8(up).unwrap().contains("android-phone"));
+}
+
+#[test]
+fn fewer_null_replies_keep_the_players_choice_and_a_reply_restarts_the_count() {
+    let _serial = serial_slots();
+    let (_remote, _deck, phone) = held_pair("transient");
+    let mut replies: Vec<AskReply> = (0..9).map(|_| AskReply::Null).collect();
+    replies.push(FakeAsk::answer("check_again"));
+    replies.extend((0..9).map(|_| AskReply::Null));
+    replies.push(FakeAsk::answer("play_anyway"));
+    let ask = FakeAsk::new(replies);
+    let res = phone.before_game(&ask);
+    assert_eq!(res["ok"], true, "{res}");
+    assert_eq!(res["data"]["start"], "synced");
+    assert_eq!(phone.read_save(), "deck-open-save");
+    assert_eq!(ask.kinds().len(), 20);
+}
+
+#[test]
+fn a_conflict_left_unanswered_ends_and_keeps_the_local_save() {
+    let _serial = serial_slots();
+    let remote = ControllableRemote::new(std::sync::Arc::new(MemoryRemote::new()));
+    let deck = Device::new("gone-conflict-deck");
+    deck.init(remote.clone());
+    deck.setup("steam-deck");
+    deck.write_save("deck-v1");
+    // A plain push: no mark, so the phone meets the conflict and not a held game.
+    let (m, saves) = (c(MANIFEST), deck.saves_c());
+    let pushed = envelope(unsafe { save_relay_push(m.as_ptr(), saves.as_ptr(), std::ptr::null()) });
+    assert_eq!(pushed["ok"], true);
+    let phone = Device::new("gone-conflict-phone");
+    phone.init(remote.clone());
+    phone.setup("android-phone");
+    phone.write_save("phone-local");
+
+    for reply in [Some("quit"), None] {
+        let count = if reply.is_some() { 1 } else { 10 };
+        let mut replies: Vec<AskReply> = (0..count)
+            .map(|_| reply.map_or(AskReply::Null, FakeAsk::answer))
+            .collect();
+        replies.push(FakeAsk::answer("server"));
+        let ask = FakeAsk::new(replies);
+        let res = phone.before_game(&ask);
+        assert_eq!(res["error"]["code"], "cancelled", "{res}");
+        assert_eq!(ask.kinds().len(), count);
+        assert_eq!(phone.read_save(), "phone-local");
+    }
+}
+
+#[test]
+fn quit_on_a_sign_in_screen_does_not_start_the_game() {
+    let _serial = serial_slots();
+    let remote = ControllableRemote::new(std::sync::Arc::new(MemoryRemote::new()));
+    let phone = Device::new("quit-sign-in");
+    phone.init(remote.clone());
+    let ask = FakeAsk::new(vec![FakeAsk::answer("quit")]);
+    assert_cancelled(&phone, &phone.before_game(&ask));
+
+    phone.setup("android-phone");
+    remote.auth_failed.store(true, Ordering::SeqCst);
+    let ask = FakeAsk::new(vec![FakeAsk::answer("quit")]);
+    assert_cancelled(&phone, &phone.before_game(&ask));
+    assert_eq!(ask.kinds(), ["sign_in"]);
 }

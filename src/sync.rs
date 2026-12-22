@@ -776,7 +776,7 @@ fn held_message(held: &Held) -> String {
 /// The actions after which this machine's saves and the server's revision agree, so the mark is
 /// written (launch) or cleared (exit). Not after `offline`, `deferred`, an unresolved `conflict`
 /// or `held`: then the saves are still only here, or nothing was decided.
-fn synced(action: Action) -> bool {
+pub(crate) fn synced(action: Action) -> bool {
     matches!(
         action,
         Action::Noop | Action::Adopted | Action::Pulled | Action::Pushed
@@ -909,6 +909,19 @@ pub(crate) fn remark_on_unlocked(
 /// Remove this device's own `playing.json` on a best-effort basis when another cloud moved on.
 pub(crate) fn clear_own_mark_best_effort(s: &Session, game: &str) {
     let _ = clear_mark(s, game);
+}
+
+/// Take back a launch that synced but whose game never starts (#865): this device's own mark on
+/// each cloud in `clouds`, and the play session start. Best effort, under the game's lock; the
+/// saves stay in step.
+pub(crate) fn undo_launch(clouds: &[&Session], game: &str, store: &LocalStore) {
+    let Ok(_lock) = crate::lock::acquire(&store.dirs().data, game) else {
+        return;
+    };
+    for cloud in clouds {
+        clear_own_mark_best_effort(cloud, game);
+    }
+    let _ = store.clear_session(game);
 }
 
 /// What happened to this machine's open-elsewhere mark in a delayed write (#490).

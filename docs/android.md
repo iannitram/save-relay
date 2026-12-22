@@ -138,13 +138,13 @@ The **`GameFilesWorkerHost`** supplies everything the user sees: `notificationTi
 
 | Lifecycle call | Native C entry | Threading & behavior |
 |---|---|---|
-| `beforeGame(onComplete)` / `beforeGame()` | `save_relay_session_before_game` | Runs `session::Controller::before_play` on a worker thread (`beforeGame(onComplete)` spawns `"save-relay-before-game"` and ignores duplicate taps while running; `beforeGame()` runs synchronously on the caller's worker thread). Blocks on the internal prompt queue whenever user input is needed, then delivers the `"session-before-game"` envelope (`data.start` is `"synced"` or `"sync_off"`). |
+| `beforeGame(onComplete)` / `beforeGame()` | `save_relay_session_before_game` | Runs `session::Controller::before_play` on a worker thread (`beforeGame(onComplete)` spawns `"save-relay-before-game"` and ignores duplicate taps while running; `beforeGame()` runs synchronously on the caller's worker thread). Blocks on the internal prompt queue whenever user input is needed, then delivers the `"session-before-game"` envelope (`data.start` is `"synced"` or `"sync_off"`), or error code `"cancelled"` when the launch was abandoned: the answer was `"quit"`, the session was destroyed while a prompt was up or before the next one (`onDestroy` answers it with `"quit"`), or ten `null` replies came in a row. Nothing more is synced and nothing is marked; do not start the game. A session destroyed while a sync runs with no prompt up lets the sync finish, runs the final push on the same worker thread to clear the mark, and also answers `"cancelled"`. Launches of one `savesDir` run one at a time over all sessions, so a newer session's `beforeGame` waits for that push. |
 | `onPause(onComplete)` / `background()` | `save_relay_session_background` | Schedules a checkpoint push on `"save-relay-session-bg"` and returns at once so `Activity.onPause()` never blocks the main thread. Uploads local changes while keeping this device's open-elsewhere mark (`playing.json`) and play session. Does nothing before `beforeGame` or when the session started with save sync off. |
 | `onResume(onComplete)` / `resume()` | `save_relay_session_resume` | Schedules `Controller::resume` on `"save-relay-session-bg"` (ordered after any queued `onPause`) and returns at once. Retries `playing.json` only when a prior checkpoint left `mark_waiting` set; otherwise makes no network call. |
 | `syncNow()` | `save_relay_session_sync_now` | Starts an on-demand in-game checkpoint push ("Sync now") on the library's `SyncNowSlot` worker thread and returns at once (`data.started` is `false` when one is already running; never queued). |
 | `status()` | `save_relay_session_status` | Offline read of local session state (`ready`, `ready_code`, `outcome`, `outcome_code`, `booted`, `pulled`, `final_push_running`, `restored_ready`, `push_waiting`, `mark_waiting`, `last_synced`, `service`). Safe from any thread. |
 | `afterGame(timeoutMs = 0)` | `save_relay_session_after_game` | Runs the final push on clean game exit (`timeoutMs = 0` waits until finished), clearing the open-elsewhere mark and resetting play state so a subsequent `onDestroy()` answers `"not_booted"` instead of pushing twice. |
-| `onDestroy(timeoutMs = 3000)` / `close()` | `save_relay_session_after_game` | Detaches the prompt listener, unblocks any waiting prompt queue, shuts down the pause/resume executor, and runs the bounded final push for up to `SaveRelaySession.FINAL_PUSH_TIMEOUT_MS` (3000 ms), sharing `SaveRelay.pushBounded`'s single `session::run_bounded` slot and durable `push_waiting` flag. |
+| `onDestroy(timeoutMs = 3000)` / `close()` | `save_relay_session_after_game` | Detaches the prompt listener, answers any waiting prompt with `"quit"`, shuts down the pause/resume executor, and runs the bounded final push for up to `SaveRelaySession.FINAL_PUSH_TIMEOUT_MS` (3000 ms), sharing `SaveRelay.pushBounded`'s single `session::run_bounded` slot and durable `push_waiting` flag. |
 
 ### The JSON `ask` prompt bridge
 
@@ -153,10 +153,11 @@ During `beforeGame`, `save_relay_jni.c`'s `session_ask` attaches the Rust worker
 1. **Receive prompts and re-attach across rotation.** Pass `onPrompt` to `SaveRelaySession(relay, manifestJson, savesDir) { requestJson -> ... }`, or call `session.setPromptListener(...)` in `onStart`/`onResume` and `session.clearPromptListener()` when an Activity detaches. Attaching a non-null listener while a prompt is already waiting immediately re-delivers `session.pendingPrompt()` to the new screen.
 2. **Prompt kinds (`kind`) and valid `session.answer(choice)` tokens:**
    - `"sign_in"` (`again`, `allow_not_now`, `message`; requests never carry secrets, account usernames, or paths): complete sign-in through `SaveRelay.setup` or `LoopbackSignIn`, then call `session.answer("signed_in")`, `session.answer("not_now")` (when `allow_not_now` is `true`), or `session.answer("cancel")`.
-   - `"conflict"` (`server`, `local` summary strings `"<device>, saved <YYYY-MM-DD HH:MM UTC>, <play time>"`): call `session.answer("server")` or `session.answer("local")`. Which save to keep is always chosen explicitly; an empty or cancelled reply re-prompts until one side is picked.
+   - `"conflict"` (`server`, `local` summary strings `"<device>, saved <YYYY-MM-DD HH:MM UTC>, <play time>"`): call `session.answer("server")` or `session.answer("local")`. Which save to keep is always chosen explicitly; an empty reply or `cancelPrompt()` asks again until one side is picked, and only `"quit"` or ten `null` replies in a row end it without a choice (the launch is cancelled and both saves stay).
    - `"held"` (`device`, `since`): another device's `playing.json` mark is up; call `session.answer("play_anyway")` or `session.answer("check_again")`.
    - `"blocked"` (`why` is `"offline"`, `"error"`, or `"sign_in_cancelled"`, `message`, `can_turn_off`): call `session.answer("retry")`, `session.answer("sign_in_again")` (when `why == "sign_in_cancelled"`), or `session.answer("turn_off")` (when `can_turn_off` is `true`; offline never offers `"turn_off"`).
-3. **Defaults and cancellation.** `session.cancelPrompt()` (or a `null`/unparseable reply) unblocks the waiting prompt so the Rust bridge takes its harmless default (`cancel`, `check_again`, or `retry`) after a brief pause.
+3. **No answer.** `session.cancelPrompt()` sends a `null` reply, which means "the screen cannot be shown right now": the library asks again, waiting a little longer each time, and ten in a row (a little over four seconds) cancel the launch. An empty or unparseable reply takes the harmless default (`cancel`, `check_again`, or `retry`) after a brief pause.
+4. **Cancelling the launch.** `session.answer("quit")` ends `beforeGame` from any prompt. It and the ten `null` replies give `onComplete` an error envelope (`ok` is `false`, code `"cancelled"`), so start the game only when `ok` is `true`.
 
 ```kotlin
 val session = SaveRelaySession(relay, manifestJson, savesDir) { requestJson ->
@@ -165,7 +166,11 @@ val session = SaveRelaySession(relay, manifestJson, savesDir) { requestJson ->
 
 // Play button:
 session.beforeGame { envelope ->
-    mainHandler.post { launchGameActivity(envelope) }
+    // ok: data.start is "synced" or "sync_off". Otherwise (such as "cancelled") nothing was
+    // synced: stay on the menu.
+    if (JSONObject(envelope).getBoolean("ok")) {
+        mainHandler.post { launchGameActivity(envelope) }
+    }
 }
 
 // Activity lifecycle:

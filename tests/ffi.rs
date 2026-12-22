@@ -194,7 +194,8 @@ impl Device {
                 init_with_net(&host, Some(remote), transport, ClientSet::shipped())
             })
             .unwrap(),
-            (None, None) => envelope(unsafe { save_relay_init(&host) }),
+            // Never the real `save_relay_init` here: it installs one host for every thread, and
+            // these tests run at once (`tests/ffi_reinit.rs` covers it).
             (None, transport) => serde_json::from_str(&unsafe {
                 init_with_net(&host, None, transport, ClientSet::shipped())
             })

@@ -5,6 +5,7 @@
 package org.saverelay
 
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -123,9 +124,9 @@ class SaveRelaySession : AutoCloseable {
 
     /**
      * Submits a plain choice token (`"signed_in"`, `"not_now"`, `"cancel"`, `"server"`, `"local"`,
-     * `"play_anyway"`, `"check_again"`, `"retry"`, `"sign_in_again"`, or `"turn_off"`) to the
-     * currently waiting prompt, encoded as `{"answer":"..."}`. Returns `true` if a waiting prompt
-     * received it.
+     * `"play_anyway"`, `"check_again"`, `"retry"`, `"sign_in_again"`, `"turn_off"`, or `"quit"` to
+     * end [beforeGame] without syncing) to the currently waiting prompt, encoded as
+     * `{"answer":"..."}`. Returns `true` if a waiting prompt received it.
      */
     fun answer(choice: String): Boolean = answerJson("{\"answer\":${quoteJsonString(choice)}}")
 
@@ -145,8 +146,10 @@ class SaveRelaySession : AutoCloseable {
     }
 
     /**
-     * Unblocks the currently waiting prompt without a choice (`null` reply), causing the Rust
-     * bridge to take the prompt's harmless default (`cancel`, `check_again`, or `retry`).
+     * Unblocks the currently waiting prompt without a choice (`null` reply): the screen could not
+     * be shown, so the Rust bridge asks again shortly. Ten `null` replies in a row end [beforeGame]
+     * with error code `"cancelled"`. For a player who closed the screen, use [answer] instead
+     * (`"cancel"` on a sign-in, or `"quit"` to end the launch).
      */
     fun cancelPrompt(): Boolean {
         val queue: ArrayBlockingQueue<PromptReply>?
@@ -160,16 +163,44 @@ class SaveRelaySession : AutoCloseable {
     /**
      * Runs `save_relay_session_before_game` synchronously on the calling worker thread, blocking on
      * the prompt queue whenever user input is required, and returns the `"session-before-game"`
-     * JSON envelope (`data.start` is `"synced"` or `"sync_off"`). Never call this overload on the
-     * main thread.
+     * JSON envelope (`data.start` is `"synced"` or `"sync_off"`, or error code `"cancelled"` once
+     * the session is destroyed, the answer was `"quit"`, or ten `null` replies came in a row: do
+     * not start the game on it). Never call this overload on the main thread.
+     *
+     * A session destroyed while a sync ran with no prompt up has nothing to interrupt: the sync
+     * finishes, then this method runs [afterGame] itself, because [onDestroy]'s final push came too
+     * early to clear the open-elsewhere mark, and answers `"cancelled"`.
+     *
+     * One launch per [savesDir] at a time, over all sessions of the process: a second session of
+     * the same game waits here until the first one's launch, that final push included, has ended.
      */
-    fun beforeGame(): String = backend.beforeGame(manifestJson, savesDir, askBridge)
+    fun beforeGame(): String =
+        synchronized(launchLocks.getOrPut(savesDir) { Any() }) { launchUnderLock() }
+
+    /**
+     * [beforeGame] for the holder of this [savesDir]'s launch lock. The library keeps one play
+     * session per game, not per [SaveRelaySession]: without the lock the final push here would end
+     * the play session of a newer launch. [onDestroy] never takes it, so the main thread does not
+     * wait for a launch.
+     */
+    private fun launchUnderLock(): String {
+        if (destroyed) return DESTROYED_ENVELOPE
+        val envelope = backend.beforeGame(manifestJson, savesDir, askBridge)
+        if (!destroyed) return envelope
+        // Only for a play session this call started.
+        if (envelope.contains("\"ok\":true")) {
+            afterGame(0)
+        }
+        return DESTROYED_ENVELOPE
+    }
 
     /**
      * Starts [beforeGame] on a dedicated background worker thread (`"save-relay-before-game"`) and
      * returns `true` at once, or `false` if a `beforeGame` worker is already running or this
      * session has been destroyed. When `beforeGame` finishes (and [isDestroyed] is still `false`),
-     * [onComplete] receives the `"session-before-game"` JSON envelope.
+     * [onComplete] receives the `"session-before-game"` JSON envelope. It can be an error: start
+     * the game only when `ok` is `true`, not on error code `"cancelled"` (the answer was `"quit"`,
+     * or ten `null` replies came in a row).
      */
     fun beforeGame(onComplete: (String) -> Unit): Boolean {
         if (destroyed || !beforeGameRunning.compareAndSet(false, true)) {
@@ -261,10 +292,12 @@ class SaveRelaySession : AutoCloseable {
         backend.afterGame(manifestJson, savesDir, timeoutMs)
 
     /**
-     * Android `Activity.onDestroy` hook: detaches the prompt listener, unblocks any waiting prompt
-     * queue, stops accepting background pause/resume work, and runs the bounded final push
-     * (`save_relay_session_after_game`, sharing `SaveRelay.pushBounded`'s single bounded slot) for
-     * up to [timeoutMs] (default [FINAL_PUSH_TIMEOUT_MS], 3000 ms).
+     * Android `Activity.onDestroy` hook: detaches the prompt listener, answers any waiting (or
+     * later) prompt with `"quit"` so [beforeGame] ends without syncing, stops accepting background
+     * pause/resume work, and runs the bounded final push (`save_relay_session_after_game`, sharing
+     * `SaveRelay.pushBounded`'s single bounded slot) for up to [timeoutMs] (default
+     * [FINAL_PUSH_TIMEOUT_MS], 3000 ms). When a [beforeGame] sync is still running this answers
+     * `"not_booted"`, and [beforeGame] runs the final push on its own thread once the sync ends.
      */
     fun onDestroy(timeoutMs: Int = FINAL_PUSH_TIMEOUT_MS): String {
         val queueToWake: ArrayBlockingQueue<PromptReply>?
@@ -309,7 +342,7 @@ class SaveRelaySession : AutoCloseable {
         val listener: ((String) -> Unit)?
         synchronized(promptLock) {
             if (destroyed) {
-                return null
+                return QUIT_REPLY
             }
             waitingRequest = requestJson
             waitingQueue = queue
@@ -332,7 +365,7 @@ class SaveRelaySession : AutoCloseable {
                     }
                 }
             }
-        return if (destroyed) null else reply
+        return if (destroyed) QUIT_REPLY else reply
     }
 
     /** Queue [work] onto the single-threaded [lifecycleExecutor] unless [onDestroy] has already run. */
@@ -468,6 +501,17 @@ class SaveRelaySession : AutoCloseable {
         const val KIND_CONFLICT = "conflict"
         const val KIND_HELD = "held"
         const val KIND_BLOCKED = "blocked"
+
+        /** What every prompt gets once the session is destroyed: nobody is left to ask. */
+        private const val QUIT_REPLY = "{\"answer\":\"quit\"}"
+
+        /** What [beforeGame] answers once the session is destroyed, in the library's envelope shape. */
+        private const val DESTROYED_ENVELOPE =
+            "{\"ok\":false,\"command\":\"session-before-game\"," +
+                "\"error\":{\"code\":\"cancelled\",\"message\":\"the session was destroyed\"}}"
+
+        /** One lock per saves folder (one per game, so never many), held for a whole launch. */
+        private val launchLocks = ConcurrentHashMap<String, Any>()
 
         private const val HEX = "0123456789abcdef"
 
