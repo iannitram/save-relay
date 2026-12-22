@@ -286,6 +286,17 @@ impl LocalTlsServer {
     /// Start a local TLS server presenting `cert_pem` + `key_pem` and answering HTTP requests with
     /// `status_line` and fixed JSON `{"error":"unauthenticated"}`.
     fn spawn(cert_pem: &Path, key_pem: &Path, status_line: &str) -> Self {
+        Self::spawn_logging(cert_pem, key_pem, status_line, None)
+    }
+
+    /// Like [`Self::spawn`], also appending what each connection sent (up to the end of its headers,
+    /// plus whatever arrived with them) to `request_log`.
+    fn spawn_logging(
+        cert_pem: &Path,
+        key_pem: &Path,
+        status_line: &str,
+        request_log: Option<&Path>,
+    ) -> Self {
         let script = r#"
 import select, socket, ssl, sys
 
@@ -321,7 +332,7 @@ reply = (
     f"Connection: close\r\n\r\n"
 ).encode("ascii") + body
 
-for _ in range(4):
+for _ in range(8):
     ready, _, _ = select.select(listeners, [], [], 15.0)
     if not ready:
         break
@@ -336,6 +347,9 @@ for _ in range(4):
                 if not chunk:
                     break
                 buf += chunk
+            if len(sys.argv) > 4:
+                with open(sys.argv[4], "ab") as log:
+                    log.write(buf)
             tls_conn.sendall(reply)
             tls_conn.unwrap()
         except (ssl.SSLError, OSError):
@@ -356,6 +370,7 @@ for s in listeners:
             .arg(cert_pem)
             .arg(key_pem)
             .arg(status_line)
+            .args(request_log)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -392,6 +407,30 @@ impl Drop for LocalTlsServer {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+/// Labels of the four positive probes, in report order.
+const POSITIVE_LABELS: [&str; 4] = [
+    "dropbox-api",
+    "dropbox-content",
+    "google-oauth",
+    "google-drive",
+];
+
+/// Targets with all four positive probes on `good_srv`, under the live endpoints' paths.
+fn local_targets(
+    good_srv: &LocalTlsServer,
+    wrong_host_url: String,
+    expired_cert_url: String,
+) -> TlsProofTargets {
+    TlsProofTargets {
+        dropbox_api_url: good_srv.url("/2/check/user"),
+        dropbox_content_url: good_srv.url("/2/files/download"),
+        google_oauth_url: good_srv.url("/token"),
+        google_drive_url: good_srv.url("/drive/v3/about?fields=user"),
+        wrong_host_url,
+        expired_cert_url,
     }
 }
 
@@ -441,11 +480,7 @@ fn tls_proof_local_server_passes_good_cert_and_refuses_wrong_host_and_expired_ce
     );
 
     // Full `run_proof` + `write_report_file` pipeline over the three local TLS servers.
-    let targets = TlsProofTargets {
-        dropbox_api_url: good_srv.url("/2/check/user"),
-        wrong_host_url: wrong_srv.url("/"),
-        expired_cert_url: expired_srv.url("/"),
-    };
+    let targets = local_targets(&good_srv, wrong_srv.url("/"), expired_srv.url("/"));
     let report = run_proof(&transport, &targets);
     assert!(report.dropbox_api_passed(), "{report:?}");
     assert!(report.wrong_host_passed(), "{report:?}");
@@ -459,24 +494,145 @@ fn tls_proof_local_server_passes_good_cert_and_refuses_wrong_host_and_expired_ce
     assert!(!contains_secret_marker(&written), "{written}");
 
     let lines: Vec<&str> = written.lines().collect();
-    assert_eq!(lines.len(), 5, "{lines:?}");
+    assert_eq!(lines.len(), 8, "{lines:?}");
     assert_eq!(lines[0], "save-relay 3DS TLS proof (#623)");
+    // Each line is exactly its label, then what that probe reported. The subject's spelling is
+    // libcurl's and can differ between connections to one host, so it is read back per probe.
+    let positives = [
+        &report.dropbox_api,
+        &report.dropbox_content,
+        &report.google_oauth,
+        &report.google_drive,
+    ];
+    for ((line, label), outcome) in lines[1..5].iter().zip(POSITIVE_LABELS).zip(positives) {
+        let CheckOutcome::Connected(probe) = outcome else {
+            panic!("{label} did not connect: {report:?}");
+        };
+        assert!(probe.cert_subject.contains("localhost"), "{probe:?}");
+        assert_eq!(
+            *line,
+            format!(
+                "{label}: PASS ({}, subject: {}, HTTP 400)",
+                probe.tls_version, probe.cert_subject
+            )
+        );
+    }
     assert!(
-        lines[1].starts_with("dropbox-api: PASS (TLSv1."),
+        lines[5].starts_with("wrong-host: PASS (refused: "),
         "{lines:?}"
     );
-    assert!(lines[1].contains("subject:"), "{lines:?}");
-    assert!(lines[1].contains("localhost"), "{lines:?}");
-    assert!(lines[1].ends_with("HTTP 400)"), "{lines:?}");
     assert!(
-        lines[2].starts_with("wrong-host: PASS (refused: "),
+        lines[6].starts_with("expired-cert: PASS (refused: "),
         "{lines:?}"
     );
-    assert!(
-        lines[3].starts_with("expired-cert: PASS (refused: "),
-        "{lines:?}"
+    assert_eq!(lines[7], "RESULT: PASS");
+}
+
+/// Verify the console's targets, and what each positive probe puts on the wire: no credential,
+/// client id or token, and empty bodies on the three probes added for #736.
+#[test]
+fn tls_proof_probes_name_every_cloud_host_and_send_no_credential() {
+    let live = TlsProofTargets::live();
+    assert_eq!(
+        live.dropbox_content_url,
+        "https://content.dropboxapi.com/2/files/download"
     );
-    assert_eq!(lines[4], "RESULT: PASS");
+    assert_eq!(live.google_oauth_url, "https://oauth2.googleapis.com/token");
+    assert_eq!(
+        live.google_drive_url,
+        "https://www.googleapis.com/drive/v3/about?fields=user"
+    );
+
+    let dir = TempDir::new("requests");
+    let pki = build_test_pki(dir.path());
+    let log = dir.path().join("requests.log");
+    let good_srv = LocalTlsServer::spawn_logging(
+        &pki.good_cert,
+        &pki.good_key,
+        "401 Unauthorized",
+        Some(&log),
+    );
+    let wrong_srv = LocalTlsServer::spawn(&pki.wrong_cert, &pki.wrong_key, "200 OK");
+    let expired_srv = LocalTlsServer::spawn(&pki.expired_cert, &pki.expired_key, "200 OK");
+    let transport =
+        CurlTransport::with_ca_bundle("save-relay-tls-proof-test/0.1.0", &pki.ca_pem).unwrap();
+    let targets = local_targets(&good_srv, wrong_srv.url("/"), expired_srv.url("/"));
+    assert!(run_proof(&transport, &targets).passed());
+
+    let sent = fs::read_to_string(&log).expect("read request log");
+    for request_line in [
+        "POST /2/check/user HTTP/1.1\r\n",
+        "POST /2/files/download HTTP/1.1\r\n",
+        "POST /token HTTP/1.1\r\n",
+        "GET /drive/v3/about?fields=user HTTP/1.1\r\n",
+    ] {
+        assert_eq!(sent.matches(request_line).count(), 1, "{sent}");
+    }
+    let lower = sent.to_ascii_lowercase();
+    for credential in ["authorization", "client_id", "token=", "secret", "cookie"] {
+        assert!(!lower.contains(credential), "sent {credential:?}: {sent}");
+    }
+    assert_eq!(lower.matches("content-length: 0\r\n").count(), 2, "{sent}");
+    assert!(
+        lower.contains("content-type: application/x-www-form-urlencoded\r\n"),
+        "{sent}"
+    );
+}
+
+/// Verify one failing Google probe fails the whole proof, and that an unreachable host is not
+/// reported as a TLS refusal.
+#[test]
+fn tls_proof_one_failing_google_probe_fails_the_result() {
+    let dir = TempDir::new("google");
+    let pki = build_test_pki(dir.path());
+    let good_srv = LocalTlsServer::spawn(&pki.good_cert, &pki.good_key, "400 Bad Request");
+    let wrong_srv = LocalTlsServer::spawn(&pki.wrong_cert, &pki.wrong_key, "200 OK");
+    let expired_srv = LocalTlsServer::spawn(&pki.expired_cert, &pki.expired_key, "200 OK");
+    let transport =
+        CurlTransport::with_ca_bundle("save-relay-tls-proof-test/0.1.0", &pki.ca_pem).unwrap();
+    let good = local_targets(&good_srv, wrong_srv.url("/"), expired_srv.url("/"));
+
+    let refused = run_proof(
+        &transport,
+        &TlsProofTargets {
+            google_oauth_url: wrong_srv.url("/token"),
+            ..good.clone()
+        },
+    );
+    let text = refused.to_text();
+    assert!(!refused.passed(), "{text}");
+    assert!(
+        text.contains("\ngoogle-oauth: FAIL (TLS verification failed: "),
+        "{text}"
+    );
+    assert!(text.contains("\ngoogle-drive: PASS ("), "{text}");
+    assert!(text.ends_with("RESULT: FAIL\n"), "{text}");
+    assert!(!contains_secret_marker(&text), "{text}");
+
+    let closed_port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let unreachable = run_proof(
+        &transport,
+        &TlsProofTargets {
+            google_drive_url: format!("https://127.0.0.1:{closed_port}/"),
+            ..good
+        },
+    );
+    let text = unreachable.to_text();
+    assert!(!unreachable.passed(), "{text}");
+    assert!(
+        matches!(unreachable.google_drive, CheckOutcome::TransportError(_)),
+        "{unreachable:?}"
+    );
+    assert!(
+        text.contains("\ngoogle-drive: FAIL (unreachable: "),
+        "{text}"
+    );
+    assert!(text.ends_with("RESULT: FAIL\n"), "{text}");
+    assert!(!contains_secret_marker(&text), "{text}");
 }
 
 /// Verify an untrusted CA is refused and a closed TCP port does not falsely pass a negative TLS check.
@@ -505,11 +661,11 @@ fn tls_proof_untrusted_ca_is_refused_and_closed_port_does_not_count_as_negative_
         .local_addr()
         .unwrap()
         .port();
-    let targets = TlsProofTargets {
-        dropbox_api_url: good_srv.url("/2/check/user"),
-        wrong_host_url: format!("https://127.0.0.1:{closed_port}/"),
-        expired_cert_url: expired_srv.url("/"),
-    };
+    let targets = local_targets(
+        &good_srv,
+        format!("https://127.0.0.1:{closed_port}/"),
+        expired_srv.url("/"),
+    );
     let report = run_proof(&transport, &targets);
     assert!(report.dropbox_api_passed());
     assert!(!report.wrong_host_passed(), "{report:?}");
@@ -538,6 +694,9 @@ fn tls_proof_accepting_wrong_host_or_expired_cert_flips_result_to_fail_and_redac
 
     let wrong_accepted = TlsProofReport {
         dropbox_api: CheckOutcome::Connected(accepted_probe.clone()),
+        dropbox_content: CheckOutcome::Connected(accepted_probe.clone()),
+        google_oauth: CheckOutcome::Connected(accepted_probe.clone()),
+        google_drive: CheckOutcome::Connected(accepted_probe.clone()),
         wrong_host: CheckOutcome::Connected(accepted_probe.clone()),
         expired_cert: refused.clone(),
     };
@@ -550,7 +709,10 @@ fn tls_proof_accepting_wrong_host_or_expired_cert_flips_result_to_fail_and_redac
     assert!(wrong_text.ends_with("RESULT: FAIL\n"), "{wrong_text}");
 
     let expired_accepted = TlsProofReport {
-        dropbox_api: CheckOutcome::Connected(accepted_probe),
+        dropbox_api: CheckOutcome::Connected(accepted_probe.clone()),
+        dropbox_content: CheckOutcome::Connected(accepted_probe.clone()),
+        google_oauth: CheckOutcome::Connected(accepted_probe.clone()),
+        google_drive: CheckOutcome::Connected(accepted_probe),
         wrong_host: refused,
         expired_cert: CheckOutcome::Connected(TlsProbe {
             status: 200,
@@ -574,6 +736,13 @@ fn tls_proof_accepting_wrong_host_or_expired_cert_flips_result_to_fail_and_redac
             tls_version: "TLSv1.3".into(),
             cert_subject: "CN=api.dropboxapi.com Bearer leaked-secret refresh_token=tok123".into(),
         }),
+        dropbox_content: CheckOutcome::TlsRefused("access_token=tok-content bad cert".into()),
+        google_oauth: CheckOutcome::TransportError("client_secret=sec-oauth down".into()),
+        google_drive: CheckOutcome::Connected(TlsProbe {
+            status: 401,
+            tls_version: "TLSv1.3".into(),
+            cert_subject: "CN=www.googleapis.com id_token=tok-drive".into(),
+        }),
         wrong_host: CheckOutcome::TlsRefused(
             "Authorization: Bearer tok456 access_token=tok789 libcurl error 60: bad cert".into(),
         ),
@@ -589,6 +758,9 @@ fn tls_proof_accepting_wrong_host_or_expired_cert_flips_result_to_fail_and_redac
     for secret in [
         "leaked-secret",
         "tok123",
+        "tok-content",
+        "sec-oauth",
+        "tok-drive",
         "tok456",
         "tok789",
         "sec1",

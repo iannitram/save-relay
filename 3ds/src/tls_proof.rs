@@ -2,9 +2,10 @@
 //!
 //! Proves on real 3DS hardware (and in host tests against local TLS servers) that
 //! [`crate::http::CurlTransport`]:
-//! 1. Completes a verified TLS 1.2+ handshake to an unauthenticated Dropbox API endpoint
-//!    ([`DROPBOX_PROBE_URL`]) and reports the negotiated TLS version, leaf certificate subject, and
-//!    HTTP status code;
+//! 1. Completes a verified TLS 1.2+ handshake to each cloud host the console talks to
+//!    ([`DROPBOX_PROBE_URL`], [`DROPBOX_CONTENT_PROBE_URL`], [`GOOGLE_OAUTH_PROBE_URL`],
+//!    [`GOOGLE_DRIVE_PROBE_URL`]) and reports the negotiated TLS version, leaf certificate subject,
+//!    and HTTP status code;
 //! 2. Refuses a certificate issued for a different host name ([`WRONG_HOST_URL`]);
 //! 3. Refuses an expired certificate ([`EXPIRED_CERT_URL`]).
 //!
@@ -24,6 +25,15 @@ pub const PROOF_OUTPUT_PATH: &str = "sdmc:/save-relay-tls-proof.txt";
 
 /// Unauthenticated Dropbox API endpoint probed to prove a verified TLS handshake.
 pub const DROPBOX_PROBE_URL: &str = "https://api.dropboxapi.com/2/check/user";
+
+/// Dropbox content host (file upload and download), probed with no credential.
+pub const DROPBOX_CONTENT_PROBE_URL: &str = "https://content.dropboxapi.com/2/files/download";
+
+/// Google sign-in token host, probed with an empty form body.
+pub const GOOGLE_OAUTH_PROBE_URL: &str = "https://oauth2.googleapis.com/token";
+
+/// Google Drive API host, probed with no credential.
+pub const GOOGLE_DRIVE_PROBE_URL: &str = "https://www.googleapis.com/drive/v3/about?fields=user";
 
 /// Negative-check endpoint serving a certificate for the wrong host name.
 pub const WRONG_HOST_URL: &str = "https://wrong.host.badssl.com/";
@@ -46,12 +56,18 @@ const FORBIDDEN_MARKERS: &[&str] = &[
     "authorization:",
 ];
 
-/// Target URLs for the three TLS proof checks (live endpoints on the console, local TLS servers in
+/// Target URLs for the six TLS proof checks (live endpoints on the console, local TLS servers in
 /// host tests).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TlsProofTargets {
     /// Positive endpoint whose TLS certificate and host name must validate.
     pub dropbox_api_url: String,
+    /// Positive Dropbox content endpoint.
+    pub dropbox_content_url: String,
+    /// Positive Google sign-in token endpoint.
+    pub google_oauth_url: String,
+    /// Positive Google Drive endpoint.
+    pub google_drive_url: String,
     /// Negative endpoint serving a certificate for a different host name.
     pub wrong_host_url: String,
     /// Negative endpoint serving an expired certificate.
@@ -59,11 +75,14 @@ pub struct TlsProofTargets {
 }
 
 impl TlsProofTargets {
-    /// Production endpoints probed on the Nintendo 3DS console (`api.dropboxapi.com` and
+    /// Production endpoints probed on the Nintendo 3DS console (the Dropbox and Google hosts, and
     /// `badssl.com`).
     pub fn live() -> Self {
         Self {
             dropbox_api_url: DROPBOX_PROBE_URL.to_string(),
+            dropbox_content_url: DROPBOX_CONTENT_PROBE_URL.to_string(),
+            google_oauth_url: GOOGLE_OAUTH_PROBE_URL.to_string(),
+            google_drive_url: GOOGLE_DRIVE_PROBE_URL.to_string(),
             wrong_host_url: WRONG_HOST_URL.to_string(),
             expired_cert_url: EXPIRED_CERT_URL.to_string(),
         }
@@ -82,11 +101,17 @@ pub enum CheckOutcome {
     TransportError(String),
 }
 
-/// Outcomes of all three 3DS TLS proof checks (#623).
+/// Outcomes of all six 3DS TLS proof checks (#623).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TlsProofReport {
     /// Positive check against the Dropbox API (must connect over TLS 1.2+ with a certificate subject).
     pub dropbox_api: CheckOutcome,
+    /// Positive check against the Dropbox content host, under the same rule.
+    pub dropbox_content: CheckOutcome,
+    /// Positive check against the Google sign-in token host, under the same rule.
+    pub google_oauth: CheckOutcome,
+    /// Positive check against the Google Drive host, under the same rule.
+    pub google_drive: CheckOutcome,
     /// Negative check against a wrong-host certificate (must be refused by TLS verification).
     pub wrong_host: CheckOutcome,
     /// Negative check against an expired certificate (must be refused by TLS verification).
@@ -99,6 +124,9 @@ impl TlsProofReport {
         let clean = sanitize_field(reason);
         Self {
             dropbox_api: CheckOutcome::TransportError(clean.clone()),
+            dropbox_content: CheckOutcome::TransportError(clean.clone()),
+            google_oauth: CheckOutcome::TransportError(clean.clone()),
+            google_drive: CheckOutcome::TransportError(clean.clone()),
             wrong_host: CheckOutcome::TransportError(clean.clone()),
             expired_cert: CheckOutcome::TransportError(clean),
         }
@@ -107,14 +135,17 @@ impl TlsProofReport {
     /// True when `dropbox_api` completed a verified TLS 1.2+ handshake with a non-empty subject and
     /// valid HTTP status code.
     pub fn dropbox_api_passed(&self) -> bool {
-        match &self.dropbox_api {
-            CheckOutcome::Connected(probe) => {
-                is_acceptable_tls_version(&probe.tls_version)
-                    && !sanitize_field(&probe.cert_subject).is_empty()
-                    && (100..600).contains(&probe.status)
-            }
-            CheckOutcome::TlsRefused(_) | CheckOutcome::TransportError(_) => false,
-        }
+        positive_passed(&self.dropbox_api)
+    }
+
+    /// The four positive checks with their report labels, in report order.
+    fn positives(&self) -> [(&'static str, &CheckOutcome); 4] {
+        [
+            ("dropbox-api", &self.dropbox_api),
+            ("dropbox-content", &self.dropbox_content),
+            ("google-oauth", &self.google_oauth),
+            ("google-drive", &self.google_drive),
+        ]
     }
 
     /// True when `wrong_host` was rejected by TLS verification (not accepted and not a non-TLS
@@ -129,18 +160,24 @@ impl TlsProofReport {
         matches!(self.expired_cert, CheckOutcome::TlsRefused(_))
     }
 
-    /// True only when the positive Dropbox API handshake passed AND both bad certificates were
-    /// refused by TLS verification.
+    /// True only when all four positive handshakes passed AND both bad certificates were refused by
+    /// TLS verification.
     pub fn passed(&self) -> bool {
-        self.dropbox_api_passed() && self.wrong_host_passed() && self.expired_cert_passed()
+        self.positives()
+            .iter()
+            .all(|(_, outcome)| positive_passed(outcome))
+            && self.wrong_host_passed()
+            && self.expired_cert_passed()
     }
 
     /// Format deterministic plain-text report lines for both the 3DS screen and
     /// `sdmc:/save-relay-tls-proof.txt`, guaranteeing zero token or secret strings.
     pub fn format_lines(&self) -> Vec<String> {
-        let mut lines = Vec::with_capacity(5);
+        let mut lines = Vec::with_capacity(8);
         lines.push("save-relay 3DS TLS proof (#623)".to_string());
-        lines.push(self.format_dropbox_line());
+        for (label, outcome) in self.positives() {
+            lines.push(format_positive_line(label, outcome));
+        }
         lines.push(self.format_negative_line("wrong-host", "wrong host", &self.wrong_host));
         lines.push(self.format_negative_line(
             "expired-cert",
@@ -164,40 +201,6 @@ impl TlsProofReport {
         let mut text = self.format_lines().join("\n");
         text.push('\n');
         text
-    }
-
-    /// Format the `dropbox-api:` report line.
-    fn format_dropbox_line(&self) -> String {
-        match &self.dropbox_api {
-            CheckOutcome::Connected(probe) if self.dropbox_api_passed() => {
-                let ver = sanitize_field(&probe.tls_version);
-                let subject = sanitize_field(&probe.cert_subject);
-                format!(
-                    "dropbox-api: PASS ({ver}, subject: {subject}, HTTP {})",
-                    probe.status
-                )
-            }
-            CheckOutcome::Connected(probe) => {
-                let ver = sanitize_field(&probe.tls_version);
-                let subject = sanitize_field(&probe.cert_subject);
-                format!(
-                    "dropbox-api: FAIL (unacceptable handshake: {ver}, subject: {subject}, HTTP {})",
-                    probe.status
-                )
-            }
-            CheckOutcome::TlsRefused(reason) => {
-                format!(
-                    "dropbox-api: FAIL (TLS verification failed: {})",
-                    sanitize_field(reason)
-                )
-            }
-            CheckOutcome::TransportError(reason) => {
-                format!(
-                    "dropbox-api: FAIL (unreachable: {})",
-                    sanitize_field(reason)
-                )
-            }
-        }
     }
 
     /// Format a negative-check (`wrong-host:` or `expired-cert:`) report line.
@@ -228,19 +231,66 @@ impl TlsProofReport {
     }
 }
 
-/// Run the positive and two negative TLS proof checks over `transport` against `targets`.
+/// True when a positive check completed a verified TLS 1.2+ handshake with a non-empty subject and
+/// any valid HTTP status code (a 4xx is expected: no credential is sent).
+fn positive_passed(outcome: &CheckOutcome) -> bool {
+    match outcome {
+        CheckOutcome::Connected(probe) => {
+            is_acceptable_tls_version(&probe.tls_version)
+                && !sanitize_field(&probe.cert_subject).is_empty()
+                && (100..600).contains(&probe.status)
+        }
+        CheckOutcome::TlsRefused(_) | CheckOutcome::TransportError(_) => false,
+    }
+}
+
+/// Format one positive check's report line; `label` names the service that was probed.
+fn format_positive_line(label: &str, outcome: &CheckOutcome) -> String {
+    match outcome {
+        CheckOutcome::Connected(probe) => {
+            let ver = sanitize_field(&probe.tls_version);
+            let subject = sanitize_field(&probe.cert_subject);
+            let status = probe.status;
+            if positive_passed(outcome) {
+                format!("{label}: PASS ({ver}, subject: {subject}, HTTP {status})")
+            } else {
+                format!(
+                    "{label}: FAIL (unacceptable handshake: {ver}, subject: {subject}, HTTP {status})"
+                )
+            }
+        }
+        CheckOutcome::TlsRefused(reason) => {
+            format!(
+                "{label}: FAIL (TLS verification failed: {})",
+                sanitize_field(reason)
+            )
+        }
+        CheckOutcome::TransportError(reason) => {
+            format!("{label}: FAIL (unreachable: {})", sanitize_field(reason))
+        }
+    }
+}
+
+/// Run the four positive and two negative TLS proof checks over `transport` against `targets`,
+/// sending no client id, token or secret.
 pub fn run_proof(transport: &CurlTransport, targets: &TlsProofTargets) -> TlsProofReport {
-    let dropbox_req = Request::new("POST", &targets.dropbox_api_url)
-        .header("Content-Type", "application/json")
-        .body(b"{\"query\":\"tls-proof\"}".to_vec())
-        .max_response_bytes(4096);
-    let wrong_req = Request::new("GET", &targets.wrong_host_url).max_response_bytes(4096);
-    let expired_req = Request::new("GET", &targets.expired_cert_url).max_response_bytes(4096);
+    let probe =
+        |request: Request| classify_probe(transport.probe_tls(&request.max_response_bytes(4096)));
 
     TlsProofReport {
-        dropbox_api: classify_probe(transport.probe_tls(&dropbox_req)),
-        wrong_host: classify_probe(transport.probe_tls(&wrong_req)),
-        expired_cert: classify_probe(transport.probe_tls(&expired_req)),
+        dropbox_api: probe(
+            Request::new("POST", &targets.dropbox_api_url)
+                .header("Content-Type", "application/json")
+                .body(b"{\"query\":\"tls-proof\"}".to_vec()),
+        ),
+        dropbox_content: probe(Request::new("POST", &targets.dropbox_content_url)),
+        google_oauth: probe(
+            Request::new("POST", &targets.google_oauth_url)
+                .header("Content-Type", "application/x-www-form-urlencoded"),
+        ),
+        google_drive: probe(Request::new("GET", &targets.google_drive_url)),
+        wrong_host: probe(Request::new("GET", &targets.wrong_host_url)),
+        expired_cert: probe(Request::new("GET", &targets.expired_cert_url)),
     }
 }
 
@@ -352,7 +402,8 @@ mod tests {
         assert!(!is_acceptable_tls_version(""));
     }
 
-    /// Verify `TlsProofReport` passes only when Dropbox connects and both negative certs are refused.
+    /// Verify `TlsProofReport` passes only when all four positive probes connect and both negative
+    /// certs are refused.
     #[test]
     fn tls_proof_report_passes_only_when_dropbox_connects_and_both_bad_certs_are_tls_refused() {
         let good = TlsProofReport {
@@ -360,6 +411,21 @@ mod tests {
                 status: 400,
                 tls_version: "TLSv1.2".into(),
                 cert_subject: "CN=api.dropboxapi.com".into(),
+            }),
+            dropbox_content: CheckOutcome::Connected(TlsProbe {
+                status: 400,
+                tls_version: "TLSv1.3".into(),
+                cert_subject: "CN=content.dropboxapi.com".into(),
+            }),
+            google_oauth: CheckOutcome::Connected(TlsProbe {
+                status: 400,
+                tls_version: "TLSv1.3".into(),
+                cert_subject: "CN=upload.video.google.com".into(),
+            }),
+            google_drive: CheckOutcome::Connected(TlsProbe {
+                status: 403,
+                tls_version: "TLSv1.3".into(),
+                cert_subject: "CN=*.googleapis.com".into(),
             }),
             wrong_host: CheckOutcome::TlsRefused(
                 "wrong.host.badssl.com: libcurl error 60: peer certificate could not be verified"
@@ -377,9 +443,47 @@ mod tests {
             lines[1],
             "dropbox-api: PASS (TLSv1.2, subject: CN=api.dropboxapi.com, HTTP 400)"
         );
-        assert!(lines[2].starts_with("wrong-host: PASS (refused: "));
-        assert!(lines[3].starts_with("expired-cert: PASS (refused: "));
-        assert_eq!(lines[4], "RESULT: PASS");
+        assert_eq!(
+            lines[2],
+            "dropbox-content: PASS (TLSv1.3, subject: CN=content.dropboxapi.com, HTTP 400)"
+        );
+        assert_eq!(
+            lines[3],
+            "google-oauth: PASS (TLSv1.3, subject: CN=upload.video.google.com, HTTP 400)"
+        );
+        assert_eq!(
+            lines[4],
+            "google-drive: PASS (TLSv1.3, subject: CN=*.googleapis.com, HTTP 403)"
+        );
+        assert!(lines[5].starts_with("wrong-host: PASS (refused: "));
+        assert!(lines[6].starts_with("expired-cert: PASS (refused: "));
+        assert_eq!(lines[7], "RESULT: PASS");
         assert!(!contains_secret_marker(&good.to_text()));
+
+        // Each positive probe is needed on its own, under the same pass rule.
+        for slot in 0..4 {
+            let mut report = good.clone();
+            let outcome = [
+                &mut report.dropbox_api,
+                &mut report.dropbox_content,
+                &mut report.google_oauth,
+                &mut report.google_drive,
+            ]
+            .into_iter()
+            .nth(slot)
+            .unwrap();
+            *outcome = CheckOutcome::Connected(TlsProbe {
+                status: 200,
+                tls_version: "TLSv1.1".into(),
+                cert_subject: "CN=old.example.test".into(),
+            });
+            assert!(!report.passed(), "{report:?}");
+            assert!(report.format_lines()[slot + 1].contains(": FAIL (unacceptable handshake: "));
+        }
+
+        let down = TlsProofReport::transport_unavailable("no Wi-Fi").format_lines();
+        for label in ["dropbox-content", "google-oauth", "google-drive"] {
+            assert!(down.contains(&format!("{label}: FAIL (unreachable: no Wi-Fi)")));
+        }
     }
 }

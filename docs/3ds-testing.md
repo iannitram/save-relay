@@ -12,7 +12,7 @@ How every 3DS route is tested (#394): the console ↔ service app (#341, #624, #
 2. **The fixture generator and the host cases** (#394, this plan): whole synthetic trees in every layout, round trips, the pull rules, and trips through the engine. Host, in CI.
 3. **The no-game-data check** (#394): in CI on every pull request, as a job of its own that builds one file with rustc and answers in seconds; the other jobs do not wait for it.
 4. **Each client's own tests**, on the same shapes: the fork's unit tests for its save map and pull (Azahar-Universal #22, #23; its own synthetic fixtures, under its own no-game-data rule), and the console app's host tests (`cargo test --manifest-path 3ds/Cargo.toml`, #341, #405, #624, #731).
-5. **Owner, console only:** the TLS proof on the New 3DS XL (#341, Done when 1).
+5. **Owner, console only:** the TLS proof on the New 3DS XL (#341, Done when 1), which covers both Dropbox hosts and both Google hosts (#736).
 6. **Owner, the device gate:** #399 here and Azahar-Universal #9: the New 3DS XL and Azahar on the Galaxy Tab S12+ round-trip one title through Dropbox and Google Drive, settle two changed copies, install a published game from each cloud, and resume an interrupted install.
 
 A later step starts only when the earlier ones pass. Steps 1 to 4 need no device and no game data.
@@ -105,6 +105,8 @@ The owner runs these locally (none have been run on a real 3DS console yet). Rec
 **Before any step:** copy the owner's own 3DS dump (current saves, a copy of what is on the console) to a working folder, and run every test against the copy. Keep the original untouched and read-only.
 
 ### A. The console app's TLS proof and two-cloud sign-in (#341, #624, #731)
+
+First run the TLS proof app by the steps in [`docs/3ds.md` § TLS proof](3ds.md#tls-proof). It must end with `RESULT: PASS`; a `FAIL` line's label (`dropbox-api`, `dropbox-content`, `google-oauth`, `google-drive`, `wrong-host` or `expired-cert`) shows which check failed.
 
 1. Copy CI's `save-relay-3ds.3dsx` artifact to `sdmc:/3ds/save-relay-3ds/save-relay-3ds.3dsx` on the New 3DS XL and launch it from the Homebrew Launcher over Wi-Fi.
 2. Open **Settings** (`L` / `R`), select **Dropbox**, press `A`, open the link on a phone, press `Y` to enter the authorization code on the console keyboard (confirming characters are masked with `*`), and press `A` to finish. Check that `sdmc:/3ds/save-relay/dropbox.token` exists and Settings shows `Dropbox: Signed in`. On a failure, stop and record the error text (#319 is the fallback if TLS cannot connect).
