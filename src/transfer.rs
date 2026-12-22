@@ -916,11 +916,7 @@ fn check_unwritten(old: &[(PathBuf, &FileEntry)]) -> Result<()> {
         let metadata = path
             .symlink_metadata()
             .map_err(|_| changed_during_pull(&entry.path))?;
-        let mtime = metadata
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|since| since.as_secs());
+        let mtime = metadata.modified().ok().map(crate::scan::epoch_seconds);
         if metadata.len() != entry.size || mtime != Some(entry.mtime) {
             return Err(changed_during_pull(&entry.path));
         }

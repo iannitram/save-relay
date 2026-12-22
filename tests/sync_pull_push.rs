@@ -747,3 +747,33 @@ fn pull_waits_out_a_brief_hold_on_a_save_file_on_windows() {
     assert_eq!(fs::read_to_string(&save).unwrap(), "new");
     assert!(!aside.exists());
 }
+
+fn set_mtime_before_1970(path: &Path) {
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(UNIX_EPOCH - Duration::from_secs(3_600))
+        .unwrap();
+}
+
+/// #869: a save dated before 1970 syncs with its time counted as 0, does not look changed
+/// afterwards, and a pull can still replace it (the K6 check reads the same 0).
+#[test]
+fn a_save_dated_before_1970_pushes_stays_unchanged_and_is_replaced_by_a_pull() {
+    let fixture = Fixture::new();
+    fixture.local("old");
+    set_mtime_before_1970(&fixture.game.saves_dir.join("a.sav"));
+
+    assert_eq!(fixture.run(Intent::Exit, None).action, Action::Pushed);
+    assert_eq!(server_state(&fixture.remote).files[0].mtime, 0);
+    assert_eq!(fixture.run(Intent::Exit, None).action, Action::Noop);
+    assert_eq!(fixture.run(Intent::Launch, None).action, Action::Noop);
+
+    fixture.server("new", 2);
+    assert_eq!(fixture.run(Intent::Launch, None).action, Action::Pulled);
+    assert_eq!(
+        fs::read(fixture.game.saves_dir.join("a.sav")).unwrap(),
+        b"new"
+    );
+}
