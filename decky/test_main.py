@@ -21,7 +21,7 @@ with patch.dict(sys.modules, {"decky": types.ModuleType("decky")}):
 FAKE_CLI = """#!{python}
 import json, os, sys, time
 mode, folder = sys.argv[2], os.environ["FAKE_DIR"]
-if mode == "progress":
+if mode in ("progress", "sync"):
     # Writes a little every 50 ms for about 2 s: longer than STALL_TIMEOUT, yet making progress.
     with open(os.path.join(folder, "out"), "ab") as out:
         for _ in range(40):
@@ -71,6 +71,15 @@ class TransferProgressTests(unittest.IsolatedAsyncioTestCase):
     async def test_transfer_still_making_progress_is_not_timed_out(self):
         envelope = json.loads(await backend.Plugin().run("pull", {"game": "progress"}))
         self.assertTrue(envelope["ok"], envelope)
+
+    async def test_every_command_that_moves_saves_gets_the_progress_limit(self):
+        for command, args in [
+            ("answer", {"game": "progress", "answer": "keep-server"}),
+            ("mirror-sync", {}),
+        ]:
+            with self.subTest(command=command):
+                envelope = json.loads(await backend.Plugin().run(command, args))
+                self.assertTrue(envelope["ok"], envelope)
 
     async def test_stalled_transfer_is_stopped_and_reaped(self):
         loop = asyncio.get_running_loop()
