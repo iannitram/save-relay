@@ -57,6 +57,8 @@ struct MarkedRemote {
     rev_marker: bool,
     fail_state_put: Option<Error>,
     set_aside_before_state_put: Option<(u64, String)>,
+    /// The link drops at the `state.json` put and stays down until `set_reachable(true)`.
+    drop_at_state_put: bool,
 }
 
 impl MarkedRemote {
@@ -66,6 +68,7 @@ impl MarkedRemote {
             rev_marker: true,
             fail_state_put: None,
             set_aside_before_state_put: None,
+            drop_at_state_put: false,
         }
     }
 
@@ -75,6 +78,7 @@ impl MarkedRemote {
             rev_marker: false,
             fail_state_put: Some(error),
             set_aside_before_state_put: None,
+            drop_at_state_put: false,
         }
     }
 }
@@ -99,6 +103,9 @@ impl Remote for MarkedRemote {
             }
             if let Some(error) = &self.fail_state_put {
                 return Err(error.clone());
+            }
+            if self.drop_at_state_put {
+                self.inner.set_reachable(false);
             }
         }
         self.inner.put(path, bytes, pre)
@@ -421,4 +428,66 @@ fn missing_drive_claim_records_drive_claim_evidence_when_store_is_passed() {
             claim: "claim-abc".into(),
         })
     );
+}
+
+/// A merge of two diverged clouds whose link to the primary drops after the revision is claimed
+/// there and before `state.json` is written: the claim stays. `winner_on_primary` says whose save
+/// is the newer one; the primary is at revision 1 and the secondary at `secondary_revision`.
+fn interrupted_merge(
+    winner_on_primary: bool,
+    secondary_revision: u64,
+) -> (MarkedRemote, MemoryRemote) {
+    let (mut a, b) = (MarkedRemote::webdav(), MemoryRemote::new());
+    let (one, two) = (Machine::new("device-one"), Machine::new("device-two"));
+    let newer = if winner_on_primary { &one } else { &two };
+    newer.clock.set(newer.clock.get() + 86_400);
+    one.write("from-one");
+    one.push_to(&a);
+    for revision in 1..=secondary_revision {
+        two.write(&format!("from-two {revision}"));
+        two.push_to(&b);
+    }
+    a.drop_at_state_put = true;
+    assert!(matches!(run(&a, &b), Err(Error::Unreachable(_))));
+    a.drop_at_state_put = false;
+    a.inner.set_reachable(true);
+    let claim = layout().rev_path(GAME, &(secondary_revision.max(1) + 1).to_string());
+    assert!(a.get(&claim).is_ok(), "the claim is stranded");
+    (a, b)
+}
+
+/// #856: the stranded claim of a merge names the winner's existing entry, which may be the very
+/// entry `state.json` names. `repair` releases that claim and leaves the entry where it is.
+#[test]
+fn repair_after_an_interrupted_merge_keeps_the_current_entry_pullable() {
+    for (winner_on_primary, secondary_revision) in [(true, 1), (false, 1), (true, 2)] {
+        let case = format!("{winner_on_primary} {secondary_revision}");
+        let (a, b) = interrupted_merge(winner_on_primary, secondary_revision);
+        let current = state_of(&a).unwrap().entry;
+        let fresh = Machine::new("device-three");
+
+        let report = save_relay::sync::repair(&fresh.session(&a), GAME, true).unwrap();
+
+        assert_eq!(report.markers.len(), 1, "{case}");
+        let expected = if winner_on_primary {
+            "released"
+        } else {
+            // The claim names the other cloud's save, a copy here: set aside as before.
+            "set_aside"
+        };
+        assert_eq!(report.markers[0].status, expected, "{case}");
+        assert!(history_of(&a).contains(&current), "{case}");
+        let pulled =
+            save_relay::sync::pull(&fresh.session(&a), &fresh.game, &fresh.store, None, false)
+                .unwrap();
+        assert_eq!(
+            pulled.sync.action,
+            save_relay::api::Action::Pulled,
+            "{case}"
+        );
+        assert_eq!(fresh.saves(), "from-one", "{case}");
+        // The merge can then finish.
+        run(&a, &b).unwrap();
+        assert_eq!(state_of(&a), state_of(&b), "{case}");
+    }
 }

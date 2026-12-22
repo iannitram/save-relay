@@ -1464,7 +1464,9 @@ pub fn history(s: &Session, game: &str) -> Result<HistoryData> {
 /// `state.json`. Its named history entry is either incomplete or missing, and then the claim is
 /// released; or it is complete, and then the entry is moved to `set-aside/rev<n+1>-<entry>` (kept
 /// for recovery by hand, never deleted) before the claim is released. Claims above `n+1` and
-/// claims whose body is not an entry name are kept. `state.json` is checked before each change
+/// claims whose body is not an entry name are kept. A claim naming the entry `state.json` names
+/// (a two-cloud merge left it) is released whatever its number, and that entry is never moved.
+/// `state.json` is checked before each change
 /// and again after a move, so a publication that races with repair is never overwritten.
 pub fn repair(s: &Session, game: &str, release: bool) -> Result<RepairData> {
     repair_inner(s, game, release, None)
@@ -1543,10 +1545,18 @@ fn repair_inner(
             .ok()
             .and_then(|(bytes, _)| String::from_utf8(bytes).ok())
             .filter(|name| parse_entry_name(name).is_some());
-        let complete = entry
-            .as_deref()
-            .is_some_and(|name| complete_entry(s, game, name));
-        let mut status = if number != revision.saturating_add(1) {
+        // A two-cloud merge claims a new revision for an entry that already exists, so a claim
+        // can name the current one (#856): only the claim goes, at whatever number.
+        let current = state
+            .as_ref()
+            .is_some_and(|state| entry.as_deref() == Some(state.entry.as_str()));
+        let complete = !current
+            && entry
+                .as_deref()
+                .is_some_and(|name| complete_entry(s, game, name));
+        let mut status = if current {
+            "releasable"
+        } else if number != revision.saturating_add(1) {
             "kept_later"
         } else if entry.is_none() {
             "unreadable"
