@@ -964,9 +964,14 @@ impl App {
         let mut seen = SeenSaves::load(&seen_path);
         let now = backend.now();
 
-        // A sync cut short by a power loss left records of a save the console never got: put the
-        // earlier records back before any title is compared with them.
-        if let Err(err) = finish_interrupted_syncs(&self.store) {
+        // A sync cut short by a power loss may have left records of a save the console never
+        // got: settle each against what the console holds now, before any title is compared.
+        let console_save = |game_id: &str| {
+            let title_id = TitleId::from_game_id(game_id).ok()?.value();
+            let entry = entries.iter().find(|entry| entry.title_id == title_id)?;
+            local_save_set(backend.console(), title_id, &entry.extdata_ids).ok()
+        };
+        if let Err(err) = finish_interrupted_syncs(&self.store, &console_save) {
             self.notice = Some(safe_error_message(&err));
         }
 

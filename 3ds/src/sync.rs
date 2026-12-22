@@ -648,7 +648,7 @@ fn add_archive(
 /// returned. Any other action touches no archive. The staging folder is removed before returning.
 /// Extdata on a console with no save data file is not a set the engine takes, so it is not staged:
 /// the files of it the pull replaces are first kept in a safety copy (`safety_copy` in the report).
-/// A sync cut short by a power loss is undone first ([`finish_interrupted_syncs`]).
+/// A sync of this title cut short by a power loss is settled first ([`finish_interrupted_syncs`]).
 pub fn pull_title(
     s: &Session,
     store: &LocalStore,
@@ -658,11 +658,14 @@ pub fn pull_title(
     anyway: bool,
 ) -> save_relay::Result<SyncReport> {
     check_title_allowed(title)?;
-    finish_interrupted_syncs(store)?;
     let _guard = fresh_staging(staging)?;
-    let unstaged = stage_for_pull(title, staging, saved_at)?;
-    let game = title_game(title, staging);
-    let local_snap = LocalSyncSnapshot::capture(store, &game, true, false)?;
+    let Staged {
+        game,
+        console,
+        unstaged,
+        saved_at,
+    } = stage_title(store, title, staging, saved_at, true)?;
+    let mut local_snap = LocalSyncSnapshot::capture(store, &game, console, true, false)?;
     let result = (|| {
         let mut report = pull(s, &game, store, None, anyway)?;
         if report.sync.action == Action::Conflict {
@@ -673,6 +676,7 @@ pub fn pull_title(
         if report.sync.action == Action::Pulled {
             let written =
                 keep_unstaged_extdata(store, s.now, staging, title, &unstaged).and_then(|kept| {
+                    local_snap.writing_back()?;
                     write_staged_to_archives(staging, title)?;
                     Ok(kept)
                 });
@@ -695,6 +699,9 @@ pub fn pull_title(
         Ok(report)
     })();
     local_snap.done();
+    if let Ok(report) = &result {
+        save_time_known_again(store, &game, report);
+    }
     result
 }
 
@@ -715,11 +722,14 @@ pub fn push_title(
     saved_at: u64,
 ) -> save_relay::Result<SyncReport> {
     check_title_allowed(title)?;
-    finish_interrupted_syncs(store)?;
     let _guard = fresh_staging(staging)?;
-    stage_archives(title, staging, saved_at)?;
-    let game = title_game(title, staging);
-    let local_snap = LocalSyncSnapshot::capture(store, &game, false, false)?;
+    let Staged {
+        game,
+        console,
+        saved_at,
+        ..
+    } = stage_title(store, title, staging, saved_at, false)?;
+    let mut local_snap = LocalSyncSnapshot::capture(store, &game, console, false, false)?;
     let result = (|| {
         let mut report = push(s, &game, store, None)?;
         if report.sync.action == Action::Conflict {
@@ -728,7 +738,10 @@ pub fn push_title(
             }
         }
         if report.sync.action == Action::Pulled {
-            if let Err(err) = write_staged_to_archives(staging, title) {
+            let written = local_snap
+                .writing_back()
+                .and_then(|()| write_staged_to_archives(staging, title));
+            if let Err(err) = written {
                 local_snap.restore();
                 return Err(err);
             }
@@ -736,6 +749,9 @@ pub fn push_title(
         Ok(report)
     })();
     local_snap.done();
+    if let Ok(report) = &result {
+        save_time_known_again(store, &game, report);
+    }
     result
 }
 
@@ -757,13 +773,16 @@ pub fn pull_title_mirrored(
     anyway: bool,
 ) -> save_relay::Result<Mirrored> {
     check_title_allowed(title)?;
-    finish_interrupted_syncs(store)?;
     let _staging_guard = fresh_staging(staging)?;
     let mirror_scratch = store.dirs().data.join("mirror-scratch");
     let _scratch_guard = fresh_staging(&mirror_scratch)?;
-    let unstaged = stage_for_pull(title, staging, saved_at)?;
-    let game = title_game(title, staging);
-    let local_snap = LocalSyncSnapshot::capture(store, &game, true, true)?;
+    let Staged {
+        game,
+        console,
+        unstaged,
+        saved_at,
+    } = stage_title(store, title, staging, saved_at, true)?;
+    let mut local_snap = LocalSyncSnapshot::capture(store, &game, console, true, true)?;
     let ctx = Ctx {
         layout,
         device,
@@ -785,6 +804,7 @@ pub fn pull_title_mirrored(
         if out.report.sync.action == Action::Pulled {
             let written =
                 keep_unstaged_extdata(store, now, staging, title, &unstaged).and_then(|kept| {
+                    local_snap.writing_back()?;
                     write_staged_to_archives(staging, title)?;
                     Ok(kept)
                 });
@@ -803,6 +823,9 @@ pub fn pull_title_mirrored(
         Ok(out)
     })();
     local_snap.done();
+    if let Ok(out) = &result {
+        save_time_known_again(store, &game, &out.report);
+    }
     result
 }
 
@@ -824,12 +847,15 @@ pub fn push_title_mirrored(
     saved_at: u64,
 ) -> save_relay::Result<Mirrored> {
     check_title_allowed(title)?;
-    finish_interrupted_syncs(store)?;
     let _staging_guard = fresh_staging(staging)?;
     let mirror_scratch = store.dirs().data.join("mirror-scratch");
     let _scratch_guard = fresh_staging(&mirror_scratch)?;
-    stage_archives(title, staging, saved_at)?;
-    let game = title_game(title, staging);
+    let Staged {
+        game,
+        console,
+        saved_at,
+        ..
+    } = stage_title(store, title, staging, saved_at, false)?;
     let ctx = Ctx {
         layout,
         device,
@@ -838,7 +864,7 @@ pub fn push_title_mirrored(
         store,
         scratch: &mirror_scratch,
     };
-    let local_snap = LocalSyncSnapshot::capture(store, &game, false, true)?;
+    let mut local_snap = LocalSyncSnapshot::capture(store, &game, console, false, true)?;
     let result = (|| {
         let mut out = push_mirrored(p, &ctx, None)?;
         if out.report.sync.action == Action::Conflict {
@@ -850,7 +876,10 @@ pub fn push_title_mirrored(
             replicate_backup_entry(p, &ctx, out.served_by, backup, &mut out.pending);
         }
         if out.report.sync.action == Action::Pulled {
-            if let Err(err) = write_staged_to_archives(staging, title) {
+            let written = local_snap
+                .writing_back()
+                .and_then(|()| write_staged_to_archives(staging, title));
+            if let Err(err) = written {
                 local_snap.restore();
                 return Err(err);
             }
@@ -858,6 +887,9 @@ pub fn push_title_mirrored(
         Ok(out)
     })();
     local_snap.done();
+    if let Ok(out) = &result {
+        save_time_known_again(store, &game, &out.report);
+    }
     result
 }
 
@@ -1004,6 +1036,10 @@ const UNFINISHED_DIR: &str = "3ds-sync-unfinished";
 /// Schema format version of a file in [`UNFINISHED_DIR`].
 const UNFINISHED_FORMAT: u32 = 1;
 
+/// Folder under the store's data folder with one empty file, named by game id, per title whose
+/// save was left part written by a sync cut short: no time is known for such a save.
+const TIME_UNKNOWN_DIR: &str = "3ds-save-time-unknown";
+
 /// The local sync records of one title as they were before a sync began, and the save the console
 /// held then, kept on the card until that sync is done.
 #[derive(Serialize, Deserialize)]
@@ -1013,29 +1049,28 @@ struct Unfinished {
     session: Option<Vec<u8>>,
     push_waiting: Option<Vec<u8>>,
     /// The console's save as it was staged for the engine. Empty when nothing was staged, and in
-    /// a file that does not carry it: such a sync is always undone.
+    /// a file that does not carry it.
     #[serde(default)]
     console: SaveSet,
     /// The sync ran on two clouds, so one of them may hold less than the other.
     #[serde(default)]
     two_clouds: bool,
+    /// The sync had begun to write the service's copy into the archives. Save data is lost
+    /// until its commit, but an extdata write takes effect at once, so the console may hold a
+    /// mix of its old save and the service's.
+    #[serde(default)]
+    writing_back: bool,
 }
 
-impl Unfinished {
-    /// True when the last-synced record now on the card describes the save the console held
-    /// when the sync began: the engine recorded an upload of the console's own save, or a pull
-    /// of that same content, so the archives hold what the record says whether or not anything
-    /// was written back. A record that is missing, unreadable or of other content is one whose
-    /// save may never have reached the archives.
-    fn recorded_the_consoles_save(&self, store: &LocalStore, game_id: &str) -> bool {
-        if self.console.is_empty() {
-            return false;
-        }
-        match store.load_last(game_id) {
-            Ok(Some(last)) => last.save_set().same_content(&self.console),
-            _ => false,
-        }
-    }
+/// Same paths with the same hashes, in any order.
+fn same_files(a: &SaveSet, b: &SaveSet) -> bool {
+    let files = |set: &SaveSet| -> BTreeMap<String, String> {
+        set.files
+            .iter()
+            .map(|file| (file.path.clone(), file.sha256.clone()))
+            .collect()
+    };
+    a.files.len() == b.files.len() && files(a) == files(b)
 }
 
 /// The three per-title record files an [`Unfinished`] holds, in its field order.
@@ -1052,23 +1087,63 @@ fn unfinished_path(store: &LocalStore, game_id: &str) -> PathBuf {
         .join(format!("{game_id}.json"))
 }
 
+fn time_unknown_path(store: &LocalStore, game_id: &str) -> PathBuf {
+    store.dirs().data.join(TIME_UNKNOWN_DIR).join(game_id)
+}
+
+/// True while the title's save may be a mix left by a write-back cut short. No time is known
+/// for such a save, so a sync hands the conflict rule `0` and the service's copy wins.
+fn save_time_unknown(store: &LocalStore, game_id: &str) -> bool {
+    time_unknown_path(store, game_id).exists()
+}
+
+/// Ends [`save_time_unknown`] once a sync of the title has left the console and the service in
+/// step. A sync that changed nothing (a conflict left open, a cloud out of reach, a title open
+/// elsewhere) keeps it.
+fn save_time_known_again(store: &LocalStore, game: &Game, report: &SyncReport) {
+    if matches!(
+        report.sync.action,
+        Action::Noop | Action::Adopted | Action::Pulled | Action::Pushed
+    ) {
+        let _ = remove_if_there(&time_unknown_path(store, &game.manifest.id));
+    }
+}
+
+fn remove_if_there(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(err) if err.kind() != ErrorKind::NotFound => Err(err),
+        _ => Ok(()),
+    }
+}
+
 /// Settles every title whose pull or push began and never finished (the console lost power, or
-/// the app was closed, part way). Two cases are told apart by the last-synced record the sync
-/// left:
+/// the app was closed, part way). `console_save` reads what a title's archives hold now, by game
+/// id (`None` when they cannot be read). Three cases are told apart by the last-synced record the
+/// sync left:
 ///
 /// - It describes the save the console held when the sync began (the engine recorded an upload
 ///   of the console's own save, and the app stopped during a later request or while the second
 ///   cloud was brought level). The record is right, so the records stay as they are; play since
 ///   then is a plain push. After a sync on two clouds the title is also recorded as pending,
 ///   because the upload may have reached one cloud only.
-/// - Anything else (the service's copy was recorded and may never have been written into the
-///   archives). The records from before that sync are put back, so the next sync compares the
-///   console's save with them and meets the same conflict again, instead of taking a save that
-///   was never written back for a synced one.
+/// - It describes the save the console holds now (the service's copy was written into the
+///   archives and committed, and the app stopped before it removed the file). The record is
+///   right again and stays, as above.
+/// - Anything else (the service's copy was recorded and never reached the archives, or reached
+///   them in part). The records from before that sync are put back, so the next sync compares
+///   the console's save with them and meets the same conflict again, instead of taking a save
+///   that was never written back for a synced one. When the write-back had begun and the
+///   console no longer holds the save it held before (an extdata write takes effect at once,
+///   save data only at its commit), that save is a mix nobody played: until a sync of the title
+///   ends in step its time counts as unknown, so the service's copy wins the conflict and the
+///   mix goes to history.
 ///
-/// Returns the game ids whose records were put back. [`pull_title`], [`push_title`] and their
-/// mirrored forms call it first; the app also calls it before it compares titles.
-pub fn finish_interrupted_syncs(store: &LocalStore) -> save_relay::Result<Vec<String>> {
+/// Returns the game ids whose records were put back. The app calls it before it compares titles;
+/// [`pull_title`], [`push_title`] and their mirrored forms settle their own title the same way.
+pub fn finish_interrupted_syncs(
+    store: &LocalStore,
+    console_save: &dyn Fn(&str) -> Option<SaveSet>,
+) -> save_relay::Result<Vec<String>> {
     let dir = store.dirs().data.join(UNFINISHED_DIR);
     let entries = match fs::read_dir(&dir) {
         Ok(entries) => entries,
@@ -1078,37 +1153,72 @@ pub fn finish_interrupted_syncs(store: &LocalStore) -> save_relay::Result<Vec<St
     let mut restored = Vec::new();
     for entry in entries {
         let path = entry.map_err(|e| Error::Io(e.to_string()))?.path();
-        let game_id = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(|name| name.strip_suffix(".json"))
-            .filter(|id| layout::TitleId::from_game_id(id).is_ok());
-        let unfinished = game_id.and_then(|_| {
-            let text = fs::read_to_string(&path).ok()?;
-            serde_json::from_str::<Unfinished>(&text)
-                .ok()
-                .filter(|u| u.format == UNFINISHED_FORMAT)
-        });
-        // A file that is not a whole record (a leftover temporary file) restores nothing.
-        if let (Some(game_id), Some(unfinished)) = (game_id, unfinished) {
-            if unfinished.recorded_the_consoles_save(store, game_id) {
-                // The upload may have reached one cloud only: have the other one caught up.
-                if unfinished.two_clouds {
-                    store.mark_mirror_pending(game_id)?;
-                }
-                fs::remove_file(&path).map_err(|e| Error::Io(e.to_string()))?;
-                continue;
-            }
-            let contents = [unfinished.last, unfinished.session, unfinished.push_waiting];
-            for (record, content) in title_record_paths(store, game_id).iter().zip(&contents) {
-                put_back(record, content.as_deref())?;
-            }
-            restored.push(game_id.to_string());
-        }
-        fs::remove_file(&path).map_err(|e| Error::Io(e.to_string()))?;
+        restored.extend(finish_interrupted_sync(store, &path, console_save)?);
     }
     restored.sort();
     Ok(restored)
+}
+
+/// [`finish_interrupted_syncs`] for the one file at `path`, which need not exist. Returns the
+/// game id when its records were put back.
+fn finish_interrupted_sync(
+    store: &LocalStore,
+    path: &Path,
+    console_save: &dyn Fn(&str) -> Option<SaveSet>,
+) -> save_relay::Result<Option<String>> {
+    let io = |e: io::Error| Error::Io(e.to_string());
+    let game_id = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_suffix(".json"))
+        .filter(|id| layout::TitleId::from_game_id(id).is_ok());
+    let unfinished = game_id.and_then(|_| {
+        let text = fs::read_to_string(path).ok()?;
+        serde_json::from_str::<Unfinished>(&text)
+            .ok()
+            .filter(|u| u.format == UNFINISHED_FORMAT)
+    });
+    // A file that is not a whole record (a leftover temporary file, a file emptied because it
+    // could not be removed) restores nothing.
+    let (Some(game_id), Some(unfinished)) = (game_id, unfinished) else {
+        remove_if_there(path).map_err(io)?;
+        return Ok(None);
+    };
+
+    let now = console_save(game_id);
+    let recorded = store
+        .load_last(game_id)
+        .ok()
+        .flatten()
+        .map(|last| last.save_set());
+    let is_recorded =
+        |set: &SaveSet| !set.is_empty() && recorded.as_ref().is_some_and(|r| same_files(r, set));
+    if is_recorded(&unfinished.console) || now.as_ref().is_some_and(is_recorded) {
+        // The record is right. A cloud may hold less than the other: have it caught up.
+        if unfinished.two_clouds {
+            store.mark_mirror_pending(game_id)?;
+        }
+        remove_if_there(path).map_err(io)?;
+        return Ok(None);
+    }
+
+    // Each step can be repeated, and the file goes last, so a power loss here is settled again.
+    let untouched = now
+        .as_ref()
+        .is_some_and(|now| same_files(now, &unfinished.console));
+    if unfinished.writing_back && !untouched {
+        let mark = time_unknown_path(store, game_id);
+        mark.parent()
+            .map_or(Ok(()), fs::create_dir_all)
+            .and_then(|()| fs::write(&mark, b""))
+            .map_err(io)?;
+    }
+    let contents = [unfinished.last, unfinished.session, unfinished.push_waiting];
+    for (record, content) in title_record_paths(store, game_id).iter().zip(&contents) {
+        put_back(record, content.as_deref())?;
+    }
+    remove_if_there(path).map_err(io)?;
+    Ok(Some(game_id.to_string()))
 }
 
 /// Makes `path` hold `content` again, or not exist when it did not.
@@ -1118,12 +1228,70 @@ fn put_back(path: &Path, content: Option<&[u8]>) -> save_relay::Result<()> {
             .parent()
             .map_or(Ok(()), fs::create_dir_all)
             .and_then(|()| fs::write(path, bytes)),
-        None => match fs::remove_file(path) {
-            Err(err) if err.kind() != ErrorKind::NotFound => Err(err),
-            _ => Ok(()),
-        },
+        None => remove_if_there(path),
     };
     done.map_err(|e| Error::Io(e.to_string()))
+}
+
+/// One title staged for the engine by [`stage_title`].
+struct Staged {
+    game: Game,
+    /// The console's save as staged: its files' paths and hashes.
+    console: SaveSet,
+    /// From [`stage_for_pull`]; empty for a push.
+    unstaged: Vec<String>,
+    /// The save time to hand the conflict rule: the caller's, or `0` while
+    /// [`save_time_unknown`].
+    saved_at: u64,
+}
+
+/// Stages the title's archives in the fresh folder `staging`, then settles a sync of this title
+/// that was cut short ([`finish_interrupted_syncs`]), with the staged files as what the console
+/// holds now.
+fn stage_title(
+    store: &LocalStore,
+    title: &TitleArchives,
+    staging: &Path,
+    saved_at: u64,
+    for_pull: bool,
+) -> save_relay::Result<Staged> {
+    let game = title_game(title, staging);
+    let game_id = game.manifest.id.as_str();
+    let mut saved_at = if save_time_unknown(store, game_id) {
+        0
+    } else {
+        saved_at
+    };
+    loop {
+        let unstaged = if for_pull {
+            stage_for_pull(title, staging, saved_at)?
+        } else {
+            stage_archives(title, staging, saved_at)?;
+            Vec::new()
+        };
+        let console = scan(
+            &game.saves_dir,
+            &game.manifest.include,
+            &game.manifest.exclude,
+        )?;
+        finish_interrupted_sync(store, &unfinished_path(store, game_id), &|_| {
+            Some(console.clone())
+        })?;
+        if saved_at != 0 && save_time_unknown(store, game_id) {
+            // Found out only now: stage again, so the staged files carry no time either.
+            saved_at = 0;
+            fs::remove_dir_all(staging)
+                .and_then(|()| fs::create_dir_all(staging))
+                .map_err(|e| Error::Io(e.to_string()))?;
+            continue;
+        }
+        return Ok(Staged {
+            game,
+            console,
+            unstaged,
+            saved_at,
+        });
+    }
 }
 
 /// Snapshot of the local sync records `pull` and `push` update, so an archive failure after the
@@ -1132,66 +1300,80 @@ fn put_back(path: &Path, content: Option<&[u8]>) -> save_relay::Result<()> {
 /// until [`LocalSyncSnapshot::done`], so a sync cut short by a power loss is settled by
 /// [`finish_interrupted_syncs`].
 struct LocalSyncSnapshot {
-    files: Vec<(PathBuf, Option<Vec<u8>>)>,
+    record: Unfinished,
+    record_paths: [PathBuf; 3],
+    mirror_pending: Option<(PathBuf, Option<Vec<u8>>)>,
     had_session: bool,
     unfinished: PathBuf,
 }
 
 impl LocalSyncSnapshot {
-    /// Call it after the console's save is staged in `game.saves_dir` and before the engine
-    /// runs, which may replace the staged files with a download.
+    /// Call it with the console's save as staged (`console`) before the engine runs, which may
+    /// replace the staged files with a download.
     /// A push passes `with_mirror_pending: false`: what it sent before the write-back failed
     /// stays on the clouds, so a second cloud recorded as behind still is.
     fn capture(
         store: &LocalStore,
         game: &Game,
+        console: SaveSet,
         with_mirror_pending: bool,
         two_clouds: bool,
     ) -> save_relay::Result<Self> {
         let game_id = game.manifest.id.as_str();
-        let [last_path, session_path, push_waiting_path] = title_record_paths(store, game_id);
+        let record_paths = title_record_paths(store, game_id);
         let record = Unfinished {
             format: UNFINISHED_FORMAT,
-            last: read_optional_bytes(&last_path)?,
-            session: read_optional_bytes(&session_path)?,
-            push_waiting: read_optional_bytes(&push_waiting_path)?,
-            console: scan(
-                &game.saves_dir,
-                &game.manifest.include,
-                &game.manifest.exclude,
-            )?,
+            last: read_optional_bytes(&record_paths[0])?,
+            session: read_optional_bytes(&record_paths[1])?,
+            push_waiting: read_optional_bytes(&record_paths[2])?,
+            console,
             two_clouds,
+            writing_back: false,
         };
         let unfinished = unfinished_path(store, game_id);
         write_unfinished(&unfinished, &record)?;
 
-        let had_session = record.session.is_some();
-        let mut files = vec![
-            (last_path, record.last),
-            (session_path, record.session),
-            (push_waiting_path, record.push_waiting),
-        ];
-        if with_mirror_pending {
+        let mirror_pending = if with_mirror_pending {
             let path = store.dirs().data.join("mirror-pending.json");
             let bytes = read_optional_bytes(&path)?;
-            files.push((path, bytes));
-        }
+            Some((path, bytes))
+        } else {
+            None
+        };
         Ok(Self {
-            files,
-            had_session,
+            had_session: record.session.is_some(),
+            record,
+            record_paths,
+            mirror_pending,
             unfinished,
         })
     }
 
+    /// Call it before the first write into the archives. An error means the card does not know
+    /// a write-back began, so none may.
+    fn writing_back(&mut self) -> save_relay::Result<()> {
+        self.record.writing_back = true;
+        write_unfinished(&self.unfinished, &self.record)
+    }
+
     fn restore(&self) {
-        for (path, content) in &self.files {
+        let record = &self.record;
+        let contents = [&record.last, &record.session, &record.push_waiting];
+        for (path, content) in self.record_paths.iter().zip(contents) {
+            let _ = put_back(path, content.as_deref());
+        }
+        if let Some((path, content)) = &self.mirror_pending {
             let _ = put_back(path, content.as_deref());
         }
     }
 
     /// The sync ended, with a result or an error: nothing is left to undo after a power loss.
+    /// A file that will not go is emptied instead, so it cannot undo this finished sync later.
     fn done(self) {
-        let _ = fs::remove_file(&self.unfinished);
+        if remove_if_there(&self.unfinished).is_err() && remove_if_there(&self.unfinished).is_err()
+        {
+            let _ = fs::write(&self.unfinished, b"");
+        }
     }
 }
 
