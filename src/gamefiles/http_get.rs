@@ -11,9 +11,10 @@ use crate::webdav::strong_etag;
 /// `Authorization` entry in `extra` is ignored: only `auth` can set it. 401/403 is
 /// `AuthFailed`, 404 is `NotFound(path)`, 412 is `RemoteRevised`, 429 and 5xx are
 /// `RateLimited("<label> <status>")` when a `Retry-After` parses, else
-/// `Server("<label> <status>")` (retryable), and a body past `max` is `over_bound`'s
-/// `RangeUnsupported`. Any other status is returned for the caller to judge. No response text
-/// reaches an error.
+/// `Server("<label> <status>")` (retryable only when `<label> ` is one of the status prefixes
+/// `Error::class` reads, so not for `nextcloud-public`), and a body past `max` is
+/// `over_bound`'s `RangeUnsupported`. Any other status is returned for the caller to judge. No
+/// response text reaches an error.
 pub(crate) fn game_get(
     transport: &dyn Transport,
     url: &str,
