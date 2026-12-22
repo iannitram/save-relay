@@ -27,7 +27,10 @@ server whose ETag can repeat, and costs one small file per revision on Nextcloud
 writes revision `n+1` to `state.json`, the engine creates `<game>/rev/<n+1>` with
 `Precondition::Absent` (`If-None-Match: *`); its body is the new history entry's name. A refused
 create is `Error::Changed` (exit 3), and the losing entry is removed. The state write still uses
-its original precondition. A reported state-write failure attempts to delete its marker; the
+its original precondition. A state write that fails with anything but a refusal is checked by
+reading `state.json` again, on every backend: when it holds the bytes just sent, the write was
+made (the failure came after it, such as a read-back of the etag) and counts as published, with
+its marker kept (#860). A reported state-write failure attempts to delete its marker; the
 complete history entry is retained unless the write was explicitly refused. Successful push
 and restore prune markers numerically, keeping the newest 10 through their published revision,
 never deleting that revision's marker or later claims, and ignoring odd names. Drive, Dropbox
@@ -71,7 +74,7 @@ Drive v3 has no conditional upload (no `If-Match`), so "a push never replaces sa
 4. uploads the new content with a fresh claim id;
 5. reads the metadata again: version and claim must be the ones just written (`check_written`), else `Server("state changed during the write")`.
 
-Claim files are kept for a day, so an id is never free again while a slow machine may still hold an etag that names it.
+Claim files are kept for a day, so an id is never free again while a slow machine may still hold an etag that names it. A later write removes older ones after its own write is confirmed; that cleanup is best effort and its failure does not fail the write (#860).
 
 The version `V` here is the file's revision tag, `DriveFile::etag_version`: the first 64 bits of SHA-256 of Drive's `headRevisionId`, which changes only when content is uploaded. Drive's own `version` counter also moves by itself right after an upload (background indexing, #844), so it is used only for an answer without `headRevisionId`.
 
