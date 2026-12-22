@@ -3,6 +3,7 @@ package org.saverelay.example
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import android.util.Log
 import java.io.File
@@ -14,13 +15,14 @@ import org.saverelay.FileCredentialStore
 import org.saverelay.GameFilesDownload
 import org.saverelay.GameFilesProgressSink
 import org.saverelay.GameFilesWorkerHost
+import org.saverelay.LoopbackSignIn
 import org.saverelay.SaveRelay
 import org.saverelay.SaveRelayGameFilesEngine
 import org.saverelay.hubDiscover
 import org.saverelay.hubPull
 
 /**
- * The debug harness (#484, #518, #536): one save-relay check per `am start`, its JSON envelope in
+ * The debug harness (#484, #518, #536, #388): one save-relay check per `am start`, its JSON envelope in
  * the app's private folder and in logcat. Test-only; the APK is never shipped in a release.
  *
  * ```sh
@@ -33,6 +35,9 @@ import org.saverelay.hubPull
  * checks (`gameFilesDownloadJob`, `hubPairStart`/`hubPairFinish`, `hubPull`/`hubCancel`) share the
  * same native host across `am start` invocations and `JobService` callbacks. The password is read
  * from the `password` extra and never written to a result or a log line.
+ *
+ * `signIn` (#388) holds its thread until the browser has come back through [SignInReturn], over one
+ * process-wide [LoopbackSignIn]. Neither the sign-in page's address nor the redirect is logged.
  */
 class CheckActivity : Activity() {
     private val inFlight = AtomicInteger(0)
@@ -45,6 +50,16 @@ class CheckActivity : Activity() {
         dispatch(intent)
     }
 
+    override fun onResume() {
+        super.onResume()
+        setSignInForeground(true)
+    }
+
+    override fun onPause() {
+        setSignInForeground(false)
+        super.onPause()
+    }
+
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -52,10 +67,16 @@ class CheckActivity : Activity() {
     }
 
     private fun dispatch(intent: Intent?) {
-        if (intent?.action == Intent.ACTION_MAIN && intent.getStringExtra("check") == null) {
+        if (intent?.data != null && intent.data?.scheme == RETURN_SCHEME) {
+            Log.i("SaveRelayCheck", "RETURN signIn the browser's link reached the app")
+        }
+        // An intent without a check runs nothing: SignInReturn's forwarded link is one. With no
+        // sign-in, download or check left to wait for, no blank screen stays either.
+        val check = intent?.getStringExtra("check")
+        if (check == null) {
+            finishIfIdle()
             return
         }
-        val check = intent?.getStringExtra("check") ?: "list"
         val extras = extrasFrom(intent)
         if (check == "gameFilesDownloadJob") {
             startDownloadJob(extras)
@@ -71,7 +92,7 @@ class CheckActivity : Activity() {
                 }
                 publish(applicationContext, check, envelope)
             } finally {
-                if (inFlight.decrementAndGet() == 0 && !downloadJobActive.get()) {
+                if (inFlight.decrementAndGet() == 0 && !downloadJobActive.get() && !signInActive.get()) {
                     runOnUiThread {
                         if (!isFinishing && !isDestroyed) finish()
                     }
@@ -88,6 +109,8 @@ class CheckActivity : Activity() {
         "syncOff" -> sharedRelay(applicationContext).syncOff()
         "setup" -> setupEnvelope(extras)
         "pull", "push" -> syncEnvelope(check, extras)
+        "signIn" -> signInEnvelope(extras)
+        "signInCancel" -> signInCancelEnvelope()
         "gameFilesInstalled" -> gameFilesInstalledEnvelope(extras)
         "gameFilesCleanup" -> gameFilesCleanupEnvelope(extras)
         "hubVersion" -> hubVersionEnvelope()
@@ -141,6 +164,56 @@ class CheckActivity : Activity() {
         } else {
             relay.push(manifest, saves.path, extras.resolve)
         }
+    }
+
+    /**
+     * `signIn`: Dropbox or Google Drive in the browser, through [LoopbackSignIn]. Answers
+     * `accountStatus()` once save-relay is set up, else why not. The service is checked before any
+     * [SaveRelay] is created, and only one sign-in waits at a time.
+     */
+    private fun signInEnvelope(extras: Extras): String {
+        val service = extras.service ?: return missingExtra("signIn", "service")
+        if (service != "dropbox" && service != "gdrive") {
+            return errorEnvelope("usage", "the signIn check service must be dropbox or gdrive")
+        }
+        if (!signInActive.compareAndSet(false, true)) {
+            return errorEnvelope("busy", "a sign-in is already waiting; run signInCancel first")
+        }
+        return try {
+            val signIn = sharedSignIn(applicationContext)
+            // The fixed loopback address both services come back to (K21); it holds no secret.
+            Log.i("SaveRelayCheck", "LOOPBACK signIn ${LoopbackSignIn.DROPBOX_REDIRECT}")
+            val number = signIn.start(service, extras.device, extras.root) { url -> openSignInPage(url) }
+            val failure = signIn.await(number)
+            if (failure == null) {
+                sharedRelay(applicationContext).accountStatus()
+            } else {
+                errorEnvelope("sign_in_failed", failure)
+            }
+        } catch (e: LoopbackSignIn.StartException) {
+            errorEnvelope("sign_in_failed", e.message ?: "the sign-in could not start")
+        } finally {
+            signInActive.set(false)
+        }
+    }
+
+    /** `signInCancel`: stops a waiting `signIn`, which then publishes its own result. */
+    private fun signInCancelEnvelope(): String {
+        val waiting = signInActive.get()
+        signInInstance?.let { it.cancel(it.current()) }
+        return "{\"ok\":true,\"command\":\"sign-in-cancel\",\"data\":{\"waiting\":$waiting}}"
+    }
+
+    /**
+     * The page as `docs/android.md` says: `ACTION_VIEW` asking for a Custom Tab, which a browser
+     * without them opens as an ordinary page. There is no androidx in this build.
+     */
+    private fun openSignInPage(url: String) {
+        val view = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+        val session = Bundle()
+        session.putBinder("android.support.customtabs.extra.SESSION", null)
+        view.putExtras(session)
+        startActivity(view)
     }
 
     /**
@@ -201,9 +274,7 @@ class CheckActivity : Activity() {
                     publish(appCtx, "gameFilesDownloadJob", envelope)
                     activityRef.get()?.let { act ->
                         act.runOnUiThread {
-                            if (act.inFlight.get() == 0 && !act.isFinishing && !act.isDestroyed) {
-                                act.finish()
-                            }
+                            act.finishIfIdle()
                         }
                     }
                 }
@@ -231,7 +302,9 @@ class CheckActivity : Activity() {
     }
 
     private fun finishIfIdle() {
-        if (inFlight.get() == 0 && !downloadJobActive.get() && !isFinishing && !isDestroyed) {
+        if (inFlight.get() == 0 && !downloadJobActive.get() && !signInActive.get() &&
+            !isFinishing && !isDestroyed
+        ) {
             finish()
         }
     }
@@ -365,6 +438,7 @@ class CheckActivity : Activity() {
         val address: String?,
         val hub: String?,
         val accept: String?,
+        val service: String?,
     )
 
     private fun extrasFrom(intent: Intent?): Extras = Extras(
@@ -382,6 +456,7 @@ class CheckActivity : Activity() {
         address = intent?.getStringExtra("address"),
         hub = intent?.getStringExtra("hub"),
         accept = intent?.getStringExtra("accept"),
+        service = intent?.getStringExtra("service"),
     )
 
     private companion object {
@@ -390,6 +465,38 @@ class CheckActivity : Activity() {
         private val downloadJobActive = AtomicBoolean(false)
         @Volatile
         private var relayInstance: SaveRelay? = null
+        private val signInActive = AtomicBoolean(false)
+        @Volatile
+        private var signInInstance: LoopbackSignIn? = null
+        private var inForeground = false
+
+        const val RETURN_SCHEME = "saverelaycheck"
+        const val RETURN_LINK =
+            "intent://signed-in#Intent;scheme=$RETURN_SCHEME;package=org.saverelay.example;end"
+
+        /** The one [LoopbackSignIn], over [sharedRelay] once that is ready. */
+        fun sharedSignIn(context: Context): LoopbackSignIn {
+            val relay = sharedRelay(context)
+            return synchronized(relayLock) {
+                signInInstance ?: LoopbackSignIn(
+                    relay,
+                    RETURN_LINK,
+                    LoopbackSignIn.Words(appName = "save-relay check"),
+                ).also {
+                    it.setForeground(inForeground)
+                    // A relay that is not ready is not kept, so neither is a helper over it.
+                    if (relay.isReady) signInInstance = it
+                }
+            }
+        }
+
+        /** `onResume` and `onPause`: remembered for a helper that is not made yet. */
+        fun setSignInForeground(active: Boolean) {
+            synchronized(relayLock) {
+                inForeground = active
+                signInInstance?.setForeground(active)
+            }
+        }
 
         /** One process-wide [SaveRelay] over the app's private folders, cached only when ready. */
         fun sharedRelay(context: Context): SaveRelay {
@@ -470,6 +577,8 @@ class CheckActivity : Activity() {
             "hubPull",
             "hubProgress",
             "hubCancel",
+            "signIn",
+            "signInCancel",
             "list",
         )
         val GAME_ID = Regex("[a-z0-9][a-z0-9-]{0,63}")
@@ -478,6 +587,6 @@ class CheckActivity : Activity() {
                 "\"interfaceVersion\",\"status\",\"where\",\"syncOff\",\"setup\",\"pull\",\"push\"," +
                 "\"gameFilesDownloadJob\",\"gameFilesInstalled\",\"gameFilesCleanup\"," +
                 "\"hubVersion\",\"hubDiscover\",\"hubPaired\",\"hubPairStart\",\"hubPairFinish\"," +
-                "\"hubPull\",\"hubProgress\",\"hubCancel\",\"list\"]}}"
+                "\"hubPull\",\"hubProgress\",\"hubCancel\",\"signIn\",\"signInCancel\",\"list\"]}}"
     }
 }
