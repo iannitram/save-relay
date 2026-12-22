@@ -2917,7 +2917,8 @@ pub extern "C" fn save_relay_game_files_version() -> c_int {
 
 /// Remove the library's checkpoints and `.part` files in `state_dir` (never anything in the
 /// game folder), so the next download starts every unfinished file again. Refused with `busy`
-/// while a download runs.
+/// while a download runs. `data.cleaned` is false, and nothing was removed, while an unfinished
+/// update is waiting for a game folder that is not there.
 ///
 /// # Safety
 /// `state_dir` is null (refused) or a NUL-terminated string.
@@ -2931,10 +2932,13 @@ pub unsafe extern "C" fn save_relay_game_files_cleanup(state_dir: *const c_char)
         if slot.active.is_some() {
             return Err(Error::Busy("a game-file download is running".into()));
         }
-        engine::cleanup(std::path::Path::new(state))?;
+        let cleaned = engine::cleanup(std::path::Path::new(state))?;
         *lock(&GAME_FILES_PROGRESS) = None;
         drop(slot);
-        Ok(api::success("game-files-cleanup", &serde_json::json!({})))
+        Ok(api::success(
+            "game-files-cleanup",
+            &serde_json::json!({ "cleaned": cleaned }),
+        ))
     })
 }
 

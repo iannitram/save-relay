@@ -514,9 +514,10 @@ fn same_volume(a: &Path, b: &Path) -> bool {
 /// with anything else (the game folder, a home folder), so nothing foreign is ever swept or
 /// deleted. The names are the engine's own (`engine::is_state_name`, `engine::is_part_name`,
 /// `engine::is_old_name`: the ownership marker, `lock`, `session.json`, `installed.json`,
-/// `update.json`, `parts/<32 hex>.part` and `.json`, `old/<32 hex>`, and an interrupted atomic
+/// `placed.jsonl`, `update.json`, `update.aside.<n>.json`, `parts/<32 hex>.part` and `.json`,
+/// `old/<32 hex>`, the `kept/` folder, and an interrupted atomic
 /// write's `.tmp`), so this early refusal never contradicts the engine's ownership rules; it is
-/// stricter only in kind: `parts` and `old` must be real folders (not links or junctions) and
+/// stricter only in kind: `parts`, `old` and `kept` must be real folders (not links or junctions) and
 /// every other name a plain file. The engine judges ownership again (marker or adoption) with the
 /// same `destination_conflict` code. A missing folder is fine.
 pub(super) fn refuse_foreign_state(state: &Path) -> Result<()> {
@@ -541,7 +542,7 @@ pub(super) fn refuse_foreign_state(state: &Path) -> Result<()> {
                 return Err(foreign_state());
             }
             refuse_foreign_old(&entry.path())?;
-        } else if is_hub_stage_dir(name) {
+        } else if name == "kept" || is_hub_stage_dir(name) {
             if !kind.is_dir() || is_link(&kind) {
                 return Err(foreign_state());
             }
@@ -1143,12 +1144,16 @@ pub(super) fn execute(
         GameFilesCommand::Cleanup { state } => {
             refuse_overlaps(None, state, cx.store, cx)?;
             refuse_foreign_state(state)?;
-            engine::cleanup(state)?;
+            let cleaned = engine::cleanup(state)?;
+            let text = if cleaned {
+                "Removed the partial downloads and checkpoints. Downloaded game files were kept."
+            } else {
+                "Nothing was removed: an unfinished update is waiting for its game folder, which is not there. Bring the folder back, or run the download again to install afresh."
+            };
             Ok(outcome(
                 "game-files-cleanup",
-                &CleanupData { cleaned: true },
-                "Removed the partial downloads and checkpoints. Downloaded game files were kept."
-                    .into(),
+                &CleanupData { cleaned },
+                text.into(),
                 0,
             ))
         }
@@ -1395,11 +1400,17 @@ mod tests {
             "installed.json.tmp",
             "update.json",
             "update.json.tmp",
+            "placed.jsonl",
+            "placed.jsonl.tmp",
+            "update.aside.1.json",
             "old",
+            "kept",
         ] {
             assert!(engine::is_state_name(name), "{name}");
         }
         assert!(!engine::is_state_name("notes.txt"));
+        assert!(!engine::is_state_name("update.aside.json"));
+        assert!(!engine::is_state_name("update.aside.01.json"));
         assert!(!engine::is_state_name(".session.json.12-3.craft_tmp"));
         for ext in ["part", "json", "json.tmp"] {
             assert!(engine::is_part_name(&format!("{id}.{ext}")), "{ext}");

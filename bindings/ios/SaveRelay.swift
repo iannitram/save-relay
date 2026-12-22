@@ -941,7 +941,8 @@ public final class SaveRelay {
     }
 
     /// Remove the checkpoints and `.part` files in `stateDir` (never the game folder). Answers
-    /// "busy" while a download runs.
+    /// "busy" while a download runs. `data.cleaned` is false, and nothing was removed, while an
+    /// unfinished update is waiting for a game folder that is not there.
     public func gameFilesCleanup(stateDir: String?) -> String {
         withOptionalCString(stateDir) { statePointer in
             takeString(save_relay_game_files_cleanup(statePointer))

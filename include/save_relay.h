@@ -539,7 +539,9 @@ char *save_relay_game_files_progress(void);
 char *save_relay_game_files_cancel(void);
 
 /* Remove the checkpoints and `.part` files in `state_dir` (never the game folder), so the next
- * download starts unfinished files again. Refused (error code "busy") while a download runs. */
+ * download starts unfinished files again. Refused (error code "busy") while a download runs.
+ * data.cleaned is false, and nothing was removed, while an unfinished update is waiting for a game
+ * folder that is not there. */
 char *save_relay_game_files_cleanup(const char *state_dir);
 
 /* Plan and download for an app in a legacy folder (LEGACY ROOT above): the same answers,

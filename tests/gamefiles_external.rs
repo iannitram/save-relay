@@ -277,3 +277,39 @@ fn a_kill_during_an_update_over_an_earlier_install_recovers_on_the_next_begin() 
         assert!(!state.join("old").exists(), "{at:?}");
     }
 }
+
+/// #864: `begin` keeps an unfinished update whose game folder is gone before it makes that
+/// folder again, and the folder that comes back later is updated.
+#[test]
+fn begin_keeps_an_unfinished_update_whose_game_folder_is_gone() {
+    let (one, two) = (body(21, 700), body(22, 900));
+    let v1: &[(&str, &[u8])] = &[("change.bin", &one)];
+    let v2: &[(&str, &[u8])] = &[("change.bin", &two)];
+    let (m1, m2) = (parsed(v1), parsed(v2));
+    let (source1, source2) = (MemorySource::new(APP, v1), MemorySource::new(APP, v2));
+    let root = folder("external-gone");
+    let (dest, state) = (root.join("game"), root.join("state"));
+    let ext = External::begin(&m1, &dest, &state, &base_options()).unwrap();
+    write_all_parts(&ext, &m1, &source1);
+    ext.publish().unwrap();
+    let ext = External::begin(&m2, &dest, &state, &crash_at(Boundary::JournalWritten)).unwrap();
+    write_all_parts(&ext, &m2, &source2);
+    ext.publish().unwrap_err();
+    let away = root.join("away");
+    fs::rename(&dest, &away).unwrap();
+
+    assert!(External::begin(&m2, &dest, &state, &crash_at(Boundary::SetAside)).is_err());
+    assert!(!dest.exists());
+    assert!(state.join("kept/1/update.json").is_file());
+    let install = || {
+        let ext = External::begin(&m2, &dest, &state, &base_options()).unwrap();
+        write_all_parts(&ext, &m2, &source2);
+        ext.publish().unwrap();
+        assert_eq!(fs::read(dest.join("change.bin")).unwrap(), two);
+    };
+    install();
+    fs::remove_dir_all(&dest).unwrap();
+    fs::rename(&away, &dest).unwrap();
+    install();
+    assert!(!state.join("update.json").exists());
+}
