@@ -84,6 +84,8 @@ pub struct SaveRelayHost {
     pub cred_delete: Option<CredDelete>,
     /// Send `request`; call `save_relay_http_respond(sink, ...)` with the answer, whatever its
     /// status, and return 0. Return nonzero for a connection, DNS, TLS or timeout failure.
+    /// Do not follow redirects: hand over a 3xx answer as it is, `Location` header included. The
+    /// library judges every hop itself and cannot see one the callback followed.
     pub http: Option<HttpSend>,
 }
 

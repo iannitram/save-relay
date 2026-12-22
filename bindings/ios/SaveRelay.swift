@@ -50,6 +50,12 @@ public protocol SaveRelayCredentials: AnyObject {
 }
 
 public protocol SaveRelayNetwork: AnyObject {
+    /// Send `request` and return the answer, whatever its status; `nil` for a connection, DNS, TLS
+    /// or timeout failure.
+    ///
+    /// Do not follow redirects: return a 3xx answer as it is, `Location` header included (with
+    /// `URLSession`, call `completionHandler(nil)` in the redirect delegate method). The library
+    /// judges every hop itself and cannot see one this method followed.
     func respond(to request: SaveRelayRequest) -> SaveRelayResponse?
 }
 

@@ -22,6 +22,10 @@ interface SaveRelayHost {
      * `maxResponseBytes + 1` body bytes and return them: a longer answer is refused as too large
      * (a range the server ignored), which `null` would turn into a retryable network failure.
      *
+     * Do not follow redirects (`instanceFollowRedirects = false`): return a 3xx answer as it is,
+     * `Location` header included. The library judges every hop itself and cannot see one this
+     * method followed.
+     *
      * Android `HttpURLConnection` notes (see `docs/android.md`):
      * - For `POST` with no `Content-Type` header, set `Content-Type: application/octet-stream`.
      * - Only call `setDoOutput(true)` when [body] is non-empty.
