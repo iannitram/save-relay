@@ -1990,3 +1990,100 @@ fn a_kept_place_without_its_journal_is_never_used_again() {
     fs::write(game.state.join("kept/1/update.json"), b"{}").unwrap();
     assert_eq!(kept(&game.state, 1), first);
 }
+
+/// #864: the download that installs again while the folder is away is itself killed, and then the
+/// first folder comes back. Its files are not what the second journal expects, and the installer
+/// placed them all the same: the next run updates them, whether an update was unfinished in that
+/// folder (`first`) or not, and whichever build the second download was.
+#[test]
+fn a_game_folder_that_comes_back_to_a_killed_fresh_install_is_updated() {
+    let kills = [
+        (Boundary::JournalWritten, 1),
+        (Boundary::MovedOut, 1),
+        (Boundary::MovedOut, 3),
+        (Boundary::MovedIn, 1),
+        (Boundary::MovedIn, 3),
+        (Boundary::Recorded, 1),
+    ];
+    let firsts = std::iter::once(None).chain(kills.into_iter().map(Some));
+    for first in firsts {
+        for (at, n) in [
+            (Boundary::JournalWritten, 1),
+            (Boundary::MovedIn, 1),
+            (Boundary::MovedIn, 3),
+        ] {
+            for again in [true, false] {
+                let case = format!("{first:?} {at:?} {n} {again}");
+                let name = case.replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+                let game = installed_v1(&format!("back-twice-{name}"));
+                let v2 = game.b.v2();
+                if let Some((at, n)) = first {
+                    game.run(&v2, &crash_at(&game.options, at, n)).unwrap_err();
+                }
+                let away = game.dest.with_file_name("away");
+                fs::rename(&game.dest, &away).unwrap();
+                // A second build that is the recorded one installs file by file, with no journal
+                // to kill: the run is then complete, and the folder comes back all the same.
+                let second = if again { game.b.v2() } else { game.b.v1() };
+                let killed = game.run(&second, &crash_at(&game.options, at, n)).is_err();
+                fs::remove_dir_all(&game.dest).unwrap();
+                fs::rename(&away, &game.dest).unwrap();
+                engine::installed(APP, &game.dest, &game.state).unwrap();
+                engine::cleanup(&game.state).unwrap();
+
+                let done = game.run(&v2, &game.options);
+                let done = done.unwrap_or_else(|e| panic!("{case} killed={killed}: {e}"));
+                assert_eq!(done.state, State::Complete, "{case}");
+                game.assert_v2_and_clean();
+            }
+        }
+    }
+}
+
+/// #864: a file nothing proves to be the installer's is still a conflict there, and is kept.
+#[test]
+fn a_killed_fresh_install_never_takes_over_the_players_file() {
+    let game = installed_v1("back-twice-edited");
+    let v2 = game.b.v2();
+    let away = game.dest.with_file_name("away");
+    fs::rename(&game.dest, &away).unwrap();
+    game.run(&v2, &crash_at(&game.options, Boundary::JournalWritten, 1))
+        .unwrap_err();
+    fs::remove_dir_all(&game.dest).unwrap();
+    fs::rename(&away, &game.dest).unwrap();
+    fs::write(game.dest.join("change.bin"), b"the player's mod").unwrap();
+    for _ in 0..2 {
+        let error = game.run(&v2, &game.options).unwrap_err();
+        assert!(matches!(error, Error::DestinationConflict(_)), "{error:?}");
+        assert_eq!(game.read("change.bin"), Some(b"the player's mod".to_vec()));
+    }
+}
+
+/// #864: the same when a file of the first build is a folder in the next.
+#[test]
+fn a_returned_folder_whose_file_is_now_a_folder_is_updated() {
+    let root = folder("back-shape");
+    let (dest, state) = (root.join("game"), root.join("state"));
+    let options = Options {
+        sleep: Arc::new(|_| {}),
+        ..Options::default()
+    };
+    let run = |path: &str, bytes: &[u8], options: &Options| {
+        let source = MemorySource::new(APP, &[(path, bytes)]);
+        let stop = AtomicBool::new(false);
+        engine::run(&*source, APP, &dest, &state, options, &stop, &mut |_| {})
+    };
+    run("a", b"file", &options).unwrap();
+    let away = root.join("away");
+    fs::rename(&dest, &away).unwrap();
+    run(
+        "a/d",
+        b"below",
+        &crash_at(&options, Boundary::JournalWritten, 1),
+    )
+    .unwrap_err();
+    fs::remove_dir_all(&dest).unwrap();
+    fs::rename(&away, &dest).unwrap();
+    run("a/d", b"below", &options).unwrap();
+    assert_eq!(fs::read(dest.join("a/d")).unwrap(), b"below");
+}

@@ -1177,8 +1177,8 @@ fn bad_journal(path: &str) -> Error {
 pub(super) enum Recovery {
     /// No unfinished update is left.
     Done,
-    /// There is one, and its game folder is not there (deleted, or on a drive that is away) or
-    /// is an empty one made in its place. Nothing was touched.
+    /// There is one, and its game folder is not there (deleted, or on a drive that is away), or
+    /// an empty one made in its place is, or an earlier one that came back. Nothing was touched.
     DestMissing,
 }
 
@@ -1321,6 +1321,65 @@ fn made_again(state: &Dir, dest: &Dir, journal: &Journal) -> Result<bool> {
     Ok(false)
 }
 
+/// Whether `dest` holds, where `journal` has work to do, a file the installer placed that this
+/// update knows nothing of: the update began while the game folder was away, in one made in its
+/// place, and the first one came back since. Any other unexpected file is not proven to be the
+/// installer's, and the commit refuses it as ever.
+fn another_came_back(
+    state: &Dir,
+    dest: &Dir,
+    journal: &Journal,
+    case_insensitive: bool,
+) -> Result<bool> {
+    fn above(path: &str) -> impl Iterator<Item = &str> {
+        path.match_indices('/').map(|(at, _)| &path[..at])
+    }
+    let key = |path: &str| {
+        if case_insensitive {
+            manifest::fold_path(path)
+        } else {
+            path.to_string()
+        }
+    };
+    let mut proof = kept_files(state, &journal.app_id, &journal.to.dest);
+    let recorded = match read_record(state, &journal.app_id, &journal.to.dest) {
+        Some(record) => Some(record),
+        None => read_placed(state, &journal.app_id, &journal.to.dest)?,
+    };
+    for file in recorded.into_iter().flat_map(|r| r.files) {
+        proof.entry(file.path).or_default().push(file.sig);
+    }
+    let mut expected: HashMap<String, Vec<&Sig>> = HashMap::new();
+    for step in &journal.steps {
+        for (path, sig) in [(step.old_path(), &step.old), (&step.path, &step.new)] {
+            expected.entry(key(path)).or_default().extend(sig);
+        }
+    }
+    let folders: HashSet<&str> = expected.keys().flat_map(|path| above(path)).collect();
+    for (path, sigs) in &proof {
+        let at = key(path);
+        let known = expected.get(&at);
+        if known.is_none()
+            && !folders.contains(at.as_str())
+            && !above(&at).any(|folder| expected.contains_key(folder))
+        {
+            continue;
+        }
+        let unknown = |sig: &&Sig| !known.is_some_and(|known| known.contains(sig));
+        let Found::Entry(meta) = probe(dest, path)? else {
+            continue;
+        };
+        if meta.kind != Kind::File || !sigs.iter().filter(unknown).any(|s| s.size == meta.len) {
+            continue;
+        }
+        let here = look(dest, path)?;
+        if sigs.iter().filter(unknown).any(|sig| here.is(sig)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Finish or undo an update a kill interrupted. Runs before the manifest read and any download
 /// in a run, and before staging removal in a cleanup; `app_id` is the run's (a cleanup has
 /// none). Without a journal, removes any leftover empty owned `old/` folder (for example after
@@ -1356,7 +1415,11 @@ pub(super) fn recover(state: &Dir, app_id: Option<&str>, crash_at: &Hook) -> Res
     // (deleting leftovers in `old/`, `update.json` and `old/`), never roll back.
     let recorded = read_record(state, &journal.app_id, &journal.to.dest)
         .is_some_and(|r| r.manifest_sha256 == journal.to.manifest_sha256);
-    if !recorded && made_again(state, &dest, &journal)? {
+    let case_insensitive = is_case_insensitive(state);
+    if !recorded
+        && (made_again(state, &dest, &journal)?
+            || another_came_back(state, &dest, &journal, case_insensitive)?)
+    {
         return Ok(Recovery::DestMissing);
     }
     let parts = state
@@ -1367,7 +1430,7 @@ pub(super) fn recover(state: &Dir, app_id: Option<&str>, crash_at: &Hook) -> Res
         state,
         parts: &parts,
         crash_at,
-        case_insensitive: is_case_insensitive(state),
+        case_insensitive,
     };
     if recorded {
         swap.finish_recorded(&journal)?;
