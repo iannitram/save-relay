@@ -256,3 +256,71 @@ fn no_xml_comment_in_the_manifest_holds_a_double_dash() {
     }
     assert!(comments > 0, "the manifest has its header comment");
 }
+
+const README: &str = "bindings/android/example/README.md";
+
+/// The word that follows each `marker` in `text`.
+fn words_after<'a>(text: &'a str, marker: &str) -> Vec<&'a str> {
+    text.split(marker)
+        .skip(1)
+        .map(|rest| {
+            let end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len());
+            &rest[..end]
+        })
+        .filter(|word| !word.is_empty())
+        .collect()
+}
+
+/// #389: every check and extra the harness README types is one `CheckActivity.kt` has.
+#[test]
+fn the_readme_uses_only_checks_and_extras_the_activity_has() {
+    let readme = read(README);
+    let activity = read(ACTIVITY);
+    let known = declaration(&activity, "val CHECKS", "val GAME_ID");
+    let checks = words_after(&readme, "--es check ");
+    for needed in ["interfaceVersion", "setup", "pull", "push"] {
+        assert!(checks.contains(&needed), "the README never runs {needed}");
+    }
+    for check in &checks {
+        assert!(
+            known.contains(&format!("\"{check}\"")),
+            "the README runs a check the activity does not have: {check}"
+        );
+    }
+    for extra in words_after(&readme, "--es ") {
+        assert!(
+            activity.contains(&format!("getStringExtra(\"{extra}\")")),
+            "the README passes an extra the activity does not read: {extra}"
+        );
+    }
+}
+
+/// #389: the README's build step sets the variables `build.sh` reads, and no other.
+#[test]
+fn the_readme_builds_with_the_variables_the_script_reads() {
+    let readme = read(README);
+    let inputs = header_inputs(&read(BUILD));
+    let block = readme
+        .split("```")
+        .find(|block| block.contains("bash bindings/android/example/build.sh"))
+        .expect("the README runs build.sh in a code block");
+    let set: Vec<&str> = block
+        .split_whitespace()
+        .filter_map(|word| word.split_once('=').map(|(name, _)| name))
+        .collect();
+    for name in &set {
+        assert!(
+            inputs.iter().any(|input| input == name),
+            "the README sets {name}, which build.sh does not read"
+        );
+    }
+    for name in ["AAR", "ANDROID_JAR", "BUILD_TOOLS", "KOTLINC"] {
+        assert!(set.contains(&name), "the README does not set {name}");
+    }
+    assert!(
+        read(DOC).contains("../bindings/android/example/README.md"),
+        "docs/android.md must link the harness README"
+    );
+}

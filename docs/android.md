@@ -350,6 +350,8 @@ Before `pushBounded` spawns its worker (and before `push` or `checkpoint` sends 
 
 Never shipped in a release; debug key; the first device run is recorded on #484.
 
+The steps for a save round trip with a PC (build from the release `.aar`, set up, pull, push, compare hashes) are in [the harness README](../bindings/android/example/README.md) (#389).
+
 ```sh
 # Install it over an arm64 device, then run one check; the activity finishes by itself
 # (`gameFilesDownloadJob` once its job finishes).
