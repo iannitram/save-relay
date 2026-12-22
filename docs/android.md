@@ -234,6 +234,28 @@ The return link needs an activity with a `BROWSABLE` filter. Give that filter to
 </activity>
 ```
 
+## Settings screen for sign-in
+
+A settings screen that shows the signed-in service and account, signs in, and signs out (the Save sync screen of Azahar-Universal, Azahar-Universal #27 and #29) uses these calls. Each name and return type is the one in `bindings/android/src/main/kotlin/org/saverelay/`:
+
+| Call | What the screen does with it |
+|---|---|
+| `SaveRelay.accountStatus(): String` | Answers the JSON envelope with `data.configured` (`true` when this device is set up), `data.service` and `data.account` (`null` when it is not). It reads local config only and makes no network call, so the screen can read it each time it opens. |
+| `LoopbackSignIn.start(service, device, root, open): Int` | Starts a browser sign-in (`dropbox` or `gdrive`) and returns its number. `open` receives the sign-in page's URL and hands it to a Custom Tab (see "Open the page in a Custom Tab" above). A newer `start` supersedes an older one. It throws `LoopbackSignIn.StartException`, whose message is the reason, when save-relay refuses the sign-in or the loopback port cannot be opened, and it rethrows whatever `open` throws. Catch both, show the reason, and keep the previous state. |
+| `LoopbackSignIn.await(gen): String?` | `null` when the sign-in finished and this device is set up. Otherwise the reason in words: `cancelled`, `another sign-in started`, or save-relay's own message. Show it, and keep the previous state. |
+| `LoopbackSignIn.cancel(gen)` | The Cancel button. |
+| `LoopbackSignIn.setForeground(active)` | `true` from `onResume` and `false` from `onPause` of the host Activity, so the helper waits for the app to be in front before it calls `signInFinish`. |
+| `SaveRelay.signInFinish(redirectUrl): String` | Completes a browser sign-in. `LoopbackSignIn` calls it for you. An app with its own loopback listener calls it itself, on a worker thread, once the app is in front (see "Required flow" above). |
+| `SaveRelay.setup(server, user, password, device, root): String` | Signs in to Nextcloud with an address, a user name and an app password, with no browser step. The wrapper clears its copy of the password after the call. |
+| `SaveRelay.signOut(): String` | Deletes the sign-in credentials and forgets the setup, and ends a second cloud's sign-in too. For Dropbox and Google Drive it first tries to revoke the token at the provider over the network; `data.revocation` answers `revoked`, `failed` or `not_applicable`, and the sign-out carries on whichever it is. Saves and the games this device remembers stay on the device. |
+
+Rules for the screen:
+
+- **Worker threads.** `LoopbackSignIn.start`, `await`, `SaveRelay.signInFinish`, `SaveRelay.setup` and `SaveRelay.signOut` block, so they run on a worker thread, never the main thread. `signOut` uses the network to revoke the token: on the main thread Android refuses that call, and the token stays valid at the provider. The screen posts its state change back to the main thread.
+- **Failures keep the previous state.** A cancelled or failed sign-in leaves the screen as it was and says why in plain words, whether `await` answered the reason or `start` threw it.
+- **The credential file stays on the device.** The refresh token and any app password are in `FileCredentialStore` (see "Credentials: `FileCredentialStore`" below). Keep it excluded from cloud backup and device transfer in the app's data-extraction rules.
+- **Nothing sensitive is logged or shown.** Never log or display the code, the `state`, a token, the redirect URL, the loopback address, or the password.
+
 ## Two clouds (`mirrorStatus` / `mirrorSync` / `mirrorOff` / `mirrorSignInStart` / `mirrorSignInFinish`)
 
 A device can hold saves on two services at once (ADR 0012, X10): a primary (`config.json`, the
