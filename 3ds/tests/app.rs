@@ -1853,9 +1853,11 @@ fn a_title_refresh_keeps_the_record_when_the_console_holds_the_save_it_describes
     fs::create_dir_all(unfinished.parent().unwrap()).unwrap();
     fs::write(
         &unfinished,
-        r#"{"format":1,"last":null,"session":null,"push_waiting":null,"writing_back":true}"#,
+        r#"{"format":1,"last":null,"session":null,"push_waiting":null}"#,
     )
     .unwrap();
+    let writing = unfinished.with_extension("writing");
+    fs::write(&writing, b"").unwrap();
 
     let mut app = App::new(AppPaths::under(dir.path()), test_config(), &mut backend);
     press_checked(&mut app, PadButton::Select, &mut backend, "restart");
@@ -1864,7 +1866,7 @@ fn a_title_refresh_keeps_the_record_when_the_console_holds_the_save_it_describes
         last.exists(),
         "the record describes the save the console holds, so it is kept"
     );
-    assert!(!unfinished.exists());
+    assert!(!unfinished.exists() && !writing.exists());
 }
 
 /// Signs the console in to both fake clouds (Dropbox primary) and leaves it on the Titles tab

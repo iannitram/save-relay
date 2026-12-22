@@ -1485,6 +1485,11 @@ fn a_write_back_cut_in_the_extdata_never_wins(mirrored: bool, refresh_first: boo
         }));
         assert!(cut.is_err(), "{case}: the write-back was reached");
     }
+    assert_eq!(
+        unfinished_files(&c, &id),
+        [".json", ".writing"],
+        "{case}: the record was not replaced to say that the extdata is being written"
+    );
     assert_eq!(c.save.files(), v1.archive(Archive::SaveData), "{case}");
     let (xid, extdata) = &c.extdata[0];
     let mix = extdata.files();
@@ -1528,6 +1533,8 @@ fn a_write_back_cut_in_the_extdata_never_wins(mirrored: bool, refresh_first: boo
         v1.files[&main_file()],
         "{case}: the backup is the console's mix"
     );
+
+    assert!(unfinished_files(&c, &id).is_empty(), "{case}");
 
     // That sync ended in step, so the console's time counts again: later play on both consoles
     // is settled by newest wins, and "c" is the newer.
@@ -1622,6 +1629,164 @@ fn a_write_back_cut_before_any_write_keeps_the_save_time_on_one_cloud() {
 #[test]
 fn a_write_back_cut_before_any_write_keeps_the_save_time_on_two_clouds() {
     a_write_back_cut_before_any_write_keeps_the_save_time(true);
+}
+
+/// What the card keeps about unfinished syncs of the title `id`: the file names, sorted.
+fn unfinished_files(c: &Console, id: &str) -> Vec<String> {
+    let dir = c.store.dirs().data.join("3ds-sync-unfinished");
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    for name in &mut names {
+        *name = name.replacen(id, "", 1);
+    }
+    names
+}
+
+/// Where the power goes in the write-back of [`play_after_a_cut_write_back_wins`].
+#[derive(Debug, Clone, Copy)]
+enum Cut {
+    /// At the first write into the save data.
+    FirstWrite,
+    /// At the first write into the extdata, which then holds what it held before.
+    FirstExtdataWrite,
+    /// Right after the save data was committed. Only for a title with no extdata.
+    Committed,
+}
+
+/// "d" pushed; "c" pulls that copy and the power goes at `cut`, with no extdata changed.
+/// The player plays on "c" before the app is opened again, so nothing settled the cut sync in
+/// between. No mix can exist, so that play keeps its time and wins; the service's copy is kept
+/// in history.
+fn play_after_a_cut_write_back_wins(mirrored: bool, extdata: Extdata, cut: Cut, by_pull: bool) {
+    let has_extdata = !matches!(extdata, Extdata::None);
+    let case = format!("mirrored={mirrored} extdata={has_extdata} {cut:?} by_pull={by_pull}");
+    let root = scratch(&format!(
+        "t12b-play-after-cut-{mirrored}-{has_extdata}-{cut:?}-{by_pull}"
+    ));
+    let clouds = fake_clouds();
+    let v1 = TitleSave::generate_with(76, extdata);
+    let id = v1.title.game_id();
+    let mut c = console(&root, "c", &v1);
+    let mut d = console(&root, "d", &v1);
+    let sync = |c: &Console, title: &TitleArchives, by_pull: bool, now: u64, saved_at: u64| {
+        sync_title(&clouds, mirrored, by_pull, c, title, now, saved_at)
+    };
+    sync(&c, &archives(&c, &v1), false, T0, T0 - 10).unwrap();
+    sync(&d, &archives(&d, &v1), true, T0 + 10, 0).unwrap();
+    sync(&c, &archives(&c, &v1), true, T0 + 20, T0 - 10).unwrap();
+    let theirs = played_with_extdata(&v1, 2);
+    play(&mut d, &theirs);
+    sync(&d, &archives(&d, &theirs), false, T0 + 1_000, T0 + 900).unwrap();
+
+    let cut_at = T0 + 2_000;
+    {
+        let (dark, at_commit) = (PowerCut(&c.save), CutAtCommit(&c.save));
+        let lost = LostBeforeCommit(&c.save);
+        let cut_extdata: Vec<_> = c
+            .extdata
+            .iter()
+            .map(|(xid, inner)| {
+                let left = std::cell::Cell::new(0);
+                (*xid, CutAfterWrites { inner, left })
+            })
+            .collect();
+        let mut title = archives(&c, &v1);
+        title.save = match cut {
+            Cut::FirstWrite => &dark,
+            Cut::FirstExtdataWrite => &lost,
+            Cut::Committed => &at_commit,
+        };
+        title.extdata = cut_extdata
+            .iter()
+            .map(|(xid, a)| (*xid, a as &dyn SaveArchive))
+            .collect();
+        let cut = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = sync(&c, &title, true, cut_at, T0 - 10);
+        }));
+        assert!(cut.is_err(), "{case}: the write-back was reached");
+    }
+    let left: &[&str] = match cut {
+        Cut::FirstExtdataWrite => &[".json", ".writing"],
+        Cut::FirstWrite | Cut::Committed => &[".json"],
+    };
+    assert_eq!(unfinished_files(&c, &id), left, "{case}");
+
+    // The app dates the new save to its last sight of the old one: the cut sync.
+    let newest = match cut {
+        Cut::FirstWrite | Cut::FirstExtdataWrite => v1.played(3),
+        Cut::Committed => theirs.played(3),
+    };
+    play(&mut c, &newest);
+    let report = sync(&c, &archives(&c, &newest), by_pull, T0 + 3_000, cut_at).unwrap();
+    assert_eq!(report.sync.action, Action::Pushed, "{case}");
+    let backup = report.sync.backup.expect("the other copy is kept");
+    assert_eq!(
+        entry_main(&clouds.dropbox, &id, &backup),
+        theirs.files[&main_file()],
+        "{case}"
+    );
+    assert_eq!(c.save.files(), newest.archive(Archive::SaveData), "{case}");
+    for main in current_mains(&clouds, mirrored, &c, &id) {
+        assert_eq!(main, newest.files[&main_file()], "{case}");
+    }
+    assert!(unfinished_files(&c, &id).is_empty(), "{case}");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn play_after_every_cut_without_a_mix_wins(mirrored: bool) {
+    for by_pull in [false, true] {
+        for (extdata, cut) in [
+            (Extdata::None, Cut::FirstWrite),
+            (Extdata::Default, Cut::FirstWrite),
+            (Extdata::Default, Cut::FirstExtdataWrite),
+            (Extdata::None, Cut::Committed),
+        ] {
+            play_after_a_cut_write_back_wins(mirrored, extdata, cut, by_pull);
+        }
+    }
+}
+
+/// A mark whose record is gone speaks for no sync: it goes at a title refresh and before the
+/// title's next sync, so it cannot make that sync's save look like a mix.
+#[test]
+fn a_mark_left_without_its_record_is_dropped() {
+    let root = scratch("t12b-stale-mark");
+    let clouds = fake_clouds();
+    let save = TitleSave::generate_with(77, Extdata::Default);
+    let id = save.title.game_id();
+    let c = console(&root, "c", &save);
+    let dir = c.store.dirs().data.join("3ds-sync-unfinished");
+    let mark = dir.join(format!("{id}.writing"));
+    write(&mark, b"");
+    assert!(finish_interrupted_syncs(&c.store, &|_| None)
+        .unwrap()
+        .is_empty());
+    assert!(!mark.exists());
+
+    write(&mark, b"");
+    let dark = PowerCut(&c.save);
+    let mut title = archives(&c, &save);
+    title.save = &dark;
+    let report = sync_title(&clouds, false, false, &c, &title, T0, T0 - 10).unwrap();
+    assert_eq!(report.sync.action, Action::Pushed);
+    assert!(unfinished_files(&c, &id).is_empty());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn play_after_a_cut_write_back_that_left_no_mix_wins_on_one_cloud() {
+    play_after_every_cut_without_a_mix_wins(false);
+}
+
+#[test]
+fn play_after_a_cut_write_back_that_left_no_mix_wins_on_two_clouds() {
+    play_after_every_cut_without_a_mix_wins(true);
 }
 
 /// The service's copy is written into the archives and committed, and the power goes before the

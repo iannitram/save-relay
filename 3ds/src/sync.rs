@@ -666,7 +666,7 @@ pub fn pull_title(
         unstaged,
         saved_at,
     } = stage_title(store, title, staging, saved_at, true)?;
-    let mut local_snap = LocalSyncSnapshot::capture(store, &game, console, true, false)?;
+    let local_snap = LocalSyncSnapshot::capture(store, &game, console, true, false)?;
     let result = (|| {
         let mut report = pull(s, &game, store, None, anyway)?;
         if report.sync.action == Action::Conflict {
@@ -677,8 +677,7 @@ pub fn pull_title(
         if report.sync.action == Action::Pulled {
             let written =
                 keep_unstaged_extdata(store, s.now, staging, title, &unstaged).and_then(|kept| {
-                    local_snap.writing_back()?;
-                    write_staged_to_archives(staging, title)?;
+                    write_staged_to_archives(staging, title, &|| local_snap.extdata_writing())?;
                     Ok(kept)
                 });
             match written {
@@ -730,7 +729,7 @@ pub fn push_title(
         saved_at,
         ..
     } = stage_title(store, title, staging, saved_at, false)?;
-    let mut local_snap = LocalSyncSnapshot::capture(store, &game, console, false, false)?;
+    let local_snap = LocalSyncSnapshot::capture(store, &game, console, false, false)?;
     let result = (|| {
         let mut report = push(s, &game, store, None)?;
         if report.sync.action == Action::Conflict {
@@ -739,9 +738,8 @@ pub fn push_title(
             }
         }
         if report.sync.action == Action::Pulled {
-            let written = local_snap
-                .writing_back()
-                .and_then(|()| write_staged_to_archives(staging, title));
+            let written =
+                write_staged_to_archives(staging, title, &|| local_snap.extdata_writing());
             if let Err(err) = written {
                 local_snap.restore();
                 return Err(err);
@@ -783,7 +781,7 @@ pub fn pull_title_mirrored(
         unstaged,
         saved_at,
     } = stage_title(store, title, staging, saved_at, true)?;
-    let mut local_snap = LocalSyncSnapshot::capture(store, &game, console, true, true)?;
+    let local_snap = LocalSyncSnapshot::capture(store, &game, console, true, true)?;
     let ctx = Ctx {
         layout,
         device,
@@ -805,8 +803,7 @@ pub fn pull_title_mirrored(
         if out.report.sync.action == Action::Pulled {
             let written =
                 keep_unstaged_extdata(store, now, staging, title, &unstaged).and_then(|kept| {
-                    local_snap.writing_back()?;
-                    write_staged_to_archives(staging, title)?;
+                    write_staged_to_archives(staging, title, &|| local_snap.extdata_writing())?;
                     Ok(kept)
                 });
             match written {
@@ -865,7 +862,7 @@ pub fn push_title_mirrored(
         store,
         scratch: &mirror_scratch,
     };
-    let mut local_snap = LocalSyncSnapshot::capture(store, &game, console, false, true)?;
+    let local_snap = LocalSyncSnapshot::capture(store, &game, console, false, true)?;
     let result = (|| {
         let mut out = push_mirrored(p, &ctx, None)?;
         if out.report.sync.action == Action::Conflict {
@@ -877,9 +874,8 @@ pub fn push_title_mirrored(
             replicate_backup_entry(p, &ctx, out.served_by, backup, &mut out.pending);
         }
         if out.report.sync.action == Action::Pulled {
-            let written = local_snap
-                .writing_back()
-                .and_then(|()| write_staged_to_archives(staging, title));
+            let written =
+                write_staged_to_archives(staging, title, &|| local_snap.extdata_writing());
             if let Err(err) = written {
                 local_snap.restore();
                 return Err(err);
@@ -1061,22 +1057,25 @@ struct Unfinished {
     /// The sync ran on two clouds, so one of them may hold less than the other.
     #[serde(default)]
     two_clouds: bool,
-    /// The sync had begun to write the service's copy into the archives. Save data is lost
-    /// until its commit, but an extdata write takes effect at once, so the console may hold a
-    /// mix of its old save and the service's.
-    #[serde(default)]
-    writing_back: bool,
+}
+
+/// The hash of each file whose set path starts with `prefix`, by path.
+fn hashes<'a>(set: &'a SaveSet, prefix: &str) -> BTreeMap<&'a str, &'a str> {
+    set.files
+        .iter()
+        .filter(|file| file.path.starts_with(prefix))
+        .map(|file| (file.path.as_str(), file.sha256.as_str()))
+        .collect()
 }
 
 /// Same paths with the same hashes, in any order.
 fn same_files(a: &SaveSet, b: &SaveSet) -> bool {
-    let files = |set: &SaveSet| -> BTreeMap<String, String> {
-        set.files
-            .iter()
-            .map(|file| (file.path.clone(), file.sha256.clone()))
-            .collect()
-    };
-    a.files.len() == b.files.len() && files(a) == files(b)
+    a.files.len() == b.files.len() && hashes(a, "") == hashes(b, "")
+}
+
+/// [`same_files`] for the extdata files alone.
+fn same_extdata(a: &SaveSet, b: &SaveSet) -> bool {
+    hashes(a, "extdata/") == hashes(b, "extdata/")
 }
 
 /// The three per-title record files an [`Unfinished`] holds, in its field order.
@@ -1091,6 +1090,16 @@ fn unfinished_path(store: &LocalStore, game_id: &str) -> PathBuf {
         .data
         .join(UNFINISHED_DIR)
         .join(format!("{game_id}.json"))
+}
+
+/// The empty file beside the [`Unfinished`] record at `record` that says the sync had begun to
+/// write the service's copy into an extdata archive. Save data is lost until its commit, but an
+/// extdata write takes effect at once, so from then on the console may hold a mix of its old
+/// save and the service's. It is a file of its own because the record must never be replaced: a
+/// rename over an existing file is a delete and a rename on the console, and a power loss
+/// between the two would lose the record.
+fn extdata_writing_path(record: &Path) -> PathBuf {
+    record.with_extension("writing")
 }
 
 fn time_unknown_path(store: &LocalStore, game_id: &str) -> PathBuf {
@@ -1138,11 +1147,12 @@ fn remove_if_there(path: &Path) -> io::Result<()> {
 /// - Anything else (the service's copy was recorded and never reached the archives, or reached
 ///   them in part). The records from before that sync are put back, so the next sync compares
 ///   the console's save with them and meets the same conflict again, instead of taking a save
-///   that was never written back for a synced one. When the write-back had begun and the
-///   console no longer holds the save it held before (an extdata write takes effect at once,
-///   save data only at its commit), that save is a mix nobody played: until a sync of the title
-///   ends in step its time counts as unknown, so the service's copy wins the conflict and the
-///   mix goes to history.
+///   that was never written back for a synced one. When the write-back had reached an extdata
+///   archive and the console's extdata is not what it was before (an extdata write takes effect
+///   at once, save data only at its commit), the save may be a mix nobody played: until a sync
+///   of the title ends in step its time counts as unknown, so the service's copy wins the
+///   conflict and the mix goes to history. In every other case no mix can exist, and the save
+///   keeps its time.
 ///
 /// Returns the game ids whose records were put back. The app calls it before it compares titles;
 /// [`pull_title`], [`push_title`] and their mirrored forms settle their own title the same way.
@@ -1159,6 +1169,12 @@ pub fn finish_interrupted_syncs(
     let mut restored = Vec::new();
     for entry in entries {
         let path = entry.map_err(|e| Error::Io(e.to_string()))?.path();
+        // A mark is settled with its record, and only a mark left without one goes here.
+        if path.extension().is_some_and(|ext| ext == "writing")
+            && path.with_extension("json").exists()
+        {
+            continue;
+        }
         restored.extend(finish_interrupted_sync(store, &path, console_save)?);
     }
     restored.sort();
@@ -1173,6 +1189,13 @@ fn finish_interrupted_sync(
     console_save: &dyn Fn(&str) -> Option<SaveSet>,
 ) -> save_relay::Result<Option<String>> {
     let io = |e: io::Error| Error::Io(e.to_string());
+    let writing = extdata_writing_path(path);
+    // The mark goes first: a mark that outlived its record would speak for a later sync.
+    let settled = || {
+        remove_if_there(&writing)
+            .and_then(|()| remove_if_there(path))
+            .map_err(io)
+    };
     let game_id = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -1187,7 +1210,7 @@ fn finish_interrupted_sync(
     // A file that is not a whole record (a leftover temporary file, a file emptied because it
     // could not be removed) restores nothing.
     let (Some(game_id), Some(unfinished)) = (game_id, unfinished) else {
-        remove_if_there(path).map_err(io)?;
+        settled()?;
         return Ok(None);
     };
 
@@ -1204,15 +1227,15 @@ fn finish_interrupted_sync(
         if unfinished.two_clouds {
             store.mark_mirror_pending(game_id)?;
         }
-        remove_if_there(path).map_err(io)?;
+        settled()?;
         return Ok(None);
     }
 
-    // Each step can be repeated, and the file goes last, so a power loss here is settled again.
-    let untouched = now
+    // Each step can be repeated, and the record goes last, so a power loss here is settled again.
+    let extdata_untouched = now
         .as_ref()
-        .is_some_and(|now| same_files(now, &unfinished.console));
-    if unfinished.writing_back && !untouched {
+        .is_some_and(|now| same_extdata(now, &unfinished.console));
+    if writing.exists() && !extdata_untouched {
         let mark = time_unknown_path(store, game_id);
         mark.parent()
             .map_or(Ok(()), fs::create_dir_all)
@@ -1223,7 +1246,7 @@ fn finish_interrupted_sync(
     for (record, content) in title_record_paths(store, game_id).iter().zip(&contents) {
         put_back(record, content.as_deref())?;
     }
-    remove_if_there(path).map_err(io)?;
+    settled()?;
     Ok(Some(game_id.to_string()))
 }
 
@@ -1334,7 +1357,6 @@ impl LocalSyncSnapshot {
             push_waiting: read_optional_bytes(&record_paths[2])?,
             console,
             two_clouds,
-            writing_back: false,
         };
         let unfinished = unfinished_path(store, game_id);
         write_unfinished(&unfinished, &record)?;
@@ -1355,11 +1377,12 @@ impl LocalSyncSnapshot {
         })
     }
 
-    /// Call it before the first write into the archives. An error means the card does not know
-    /// a write-back began, so none may.
-    fn writing_back(&mut self) -> save_relay::Result<()> {
-        self.record.writing_back = true;
-        write_unfinished(&self.unfinished, &self.record)
+    /// Call it before the first write into an extdata archive ([`extdata_writing_path`]). An
+    /// error means the card does not know that write began, so it may not.
+    fn extdata_writing(&self) -> save_relay::Result<()> {
+        File::create(extdata_writing_path(&self.unfinished))
+            .and_then(|mark| sync_file(&mark))
+            .map_err(|e| Error::Io(e.to_string()))
     }
 
     fn restore(&self) {
@@ -1375,11 +1398,21 @@ impl LocalSyncSnapshot {
 
     /// The sync ended, with a result or an error: nothing is left to undo after a power loss.
     /// A file that will not go is emptied instead, so it cannot undo this finished sync later.
+    /// A mark that will not go is tried again before the title's next sync.
     fn done(self) {
+        let _ = remove_if_there(&extdata_writing_path(&self.unfinished));
         if remove_if_there(&self.unfinished).is_err() && remove_if_there(&self.unfinished).is_err()
         {
             let _ = fs::write(&self.unfinished, b"");
         }
+    }
+}
+
+/// `sync_all`, where the system has it.
+fn sync_file(file: &File) -> io::Result<()> {
+    match file.sync_all() {
+        Err(err) if err.kind() != ErrorKind::Unsupported => Err(err),
+        _ => Ok(()),
     }
 }
 
@@ -1395,10 +1428,7 @@ fn write_unfinished(path: &Path, record: &Unfinished) -> save_relay::Result<()> 
     let written = (|| {
         let mut file = File::create(&tmp)?;
         file.write_all(&json)?;
-        match file.sync_all() {
-            Err(err) if err.kind() != ErrorKind::Unsupported => return Err(err),
-            _ => {}
-        }
+        sync_file(&file)?;
         drop(file);
         rename_atomic(&tmp, path)
     })();
@@ -1604,7 +1634,13 @@ fn stage_one_archive(
     Ok(())
 }
 
-fn write_staged_to_archives(staging: &Path, title: &TitleArchives) -> save_relay::Result<()> {
+/// `before_extdata` runs once, right before the first write or delete in an extdata archive, and
+/// not at all when the staged set has no extdata; its error stops the write-back.
+fn write_staged_to_archives(
+    staging: &Path,
+    title: &TitleArchives,
+    before_extdata: &dyn Fn() -> save_relay::Result<()>,
+) -> save_relay::Result<()> {
     let mut save_files: MemFiles = BTreeMap::new();
     let mut ext_files: BTreeMap<layout::ExtdataId, MemFiles> = BTreeMap::new();
 
@@ -1642,7 +1678,13 @@ fn write_staged_to_archives(staging: &Path, title: &TitleArchives) -> save_relay
 
     let apply_result = (|| -> save_relay::Result<()> {
         let mut modified: Vec<&dyn SaveArchive> = Vec::with_capacity(targets.len());
-        for (&(archive, wanted), existing) in targets.iter().zip(snapshots.iter()) {
+        for (index, (&(archive, wanted), existing)) in
+            targets.iter().zip(snapshots.iter()).enumerate()
+        {
+            // The save data is the first target, and extdata is one only with files to write.
+            if index == 1 {
+                before_extdata()?;
+            }
             let mut touched = false;
             for path in existing.keys() {
                 if !wanted.contains_key(path) {
@@ -1773,6 +1815,113 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// An archive that takes every write and delete.
+    #[derive(Default)]
+    struct Writable(RefCell<MemFiles>);
+
+    impl SaveArchive for Writable {
+        fn list_files(&self) -> io::Result<Vec<FileInfo>> {
+            let files = self.0.borrow().clone();
+            MemArchive { files }.list_files()
+        }
+        fn read_file(&self, rel: &str) -> io::Result<Vec<u8>> {
+            let files = self.0.borrow().clone();
+            MemArchive { files }.read_file(rel)
+        }
+        fn write_file(&self, rel: &str, data: &[u8]) -> io::Result<()> {
+            self.0.borrow_mut().insert(rel.into(), data.to_vec());
+            Ok(())
+        }
+        fn delete_file(&self, rel: &str) -> io::Result<()> {
+            self.0.borrow_mut().remove(rel);
+            Ok(())
+        }
+        fn commit(&self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_extdata_mark_comes_once_right_before_the_first_extdata_write_or_not_at_all() {
+        let dir = Scratch::new("extdata-mark");
+        let title_id = layout::TitleId::new(0x0004_0000_0e01_2300).unwrap();
+        let (one, two) = (
+            layout::ExtdataId::new(0x0e01).unwrap(),
+            layout::ExtdataId::new(0x0e02).unwrap(),
+        );
+        let (save, ext_one, ext_two) = (
+            Writable::default(),
+            Writable::default(),
+            Writable::default(),
+        );
+        ext_one.write_file("old", b"old").unwrap();
+        let title = TitleArchives {
+            title: title_id,
+            name: "a title".into(),
+            save: &save,
+            extdata: vec![(one, &ext_one), (two, &ext_two)],
+        };
+        let stage = |set_path: &str| {
+            let path = dir.0.join(set_path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"new").unwrap();
+        };
+
+        // The console has extdata open, but the pulled set carries none.
+        stage("savedata/main");
+        write_staged_to_archives(&dir.0, &title, &|| {
+            panic!("no extdata is written, so no mix is possible")
+        })
+        .unwrap();
+        assert_eq!(ext_one.read_file("old").unwrap(), b"old");
+
+        stage(&format!("extdata/{one}/new"));
+        stage(&format!("extdata/{two}/new"));
+        let marks = std::cell::Cell::new(0);
+        write_staged_to_archives(&dir.0, &title, &|| {
+            marks.set(marks.get() + 1);
+            assert_eq!(ext_one.0.borrow().len(), 1, "nothing written or deleted");
+            assert!(ext_two.0.borrow().is_empty());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(marks.get(), 1);
+        assert_eq!(ext_two.read_file("new").unwrap(), b"new");
+
+        // A mark that cannot be written stops the write-back and leaves the archives as they were.
+        ext_one.write_file("new", b"newer").unwrap();
+        let failed = write_staged_to_archives(&dir.0, &title, &|| Err(Error::Io("full".into())));
+        assert!(failed.is_err());
+        assert_eq!(ext_one.read_file("new").unwrap(), b"newer");
+    }
+
+    #[test]
+    fn the_unfinished_record_is_written_once_and_the_mark_goes_beside_it() {
+        let dir = Scratch::new("unfinished-once");
+        let store = LocalStore::new(save_relay::platform::AppDirs {
+            config: dir.0.join("config"),
+            data: dir.0.join("data"),
+        });
+        let title = layout::TitleId::new(0x0004_0000_0e01_2300).unwrap();
+        let game = Game {
+            manifest: layout::manifest(title, "a title"),
+            saves_dir: dir.0.join("staging"),
+        };
+        let snap =
+            LocalSyncSnapshot::capture(&store, &game, SaveSet::default(), false, false).unwrap();
+        let record = unfinished_path(&store, &title.game_id());
+        let written = fs::read(&record).unwrap();
+        // A rename over the record would need this name: nothing may be written there.
+        fs::create_dir(record.with_extension("json.tmp")).unwrap();
+
+        snap.extdata_writing().unwrap();
+
+        assert!(extdata_writing_path(&record).exists());
+        assert_eq!(fs::read(&record).unwrap(), written);
+        snap.done();
+        assert!(!record.exists() && !extdata_writing_path(&record).exists());
     }
 
     #[test]
