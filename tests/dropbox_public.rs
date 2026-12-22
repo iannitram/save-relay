@@ -676,7 +676,7 @@ fn every_transport_error_variant_is_scrubbed() {
 #[test]
 fn every_error_variant_is_scrubbed_and_kept() {
     // Every variant a transport can hand back, one value each, `noisy` in every `String` field.
-    const VARIANTS: usize = 37;
+    const VARIANTS: usize = 38;
     let noisy = "connect to www.dropbox.com failed for /scl/fi/zzpathzz?rlkey=MARK123";
     let leaks = ["www.dropbox.com", "zzpathzz", "MARK123"];
     let check = |error: &Error| {
@@ -741,6 +741,7 @@ fn every_error_variant_is_scrubbed_and_kept() {
         Error::DownloadHostBlocked(noisy.into()),
         Error::Hub(noisy.into()),
         Error::Pairing(PairFailure::Mismatch),
+        Error::Cancelled,
     ];
 
     // A `match` with no `_` arm: a new variant fails to compile until it is listed here, and each
@@ -785,6 +786,7 @@ fn every_error_variant_is_scrubbed_and_kept() {
             Error::DownloadHostBlocked(_) => 34,
             Error::Hub(_) => 35,
             Error::Pairing(_) => 36,
+            Error::Cancelled => 37,
         }
     }
     let mut seen = [0usize; VARIANTS];

@@ -1524,11 +1524,19 @@ impl Connector for HostConnector {
     }
 }
 
+/// NULL replies in a row after which `BridgePrompt` takes the app's screens to be gone. With
+/// the doubling wait between them that is a little over four seconds.
+const NULL_REPLIES_LIMIT: u32 = 10;
+
 /// JSON prompt bridge speaking ACNH-Universal's `BridgePrompt` protocol over a C callback.
 struct BridgePrompt {
     ask: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char,
     user_data: *mut c_void,
     pause: std::time::Duration,
+    /// NULL replies since the last reply that was not NULL.
+    nulls: std::cell::Cell<u32>,
+    /// Set by a `"quit"` reply or the `NULL_REPLIES_LIMIT`th NULL in a row; never unset.
+    gone: std::cell::Cell<bool>,
 }
 
 impl BridgePrompt {
@@ -1541,6 +1549,8 @@ impl BridgePrompt {
             ask,
             user_data,
             pause: std::time::Duration::from_millis(20),
+            nulls: std::cell::Cell::new(0),
+            gone: std::cell::Cell::new(false),
         }
     }
 
@@ -1552,8 +1562,10 @@ impl BridgePrompt {
         // it, wipe its bytes through a volatile write (K8), and release it with `free`.
         let raw = unsafe { (self.ask)(self.user_data, encoded.as_ptr()) };
         if raw.is_null() {
+            self.null_reply();
             return None;
         }
+        self.nulls.set(0);
         let reply = unsafe {
             let bytes = CStr::from_ptr(raw).to_bytes();
             let text = Zeroizing::new(String::from_utf8_lossy(bytes).into_owned());
@@ -1567,10 +1579,23 @@ impl BridgePrompt {
             return None;
         }
         let parsed: serde_json::Value = serde_json::from_str(&reply).ok()?;
-        parsed
-            .get("answer")
-            .and_then(serde_json::Value::as_str)
-            .map(|value| Zeroizing::new(value.to_string()))
+        let answer = parsed.get("answer").and_then(serde_json::Value::as_str)?;
+        if answer == "quit" {
+            self.gone.set(true);
+        }
+        Some(Zeroizing::new(answer.to_string()))
+    }
+
+    /// Count a NULL reply: give up at the limit, else wait longer than after the one before.
+    fn null_reply(&self) {
+        let count = self.nulls.get() + 1;
+        self.nulls.set(count);
+        if count >= NULL_REPLIES_LIMIT {
+            self.gone.set(true);
+        } else if !self.pause.is_zero() {
+            let wait = self.pause * (1 << (count - 1));
+            std::thread::sleep(wait.min(std::time::Duration::from_secs(1)));
+        }
     }
 
     /// Sleep briefly (`self.pause`) before falling back or re-prompting when the host returns no valid choice.
@@ -1657,11 +1682,13 @@ impl Prompt for BridgePrompt {
         });
         let mut delay = self.pause;
         let max_delay = std::time::Duration::from_millis(250);
-        // Which save to keep is the player's choice alone: ask again until one is picked.
+        // Which save to keep is the player's choice alone: ask again until one is picked, or
+        // until there is nobody to ask (then the controller drops this answer).
         loop {
             match self.answer(&request).as_deref().map(String::as_str) {
                 Some("server") => return Resolve::KeepServer,
                 Some("local") => return Resolve::KeepLocal,
+                _ if self.gone.get() => return Resolve::KeepLocal,
                 _ => {
                     if !delay.is_zero() {
                         std::thread::sleep(delay);
@@ -1711,6 +1738,10 @@ impl Prompt for BridgePrompt {
                 BlockedAnswer::Retry
             }
         }
+    }
+
+    fn gone(&self) -> bool {
+        self.gone.get()
     }
 }
 
@@ -1851,7 +1882,8 @@ fn rewrite_after_game_envelope(line: String) -> Result<(String, bool)> {
 /// `held`, `blocked`) through `ask(user_data, request_json)`.
 ///
 /// Blocks on the caller's worker thread until the game may start (`data.start` is `"synced"` or
-/// `"sync_off"`). `ask` must allocate its returned UTF-8 JSON string (`{"answer":"..."}`) with
+/// `"sync_off"`), or until the app's screens are gone (a `"quit"` reply, or
+/// `NULL_REPLIES_LIMIT` NULLs in a row), which answers error code `"cancelled"`. `ask` must allocate its returned UTF-8 JSON string (`{"answer":"..."}`) with
 /// `malloc`/`strdup` (or return null); save-relay wipes and frees it with `free`.
 ///
 /// # Safety
@@ -1886,11 +1918,13 @@ pub unsafe extern "C" fn save_relay_session_before_game(
             log: Box::new(|_| {}),
         };
         let start = controller.before_play();
-        session.record_start(start, stamp::now());
         let start_name = match start {
             Start::Synced => "synced",
             Start::SyncOff => "sync_off",
+            // Nothing is recorded, so `session-after-game` pushes nothing and leaves no mark.
+            Start::Abandoned => return Err(Error::Cancelled),
         };
+        session.record_start(start, stamp::now());
         Ok(api::success(
             "session-before-game",
             &serde_json::json!({
@@ -3826,9 +3860,11 @@ mod bridge_prompt_tests {
             ]),
         };
         let prompt = BridgePrompt {
-            ask: scripted_ask_cb,
-            user_data: (&mut state as *mut ScriptedAsk).cast::<c_void>(),
             pause: std::time::Duration::ZERO,
+            ..BridgePrompt::new(
+                scripted_ask_cb,
+                (&mut state as *mut ScriptedAsk).cast::<c_void>(),
+            )
         };
 
         let form = SignInForm {

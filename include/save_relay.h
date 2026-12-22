@@ -271,8 +271,17 @@ char *save_relay_mirror_sign_in_finish(const char *redirect_url);
  *               Reply: {"answer":"retry"|"sign_in_again"|"turn_off"}
  *               (can_turn_off is false when offline and true on error or sign_in_cancelled).
  *
+ * CLOSING THE SCREENS. {"answer":"quit"} is accepted for every kind and means there is nobody
+ * left to ask (the app is closing): save_relay_session_before_game syncs nothing more, records
+ * no play session, marks nothing, and answers error code "cancelled". The
+ * game must not start on it. A host that is shutting down replies "quit" to the waiting prompt
+ * and to any later one. NULL means "the screen cannot be shown right now": after the harmless
+ * default the library asks again, waiting longer each time, and ten NULL replies in a row (a
+ * little over four seconds of waiting) end the call as "quit" does. Any reply that is not NULL
+ * starts the count again.
+ *
  * MEMORY AND EXCEPTIONS. The host allocates the NUL-terminated UTF-8 string returned from `ask`
- * with `malloc` or `strdup` (or returns NULL when the UI cannot be reached); save-relay wipes its
+ * with `malloc` or `strdup` (or returns NULL, see CLOSING THE SCREENS); save-relay wipes its
  * bytes and frees it with `free`. A NULL, empty or unparseable reply takes the harmless default
  * ("cancel", "check_again", "retry") after a brief pause, or re-asks on a conflict. `ask` follows
  * CALLBACKS RETURN NORMALLY above: never let a C++ exception, Objective-C exception or longjmp
@@ -282,7 +291,8 @@ typedef char *(*SaveRelayAskFn)(void *user_data, const char *request_json);
 
 /* Run the before-Play controller (command "session-before-game"): returns once the game may start,
  * with data.start set to "synced" (a pull, upload of waiting offline saves, or Play anyway
- * succeeded) or "sync_off" (save sync is off). */
+ * succeeded) or "sync_off" (save sync is off), or answers error code "cancelled" when the screens
+ * are gone (CLOSING THE SCREENS above). */
 char *save_relay_session_before_game(const char *manifest_json, const char *saves_dir,
                                      SaveRelayAskFn ask, void *user_data);
 

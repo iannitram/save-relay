@@ -123,7 +123,8 @@ class SaveRelaySession : AutoCloseable {
 
     /**
      * Submits a plain choice token (`"signed_in"`, `"not_now"`, `"cancel"`, `"server"`, `"local"`,
-     * `"play_anyway"`, `"check_again"`, `"retry"`, `"sign_in_again"`, or `"turn_off"`) to the
+     * `"play_anyway"`, `"check_again"`, `"retry"`, `"sign_in_again"`, `"turn_off"`, or `"quit"` to
+     * end [beforeGame] without syncing) to the
      * currently waiting prompt, encoded as `{"answer":"..."}`. Returns `true` if a waiting prompt
      * received it.
      */
@@ -146,7 +147,8 @@ class SaveRelaySession : AutoCloseable {
 
     /**
      * Unblocks the currently waiting prompt without a choice (`null` reply), causing the Rust
-     * bridge to take the prompt's harmless default (`cancel`, `check_again`, or `retry`).
+     * bridge to take the prompt's harmless default (`cancel`, `check_again`, or `retry`) and ask
+     * again; ten `null` replies in a row end [beforeGame] with error code `"cancelled"`.
      */
     fun cancelPrompt(): Boolean {
         val queue: ArrayBlockingQueue<PromptReply>?
@@ -160,8 +162,9 @@ class SaveRelaySession : AutoCloseable {
     /**
      * Runs `save_relay_session_before_game` synchronously on the calling worker thread, blocking on
      * the prompt queue whenever user input is required, and returns the `"session-before-game"`
-     * JSON envelope (`data.start` is `"synced"` or `"sync_off"`). Never call this overload on the
-     * main thread.
+     * JSON envelope (`data.start` is `"synced"` or `"sync_off"`, or error code `"cancelled"` once
+     * the session is destroyed or the answer was `"quit"`: do not start the game on it). Never
+     * call this overload on the main thread.
      */
     fun beforeGame(): String = backend.beforeGame(manifestJson, savesDir, askBridge)
 
@@ -261,8 +264,8 @@ class SaveRelaySession : AutoCloseable {
         backend.afterGame(manifestJson, savesDir, timeoutMs)
 
     /**
-     * Android `Activity.onDestroy` hook: detaches the prompt listener, unblocks any waiting prompt
-     * queue, stops accepting background pause/resume work, and runs the bounded final push
+     * Android `Activity.onDestroy` hook: detaches the prompt listener, answers any waiting (or
+     * later) prompt with `"quit"` so [beforeGame] ends without syncing, stops accepting background pause/resume work, and runs the bounded final push
      * (`save_relay_session_after_game`, sharing `SaveRelay.pushBounded`'s single bounded slot) for
      * up to [timeoutMs] (default [FINAL_PUSH_TIMEOUT_MS], 3000 ms).
      */
@@ -309,7 +312,7 @@ class SaveRelaySession : AutoCloseable {
         val listener: ((String) -> Unit)?
         synchronized(promptLock) {
             if (destroyed) {
-                return null
+                return QUIT_REPLY
             }
             waitingRequest = requestJson
             waitingQueue = queue
@@ -332,7 +335,7 @@ class SaveRelaySession : AutoCloseable {
                     }
                 }
             }
-        return if (destroyed) null else reply
+        return if (destroyed) QUIT_REPLY else reply
     }
 
     /** Queue [work] onto the single-threaded [lifecycleExecutor] unless [onDestroy] has already run. */
@@ -468,6 +471,9 @@ class SaveRelaySession : AutoCloseable {
         const val KIND_CONFLICT = "conflict"
         const val KIND_HELD = "held"
         const val KIND_BLOCKED = "blocked"
+
+        /** What every prompt gets once the session is destroyed: nobody is left to ask. */
+        private const val QUIT_REPLY = "{\"answer\":\"quit\"}"
 
         private const val HEX = "0123456789abcdef"
 

@@ -159,7 +159,8 @@ private fun testCancelPromptAndDestroyUnblockWorkerAndDefaultTimeout() {
     val destroyEnv = session.onDestroy()
     check(destroyEnv.contains(""""state":"done""""))
     check(workerUnblocked.await(SESSION_WAIT_SECONDS, TimeUnit.SECONDS)) { "onDestroy did not unblock waiting prompt" }
-    check(replies == listOf("NULL", "NULL")) { "expected [NULL, NULL], got $replies" }
+    val quit = """{"answer":"quit"}"""
+    check(replies == listOf("NULL", quit)) { "expected [NULL, $quit], got $replies" }
     check(backend.afterTimeouts == listOf(3000)) { "onDestroy must default to 3000 ms: ${backend.afterTimeouts}" }
     check(completed.get() == null) { "destroyed session must not fire onComplete game launch" }
 }
