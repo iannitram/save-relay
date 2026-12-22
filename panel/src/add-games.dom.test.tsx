@@ -113,6 +113,10 @@ describe("Add Games", () => {
 
     await click('[data-focus="add-all"]');
     expect(host.querySelector('[role="dialog"]')?.textContent).toContain("Add 1 game?");
+    // #73 design pass: the dialog read "These 1 selected games have".
+    expect(host.querySelector('[role="dialog"]')?.textContent).toContain(
+      "This game has no Steam Cloud and a known saves folder.",
+    );
     await click('[data-focus="bulk-confirm"]');
     expect(calls.filter(([command]) => command === "install-wrap").at(-1)?.[1]).toEqual({ "app-ids": [42] });
     expect(host.textContent).toContain("Added 1 game without Steam Cloud.");

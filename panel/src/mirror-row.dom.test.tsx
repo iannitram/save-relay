@@ -2,6 +2,9 @@
 // X9: the panel's row for the second cloud, and its place in the App.
 import { act } from "react";
 import { createRoot } from "react-dom/client";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
 import type { Envelope } from "./api.ts";
 import type { ApiArgs, ApiCommand, Bridge } from "./bridge.ts";
@@ -81,5 +84,39 @@ it("the games view shows no row, and no error, when mirror-status fails", async 
   const { host, done } = await mount(<App bridge={withMirror("fail")} />);
   expect(host.textContent).not.toContain("in sync");
   expect(host.textContent).not.toContain("no second cloud");
+  done();
+});
+
+// #73 design pass: the row had no CSS rule, so the button's focus ring covered the line above it.
+it("lays the row out with a gap that clears the button's focus ring (6px ring, 4px offset)", () => {
+  const css = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "app.css"), "utf8");
+  const rule = /\n\.mirror-row \{([^}]*)\}/.exec(css)?.[1] ?? "";
+  expect(rule).toContain("display: flex;");
+  expect(rule).toContain("flex-wrap: wrap;");
+  expect(rule).toContain("gap: var(--space-4);");
+});
+
+// #73 design pass: the disabled Sync now button kept focus, then the browser dropped it to the
+// page, so no ring showed and A did nothing.
+it("moves focus and the ring to a usable control while Sync now is disabled", async () => {
+  const inner = withMirror({ ok: true, command: "mirror-status", data: behind } as Envelope<MirrorStatus>);
+  const bridge: Bridge = {
+    call<T>(command: ApiCommand, args: ApiArgs): Promise<Envelope<T>> {
+      if ((command as string) === "mirror-sync") return new Promise(() => {});
+      return inner.call<T>(command, args);
+    },
+  };
+  const { host, done } = await mount(<App bridge={bridge} />);
+  const button = host.querySelector<HTMLButtonElement>('button[data-focus="mirror-sync"]')!;
+  await act(async () => {
+    button.focus();
+    button.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    button.click();
+  });
+  await flush();
+  expect(button.disabled).toBe(true);
+  const active = document.activeElement as HTMLElement;
+  expect(active.dataset.focus).toBe("game:celeste");
+  expect(active.dataset.focused).toBe("");
   done();
 });

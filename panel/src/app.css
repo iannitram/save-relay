@@ -201,6 +201,14 @@ p {
   color: var(--danger-ink);
   border-color: var(--danger-border);
 }
+/* The second-cloud line and its button: the gap keeps the button's focus ring (6px, 4px out)
+   off the line. */
+.mirror-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-4);
+}
 footer {
   display: flex;
   gap: 24px;

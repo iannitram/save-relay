@@ -40,10 +40,11 @@ function controls(root: HTMLElement): HTMLElement[] {
   return Array.from(scope.querySelectorAll<HTMLElement>(CONTROLS));
 }
 
-/** Focus has fallen out of every control: it is on <body>, or nowhere. */
+/** Focus has fallen out of every control: it is on <body>, nowhere, or on a control that was
+ * just disabled (the browser drops it to <body> later, and reports nothing). */
 function focusLost(doc: Document): boolean {
   const active = doc.activeElement;
-  return active === null || active === doc.body || !active.isConnected;
+  return active === null || active === doc.body || !active.isConnected || active.matches(":disabled");
 }
 
 // The focus ring. `:focus-visible` is not applied to focus set by code before any key press,
