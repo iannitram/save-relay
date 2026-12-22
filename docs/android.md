@@ -350,7 +350,7 @@ Before `pushBounded` spawns its worker (and before `push` or `checkpoint` sends 
 
 Never shipped in a release; debug key; the first device run is recorded on #484.
 
-The steps for a save round trip with a PC (build from the release `.aar`, set up, pull, push, compare hashes) are in [the harness README](../bindings/android/example/README.md) (#389).
+The steps for a save round trip with a PC (build from the release `.aar`, set up, pull, push, compare hashes) are in [the harness README](../bindings/android/example/README.md) (#389), with the Dropbox and Google Drive sign-in steps (#388).
 
 ```sh
 # Install it over an arm64 device, then run one check; the activity finishes by itself
@@ -363,9 +363,9 @@ adb logcat -d -s SaveRelayCheck
 adb shell run-as org.saverelay.example cat files/results/interfaceVersion.json
 ```
 
-Checks: `interfaceVersion`, `status`, `where`, `syncOff`, `setup`, `pull`, `push`, `gameFilesDownloadJob`, `gameFilesInstalled`, `gameFilesCleanup`, `hubVersion`, `hubDiscover`, `hubPaired`, `hubPairStart`, `hubPairFinish`, `hubPull`, `hubProgress`, `hubCancel`, `list`.
+Checks: `interfaceVersion`, `status`, `where`, `syncOff`, `setup`, `pull`, `push`, `gameFilesDownloadJob`, `gameFilesInstalled`, `gameFilesCleanup`, `hubVersion`, `hubDiscover`, `hubPaired`, `hubPairStart`, `hubPairFinish`, `hubPull`, `hubProgress`, `hubCancel`, `signIn`, `signInCancel`, `list`.
 
-All checks share one process-wide `SaveRelay`, and `.CheckActivity` is `singleTop`, so a second `am start` (`hubPairFinish` after `hubPairStart`, `hubProgress` or `hubCancel` while `hubPull` runs) reaches the same native host. The manifest declares the download job, its service and the seven permissions of the download section above, plus `CHANGE_WIFI_MULTICAST_STATE` for the hub (#518, #536).
+All checks share one process-wide `SaveRelay`, and `.CheckActivity` is `singleTask`, so a second `am start` (`hubPairFinish` after `hubPairStart`, `hubProgress` or `hubCancel` while `hubPull` runs) reaches the same native host. The manifest declares the download job, its service and the seven permissions of the download section above, plus `CHANGE_WIFI_MULTICAST_STATE` for the hub (#518, #536).
 
 The harness builds `CleartextTestHost`, so an `http://` URL goes out over a plain socket with any method (WebDAV's PROPFIND, MKCOL, MOVE and COPY included); every other URL still goes through `HttpUrlConnectionHost`. It is for a local test container only.
 
@@ -389,6 +389,8 @@ Each check returns the library's own JSON envelope and writes it to `<filesDir>/
 - `hubPairStart` / `hubPairFinish`: `SaveRelay.hubPairStart(app, address, hub)` from `--es app`, `--es address` and `--es hub` (all required) answers the digits; compare them with the hub's, then `hubPairFinish` with `--es accept true` or `false`.
 - `hubPull`: `relay.hubPull(context, app, address, destDir, stateDir)` for `--es app` and optional `--es address` (none: live mDNS, then the paired `hub.json`) into `<filesDir>/hub-files/<app>/dest` and `state`, logging a `PROGRESS hubPull <json>` line whenever `hubProgress` changes.
 - `hubProgress` / `hubCancel`: `SaveRelay.hubProgress()` / `SaveRelay.hubCancel()`, for a `hubPull` running from an earlier `am start`; `hubPull` again resumes.
+- `signIn` (#388): `LoopbackSignIn` over the shared `SaveRelay` for `--es service dropbox` or `gdrive` (anything else answers `usage`) and optional `--es device` and `--es root`. It opens the page, waits for the browser to come back through `SignInReturn` (`saverelaycheck://signed-in`), and answers `SaveRelay.accountStatus()`, or `sign_in_failed` with the reason. Logcat shows `LOOPBACK signIn <address>` and, when the return link arrives, `RETURN signIn`; the sign-in page, code, state and tokens are not logged. A second `signIn` while one waits answers `busy`.
+- `signInCancel`: stops a waiting `signIn`, which then writes its own result.
 - `list`: names the checks, as `{"ok":true,"command":"list","data":{"checks":[...]}}`.
 
 An unknown check answers `{"ok":false,"error":{"code":"usage",...}}`. A missing required extra answers `usage` naming the extra, never its value. The extra `arg` is reserved and ignored. No secret is written to a result or a log line.

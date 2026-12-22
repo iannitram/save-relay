@@ -1,6 +1,6 @@
 # Android harness: round trip with a PC
 
-The debug harness in this folder (`CheckActivity`) runs one save-relay check per `adb shell am start`; [docs/android.md](../../../docs/android.md#the-debug-harness-device-checks-over-adb) lists every check. This page is the steps for the Android device round trip of #389: a save pushed from a PC pulls on the phone or tablet through the release `.aar`, and back. **Nothing on this page has been run yet**: no Android device and no server sign-in were used to write it.
+The debug harness in this folder (`CheckActivity`) runs one save-relay check per `adb shell am start`; [docs/android.md](../../../docs/android.md#the-debug-harness-device-checks-over-adb) lists every check. This page is the steps for the Android device round trip of #389: a save pushed from a PC pulls on the phone or tablet through the release `.aar`, and back. It also holds the steps for the Dropbox and Google Drive sign-in of #388. **Nothing on this page has been run yet**: no Android device and no server sign-in were used to write it.
 
 The harness is test-only and never shipped. Use the test game `android-check`, an empty test folder on the PC and the test root `save-relay-android-check`. Never point it at real saves.
 
@@ -118,3 +118,46 @@ Post on #389, with account names, addresses and passwords removed:
 - that the server was a test server over `http://` through `adb reverse`.
 
 Afterwards: `save-relay sign-out` on the PC (in the same shell), `adb uninstall org.saverelay.example`, `adb reverse --remove tcp:8080`, and delete the app password.
+
+## Dropbox and Google Drive sign-in
+
+The steps for #388, on top of the build and install above; the owner signs in. `https://` is fine here: these services need only methods `HttpURLConnection` can send.
+
+**Google Drive needs the `.aar` of a tagged release**: only that build carries the Google client secrets. Do one service at a time, and start each from an empty app:
+
+```sh
+adb shell pm clear org.saverelay.example
+adb logcat -c
+adb shell am start -n org.saverelay.example/.CheckActivity --es check signIn --es service dropbox \
+  --es device android-check --es root save-relay-android-check
+```
+
+For Google Drive:
+
+```sh
+adb shell am start -n org.saverelay.example/.CheckActivity --es check signIn --es service gdrive \
+  --es device android-check --es root save-relay-android-check
+```
+
+A browser page opens on the device. Before you allow, record the consent screen's wording: only the narrow access should be asked for (M10: Dropbox's app folder, Drive's `drive.file`). After you allow, the browser should come back to the app by itself, or through the page's "Back to the app" button. Then:
+
+```sh
+adb logcat -d -s SaveRelayCheck
+adb shell run-as org.saverelay.example cat files/results/signIn.json
+```
+
+The result is `accountStatus()` with `"configured":true`. To give up on a waiting sign-in, run the line below; do not start other checks while the browser page is open, because a new start closes it.
+
+```sh
+adb shell am start -n org.saverelay.example/.CheckActivity --es check signInCancel
+```
+
+Then the round trip, both ways, with the PC set up on the same service, account and root. Work in a new, empty folder on the PC for each service, export `XDG_CONFIG_HOME` and `XDG_DATA_HOME` there as under [Set up](#set-up), and delete a `save-relay-android-check` folder that an earlier run left on the service:
+
+```sh
+save-relay setup --service dropbox --root save-relay-android-check
+```
+
+(or `--service gdrive`). Run [PC to Android](#pc-to-android) and [Android to PC](#android-to-pc) as written, with the same `pull` and `push` checks and hashes. Run `save-relay sign-out` on the PC only after the device's last check: signing out asks the service to revoke the sign-in, which can end the device's too.
+
+Post on #388, for each service: the release tag, the device and Android version; how the redirect arrived (the `LOOPBACK` and `RETURN` lines, and whether the button was needed); whether Google accepted the desktop client from the device (a refusal is an owner step in the Google console); the consent screen's wording; the envelopes without account details; and the hashes in both directions.

@@ -324,3 +324,90 @@ fn the_readme_builds_with_the_variables_the_script_reads() {
         "docs/android.md must link the harness README"
     );
 }
+
+const SIGN_IN_RETURN: &str = "bindings/android/example/src/org/saverelay/example/SignInReturn.kt";
+
+/// #388: the two sign-in checks are in `CHECKS`, the `list` envelope and the docs.
+#[test]
+fn the_activity_names_the_sign_in_checks() {
+    let activity = read(ACTIVITY);
+    let checks = declaration(&activity, "val CHECKS", "val GAME_ID");
+    let list = declaration(&activity, "const val LIST_ENVELOPE", "\n    }");
+    let documented = documented_checks(&read(DOC));
+    for check in ["signIn", "signInCancel"] {
+        assert!(checks.contains(&format!("\"{check}\"")), "CHECKS: {check}");
+        assert!(
+            list.contains(&format!("\\\"{check}\\\"")),
+            "LIST_ENVELOPE does not name {check}"
+        );
+        assert!(
+            documented.iter().any(|name| name == check),
+            "docs/android.md does not name the {check} check"
+        );
+    }
+    let readme = read(README);
+    for service in ["dropbox", "gdrive"] {
+        assert!(
+            readme.contains(&format!("--es check signIn --es service {service}")),
+            "the README does not sign in to {service}"
+        );
+    }
+}
+
+/// #388: the browser's way back is the one `BROWSABLE` activity, which only forwards the `Uri`;
+/// that return intent has no `check`, so `CheckActivity` runs nothing for it.
+#[test]
+fn only_sign_in_return_can_be_opened_from_a_browser() {
+    let manifest = read(MANIFEST);
+    let browsable: Vec<&str> = manifest
+        .split("<activity")
+        .skip(1)
+        .filter(|activity| {
+            let body = &activity[..activity.find("</activity>").unwrap_or(activity.len())];
+            // A self-closing activity ends at its first `/>`, before any filter of the next one.
+            let tag_end = body.find('>').unwrap_or(body.len());
+            !body[..tag_end].ends_with('/') && body.contains("android.intent.category.BROWSABLE")
+        })
+        .collect();
+    assert_eq!(browsable.len(), 1, "one activity with a BROWSABLE filter");
+    assert!(browsable[0].contains(r#"android:name=".SignInReturn""#));
+    assert_eq!(
+        manifest
+            .matches("android.intent.category.BROWSABLE")
+            .count(),
+        1
+    );
+
+    let forward = read(SIGN_IN_RETURN);
+    assert!(forward.contains("CheckActivity::class.java"));
+    for word in ["putExtra", "getStringExtra", "putExtras", "Log."] {
+        assert!(!forward.contains(word), "SignInReturn uses {word}");
+    }
+    assert!(
+        read(ACTIVITY).contains(r#"intent?.getStringExtra("check") ?: return"#),
+        "an intent without a check extra must start nothing"
+    );
+    assert!(read(BUILD).contains("SignInReturn.kt"), "build.sh");
+}
+
+/// #388: sign-in goes through `LoopbackSignIn`, which is told when the activity is in front, and
+/// a wrong service answers `usage` before any `SaveRelay` is made.
+#[test]
+fn the_sign_in_check_uses_the_loopback_helper() {
+    let activity = read(ACTIVITY);
+    assert!(activity.contains("LoopbackSignIn("));
+    for (callback, call) in [
+        ("override fun onResume()", "setSignInForeground(true)"),
+        ("override fun onPause()", "setSignInForeground(false)"),
+    ] {
+        let body = declaration(&activity, callback, "\n    }");
+        assert!(body.contains(call), "{callback} does not call {call}");
+    }
+    assert!(activity.contains("signInInstance?.setForeground(active)"));
+    let check = declaration(&activity, "fun signInEnvelope", "\n    private fun ");
+    let usage = check.find("\"usage\"").expect("signIn answers usage");
+    for make in ["sharedSignIn(", "sharedRelay("] {
+        let at = check.find(make).unwrap_or_else(|| panic!("no {make}"));
+        assert!(usage < at, "usage must come before {make}");
+    }
+}
