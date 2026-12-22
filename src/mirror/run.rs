@@ -182,8 +182,9 @@ pub fn checkpoint_mirrored(p: &Pair, c: &Ctx, resolve: Option<Resolve>) -> Resul
 }
 
 /// Pull from either cloud (X7): reconcile first (best effort), then the engine runs on the
-/// primary, or the secondary when the primary is offline; after a pull the served cloud's
-/// open-elsewhere mark is copied to the other cloud.
+/// primary, or the secondary when the primary is offline; when the engine uploaded, the clouds
+/// are reconciled again, and a cloud that could not be brought level is recorded as behind. After
+/// a pull the served cloud's open-elsewhere mark is copied to the other cloud.
 pub fn pull_mirrored(
     p: &Pair,
     c: &Ctx,
@@ -220,6 +221,26 @@ pub fn pull_mirrored(
         }
     } else {
         (primary_report, Which::Primary)
+    };
+    // A pull that uploaded (play not yet synced, or a conflict this device's copy won) put a new
+    // revision on the served cloud only: bring the other cloud level, as a push does.
+    let (mirror, reconciled) = if report.sync.action == Action::Pushed {
+        match reconcile_game_with_store(
+            p.primary,
+            p.secondary,
+            c.layout,
+            id,
+            c.scratch,
+            Some(c.store),
+        ) {
+            Ok(after) => {
+                let _ = c.store.clear_mirror_pending(id);
+                (Some(after), true)
+            }
+            Err(_) => (mirror, false),
+        }
+    } else {
+        (mirror, reconciled)
     };
     if synced(report.sync.action) {
         copy_mark(p, c, id, served_by);

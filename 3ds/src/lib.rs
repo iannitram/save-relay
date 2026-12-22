@@ -20,6 +20,7 @@
 //!   only) and `FSUSER_GetSdmcArchiveResource` (#729).
 //! - `ctr_fs` (console only): a title's save data or extdata archive through the FS service:
 //!   list, read, write, delete and commit.
+//! - [`seen`]: when a title's save on this console last changed, for the conflict rule (#850).
 //! - [`skip`]: titles whose saves must not be synced.
 //! - [`sync`]: the console's sync core (#677, #671, #620, #730): [`sync::SaveArchive`],
 //!   [`sync::Console`], [`sync::MemConsole`], [`sync::collect_title_set`], [`sync::TitleArchives`],
@@ -33,6 +34,7 @@ pub mod app;
 pub mod drive_signin;
 pub mod http;
 pub mod install;
+pub mod seen;
 pub mod signin;
 pub mod skip;
 pub mod sync;

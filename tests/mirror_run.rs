@@ -230,3 +230,42 @@ fn clouds_that_diverged_while_apart_settle_on_the_newer_save_and_the_pull_gets_i
     assert_eq!(history_of(&a).len(), 2);
     assert_eq!(history_of(&b).len(), 2);
 }
+
+#[test]
+fn a_pull_that_uploads_play_not_yet_synced_brings_the_other_cloud_level() {
+    let (a, b) = (MemoryRemote::new(), MemoryRemote::new());
+    let (one, lay, s) = (Machine::new("device-one"), layout(), scratch());
+    one.write("first");
+    push_mirrored(&pair(&a, &b), &ctx(&one, &lay, &s), None).unwrap();
+
+    one.write("played offline");
+    let out = pull_mirrored(&pair(&a, &b), &ctx(&one, &lay, &s), None, false).unwrap();
+    assert_eq!(out.report.sync.action, Action::Pushed);
+    assert!(out.pending.is_empty() && one.store.mirror_pending().unwrap().is_empty());
+    assert_eq!(state_of(&a), state_of(&b), "both clouds hold the upload");
+    assert_eq!(history_of(&a), history_of(&b));
+
+    // With the primary gone, the second cloud must not hand back the older save.
+    a.set_reachable(false);
+    let out = pull_mirrored(&pair(&a, &b), &ctx(&one, &lay, &s), None, false).unwrap();
+    assert_eq!(
+        (out.report.sync.action, out.served_by),
+        (Action::Noop, Secondary)
+    );
+    assert_eq!(one.saves(), "played offline");
+}
+
+#[test]
+fn a_pull_that_uploads_while_the_other_cloud_is_down_records_it_as_behind() {
+    let (a, b) = (MemoryRemote::new(), MemoryRemote::new());
+    let (one, lay, s) = (Machine::new("device-one"), layout(), scratch());
+    one.write("first");
+    push_mirrored(&pair(&a, &b), &ctx(&one, &lay, &s), None).unwrap();
+
+    one.write("played offline");
+    b.set_reachable(false);
+    let out = pull_mirrored(&pair(&a, &b), &ctx(&one, &lay, &s), None, false).unwrap();
+    assert_eq!(out.report.sync.action, Action::Pushed);
+    assert_eq!(out.pending, vec![Secondary]);
+    assert_eq!(one.store.mirror_pending().unwrap(), vec![GAME.to_string()]);
+}

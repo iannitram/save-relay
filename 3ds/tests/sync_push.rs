@@ -20,13 +20,16 @@ use save_relay::mirror::tree::verify_tree;
 use save_relay::mirror::Which;
 use save_relay::oauth::{TokenSource, DROPBOX, GOOGLE};
 use save_relay::platform::AppDirs;
-use save_relay::remote::{MemoryRemote, Remote};
+use save_relay::remote::{MemoryRemote, Precondition, ReadSeek, Remote, RemoteEntry};
+use save_relay::scan::{scan, SaveSet};
 use save_relay::sync::{history, where_open, Session};
-use save_relay::threeds::layout::{Archive, ArchiveFile, TitleId};
+use save_relay::threeds::layout::{manifest, Archive, ArchiveFile, TitleId};
 use save_relay_3ds::sync::{
-    pull_title, pull_title_mirrored, push_title, push_title_mirrored, retry_title_pending,
-    CloudsSettings, ConsoleCloud, SaveArchive, TitleArchives, SDMC_CLOUDS_PATH,
+    finish_interrupted_syncs, pull_title, pull_title_mirrored, push_title, push_title_mirrored,
+    retry_title_pending, CloudsSettings, ConsoleCloud, SaveArchive, TitleArchives,
+    SDMC_CLOUDS_PATH,
 };
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use support::MemArchive;
@@ -80,6 +83,25 @@ fn archives<'a>(c: &'a Console, save: &TitleSave) -> TitleArchives<'a> {
             .map(|(id, a)| (*id, a as &dyn SaveArchive))
             .collect(),
     }
+}
+
+/// What the console's archives hold now, as the app reads it at a title refresh: the files of
+/// the archives `title` lists, by save-set path and hash.
+fn holds(c: &Console, title: &TitleSave) -> SaveSet {
+    let dir = c.staging.with_file_name("holds");
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut kinds = vec![(Archive::SaveData, &c.save)];
+    kinds.extend(c.extdata.iter().map(|(id, a)| (Archive::ExtData(*id), a)));
+    for (kind, archive) in kinds {
+        for (path, bytes) in archive.files() {
+            let set_path = ArchiveFile::new(kind, &path).unwrap().set_path();
+            write(&dir.join(set_path), &bytes);
+        }
+    }
+    let manifest = manifest(title.title, &title.name);
+    let set = scan(&dir, &manifest.include, &manifest.exclude).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    set
 }
 
 fn layout() -> Layout {
@@ -215,6 +237,7 @@ fn two_changed_copies_newest_wins_and_a_tie_goes_to_the_service_with_the_loser_k
             &second.store,
             &archives(&second, &save),
             &second.staging,
+            T0,
             false,
         )
         .unwrap();
@@ -300,6 +323,7 @@ fn the_open_elsewhere_mark_is_written_on_pull_and_cleared_on_push() {
         &second.store,
         &archives(&second, &save),
         &second.staging,
+        T0,
         false,
     )
     .unwrap();
@@ -434,6 +458,7 @@ fn a_pull_without_extdata_leaves_local_extdata_untouched() {
         &second_store,
         &title,
         &second_staging,
+        T0,
         false,
     )
     .unwrap();
@@ -607,6 +632,7 @@ fn loser_backup_exists_on_both_clouds_after_a_both_changed_mirrored_push() {
             &second.store,
             &archives(&second, &save),
             &second.staging,
+            T0,
             false,
         )
         .unwrap();
@@ -698,5 +724,937 @@ fn loser_backup_exists_on_both_clouds_after_a_both_changed_mirrored_push() {
             );
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+/// A save archive whose writes fail, as they do when B is pressed during the write-back.
+struct Cancelled<'a>(&'a MemArchive);
+
+impl SaveArchive for Cancelled<'_> {
+    fn list_files(&self) -> std::io::Result<Vec<save_relay_3ds::sync::FileInfo>> {
+        self.0.list_files()
+    }
+    fn read_file(&self, rel: &str) -> std::io::Result<Vec<u8>> {
+        self.0.read_file(rel)
+    }
+    fn write_file(&self, _rel: &str, _data: &[u8]) -> std::io::Result<()> {
+        Err(std::io::Error::other("sync cancelled by user"))
+    }
+    fn delete_file(&self, _rel: &str) -> std::io::Result<()> {
+        Err(std::io::Error::other("sync cancelled by user"))
+    }
+    fn commit(&self) -> std::io::Result<()> {
+        Err(std::io::Error::other("sync cancelled by user"))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum WriteBack {
+    MissingExtdata,
+    LateCancel,
+}
+
+/// "first" pushes a newer save; "second" holds an older one, loses the conflict and cannot write
+/// the winner. Its next push must meet the conflict again, not publish the loser.
+fn a_failed_write_back_is_not_recorded(mirrored: bool, how: WriteBack) {
+    let case = format!("mirrored={mirrored} {how:?}");
+    let root = scratch(&format!("t12b-write-back-{mirrored}-{how:?}"));
+    let clouds = fake_clouds();
+    let pair = ConsoleCloud::Dropbox.pair(&clouds.dropbox, &clouds.drive);
+    let lay = layout();
+    let theirs = TitleSave::generate_with(70, Extdata::Default);
+    let first = console(&root, "first", &theirs);
+    let mut mine = theirs.played(1);
+    if matches!(how, WriteBack::MissingExtdata) {
+        mine.files
+            .retain(|file, _| matches!(file.archive, Archive::SaveData));
+    }
+    let second = console(&root, "second", &mine);
+
+    let push = |c: &Console, title: &TitleArchives, now: u64, saved_at: u64| {
+        if mirrored {
+            push_title_mirrored(
+                &pair, &lay, c.name, now, &c.store, title, &c.staging, saved_at,
+            )
+            .map(|m| m.report)
+        } else {
+            push_title(
+                &session(&clouds.dropbox, c, now),
+                &c.store,
+                title,
+                &c.staging,
+                saved_at,
+            )
+        }
+    };
+    push(&first, &archives(&first, &theirs), T0, T0 - 10).unwrap();
+
+    let cancelled = Cancelled(&second.save);
+    let mut title = archives(&second, &mine);
+    if matches!(how, WriteBack::LateCancel) {
+        title.save = &cancelled;
+    }
+    assert!(
+        push(&second, &title, T0 + 10, T0 - 5_000).is_err(),
+        "{case}"
+    );
+    assert_eq!(
+        second.save.files(),
+        mine.archive(Archive::SaveData),
+        "{case}"
+    );
+    let id = theirs.title.game_id();
+    assert_eq!(second.store.load_last(&id).unwrap(), None, "{case}");
+
+    // The next push meets the same conflict.
+    let _ = push(&second, &title, T0 + 20, T0 - 5_000);
+    let mut checked = vec![&clouds.dropbox as &dyn Remote];
+    if mirrored {
+        checked.push(&clouds.drive);
+    }
+    for cloud in checked {
+        let current = history(&session(cloud, &second, T0 + 30), &id)
+            .unwrap()
+            .current
+            .unwrap();
+        assert_eq!(
+            entry_main(cloud, &id, &current),
+            theirs.files[&main_file()],
+            "{case}: the winning copy must still be current"
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_write_back_that_fails_for_missing_extdata_keeps_the_conflict_on_one_cloud() {
+    a_failed_write_back_is_not_recorded(false, WriteBack::MissingExtdata);
+}
+
+#[test]
+fn a_write_back_that_fails_for_missing_extdata_keeps_the_conflict_on_two_clouds() {
+    a_failed_write_back_is_not_recorded(true, WriteBack::MissingExtdata);
+}
+
+#[test]
+fn a_late_cancel_keeps_the_conflict_on_one_cloud() {
+    a_failed_write_back_is_not_recorded(false, WriteBack::LateCancel);
+}
+
+#[test]
+fn a_late_cancel_keeps_the_conflict_on_two_clouds() {
+    a_failed_write_back_is_not_recorded(true, WriteBack::LateCancel);
+}
+
+/// A save archive whose first write never returns: the console loses power during the write-back.
+struct PowerCut<'a>(&'a MemArchive);
+
+impl SaveArchive for PowerCut<'_> {
+    fn list_files(&self) -> std::io::Result<Vec<save_relay_3ds::sync::FileInfo>> {
+        self.0.list_files()
+    }
+    fn read_file(&self, rel: &str) -> std::io::Result<Vec<u8>> {
+        self.0.read_file(rel)
+    }
+    fn write_file(&self, _rel: &str, _data: &[u8]) -> std::io::Result<()> {
+        panic!("power cut")
+    }
+    fn delete_file(&self, _rel: &str) -> std::io::Result<()> {
+        panic!("power cut")
+    }
+    fn commit(&self) -> std::io::Result<()> {
+        panic!("power cut")
+    }
+}
+
+/// "second" loses a conflict and the console goes dark while the winner is written back, so no
+/// code of the push runs after the engine's record. The next push must meet the conflict again.
+fn a_power_cut_during_the_write_back_is_not_recorded(mirrored: bool) {
+    let root = scratch(&format!("t12b-power-cut-{mirrored}"));
+    let clouds = fake_clouds();
+    let pair = ConsoleCloud::Dropbox.pair(&clouds.dropbox, &clouds.drive);
+    let lay = layout();
+    let theirs = TitleSave::generate_with(71, Extdata::Default);
+    let first = console(&root, "first", &theirs);
+    let mine = theirs.played(1);
+    let second = console(&root, "second", &mine);
+
+    let push = |c: &Console, title: &TitleArchives, now: u64, saved_at: u64| {
+        if mirrored {
+            push_title_mirrored(
+                &pair, &lay, c.name, now, &c.store, title, &c.staging, saved_at,
+            )
+            .map(|m| m.report)
+        } else {
+            push_title(
+                &session(&clouds.dropbox, c, now),
+                &c.store,
+                title,
+                &c.staging,
+                saved_at,
+            )
+        }
+    };
+    push(&first, &archives(&first, &theirs), T0, T0 - 10).unwrap();
+
+    let dark = PowerCut(&second.save);
+    let mut title = archives(&second, &mine);
+    title.save = &dark;
+    let cut = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = push(&second, &title, T0 + 10, T0 - 5_000);
+    }));
+    assert!(cut.is_err(), "the write-back was reached");
+    assert_eq!(second.save.files(), mine.archive(Archive::SaveData));
+    let id = theirs.title.game_id();
+    assert!(
+        second.store.load_last(&id).unwrap().is_some(),
+        "the engine recorded the winner before the power went"
+    );
+
+    if !mirrored {
+        // What the app does before it compares titles after a restart.
+        assert_eq!(
+            finish_interrupted_syncs(&second.store, &|_| Some(holds(&second, &mine))).unwrap(),
+            vec![id.clone()]
+        );
+        assert_eq!(second.store.load_last(&id).unwrap(), None);
+        assert!(
+            finish_interrupted_syncs(&second.store, &|_| Some(holds(&second, &mine)))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    // After the restart the push meets the same conflict, and this time the winner is written.
+    let report = push(&second, &archives(&second, &mine), T0 + 20, T0 - 5_000).unwrap();
+    assert_eq!(report.sync.action, Action::Pulled);
+    assert!(report.sync.backup.is_some(), "the losing copy is kept");
+    assert_eq!(second.save.files(), theirs.archive(Archive::SaveData));
+    let mut checked = vec![&clouds.dropbox as &dyn Remote];
+    if mirrored {
+        checked.push(&clouds.drive);
+    }
+    for cloud in checked {
+        let current = history(&session(cloud, &second, T0 + 30), &id)
+            .unwrap()
+            .current
+            .unwrap();
+        assert_eq!(entry_main(cloud, &id, &current), theirs.files[&main_file()]);
+    }
+    assert!(
+        finish_interrupted_syncs(&second.store, &|_| Some(holds(&second, &mine)))
+            .unwrap()
+            .is_empty()
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_power_cut_during_the_write_back_keeps_the_conflict_on_one_cloud() {
+    a_power_cut_during_the_write_back_is_not_recorded(false);
+}
+
+#[test]
+fn a_power_cut_during_the_write_back_keeps_the_conflict_on_two_clouds() {
+    a_power_cut_during_the_write_back_is_not_recorded(true);
+}
+
+/// A cloud that stops answering for good once `dark` says so: the app is closed, or the console
+/// loses power, and no code of the sync runs after that request.
+struct GoesDark<'a> {
+    inner: &'a dyn Remote,
+    dark: &'a dyn Fn() -> bool,
+}
+
+impl GoesDark<'_> {
+    fn up(&self) -> &dyn Remote {
+        assert!(!(self.dark)(), "power cut");
+        self.inner
+    }
+}
+
+impl Remote for GoesDark<'_> {
+    fn list(&self, dir: &str) -> save_relay::Result<Vec<RemoteEntry>> {
+        self.up().list(dir)
+    }
+    fn get(&self, path: &str) -> save_relay::Result<(Vec<u8>, String)> {
+        self.up().get(path)
+    }
+    fn put(&self, path: &str, bytes: &[u8], pre: &Precondition) -> save_relay::Result<String> {
+        self.up().put(path, bytes, pre)
+    }
+    fn get_to(&self, path: &str, out: &mut dyn Write, max: u64) -> save_relay::Result<String> {
+        self.up().get_to(path, out, max)
+    }
+    fn put_file(
+        &self,
+        path: &str,
+        source: &mut dyn ReadSeek,
+        len: u64,
+        pre: &Precondition,
+    ) -> save_relay::Result<String> {
+        self.up().put_file(path, source, len, pre)
+    }
+    fn mkcol(&self, dir: &str) -> save_relay::Result<()> {
+        self.up().mkcol(dir)
+    }
+    fn copy(&self, from: &str, to: &str) -> save_relay::Result<()> {
+        self.up().copy(from, to)
+    }
+    fn move_to(&self, from: &str, to: &str) -> save_relay::Result<()> {
+        self.up().move_to(from, to)
+    }
+    fn delete(&self, path: &str) -> save_relay::Result<()> {
+        self.up().delete(path)
+    }
+    fn needs_rev_marker(&self) -> bool {
+        self.inner.needs_rev_marker()
+    }
+}
+
+/// The console's own save is uploaded and the engine records it; then the app is closed before
+/// the sync returns (on one cloud during the engine's later requests, on two while the second
+/// cloud is brought level). That record is right and must stay: after more play the next sync is
+/// a plain push, not a conflict against the console's own upload that the older copy would win.
+fn a_sync_cut_short_after_its_upload_was_recorded_stays_recorded(
+    mirrored: bool,
+    first_sync: bool,
+    by_pull: bool,
+) {
+    let case = format!("mirrored={mirrored} first_sync={first_sync} by_pull={by_pull}");
+    let root = scratch(&format!(
+        "t12b-cut-recorded-{mirrored}-{first_sync}-{by_pull}"
+    ));
+    let clouds = fake_clouds();
+    let lay = layout();
+    let start = TitleSave::generate_with(72, Extdata::Default);
+    let mut c = console(&root, "c", &start);
+    let id = start.title.game_id();
+
+    let sync = |c: &Console,
+                save: &TitleSave,
+                primary: &dyn Remote,
+                secondary: &dyn Remote,
+                pull: bool,
+                now: u64,
+                saved_at: u64| {
+        let title = archives(c, save);
+        let pair = ConsoleCloud::Dropbox.pair(primary, secondary);
+        match (mirrored, pull) {
+            (true, false) => push_title_mirrored(
+                &pair, &lay, c.name, now, &c.store, &title, &c.staging, saved_at,
+            )
+            .map(|m| m.report),
+            (true, true) => pull_title_mirrored(
+                &pair, &lay, c.name, now, &c.store, &title, &c.staging, saved_at, false,
+            )
+            .map(|m| m.report),
+            (false, false) => push_title(
+                &session(primary, c, now),
+                &c.store,
+                &title,
+                &c.staging,
+                saved_at,
+            ),
+            (false, true) => pull_title(
+                &session(primary, c, now),
+                &c.store,
+                &title,
+                &c.staging,
+                saved_at,
+                false,
+            ),
+        }
+    };
+
+    let mut uploaded = start.clone();
+    let mut revision = 1;
+    if !first_sync {
+        let report = sync(
+            &c,
+            &start,
+            &clouds.dropbox,
+            &clouds.drive,
+            false,
+            T0,
+            T0 - 10,
+        )
+        .unwrap();
+        assert_eq!(report.sync.action, Action::Pushed, "{case}");
+        uploaded = start.played(1);
+        play(&mut c, &uploaded);
+        revision = 2;
+    }
+
+    // The sync that is cut short. The cloud goes dark at its first request after the engine
+    // recorded the upload: the only cloud, or the second one of two.
+    let killed_at = T0 + 10;
+    {
+        let store = &c.store;
+        let recorded = || {
+            store
+                .load_last(&id)
+                .unwrap()
+                .is_some_and(|last| last.revision == revision)
+        };
+        let dark_dropbox = GoesDark {
+            inner: &clouds.dropbox,
+            dark: &recorded,
+        };
+        let dark_drive = GoesDark {
+            inner: &clouds.drive,
+            dark: &recorded,
+        };
+        let primary: &dyn Remote = if mirrored {
+            &clouds.dropbox
+        } else {
+            &dark_dropbox
+        };
+        let cut = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = sync(
+                &c,
+                &uploaded,
+                primary,
+                &dark_drive,
+                by_pull,
+                killed_at,
+                killed_at - 5,
+            );
+        }));
+        assert!(
+            cut.is_err(),
+            "{case}: a request followed the engine's record"
+        );
+    }
+    let after_cut = c.store.load_last(&id).unwrap().expect("recorded");
+    assert_eq!(after_cut.revision, revision, "{case}");
+    assert_eq!(
+        entry_main(
+            &clouds.dropbox,
+            &id,
+            &history(&session(&clouds.dropbox, &c, killed_at), &id)
+                .unwrap()
+                .current
+                .unwrap()
+        ),
+        uploaded.files[&main_file()],
+        "{case}: the console's save was uploaded before the cut"
+    );
+
+    // What the app does before it compares titles after a restart: nothing is put back.
+    assert!(
+        finish_interrupted_syncs(&c.store, &|_| Some(holds(&c, &uploaded)))
+            .unwrap()
+            .is_empty(),
+        "{case}"
+    );
+    assert_eq!(
+        c.store.load_last(&id).unwrap(),
+        Some(after_cut),
+        "{case}: the record of the console's own upload is kept"
+    );
+    assert_eq!(
+        c.store.mirror_pending().unwrap().contains(&id),
+        mirrored,
+        "{case}: the second cloud may be behind, so the title is pending"
+    );
+
+    // The player plays on. The app dates the new save to its last sight of the old one, which is
+    // the time of the sync that was cut short.
+    let newest = uploaded.played(2);
+    play(&mut c, &newest);
+    let report = sync(
+        &c,
+        &newest,
+        &clouds.dropbox,
+        &clouds.drive,
+        false,
+        T0 + 100,
+        killed_at,
+    )
+    .unwrap();
+    assert_eq!(report.sync.action, Action::Pushed, "{case}");
+    assert_eq!(report.sync.backup, None, "{case}");
+    assert_eq!(
+        c.save.files(),
+        newest.archive(Archive::SaveData),
+        "{case}: the console keeps its newest play"
+    );
+    assert!(c.store.mirror_pending().unwrap().is_empty(), "{case}");
+    let mut checked = vec![&clouds.dropbox as &dyn Remote];
+    if mirrored {
+        checked.push(&clouds.drive);
+    }
+    for cloud in checked {
+        let current = history(&session(cloud, &c, T0 + 110), &id)
+            .unwrap()
+            .current
+            .unwrap();
+        assert_eq!(
+            entry_main(cloud, &id, &current),
+            newest.files[&main_file()],
+            "{case}"
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_push_cut_short_after_its_upload_was_recorded_stays_recorded_on_one_cloud() {
+    a_sync_cut_short_after_its_upload_was_recorded_stays_recorded(false, true, false);
+    a_sync_cut_short_after_its_upload_was_recorded_stays_recorded(false, false, false);
+}
+
+#[test]
+fn a_push_cut_short_after_its_upload_was_recorded_stays_recorded_on_two_clouds() {
+    a_sync_cut_short_after_its_upload_was_recorded_stays_recorded(true, true, false);
+    a_sync_cut_short_after_its_upload_was_recorded_stays_recorded(true, false, false);
+}
+
+#[test]
+fn a_pull_cut_short_after_its_upload_was_recorded_stays_recorded_on_one_cloud() {
+    a_sync_cut_short_after_its_upload_was_recorded_stays_recorded(false, false, true);
+}
+
+#[test]
+fn a_pull_cut_short_after_its_upload_was_recorded_stays_recorded_on_two_clouds() {
+    a_sync_cut_short_after_its_upload_was_recorded_stays_recorded(true, false, true);
+}
+
+/// One sync of `title` on `c`, on Dropbox alone or on both clouds.
+#[allow(clippy::too_many_arguments)]
+fn sync_title(
+    clouds: &FakeClouds,
+    mirrored: bool,
+    by_pull: bool,
+    c: &Console,
+    title: &TitleArchives,
+    now: u64,
+    saved_at: u64,
+) -> save_relay::Result<save_relay::api::SyncReport> {
+    let lay = layout();
+    let pair = ConsoleCloud::Dropbox.pair(&clouds.dropbox, &clouds.drive);
+    match (mirrored, by_pull) {
+        (true, false) => push_title_mirrored(
+            &pair, &lay, c.name, now, &c.store, title, &c.staging, saved_at,
+        )
+        .map(|m| m.report),
+        (true, true) => pull_title_mirrored(
+            &pair, &lay, c.name, now, &c.store, title, &c.staging, saved_at, false,
+        )
+        .map(|m| m.report),
+        (false, false) => push_title(
+            &session(&clouds.dropbox, c, now),
+            &c.store,
+            title,
+            &c.staging,
+            saved_at,
+        ),
+        (false, true) => pull_title(
+            &session(&clouds.dropbox, c, now),
+            &c.store,
+            title,
+            &c.staging,
+            saved_at,
+            false,
+        ),
+    }
+}
+
+/// The save in the current entry of every cloud in use.
+fn current_mains(clouds: &FakeClouds, mirrored: bool, c: &Console, id: &str) -> Vec<Vec<u8>> {
+    let mut checked = vec![&clouds.dropbox as &dyn Remote];
+    if mirrored {
+        checked.push(&clouds.drive);
+    }
+    checked
+        .into_iter()
+        .map(|cloud| {
+            let current = history(&session(cloud, c, T0 + 9_000), id)
+                .unwrap()
+                .current
+                .unwrap();
+            entry_main(cloud, id, &current)
+        })
+        .collect()
+}
+
+/// A save data archive as the console keeps it: a write or delete is lost unless `commit`
+/// follows, and here the power goes before the commit.
+struct LostBeforeCommit<'a>(&'a MemArchive);
+
+impl SaveArchive for LostBeforeCommit<'_> {
+    fn list_files(&self) -> std::io::Result<Vec<save_relay_3ds::sync::FileInfo>> {
+        self.0.list_files()
+    }
+    fn read_file(&self, rel: &str) -> std::io::Result<Vec<u8>> {
+        self.0.read_file(rel)
+    }
+    fn write_file(&self, _rel: &str, _data: &[u8]) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn delete_file(&self, _rel: &str) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn commit(&self) -> std::io::Result<()> {
+        panic!("power cut")
+    }
+}
+
+/// An extdata archive as the console keeps it: each write takes effect at once. The power goes
+/// at the write after the first `left` ones.
+struct CutAfterWrites<'a> {
+    inner: &'a MemArchive,
+    left: std::cell::Cell<usize>,
+}
+
+impl SaveArchive for CutAfterWrites<'_> {
+    fn list_files(&self) -> std::io::Result<Vec<save_relay_3ds::sync::FileInfo>> {
+        self.inner.list_files()
+    }
+    fn read_file(&self, rel: &str) -> std::io::Result<Vec<u8>> {
+        self.inner.read_file(rel)
+    }
+    fn write_file(&self, rel: &str, data: &[u8]) -> std::io::Result<()> {
+        assert!(self.left.get() > 0, "power cut");
+        self.left.set(self.left.get() - 1);
+        self.inner.write_file(rel, data)
+    }
+    fn delete_file(&self, rel: &str) -> std::io::Result<()> {
+        self.inner.delete_file(rel)
+    }
+    fn commit(&self) -> std::io::Result<()> {
+        self.inner.commit()
+    }
+}
+
+/// Every write and delete takes effect and the power goes in `commit`: a stand-in for a cut
+/// right after the archives were committed, before the unfinished-sync file is removed.
+struct CutAtCommit<'a>(&'a MemArchive);
+
+impl SaveArchive for CutAtCommit<'_> {
+    fn list_files(&self) -> std::io::Result<Vec<save_relay_3ds::sync::FileInfo>> {
+        self.0.list_files()
+    }
+    fn read_file(&self, rel: &str) -> std::io::Result<Vec<u8>> {
+        self.0.read_file(rel)
+    }
+    fn write_file(&self, rel: &str, data: &[u8]) -> std::io::Result<()> {
+        self.0.write_file(rel, data)
+    }
+    fn delete_file(&self, rel: &str) -> std::io::Result<()> {
+        self.0.delete_file(rel)
+    }
+    fn commit(&self) -> std::io::Result<()> {
+        panic!("power cut")
+    }
+}
+
+/// `save` with every extdata file changed too, as play that also touches extdata leaves it.
+fn played_with_extdata(save: &TitleSave, seed: u64) -> TitleSave {
+    let mut next = save.played(seed);
+    for (file, bytes) in next.files.iter_mut() {
+        if matches!(file.archive, Archive::ExtData(_)) {
+            bytes.push(seed as u8);
+        }
+    }
+    next
+}
+
+/// Consoles "c" and "d" hold the same synced save. "d" plays and pushes; "c", which was not
+/// played, pulls, and the power goes while the extdata is written: the save data is lost with
+/// its commit, the extdata written so far stays. That mix was never played, so whatever time
+/// the app has for it, the next sync must leave the service's copy current and write it to the
+/// console, with the mix kept in history.
+fn a_write_back_cut_in_the_extdata_never_wins(mirrored: bool, refresh_first: bool, by_pull: bool) {
+    let case = format!("mirrored={mirrored} refresh_first={refresh_first} by_pull={by_pull}");
+    let root = scratch(&format!(
+        "t12b-cut-extdata-{mirrored}-{refresh_first}-{by_pull}"
+    ));
+    let clouds = fake_clouds();
+    let v1 = TitleSave::generate_with(73, Extdata::Default);
+    let id = v1.title.game_id();
+    let c = console(&root, "c", &v1);
+    let mut d = console(&root, "d", &v1);
+    let sync = |c: &Console, title: &TitleArchives, by_pull: bool, now: u64, saved_at: u64| {
+        sync_title(&clouds, mirrored, by_pull, c, title, now, saved_at)
+    };
+    sync(&c, &archives(&c, &v1), false, T0, T0 - 10).unwrap();
+    let report = sync(&d, &archives(&d, &v1), true, T0 + 10, 0).unwrap();
+    assert_eq!(report.sync.action, Action::Adopted, "{case}");
+    sync(&c, &archives(&c, &v1), true, T0 + 20, T0 - 10).unwrap();
+
+    let v2 = played_with_extdata(&v1, 1);
+    play(&mut d, &v2);
+    let report = sync(&d, &archives(&d, &v2), false, T0 + 1_000, T0 + 900).unwrap();
+    assert_eq!(report.sync.action, Action::Pushed, "{case}");
+
+    // The pull that is cut short.
+    let cut_at = T0 + 2_000;
+    {
+        let lost = LostBeforeCommit(&c.save);
+        let cut_extdata: Vec<_> = c
+            .extdata
+            .iter()
+            .map(|(xid, inner)| {
+                let left = std::cell::Cell::new(1);
+                (*xid, CutAfterWrites { inner, left })
+            })
+            .collect();
+        let mut title = archives(&c, &v1);
+        title.save = &lost;
+        title.extdata = cut_extdata
+            .iter()
+            .map(|(xid, a)| (*xid, a as &dyn SaveArchive))
+            .collect();
+        let cut = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = sync(&c, &title, true, cut_at, T0 - 10);
+        }));
+        assert!(cut.is_err(), "{case}: the write-back was reached");
+    }
+    assert_eq!(c.save.files(), v1.archive(Archive::SaveData), "{case}");
+    let (xid, extdata) = &c.extdata[0];
+    let mix = extdata.files();
+    assert_ne!(mix, v1.archive(Archive::ExtData(*xid)), "{case}: a mix");
+    assert_eq!(
+        c.store.load_last(&id).unwrap().unwrap().revision,
+        2,
+        "{case}: the engine recorded the service's copy before the power went"
+    );
+
+    if refresh_first {
+        // What the app does before it compares titles after a restart.
+        assert_eq!(
+            finish_interrupted_syncs(&c.store, &|_| Some(holds(&c, &v1))).unwrap(),
+            vec![id.clone()],
+            "{case}"
+        );
+        assert_eq!(c.store.load_last(&id).unwrap().unwrap().revision, 1);
+    }
+
+    // The app dates the changed save to its last sight of the old one: the cut sync, which is
+    // later than the push from "d".
+    let report = sync(&c, &archives(&c, &v1), by_pull, T0 + 3_000, cut_at).unwrap();
+    assert_eq!(report.sync.action, Action::Pulled, "{case}");
+    let backup = report.sync.backup.expect("the mix is kept in history");
+    assert_eq!(c.save.files(), v2.archive(Archive::SaveData), "{case}");
+    assert_eq!(
+        extdata.files(),
+        v2.archive(Archive::ExtData(*xid)),
+        "{case}"
+    );
+    for main in current_mains(&clouds, mirrored, &c, &id) {
+        assert_eq!(
+            main,
+            v2.files[&main_file()],
+            "{case}: the newer copy is current"
+        );
+    }
+    assert_eq!(
+        entry_main(&clouds.dropbox, &id, &backup),
+        v1.files[&main_file()],
+        "{case}: the backup is the console's mix"
+    );
+
+    // That sync ended in step, so the console's time counts again: later play on both consoles
+    // is settled by newest wins, and "c" is the newer.
+    let v3 = played_with_extdata(&v2, 2);
+    play(&mut d, &v3);
+    sync(&d, &archives(&d, &v3), false, T0 + 4_000, T0 + 3_900).unwrap();
+    let mut c = c;
+    let v4 = v2.played(3);
+    play(&mut c, &v4);
+    let report = sync(&c, &archives(&c, &v4), false, T0 + 5_000, T0 + 4_500).unwrap();
+    assert_eq!(report.sync.action, Action::Pushed, "{case}");
+    assert!(report.sync.backup.is_some(), "{case}");
+    for main in current_mains(&clouds, mirrored, &c, &id) {
+        assert_eq!(main, v4.files[&main_file()], "{case}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_write_back_cut_in_the_extdata_never_wins_on_one_cloud() {
+    for (refresh_first, by_pull) in [(true, true), (true, false), (false, true), (false, false)] {
+        a_write_back_cut_in_the_extdata_never_wins(false, refresh_first, by_pull);
+    }
+}
+
+#[test]
+fn a_write_back_cut_in_the_extdata_never_wins_on_two_clouds() {
+    for (refresh_first, by_pull) in [(true, true), (true, false), (false, true), (false, false)] {
+        a_write_back_cut_in_the_extdata_never_wins(true, refresh_first, by_pull);
+    }
+}
+
+/// The power goes at the first write of a write-back, so the console still holds the save it
+/// played. Its records are put back, and its time is still good: when the player plays on, that
+/// newer play wins over the service's copy.
+fn a_write_back_cut_before_any_write_keeps_the_save_time(mirrored: bool) {
+    let case = format!("mirrored={mirrored}");
+    let root = scratch(&format!("t12b-cut-untouched-{mirrored}"));
+    let clouds = fake_clouds();
+    let v1 = TitleSave::generate_with(74, Extdata::Default);
+    let id = v1.title.game_id();
+    let mut c = console(&root, "c", &v1);
+    let mut d = console(&root, "d", &v1);
+    let sync = |c: &Console, title: &TitleArchives, by_pull: bool, now: u64, saved_at: u64| {
+        sync_title(&clouds, mirrored, by_pull, c, title, now, saved_at)
+    };
+    sync(&c, &archives(&c, &v1), false, T0, T0 - 10).unwrap();
+    sync(&d, &archives(&d, &v1), true, T0 + 10, 0).unwrap();
+    sync(&c, &archives(&c, &v1), true, T0 + 20, T0 - 10).unwrap();
+
+    // Both play; "d" pushes after the time "c" has for its own play, so "c" loses.
+    let mine = v1.played(1);
+    play(&mut c, &mine);
+    let theirs = played_with_extdata(&v1, 2);
+    play(&mut d, &theirs);
+    sync(&d, &archives(&d, &theirs), false, T0 + 1_000, T0 + 900).unwrap();
+    {
+        let dark = PowerCut(&c.save);
+        let mut title = archives(&c, &mine);
+        title.save = &dark;
+        let cut = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = sync(&c, &title, true, T0 + 2_000, T0 + 500);
+        }));
+        assert!(cut.is_err(), "{case}: the write-back was reached");
+    }
+    assert_eq!(
+        finish_interrupted_syncs(&c.store, &|_| Some(holds(&c, &mine))).unwrap(),
+        vec![id.clone()],
+        "{case}"
+    );
+
+    let newest = mine.played(3);
+    play(&mut c, &newest);
+    let report = sync(&c, &archives(&c, &newest), false, T0 + 3_000, T0 + 2_500).unwrap();
+    assert_eq!(report.sync.action, Action::Pushed, "{case}");
+    assert!(
+        report.sync.backup.is_some(),
+        "{case}: the other copy is kept"
+    );
+    assert_eq!(c.save.files(), newest.archive(Archive::SaveData), "{case}");
+    for main in current_mains(&clouds, mirrored, &c, &id) {
+        assert_eq!(main, newest.files[&main_file()], "{case}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_write_back_cut_before_any_write_keeps_the_save_time_on_one_cloud() {
+    a_write_back_cut_before_any_write_keeps_the_save_time(false);
+}
+
+#[test]
+fn a_write_back_cut_before_any_write_keeps_the_save_time_on_two_clouds() {
+    a_write_back_cut_before_any_write_keeps_the_save_time(true);
+}
+
+/// The service's copy is written into the archives and committed, and the power goes before the
+/// unfinished-sync file is removed. The console holds what the record says, so the record stays
+/// and later play is a plain push: on a first sync too, where a conflict would go to the service
+/// and replace the newest play.
+fn a_write_back_that_was_committed_stays_recorded(
+    mirrored: bool,
+    first_sync: bool,
+    refresh_first: bool,
+) {
+    let case = format!("mirrored={mirrored} first_sync={first_sync} refresh_first={refresh_first}");
+    let root = scratch(&format!(
+        "t12b-cut-committed-{mirrored}-{first_sync}-{refresh_first}"
+    ));
+    let clouds = fake_clouds();
+    let v1 = TitleSave::generate_with(75, Extdata::Default);
+    let id = v1.title.game_id();
+    let mut first = console(&root, "first", &v1);
+    let sync = |c: &Console, title: &TitleArchives, by_pull: bool, now: u64, saved_at: u64| {
+        sync_title(&clouds, mirrored, by_pull, c, title, now, saved_at)
+    };
+    sync(&first, &archives(&first, &v1), false, T0, T0 - 10).unwrap();
+
+    // "second" either holds another save and has never synced, or is in step and then left
+    // behind by more play on "first".
+    let mut theirs = v1.clone();
+    let mut second = if first_sync {
+        console(&root, "second", &played_with_extdata(&v1, 1))
+    } else {
+        let second = console(&root, "second", &v1);
+        let report = sync(&second, &archives(&second, &v1), true, T0 + 10, 0).unwrap();
+        assert_eq!(report.sync.action, Action::Adopted, "{case}");
+        theirs = played_with_extdata(&v1, 2);
+        play(&mut first, &theirs);
+        sync(&first, &archives(&first, &theirs), false, T0 + 100, T0 + 90).unwrap();
+        second
+    };
+
+    let cut_at = T0 + 1_000;
+    {
+        let cut_save = CutAtCommit(&second.save);
+        let mut title = archives(&second, &v1);
+        title.save = &cut_save;
+        let cut = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = sync(&second, &title, true, cut_at, 0);
+        }));
+        assert!(cut.is_err(), "{case}: the write-back was reached");
+    }
+    assert_eq!(
+        second.save.files(),
+        theirs.archive(Archive::SaveData),
+        "{case}: the service's copy was written"
+    );
+    let recorded = second.store.load_last(&id).unwrap().expect("recorded");
+
+    if refresh_first {
+        // What the app does before it compares titles after a restart: nothing is put back.
+        assert!(
+            finish_interrupted_syncs(&second.store, &|_| Some(holds(&second, &theirs)))
+                .unwrap()
+                .is_empty(),
+            "{case}"
+        );
+    } else {
+        let title = archives(&second, &theirs);
+        let report = sync(&second, &title, true, cut_at + 10, cut_at).unwrap();
+        assert_eq!(report.sync.action, Action::Noop, "{case}");
+    }
+    assert_eq!(
+        second.store.load_last(&id).unwrap().map(|l| l.revision),
+        Some(recorded.revision),
+        "{case}: the record of the save the console holds is kept"
+    );
+
+    // The player plays on; the app dates that play to its last sight of the pulled save.
+    let newest = theirs.played(3);
+    play(&mut second, &newest);
+    let title = archives(&second, &newest);
+    let report = sync(&second, &title, false, cut_at + 100, cut_at + 10).unwrap();
+    assert_eq!(report.sync.action, Action::Pushed, "{case}");
+    assert_eq!(report.sync.backup, None, "{case}");
+    assert_eq!(
+        second.save.files(),
+        newest.archive(Archive::SaveData),
+        "{case}: the console keeps its newest play"
+    );
+    assert!(second.store.mirror_pending().unwrap().is_empty(), "{case}");
+    for main in current_mains(&clouds, mirrored, &second, &id) {
+        assert_eq!(main, newest.files[&main_file()], "{case}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_write_back_that_was_committed_stays_recorded_on_one_cloud() {
+    for (first_sync, refresh_first) in [(true, true), (true, false), (false, true), (false, false)]
+    {
+        a_write_back_that_was_committed_stays_recorded(false, first_sync, refresh_first);
+    }
+}
+
+#[test]
+fn a_write_back_that_was_committed_stays_recorded_on_two_clouds() {
+    for (first_sync, refresh_first) in [(true, true), (true, false), (false, true), (false, false)]
+    {
+        a_write_back_that_was_committed_stays_recorded(true, first_sync, refresh_first);
     }
 }
