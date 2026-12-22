@@ -1,0 +1,132 @@
+name: CI Failure Summary Comment
+description: Post or update a sticky PR comment with the tail of the failing CI step output.
+
+inputs:
+  job-label:
+    description: Unique label for this job / OS / matrix entry (e.g. "rust (Linux)")
+    required: true
+  log-path:
+    description: Path to the captured stdout/stderr log file
+    required: false
+    default: ''
+  step-name-path:
+    description: Path to the file containing the failing command/step label
+    required: false
+    default: ''
+  tail-lines:
+    description: Number of trailing lines to include in the comment
+    required: false
+    default: '60'
+
+runs:
+  using: composite
+  steps:
+    - name: Post or update CI failure summary comment
+      uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+      env:
+        JOB_LABEL: ${{ inputs.job-label }}
+        LOG_PATH: ${{ inputs.log-path }}
+        STEP_NAME_PATH: ${{ inputs.step-name-path }}
+        TAIL_LINES: ${{ inputs.tail-lines }}
+      with:
+        script: |
+          const fs = require('fs');
+          const path = require('path');
+
+          const prNumber = context.payload.pull_request?.number;
+          if (!prNumber) {
+            core.info('Not a pull_request event; skipping CI failure comment.');
+            return;
+          }
+
+          const workflow = context.workflow || 'CI';
+          const jobLabel = process.env.JOB_LABEL || context.job || 'job';
+          const runnerOs = process.env.RUNNER_OS || process.platform;
+          const runnerTemp = process.env.RUNNER_TEMP || '/tmp';
+          const logPath = process.env.LOG_PATH || path.join(runnerTemp, 'ci-last-step.log');
+          const stepNamePath = process.env.STEP_NAME_PATH || path.join(runnerTemp, 'ci-last-step.name');
+          const tailLines = Math.max(1, parseInt(process.env.TAIL_LINES || '60', 10) || 60);
+
+          const sha = context.payload.pull_request?.head?.sha || context.sha;
+          const shortSha = sha.slice(0, 7);
+          const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+
+          let failingCommand = '';
+          if (fs.existsSync(stepNamePath)) {
+            failingCommand = fs.readFileSync(stepNamePath, 'utf8').trim();
+          }
+
+          let logTail = '';
+          if (fs.existsSync(logPath)) {
+            const raw = fs.readFileSync(logPath, 'utf8');
+            const clean = raw
+              .replace(/\x1B\[[0-9;?]*[ -/]*[@-~]/g, '')
+              .replace(/\r\n/g, '\n')
+              .replace(/\r/g, '\n');
+            const lines = clean.split('\n');
+            while (lines.length > 0 && lines[lines.length - 1] === '') {
+              lines.pop();
+            }
+            logTail = lines.slice(-tailLines).join('\n');
+          }
+
+          // Prevent triple backticks in log output from breaking the markdown fence.
+          const safeLog = (logTail || '(No captured step log found; the failure occurred before a logged build/test step.)')
+            .replace(/```/g, '`\u200b``')
+            .slice(-55000);
+
+          const rawKey = `${workflow}::${jobLabel}`;
+          const safeKey = rawKey.replace(/-->/g, '--');
+          const marker = `<!-- ci-failure-summary:${safeKey} -->`;
+
+          const metaLines = [
+            `- **Commit:** \`${shortSha}\` (\`${sha}\`)`,
+            `- **Runner OS:** \`${runnerOs}\``,
+            `- **Job:** \`${jobLabel}\``,
+          ];
+          if (failingCommand) {
+            metaLines.push(`- **Failing command:** \`${failingCommand}\``);
+          }
+          metaLines.push(`- **Run:** [View failed run #${context.runId}](${runUrl})`);
+
+          const body = [
+            marker,
+            `### CI Failure: \`${workflow}\` / \`${jobLabel}\``,
+            '',
+            ...metaLines,
+            '',
+            '<details open>',
+            `<summary>Last ${tailLines} lines of stderr/stdout</summary>`,
+            '',
+            '```text',
+            safeLog,
+            '```',
+            '',
+            '</details>',
+          ].join('\n');
+
+          const comments = await github.paginate(github.rest.issues.listComments, {
+            owner: context.repo.owner,
+            repo: context.repo.repo,
+            issue_number: prNumber,
+            per_page: 100,
+          });
+
+          const existing = comments.find((c) => c.body && c.body.includes(marker));
+          if (existing) {
+            await github.rest.issues.updateComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              comment_id: existing.id,
+              body,
+            });
+            core.info(`Updated sticky CI failure comment #${existing.id} for ${safeKey}.`);
+          } else {
+            const created = await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: prNumber,
+              body,
+            });
+            core.info(`Created sticky CI failure comment #${created.data.id} for ${safeKey}.`);
+          }
