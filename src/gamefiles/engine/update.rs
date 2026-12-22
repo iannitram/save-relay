@@ -482,7 +482,9 @@ fn kept_files(state: &Dir, app_id: &str, dest: &str) -> HashMap<String, Vec<Sig>
 
 /// Put into `record` the files in the game folder that differ from it and that `proof` shows
 /// the installer placed; `false` when there are none, or when the folder is just what a
-/// complete record says: then a file `proof` knows was put there by somebody since.
+/// complete record says: then a file `proof` knows was put there by somebody since. It can also
+/// be one an update that only drops files had still to retire; nothing on disk tells that from
+/// a file a person moved back out of `kept/`, so it stays.
 fn add_returned(
     record: &mut Record,
     dest: &Dir,
@@ -1178,7 +1180,7 @@ pub(super) enum Recovery {
     /// No unfinished update is left.
     Done,
     /// There is one, and its game folder is not there (deleted, or on a drive that is away), or
-    /// an empty one made in its place is, or an earlier one that came back. Nothing was touched.
+    /// one made in its place is, or an earlier one that came back. Nothing was touched.
     DestMissing,
 }
 
@@ -1278,16 +1280,22 @@ fn keep_file(from_dir: &Dir, from: &str, to_dir: &Dir, to: &str) -> Result<()> {
     Ok(())
 }
 
-/// Whether `dest` is an empty folder that is not the one `journal` was committing into: a
-/// mount point whose drive is away, or a folder made again after it was deleted. The journal's
-/// own folder is empty only when every one of its files is out in `old/` or still staged.
+/// Whether `dest` is not the folder `journal` was committing into, but one in its place: a mount
+/// point whose drive is away, or a folder made again after it was deleted, with or without files
+/// of others in it. It has nothing at any path of the journal, and the journal's own folder is
+/// like that only when every one of its files is out in `old/` or still staged.
 fn made_again(state: &Dir, dest: &Dir, journal: &Journal) -> Result<bool> {
-    if !dest
-        .names()
-        .map_err(|e| io_in("cannot list", "the game folder", e))?
-        .is_empty()
+    let steps = journal.steps.iter().flat_map(|s| [s.old_path(), &s.path]);
+    for path in journal
+        .to
+        .files
+        .iter()
+        .map(|f| f.path.as_str())
+        .chain(steps)
     {
-        return Ok(false);
+        if !matches!(probe(dest, path)?, Found::Missing) {
+            return Ok(false);
+        }
     }
     let moved: HashSet<&str> = journal
         .steps
@@ -1303,19 +1311,23 @@ fn made_again(state: &Dir, dest: &Dir, journal: &Journal) -> Result<bool> {
     {
         return Ok(true);
     }
-    let old = match state.sub(OLD, false) {
-        Ok(old) => Some(old),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(io_in("cannot open", OLD, e)),
+    let holds = |folder: &str, name: &str, sig: &Sig| match state.sub(folder, false) {
+        Ok(dir) => Ok(look_in(&dir, name)?.is(sig)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(io_in("cannot open", folder, e)),
     };
-    for step in journal.steps.iter().filter(|s| s.action != Action::Add) {
-        let want = step.old.as_ref().ok_or_else(|| bad_journal(&step.path))?;
-        let out = match &old {
-            Some(old) => look_in(old, &step.old_id())?.is(want),
-            None => false,
-        };
-        if !out {
-            return Ok(true);
+    for step in &journal.steps {
+        if step.action != Action::Add {
+            let want = step.old.as_ref().ok_or_else(|| bad_journal(&step.path))?;
+            if !holds(OLD, &step.old_id(), want)? {
+                return Ok(true);
+            }
+        }
+        if matches!(step.action, Action::Add | Action::Replace) {
+            let new = step.new.as_ref().ok_or_else(|| bad_journal(&step.path))?;
+            if !holds("parts", &part_name(&step.path), new)? {
+                return Ok(true);
+            }
         }
     }
     Ok(false)

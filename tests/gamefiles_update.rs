@@ -1880,6 +1880,43 @@ fn a_kept_journal_claims_no_file_the_player_put_there() {
     fs::write(game.dest.join("drop.bin"), &game.b.dropped).unwrap();
     game.run(&game.b.v2(), &game.options).unwrap();
     assert_eq!(game.read("drop.bin"), Some(game.b.dropped.clone()));
+
+    // Also when the person moved it, so `kept/` has no copy of it any more.
+    fs::remove_file(game.dest.join("drop.bin")).unwrap();
+    let copy = game.state.join("kept/1/old").join(old_id("drop.bin"));
+    fs::rename(copy, game.dest.join("drop.bin")).unwrap();
+    game.run(&game.b.v2(), &game.options).unwrap();
+    assert_eq!(game.read("drop.bin"), Some(game.b.dropped.clone()));
+}
+
+/// #864: a folder that comes back holding all of the new build, and also a file an update that
+/// only drops files had still to retire: that file stays, since it could as well be
+/// one a person took back, and the install is complete.
+#[test]
+fn a_file_still_to_be_dropped_stays_in_a_folder_that_comes_back() {
+    let game = installed_v1("back-drop-only");
+    let b = &game.b;
+    let less = MemorySource::new(
+        APP,
+        &[
+            ("keep.bin", &b.keep),
+            ("change.bin", &b.change1),
+            ("dir/change2.bin", &b.deep1),
+        ],
+    );
+    game.run(&less, &crash_at(&game.options, Boundary::JournalWritten, 1))
+        .unwrap_err();
+    let away = game.dest.with_file_name("away");
+    fs::rename(&game.dest, &away).unwrap();
+    game.run(&less, &game.options).unwrap();
+    fs::remove_dir_all(&game.dest).unwrap();
+    fs::rename(&away, &game.dest).unwrap();
+    for _ in 0..2 {
+        game.run(&less, &game.options).unwrap();
+        game.assert_v1();
+        let answer = engine::installed_verified(APP, &game.dest, &game.state).unwrap();
+        assert!(answer.verified);
+    }
 }
 
 /// #864: an empty folder where the game folder was (a mount point without its drive, or a kill
@@ -1914,6 +1951,76 @@ fn an_empty_folder_in_place_of_the_game_folder_does_not_use_up_the_old_files() {
         assert_eq!(held.len(), old.len());
         assert!(old.iter().all(|bytes| held.contains(bytes)));
     }
+}
+
+/// #864: the same when the folder in its place is not empty (a host app made its own files
+/// again at launch). The first folder is updated when it comes back, whichever step was next.
+#[test]
+fn a_folder_with_only_other_files_does_not_use_up_the_old_files() {
+    for (at, n) in [
+        (Boundary::JournalWritten, 1),
+        (Boundary::MovedOut, 1),
+        (Boundary::MovedOut, 3),
+        (Boundary::MovedIn, 1),
+        (Boundary::MovedIn, 3),
+    ] {
+        let game = installed_v1(&format!("gone-others-{at:?}-{n}"));
+        let v2 = game.b.v2();
+        game.run(&v2, &crash_at(&game.options, at, n)).unwrap_err();
+        let old = game.old_copies();
+        let away = game.dest.with_file_name("away");
+        fs::rename(&game.dest, &away).unwrap();
+        fs::create_dir_all(game.dest.join("user")).unwrap();
+        fs::write(game.dest.join("user/config.ini"), b"made again").unwrap();
+        assert!(!engine::cleanup(&game.state).unwrap(), "{at:?} {n}");
+        assert_eq!(game.old_copies(), old);
+        game.run(&v2, &game.options).unwrap();
+        assert_eq!(
+            game.read("user/config.ini"),
+            Some(b"made again".to_vec()),
+            "{at:?} {n}"
+        );
+        let held = kept(&game.state, 1);
+        assert_eq!(held.len(), old.len(), "{at:?} {n}");
+        assert!(old.iter().all(|bytes| held.contains(bytes)));
+
+        fs::remove_dir_all(&game.dest).unwrap();
+        fs::rename(&away, &game.dest).unwrap();
+        for _ in 0..2 {
+            game.run(&v2, &game.options)
+                .unwrap_or_else(|e| panic!("{at:?} {n}: {e}"));
+            game.assert_v2_and_clean();
+        }
+    }
+}
+
+/// #864: with no unchanged file and every old file out, a file already moved in is what the
+/// folder in its place lacks: a later build still updates the first folder.
+#[test]
+fn a_moved_in_file_tells_the_folder_from_one_in_its_place() {
+    let root = folder("gone-moved-in");
+    let (dest, state) = (root.join("game"), root.join("state"));
+    let options = Options {
+        sleep: Arc::new(|_| {}),
+        ..Options::default()
+    };
+    let run = |a: &[u8], b: &[u8], options: &Options| {
+        let source = MemorySource::new(APP, &[("a.bin", a), ("b.bin", b)]);
+        let stop = AtomicBool::new(false);
+        engine::run(&*source, APP, &dest, &state, options, &stop, &mut |_| {})
+    };
+    run(b"a1", b"b1", &options).unwrap();
+    run(b"a2!", b"b2!", &crash_at(&options, Boundary::MovedIn, 1)).unwrap_err();
+    let away = root.join("away");
+    fs::rename(&dest, &away).unwrap();
+    fs::create_dir(&dest).unwrap();
+    run(b"a3!!", b"b3!!", &options).unwrap();
+    assert_eq!(kept(&state, 1).len(), 2);
+    fs::remove_dir_all(&dest).unwrap();
+    fs::rename(&away, &dest).unwrap();
+    run(b"a3!!", b"b3!!", &options).unwrap();
+    assert_eq!(fs::read(dest.join("a.bin")).unwrap(), b"a3!!");
+    assert_eq!(fs::read(dest.join("b.bin")).unwrap(), b"b3!!");
 }
 
 /// The game's own folder can be empty in the middle of an update, when every file of it is
