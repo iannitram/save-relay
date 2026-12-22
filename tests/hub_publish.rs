@@ -671,12 +671,15 @@ mod hub_host_tests {
     use save_relay::hub::channel::{handshake_peer, ChannelWire};
     use save_relay::hub::host::{
         FilesHandler, HostConfig, HubHost, RequestHook, RequestRecord, MAX_CONNECTIONS,
+        MAX_CONNECTIONS_PER_ADDRESS,
     };
     use save_relay::hub::pair::PairWire;
-    use save_relay::hub::peers::{find_peer, read_hub, read_peers, HubPeers, Peer, RememberedHub};
+    use save_relay::hub::peers::{
+        find_peer, read_hub, read_peers, remember_peer, HubPeers, Peer, RememberedHub,
+    };
     use save_relay::hub::service::{connect, pair_hub, Operation, RouteWire};
     use save_relay::hub::stream::Stream;
-    use std::io::{self, Read};
+    use std::io::{self, Read, Write};
     use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::sync::atomic::AtomicUsize;
     use std::sync::{Arc, Mutex};
@@ -1198,6 +1201,199 @@ mod hub_host_tests {
         host.stop();
     }
 
+    /// A hub whose request timeout is short, so a test need not wait ten seconds.
+    fn short_hub(
+        folders: &Folders,
+        store: &Arc<MemoryStore>,
+        listeners: Vec<TcpListener>,
+        request_timeout: Duration,
+    ) -> HubHost {
+        HubHost::start_with_wires(
+            listeners,
+            HostConfig {
+                app_id: APP.into(),
+                name: "hub".into(),
+                targets: vec![HostOs::Linux],
+                hub_dir: folders.path("hub"),
+                store: Arc::clone(store) as _,
+                files: Some(published_files_handler(folders.path("hub"), APP)),
+                pair: true,
+                announce: false,
+                on_request: None,
+            },
+            RouteWire::for_app(APP),
+            PairWire::for_app(APP),
+            request_timeout,
+        )
+        .unwrap()
+    }
+
+    fn route_header(op: Operation, device: &str) -> Vec<u8> {
+        let mut header = RouteWire::for_app(APP).magic().to_vec();
+        header.extend([op.wire_byte(), 0, device.len() as u8]);
+        header.extend(device.as_bytes());
+        header
+    }
+
+    /// Send `bytes` one at a time, each well inside the request timeout, and require the hub to
+    /// drop the connection long before the last one.
+    fn assert_trickle_is_dropped(host: &HubHost, stream: &mut TcpStream, bytes: &[u8]) {
+        let started = Instant::now();
+        for byte in bytes {
+            if stream.write_all(&[*byte]).is_err() || host.active_connections() == 0 {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "the hub still holds a trickling connection after {:?}",
+                started.elapsed()
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+        wait_for_active(host, 0);
+    }
+
+    #[test]
+    fn a_trickled_request_header_handshake_or_pairing_offer_has_one_overall_deadline() {
+        let folders = Folders::new();
+        let store = Arc::new(MemoryStore::new());
+        remember_peer(
+            &folders.path("hub").join(APP),
+            &*store,
+            APP,
+            "phone",
+            &[7; 32],
+        )
+        .unwrap();
+        let host = short_hub(
+            &folders,
+            &store,
+            vec![TcpListener::bind("127.0.0.1:0").unwrap()],
+            Duration::from_millis(600),
+        );
+        let open = || {
+            let stream = TcpStream::connect(host.address()).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            wait_for_active(&host, 1);
+            stream
+        };
+
+        let mut header = open();
+        assert_trickle_is_dropped(
+            &host,
+            &mut header,
+            &route_header(Operation::Pair, &"x".repeat(60)),
+        );
+
+        // The client's salt and proof, after a header that claims a paired name.
+        let mut handshake = open();
+        handshake
+            .write_all(&route_header(Operation::Files, "phone"))
+            .unwrap();
+        let mut hello = [0u8; 40];
+        handshake.read_exact(&mut hello).unwrap();
+        assert_trickle_is_dropped(&host, &mut handshake, &[1; 64]);
+
+        let mut offer = open();
+        offer
+            .write_all(&route_header(Operation::Pair, "tablet"))
+            .unwrap();
+        let mut commit = [0u8; 41];
+        offer.read_exact(&mut commit).unwrap();
+        let mut bytes = PairWire::for_app(APP).magic().to_vec();
+        bytes.push(2);
+        bytes.extend([9; 64]);
+        assert_trickle_is_dropped(&host, &mut offer, &bytes);
+        host.stop();
+    }
+
+    #[test]
+    fn the_owner_may_take_longer_than_the_request_timeout_to_answer() {
+        let folders = Folders::new();
+        let store = Arc::new(MemoryStore::new());
+        let host = short_hub(
+            &folders,
+            &store,
+            vec![TcpListener::bind("127.0.0.1:0").unwrap()],
+            Duration::from_millis(400),
+        );
+        let client_store = MemoryStore::new();
+        let client_dir = folders.path("client");
+        thread::scope(|s| {
+            let owner = s.spawn(|| {
+                let waiting = host.wait_for_pairing(Duration::from_secs(10)).unwrap();
+                thread::sleep(Duration::from_millis(1200));
+                assert!(host.answer_pairing(waiting.id, true));
+            });
+            pair_hub(
+                host.address(),
+                &RouteWire::for_app(APP),
+                &PairWire::for_app(APP),
+                "phone",
+                HostOs::Linux,
+                "hub",
+                &HubPeers {
+                    hub_dir: &client_dir,
+                    store: &client_store,
+                    app: APP,
+                },
+                |_| Ok(true),
+            )
+            .unwrap();
+            owner.join().unwrap();
+        });
+        host.stop();
+    }
+
+    /// True when the hub closed `stream` without an answer.
+    fn closed_by_hub(stream: &mut TcpStream) -> bool {
+        stream
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        match stream.read(&mut [0u8; 1]) {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(err) => !matches!(
+                err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ),
+        }
+    }
+
+    #[test]
+    fn one_address_cannot_hold_every_connection_slot() {
+        let folders = Folders::new();
+        let store = Arc::new(MemoryStore::new());
+        let mut listeners = vec![TcpListener::bind("127.0.0.1:0").unwrap()];
+        // A second loopback address stands for a second device, where this machine has one.
+        listeners.extend(TcpListener::bind("[::1]:0").ok());
+        let host = short_hub(&folders, &store, listeners, Duration::from_secs(10));
+
+        let mut held: Vec<TcpStream> = (0..MAX_CONNECTIONS)
+            .map(|_| TcpStream::connect(host.address()).unwrap())
+            .collect();
+        wait_for_active(&host, MAX_CONNECTIONS_PER_ADDRESS);
+        // A device's own parallel connections stay open; the rest are closed.
+        for stream in &mut held[MAX_CONNECTIONS_PER_ADDRESS..] {
+            assert!(closed_by_hub(stream));
+        }
+        assert!(!closed_by_hub(&mut held[0]));
+        if let Some(&other) = host.addresses().get(1) {
+            let mut second = TcpStream::connect(other).unwrap();
+            wait_for_active(&host, MAX_CONNECTIONS_PER_ADDRESS + 1);
+            assert!(!closed_by_hub(&mut second));
+        }
+        // A finished connection gives its place back.
+        held.clear();
+        wait_for_active(&host, 0);
+        let mut again = TcpStream::connect(host.address()).unwrap();
+        wait_for_active(&host, 1);
+        assert!(!closed_by_hub(&mut again));
+        host.stop();
+    }
+
     #[test]
     fn the_33rd_concurrent_connection_is_accepted_and_closed_without_an_answer() {
         let folders = Folders::new();
@@ -1217,6 +1413,8 @@ mod hub_host_tests {
             },
         )
         .unwrap();
+        // Every slot is filled from one address here: this tests the total limit.
+        host.set_address_limit(MAX_CONNECTIONS);
 
         let mut held: Vec<TcpStream> = (0..MAX_CONNECTIONS)
             .map(|_| TcpStream::connect(host.address()).unwrap())
@@ -1281,6 +1479,8 @@ mod hub_host_tests {
             },
         )
         .unwrap();
+        // Every slot is filled from one address here: this tests the total limit.
+        host.set_address_limit(MAX_CONNECTIONS);
 
         let _held: Vec<TcpStream> = (0..MAX_CONNECTIONS)
             .map(|_| TcpStream::connect(host.address()).unwrap())

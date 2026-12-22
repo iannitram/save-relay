@@ -69,6 +69,7 @@ pub use files::{
 };
 pub use host::{
     FilesHandler, HostConfig, HostStatus, HubHost, RequestHook, RequestRecord, MAX_CONNECTIONS,
+    MAX_CONNECTIONS_PER_ADDRESS,
 };
 pub use net::{is_home_network, local_home_address, local_tailnet_address, pick_listen_addresses};
 pub use pair::{

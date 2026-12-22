@@ -21,10 +21,13 @@
 //! - the UTF-8 device name (no control characters).
 //!
 //! Before reading the header, the server sets the socket's read and write timeouts to the request
-//! timeout (default [`REQUEST_TIMEOUT`], 10 seconds), so a silent peer is dropped promptly.
+//! timeout (default [`REQUEST_TIMEOUT`], 10 seconds). The whole header has that long, as do the
+//! channel handshake and the pairing offer after it, so a silent or slow peer is dropped promptly.
 //! [`Operation::Pair`] is dispatched whether or not the device is paired; [`Operation::Files`]
-//! checks that the claimed name is in `peers.json` with its key in the credential store, switches the socket to
-//! [`IO_TIMEOUT`](super::stream::IO_TIMEOUT), and only then calls the files handler.
+//! checks that the claimed name is in `peers.json` with its key in the credential store and only
+//! then calls the files handler. The claimed name proves nothing: the long
+//! [`IO_TIMEOUT`](super::stream::IO_TIMEOUT) starts once the handshake has checked the device's
+//! key ([`handshake`](super::channel::handshake)).
 //!
 //! Wire values are per-app (`RouteWire`): an app that already shipped passes its own 8-byte magic
 //! (`RouteWire::new`), while a new one takes `RouteWire::for_app(app_id)`.
@@ -34,7 +37,7 @@ use super::host::{RequestHook, RequestRecord};
 use super::pair::{DeviceAttempt, PairWire};
 use super::peers::{find_peer, remember_hub, HubPeers, Peer};
 use super::session::{Clock, PairingSession, SystemClock};
-use super::stream::{Stream, TcpHubStream};
+use super::stream::{Deadline, Stream, TcpHubStream};
 use crate::error::{Error, Result};
 use crate::gamefiles::HostOs;
 use sha2_hub::{Digest, Sha256};
@@ -132,8 +135,11 @@ pub trait RequestHandler {
 
     /// Handle an [`Operation::Files`] request from paired `peer` for `target`.
     ///
-    /// Only called after `peer` is found in `peers.json` with its key in the credential store and
-    /// the stream has been switched to [`IO_TIMEOUT`](super::stream::IO_TIMEOUT).
+    /// Only called after `peer` is found in `peers.json` with its key in the credential store. The
+    /// stream still has the request timeout: the server side of
+    /// [`handshake`](super::channel::handshake) switches it to
+    /// [`IO_TIMEOUT`](super::stream::IO_TIMEOUT) once the device has proved that key. A handler
+    /// with its own authentication calls [`Stream::configure_transfer`] after it.
     fn files(&mut self, stream: &mut dyn Stream, peer: &Peer, target: HostOs) -> Result<()>;
 }
 
@@ -241,8 +247,11 @@ pub fn read_route(
     stream: &mut dyn Stream,
     wire: &RouteWire,
 ) -> Result<(Operation, String, HostOs)> {
+    let deadline = Deadline::start(stream).map_err(read_io_error)?;
     let mut prefix = [0u8; 11];
-    stream.read_exact(&mut prefix).map_err(read_io_error)?;
+    deadline
+        .read_exact(stream, &mut prefix)
+        .map_err(read_io_error)?;
     if prefix[..8] != wire.magic {
         return Err(hub_error("unsupported hub request"));
     }
@@ -257,7 +266,10 @@ pub fn read_route(
         return Err(hub_error("invalid device name"));
     }
     let mut bytes = vec![0u8; len];
-    stream.read_exact(&mut bytes).map_err(read_io_error)?;
+    deadline
+        .read_exact(stream, &mut bytes)
+        .map_err(read_io_error)?;
+    deadline.end(stream).map_err(read_io_error)?;
     let name = String::from_utf8(bytes).map_err(|_| hub_error("invalid device name"))?;
     if !name_ok(&name) {
         return Err(hub_error("invalid device name"));
@@ -287,8 +299,7 @@ pub fn serve_request(
 ///   paired, keeping `request_timeout` on the stream until the handler adjusts it.
 /// - [`Operation::Files`]: looks the exact claimed device name up in `peers` (its name and its
 ///   key); an unpaired name is refused with `Error::Hub` without calling [`RequestHandler::files`]. For a
-///   paired device, switches `stream` to [`IO_TIMEOUT`](super::stream::IO_TIMEOUT) via
-///   [`Stream::configure_transfer`] and calls [`RequestHandler::files`].
+///   paired device, calls [`RequestHandler::files`], still under `request_timeout`.
 ///
 /// The returned [`RequestReport`] names the device only when it is paired in `peers`
 /// after the request; otherwise it reports [`UNPAIRED_DEVICE`] (`"unpaired"`).
@@ -313,7 +324,6 @@ pub fn serve_request_reported(
                 let Some(peer) = find_peer(peers.hub_dir, peers.store, peers.app, &device)? else {
                     return Err(hub_error("this device is not paired"));
                 };
-                stream.configure_transfer()?;
                 handler.files(stream, &peer, target)?;
             }
         }

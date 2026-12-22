@@ -9,7 +9,7 @@
 use save_relay::creds::MemoryStore;
 use save_relay::hub::{
     handshake, handshake_device_in, handshake_hub_in, remember_peer, ChannelWire, HubPeers,
-    MemoryHubStream, Peer, Stream, CHUNK_SIZE,
+    MemoryHubStream, Peer, Stream, CHUNK_SIZE, IO_TIMEOUT,
 };
 use save_relay::{Error, Result};
 use std::fs;
@@ -837,4 +837,28 @@ fn acnh_values_wire_produces_acnh_tag_and_matches_wire_layout() {
     });
     assert_eq!(got_from_server, plaintext);
     assert_eq!(got_from_client, client_plaintext);
+}
+
+#[test]
+fn only_a_device_that_proves_the_key_gets_the_long_transfer_timeout() {
+    let wire = wire();
+    let short = Duration::from_secs(5);
+    for (client_key, expected) in [(key(1), IO_TIMEOUT), (key(2), short)] {
+        let (mut server, mut client) = MemoryHubStream::pair();
+        server.set_read_timeout(Some(short)).unwrap();
+        server.set_write_timeout(Some(short)).unwrap();
+        thread::scope(|scope| {
+            let device = wire.clone();
+            scope.spawn(move || {
+                let _ = handshake(&mut client, &device, &client_key, "linux", false);
+            });
+            let done = handshake(&mut server, &wire, &key(1), "linux", true);
+            assert_eq!(done.is_ok(), expected == IO_TIMEOUT);
+            assert_eq!(server.write_timeout().unwrap(), Some(expected));
+            if done.is_ok() {
+                assert_eq!(server.read_timeout().unwrap(), Some(expected));
+            }
+            drop(server);
+        });
+    }
 }

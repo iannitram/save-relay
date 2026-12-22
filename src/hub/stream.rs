@@ -7,12 +7,13 @@
 //! in tests.
 
 use super::net::{check_home, connect_home};
+use super::service::REQUEST_TIMEOUT;
 use crate::error::Result;
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// A byte stream to a peer.
 pub trait Stream: Read + Write {
@@ -54,6 +55,48 @@ pub trait Stream: Read + Write {
 /// not less: the receiving side hashes a whole build after its last chunk and the sending side
 /// waits through that, so a shorter limit would fail large builds on slow disks.
 pub const IO_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// One deadline for a message an unauthenticated peer sends, however many reads it takes: a
+/// read timeout alone starts again with every byte, so a slow sender could hold a connection for
+/// hours. The time allowed is the stream's read timeout when the deadline starts
+/// (`REQUEST_TIMEOUT` when it has none).
+pub(crate) struct Deadline {
+    at: Instant,
+    previous: Option<Duration>,
+}
+
+impl Deadline {
+    pub(crate) fn start(stream: &dyn Stream) -> io::Result<Deadline> {
+        let previous = stream.read_timeout()?;
+        Ok(Deadline {
+            at: Instant::now() + previous.unwrap_or(REQUEST_TIMEOUT),
+            previous,
+        })
+    }
+
+    /// `read_exact` that fails with `TimedOut` or `WouldBlock` once the deadline passes.
+    pub(crate) fn read_exact(&self, stream: &mut dyn Stream, mut buf: &mut [u8]) -> io::Result<()> {
+        while !buf.is_empty() {
+            let left = self.at.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            stream.set_read_timeout(Some(left))?;
+            match stream.read(buf) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(read) => buf = &mut buf[read..],
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    /// Give the stream back the read timeout it had.
+    pub(crate) fn end(self, stream: &mut dyn Stream) -> io::Result<()> {
+        stream.set_read_timeout(self.previous)
+    }
+}
 
 /// How long a connect may take.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
