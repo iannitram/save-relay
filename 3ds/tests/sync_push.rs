@@ -548,7 +548,7 @@ fn secondary_down_on_push_succeeds_via_primary_leaves_pending_and_retry_catches_
         &retry_scratch,
     )
     .unwrap();
-    assert!(still_down.is_empty());
+    assert!(still_down.done.is_empty() && still_down.failed.is_empty());
     assert_eq!(first.store.mirror_pending().unwrap(), vec![id.clone()]);
 
     // Once Drive is reachable again, retry catches Drive up byte for byte.
@@ -562,12 +562,85 @@ fn secondary_down_on_push_succeeds_via_primary_leaves_pending_and_retry_catches_
         &retry_scratch,
     )
     .unwrap();
-    assert_eq!(caught_up.len(), 1);
+    assert_eq!(caught_up.done.len(), 1);
+    assert!(caught_up.failed.is_empty());
     assert!(first.store.mirror_pending().unwrap().is_empty());
     assert!(!retry_scratch.exists());
 
     let verified = verify_tree(&clouds.dropbox, &clouds.drive, "save-relay").unwrap();
     assert!(verified.ok(), "{verified:?}");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// #861: one pending title whose state cannot be read does not cost the other its catch-up. The
+/// good title leaves the pending list with its older history entry copied too, and the bad one is
+/// named and stays pending.
+#[test]
+fn one_unreadable_pending_title_is_named_and_the_other_is_fully_caught_up() {
+    let root = scratch("x22-one-bad-pending");
+    let clouds = fake_clouds();
+    let pair = ConsoleCloud::Dropbox.pair(&clouds.dropbox, &clouds.drive);
+    let save = TitleSave::generate_with(53, Extdata::Default);
+    let mut first = console(&root, "first", &save);
+    let lay = layout();
+    let id = save.title.game_id();
+
+    // Two pushes while Drive is down: Dropbox holds a current entry and an older one.
+    clouds.drive_fake.set_reachable(false);
+    for (step, now) in [(0, T0), (1, T0 + 100)] {
+        let played = if step == 0 {
+            save.clone()
+        } else {
+            save.played(7)
+        };
+        play(&mut first, &played);
+        let out = push_title_mirrored(
+            &pair,
+            &lay,
+            first.name,
+            now,
+            &first.store,
+            &archives(&first, &played),
+            &first.staging,
+            now - 30,
+        )
+        .unwrap();
+        assert_eq!(out.report.sync.action, Action::Pushed);
+    }
+    clouds.drive_fake.set_reachable(true);
+    let bad = "0-unreadable";
+    save_relay::remote::ensure_dir(&clouds.dropbox, &lay.game_dir(bad)).unwrap();
+    clouds
+        .dropbox
+        .put(
+            &lay.state_path(bad),
+            b"not json",
+            &save_relay::remote::Precondition::Absent,
+        )
+        .unwrap();
+    first.store.mark_mirror_pending(bad).unwrap();
+    assert_eq!(first.store.mirror_pending().unwrap().len(), 2);
+
+    let retried = retry_title_pending(
+        &pair,
+        &lay,
+        first.name,
+        T0 + 200,
+        &first.store,
+        &root.join("first").join("retry-scratch"),
+    )
+    .unwrap();
+
+    assert_eq!(retried.done.len(), 1);
+    assert_eq!(retried.done[0].game, id);
+    assert_eq!(retried.failed.len(), 1);
+    assert_eq!(retried.failed[0].0, bad);
+    assert!(matches!(retried.failed[0].1, Error::StateInvalid(_)));
+    assert_eq!(first.store.mirror_pending().unwrap(), vec![bad.to_string()]);
+    let dbx_hist = history(&session(&clouds.dropbox, &first, T0 + 300), &id).unwrap();
+    let drv_hist = history(&session(&clouds.drive, &first, T0 + 300), &id).unwrap();
+    assert_eq!(dbx_hist.entries.len(), 2);
+    assert_eq!(dbx_hist, drv_hist, "the older entry was copied as well");
     std::fs::remove_dir_all(root).unwrap();
 }
 

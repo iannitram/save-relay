@@ -397,12 +397,21 @@ fn preserve_other_mark_on_primary(p: &Pair, c: &Ctx, game: &str) {
     }
 }
 
+/// What `retry_pending` did: the games it caught up, and the games it could not, each with its
+/// error. A caller gives every game in `done` its follow-up step whatever `failed` holds (#861).
+#[derive(Debug)]
+pub struct Retried {
+    pub done: Vec<MirrorReport>,
+    pub failed: Vec<(String, Error)>,
+}
+
 /// Catch up every game whose second cloud is behind: reconcile each, and clear the record when it
 /// worked. An unreachable cloud leaves the record for the next run. Another error leaves it too,
-/// and the first one is returned after every game was tried (#861).
-pub fn retry_pending(p: &Pair, c: &Ctx) -> Result<Vec<MirrorReport>> {
+/// and is reported with its game after every game was tried (#861). `Err` is only a pending list
+/// that could not be read or written.
+pub fn retry_pending(p: &Pair, c: &Ctx) -> Result<Retried> {
     let mut done = Vec::new();
-    let mut failed = None;
+    let mut failed = Vec::new();
     for game in c.store.mirror_pending()? {
         match reconcile_game_with_store(
             p.primary,
@@ -418,15 +427,10 @@ pub fn retry_pending(p: &Pair, c: &Ctx) -> Result<Vec<MirrorReport>> {
                 done.push(report);
             }
             Err(Error::Unreachable(_)) => {}
-            Err(error) => {
-                failed.get_or_insert(error);
-            }
+            Err(error) => failed.push((game, error)),
         }
     }
-    match failed {
-        Some(error) => Err(error),
-        None => Ok(done),
-    }
+    Ok(Retried { done, failed })
 }
 
 /// Remove this device's stale `playing.json` from the other cloud when the served cloud has none
