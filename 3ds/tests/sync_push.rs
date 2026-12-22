@@ -20,7 +20,7 @@ use save_relay::mirror::tree::verify_tree;
 use save_relay::mirror::Which;
 use save_relay::oauth::{TokenSource, DROPBOX, GOOGLE};
 use save_relay::platform::AppDirs;
-use save_relay::remote::{MemoryRemote, Remote};
+use save_relay::remote::{MemoryRemote, Precondition, ReadSeek, Remote, RemoteEntry};
 use save_relay::sync::{history, where_open, Session};
 use save_relay::threeds::layout::{Archive, ArchiveFile, TitleId};
 use save_relay_3ds::sync::{
@@ -28,6 +28,7 @@ use save_relay_3ds::sync::{
     retry_title_pending, CloudsSettings, ConsoleCloud, SaveArchive, TitleArchives,
     SDMC_CLOUDS_PATH,
 };
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use support::MemArchive;
@@ -928,4 +929,264 @@ fn a_power_cut_during_the_write_back_keeps_the_conflict_on_one_cloud() {
 #[test]
 fn a_power_cut_during_the_write_back_keeps_the_conflict_on_two_clouds() {
     a_power_cut_during_the_write_back_is_not_recorded(true);
+}
+
+/// A cloud that stops answering for good once `dark` says so: the app is closed, or the console
+/// loses power, and no code of the sync runs after that request.
+struct GoesDark<'a> {
+    inner: &'a dyn Remote,
+    dark: &'a dyn Fn() -> bool,
+}
+
+impl GoesDark<'_> {
+    fn up(&self) -> &dyn Remote {
+        assert!(!(self.dark)(), "power cut");
+        self.inner
+    }
+}
+
+impl Remote for GoesDark<'_> {
+    fn list(&self, dir: &str) -> save_relay::Result<Vec<RemoteEntry>> {
+        self.up().list(dir)
+    }
+    fn get(&self, path: &str) -> save_relay::Result<(Vec<u8>, String)> {
+        self.up().get(path)
+    }
+    fn put(&self, path: &str, bytes: &[u8], pre: &Precondition) -> save_relay::Result<String> {
+        self.up().put(path, bytes, pre)
+    }
+    fn get_to(&self, path: &str, out: &mut dyn Write, max: u64) -> save_relay::Result<String> {
+        self.up().get_to(path, out, max)
+    }
+    fn put_file(
+        &self,
+        path: &str,
+        source: &mut dyn ReadSeek,
+        len: u64,
+        pre: &Precondition,
+    ) -> save_relay::Result<String> {
+        self.up().put_file(path, source, len, pre)
+    }
+    fn mkcol(&self, dir: &str) -> save_relay::Result<()> {
+        self.up().mkcol(dir)
+    }
+    fn copy(&self, from: &str, to: &str) -> save_relay::Result<()> {
+        self.up().copy(from, to)
+    }
+    fn move_to(&self, from: &str, to: &str) -> save_relay::Result<()> {
+        self.up().move_to(from, to)
+    }
+    fn delete(&self, path: &str) -> save_relay::Result<()> {
+        self.up().delete(path)
+    }
+    fn needs_rev_marker(&self) -> bool {
+        self.inner.needs_rev_marker()
+    }
+}
+
+/// The console's own save is uploaded and the engine records it; then the app is closed before
+/// the sync returns (on one cloud during the engine's later requests, on two while the second
+/// cloud is brought level). That record is right and must stay: after more play the next sync is
+/// a plain push, not a conflict against the console's own upload that the older copy would win.
+fn a_sync_cut_short_after_its_upload_was_recorded_stays_recorded(
+    mirrored: bool,
+    first_sync: bool,
+    by_pull: bool,
+) {
+    let case = format!("mirrored={mirrored} first_sync={first_sync} by_pull={by_pull}");
+    let root = scratch(&format!(
+        "t12b-cut-recorded-{mirrored}-{first_sync}-{by_pull}"
+    ));
+    let clouds = fake_clouds();
+    let lay = layout();
+    let start = TitleSave::generate_with(72, Extdata::Default);
+    let mut c = console(&root, "c", &start);
+    let id = start.title.game_id();
+
+    let sync = |c: &Console,
+                save: &TitleSave,
+                primary: &dyn Remote,
+                secondary: &dyn Remote,
+                pull: bool,
+                now: u64,
+                saved_at: u64| {
+        let title = archives(c, save);
+        let pair = ConsoleCloud::Dropbox.pair(primary, secondary);
+        match (mirrored, pull) {
+            (true, false) => push_title_mirrored(
+                &pair, &lay, c.name, now, &c.store, &title, &c.staging, saved_at,
+            )
+            .map(|m| m.report),
+            (true, true) => pull_title_mirrored(
+                &pair, &lay, c.name, now, &c.store, &title, &c.staging, saved_at, false,
+            )
+            .map(|m| m.report),
+            (false, false) => push_title(
+                &session(primary, c, now),
+                &c.store,
+                &title,
+                &c.staging,
+                saved_at,
+            ),
+            (false, true) => pull_title(
+                &session(primary, c, now),
+                &c.store,
+                &title,
+                &c.staging,
+                saved_at,
+                false,
+            ),
+        }
+    };
+
+    let mut uploaded = start.clone();
+    let mut revision = 1;
+    if !first_sync {
+        let report = sync(
+            &c,
+            &start,
+            &clouds.dropbox,
+            &clouds.drive,
+            false,
+            T0,
+            T0 - 10,
+        )
+        .unwrap();
+        assert_eq!(report.sync.action, Action::Pushed, "{case}");
+        uploaded = start.played(1);
+        play(&mut c, &uploaded);
+        revision = 2;
+    }
+
+    // The sync that is cut short. The cloud goes dark at its first request after the engine
+    // recorded the upload: the only cloud, or the second one of two.
+    let killed_at = T0 + 10;
+    {
+        let store = &c.store;
+        let recorded = || {
+            store
+                .load_last(&id)
+                .unwrap()
+                .is_some_and(|last| last.revision == revision)
+        };
+        let dark_dropbox = GoesDark {
+            inner: &clouds.dropbox,
+            dark: &recorded,
+        };
+        let dark_drive = GoesDark {
+            inner: &clouds.drive,
+            dark: &recorded,
+        };
+        let primary: &dyn Remote = if mirrored {
+            &clouds.dropbox
+        } else {
+            &dark_dropbox
+        };
+        let cut = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = sync(
+                &c,
+                &uploaded,
+                primary,
+                &dark_drive,
+                by_pull,
+                killed_at,
+                killed_at - 5,
+            );
+        }));
+        assert!(
+            cut.is_err(),
+            "{case}: a request followed the engine's record"
+        );
+    }
+    let after_cut = c.store.load_last(&id).unwrap().expect("recorded");
+    assert_eq!(after_cut.revision, revision, "{case}");
+    assert_eq!(
+        entry_main(
+            &clouds.dropbox,
+            &id,
+            &history(&session(&clouds.dropbox, &c, killed_at), &id)
+                .unwrap()
+                .current
+                .unwrap()
+        ),
+        uploaded.files[&main_file()],
+        "{case}: the console's save was uploaded before the cut"
+    );
+
+    // What the app does before it compares titles after a restart: nothing is put back.
+    assert!(
+        finish_interrupted_syncs(&c.store).unwrap().is_empty(),
+        "{case}"
+    );
+    assert_eq!(
+        c.store.load_last(&id).unwrap(),
+        Some(after_cut),
+        "{case}: the record of the console's own upload is kept"
+    );
+    assert_eq!(
+        c.store.mirror_pending().unwrap().contains(&id),
+        mirrored,
+        "{case}: the second cloud may be behind, so the title is pending"
+    );
+
+    // The player plays on. The app dates the new save to its last sight of the old one, which is
+    // the time of the sync that was cut short.
+    let newest = uploaded.played(2);
+    play(&mut c, &newest);
+    let report = sync(
+        &c,
+        &newest,
+        &clouds.dropbox,
+        &clouds.drive,
+        false,
+        T0 + 100,
+        killed_at,
+    )
+    .unwrap();
+    assert_eq!(report.sync.action, Action::Pushed, "{case}");
+    assert_eq!(report.sync.backup, None, "{case}");
+    assert_eq!(
+        c.save.files(),
+        newest.archive(Archive::SaveData),
+        "{case}: the console keeps its newest play"
+    );
+    assert!(c.store.mirror_pending().unwrap().is_empty(), "{case}");
+    let mut checked = vec![&clouds.dropbox as &dyn Remote];
+    if mirrored {
+        checked.push(&clouds.drive);
+    }
+    for cloud in checked {
+        let current = history(&session(cloud, &c, T0 + 110), &id)
+            .unwrap()
+            .current
+            .unwrap();
+        assert_eq!(
+            entry_main(cloud, &id, &current),
+            newest.files[&main_file()],
+            "{case}"
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_push_cut_short_after_its_upload_was_recorded_stays_recorded_on_one_cloud() {
+    a_sync_cut_short_after_its_upload_was_recorded_stays_recorded(false, true, false);
+    a_sync_cut_short_after_its_upload_was_recorded_stays_recorded(false, false, false);
+}
+
+#[test]
+fn a_push_cut_short_after_its_upload_was_recorded_stays_recorded_on_two_clouds() {
+    a_sync_cut_short_after_its_upload_was_recorded_stays_recorded(true, true, false);
+    a_sync_cut_short_after_its_upload_was_recorded_stays_recorded(true, false, false);
+}
+
+#[test]
+fn a_pull_cut_short_after_its_upload_was_recorded_stays_recorded_on_one_cloud() {
+    a_sync_cut_short_after_its_upload_was_recorded_stays_recorded(false, false, true);
+}
+
+#[test]
+fn a_pull_cut_short_after_its_upload_was_recorded_stays_recorded_on_two_clouds() {
+    a_sync_cut_short_after_its_upload_was_recorded_stays_recorded(true, false, true);
 }

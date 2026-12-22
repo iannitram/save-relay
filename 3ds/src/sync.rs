@@ -22,6 +22,7 @@ use save_relay::mirror::run::{pull_mirrored, push_mirrored, retry_pending, Ctx, 
 use save_relay::mirror::Which;
 use save_relay::presence::{self, Hold, Mark};
 use save_relay::remote::{Precondition, Remote};
+use save_relay::scan::{scan, SaveSet};
 use save_relay::service::Service;
 use save_relay::stamp;
 use save_relay::sync::{pull, push, Game, Resolve, Session, SAFETY_KEEP};
@@ -661,7 +662,7 @@ pub fn pull_title(
     let _guard = fresh_staging(staging)?;
     let unstaged = stage_for_pull(title, staging, saved_at)?;
     let game = title_game(title, staging);
-    let local_snap = LocalSyncSnapshot::capture(store, &game.manifest.id, true)?;
+    let local_snap = LocalSyncSnapshot::capture(store, &game, true, false)?;
     let result = (|| {
         let mut report = pull(s, &game, store, None, anyway)?;
         if report.sync.action == Action::Conflict {
@@ -718,7 +719,7 @@ pub fn push_title(
     let _guard = fresh_staging(staging)?;
     stage_archives(title, staging, saved_at)?;
     let game = title_game(title, staging);
-    let local_snap = LocalSyncSnapshot::capture(store, &game.manifest.id, false)?;
+    let local_snap = LocalSyncSnapshot::capture(store, &game, false, false)?;
     let result = (|| {
         let mut report = push(s, &game, store, None)?;
         if report.sync.action == Action::Conflict {
@@ -762,7 +763,7 @@ pub fn pull_title_mirrored(
     let _scratch_guard = fresh_staging(&mirror_scratch)?;
     let unstaged = stage_for_pull(title, staging, saved_at)?;
     let game = title_game(title, staging);
-    let local_snap = LocalSyncSnapshot::capture(store, &game.manifest.id, true)?;
+    let local_snap = LocalSyncSnapshot::capture(store, &game, true, true)?;
     let ctx = Ctx {
         layout,
         device,
@@ -837,7 +838,7 @@ pub fn push_title_mirrored(
         store,
         scratch: &mirror_scratch,
     };
-    let local_snap = LocalSyncSnapshot::capture(store, &game.manifest.id, false)?;
+    let local_snap = LocalSyncSnapshot::capture(store, &game, false, true)?;
     let result = (|| {
         let mut out = push_mirrored(p, &ctx, None)?;
         if out.report.sync.action == Action::Conflict {
@@ -1003,14 +1004,38 @@ const UNFINISHED_DIR: &str = "3ds-sync-unfinished";
 /// Schema format version of a file in [`UNFINISHED_DIR`].
 const UNFINISHED_FORMAT: u32 = 1;
 
-/// The local sync records of one title as they were before a sync began, kept on the card until
-/// that sync is done.
+/// The local sync records of one title as they were before a sync began, and the save the console
+/// held then, kept on the card until that sync is done.
 #[derive(Serialize, Deserialize)]
 struct Unfinished {
     format: u32,
     last: Option<Vec<u8>>,
     session: Option<Vec<u8>>,
     push_waiting: Option<Vec<u8>>,
+    /// The console's save as it was staged for the engine. Empty when nothing was staged, and in
+    /// a file that does not carry it: such a sync is always undone.
+    #[serde(default)]
+    console: SaveSet,
+    /// The sync ran on two clouds, so one of them may hold less than the other.
+    #[serde(default)]
+    two_clouds: bool,
+}
+
+impl Unfinished {
+    /// True when the last-synced record now on the card describes the save the console held
+    /// when the sync began: the engine recorded an upload of the console's own save, or a pull
+    /// of that same content, so the archives hold what the record says whether or not anything
+    /// was written back. A record that is missing, unreadable or of other content is one whose
+    /// save may never have reached the archives.
+    fn recorded_the_consoles_save(&self, store: &LocalStore, game_id: &str) -> bool {
+        if self.console.is_empty() {
+            return false;
+        }
+        match store.load_last(game_id) {
+            Ok(Some(last)) => last.save_set().same_content(&self.console),
+            _ => false,
+        }
+    }
 }
 
 /// The three per-title record files an [`Unfinished`] holds, in its field order.
@@ -1027,12 +1052,22 @@ fn unfinished_path(store: &LocalStore, game_id: &str) -> PathBuf {
         .join(format!("{game_id}.json"))
 }
 
-/// Puts back the local sync records of every title whose pull or push began and never finished
-/// (the console lost power, or the app was closed, between the engine's record and the archives'
-/// commit), so the next sync compares the console's save with the record from before that sync and
-/// meets the same conflict again, instead of taking a save that was never written back for a
-/// synced one. Returns the game ids put back. [`pull_title`], [`push_title`] and their mirrored
-/// forms call it first; the app also calls it before it compares titles.
+/// Settles every title whose pull or push began and never finished (the console lost power, or
+/// the app was closed, part way). Two cases are told apart by the last-synced record the sync
+/// left:
+///
+/// - It describes the save the console held when the sync began (the engine recorded an upload
+///   of the console's own save, and the app stopped during a later request or while the second
+///   cloud was brought level). The record is right, so the records stay as they are; play since
+///   then is a plain push. After a sync on two clouds the title is also recorded as pending,
+///   because the upload may have reached one cloud only.
+/// - Anything else (the service's copy was recorded and may never have been written into the
+///   archives). The records from before that sync are put back, so the next sync compares the
+///   console's save with them and meets the same conflict again, instead of taking a save that
+///   was never written back for a synced one.
+///
+/// Returns the game ids whose records were put back. [`pull_title`], [`push_title`] and their
+/// mirrored forms call it first; the app also calls it before it compares titles.
 pub fn finish_interrupted_syncs(store: &LocalStore) -> save_relay::Result<Vec<String>> {
     let dir = store.dirs().data.join(UNFINISHED_DIR);
     let entries = match fs::read_dir(&dir) {
@@ -1056,6 +1091,14 @@ pub fn finish_interrupted_syncs(store: &LocalStore) -> save_relay::Result<Vec<St
         });
         // A file that is not a whole record (a leftover temporary file) restores nothing.
         if let (Some(game_id), Some(unfinished)) = (game_id, unfinished) {
+            if unfinished.recorded_the_consoles_save(store, game_id) {
+                // The upload may have reached one cloud only: have the other one caught up.
+                if unfinished.two_clouds {
+                    store.mark_mirror_pending(game_id)?;
+                }
+                fs::remove_file(&path).map_err(|e| Error::Io(e.to_string()))?;
+                continue;
+            }
             let contents = [unfinished.last, unfinished.session, unfinished.push_waiting];
             for (record, content) in title_record_paths(store, game_id).iter().zip(&contents) {
                 put_back(record, content.as_deref())?;
@@ -1085,8 +1128,9 @@ fn put_back(path: &Path, content: Option<&[u8]>) -> save_relay::Result<()> {
 
 /// Snapshot of the local sync records `pull` and `push` update, so an archive failure after the
 /// engine staged its download leaves them unchanged for the next attempt. The per-title records
-/// are also kept on the card ([`UNFINISHED_DIR`]) until [`LocalSyncSnapshot::done`], so a sync cut
-/// short by a power loss is undone by [`finish_interrupted_syncs`].
+/// are also kept on the card ([`UNFINISHED_DIR`]), with the staged console save's file hashes,
+/// until [`LocalSyncSnapshot::done`], so a sync cut short by a power loss is settled by
+/// [`finish_interrupted_syncs`].
 struct LocalSyncSnapshot {
     files: Vec<(PathBuf, Option<Vec<u8>>)>,
     had_session: bool,
@@ -1094,19 +1138,29 @@ struct LocalSyncSnapshot {
 }
 
 impl LocalSyncSnapshot {
+    /// Call it after the console's save is staged in `game.saves_dir` and before the engine
+    /// runs, which may replace the staged files with a download.
     /// A push passes `with_mirror_pending: false`: what it sent before the write-back failed
     /// stays on the clouds, so a second cloud recorded as behind still is.
     fn capture(
         store: &LocalStore,
-        game_id: &str,
+        game: &Game,
         with_mirror_pending: bool,
+        two_clouds: bool,
     ) -> save_relay::Result<Self> {
+        let game_id = game.manifest.id.as_str();
         let [last_path, session_path, push_waiting_path] = title_record_paths(store, game_id);
         let record = Unfinished {
             format: UNFINISHED_FORMAT,
             last: read_optional_bytes(&last_path)?,
             session: read_optional_bytes(&session_path)?,
             push_waiting: read_optional_bytes(&push_waiting_path)?,
+            console: scan(
+                &game.saves_dir,
+                &game.manifest.include,
+                &game.manifest.exclude,
+            )?,
+            two_clouds,
         };
         let unfinished = unfinished_path(store, game_id);
         write_unfinished(&unfinished, &record)?;
