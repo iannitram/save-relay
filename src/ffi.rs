@@ -124,7 +124,8 @@ struct Host {
     /// The build's app registrations; tests may pass their own.
     clients: ClientSet,
     /// Per-game play session state for `save_relay_session_*` (#514).
-    sessions: Mutex<BTreeMap<String, Arc<GameSession>>>,
+    /// Shared with the host a later `save_relay_init` for the same folders installs (#866).
+    sessions: Arc<Mutex<BTreeMap<String, Arc<GameSession>>>>,
 }
 
 /// A platform browser sign-in (`save_relay_sign_in_start`) waiting for the app's redirect.
@@ -447,12 +448,14 @@ fn build_host(
         remote,
         transport,
         clients,
-        sessions: Mutex::new(BTreeMap::new()),
+        sessions: Arc::default(),
     })
 }
 
-/// Make `host` the process-wide one, for every thread.
-fn install(host: Host) -> Result<Arc<Host>> {
+/// Make `host` the process-wide one, for every thread. With `keep_sessions`, a game that runs
+/// under the replaced host keeps its play session when both hosts use the same folders, so its
+/// final push still runs and clears the mark (#866).
+fn install(mut host: Host, keep_sessions: bool) -> Result<Arc<Host>> {
     // The run slot is taken first (the order `claim_download` uses), so a download that holds
     // the old host can never overlap a replacement: its callbacks stay valid until it returns.
     let slot = lock(&DOWNLOAD);
@@ -463,8 +466,15 @@ fn install(host: Host) -> Result<Arc<Host>> {
                 .into(),
         ));
     }
+    let mut current = lock(&HOST);
+    if let Some(replaced) = current.as_ref().filter(|_| keep_sessions) {
+        if AppDirs::from_vars(&replaced.vars) == AppDirs::from_vars(&host.vars) {
+            host.sessions = replaced.sessions.clone();
+        }
+    }
     let installed = Arc::new(host);
-    *lock(&HOST) = Some(installed.clone());
+    *current = Some(installed.clone());
+    drop(current);
     drop(slot);
     Ok(installed)
 }
@@ -474,7 +484,8 @@ fn init_answer() -> String {
 }
 
 /// Tell the library what the app supplies. Call once before any other function; a second call
-/// replaces the first, on every thread. Returns an envelope (`command` "init", empty `data`).
+/// replaces the first, on every thread; a game that is running keeps its play session when the
+/// folders are the same. Returns an envelope (`command` "init", empty `data`).
 ///
 /// # Safety
 /// `host` must point to a valid `SaveRelayHost` whose text pointers are NUL-terminated.
@@ -484,7 +495,7 @@ pub unsafe extern "C" fn save_relay_init(host: *const SaveRelayHost) -> *mut c_c
         let native = host
             .as_ref()
             .ok_or_else(|| Error::Usage("host is null".into()))?;
-        install(build_host(native, None, None, ClientSet::shipped())?)?;
+        install(build_host(native, None, None, ClientSet::shipped())?, true)?;
         THREAD_HOST.with(|slot| *slot.borrow_mut() = None);
         Ok(init_answer())
     })
@@ -516,7 +527,8 @@ pub unsafe fn init_with_net(
     transport: Option<Arc<dyn Transport + Send + Sync>>,
     clients: ClientSet,
 ) -> String {
-    match build_host(host, remote, transport, clients).and_then(install) {
+    // Many tests run in one process: each starts with no play session of its own or another's.
+    match build_host(host, remote, transport, clients).and_then(|host| install(host, false)) {
         Ok(installed) => {
             THREAD_HOST.with(|slot| *slot.borrow_mut() = Some(installed));
             init_answer()
@@ -3768,7 +3780,7 @@ mod range_sink_tests {
             remote: None,
             transport: None,
             clients: ClientSet::shipped(),
-            sessions: Mutex::new(BTreeMap::new()),
+            sessions: Arc::default(),
         });
         crate::webdav::WebDav::new(
             "https://cloud.example.test/remote.php/dav/files/player",

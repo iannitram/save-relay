@@ -24,6 +24,7 @@ use crate::mirror::run;
 use crate::service::{self, Service};
 use crate::stamp::Clock;
 use crate::sync::{self, Game, Resolve};
+use std::cell::Cell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -743,6 +744,8 @@ impl Controller<'_> {
             device: config.device.clone(),
             now,
         };
+        // Set once a pull synced, so marked the game, whatever storing a rotated token then answers.
+        let marked = Cell::new(false);
         let result = service::storing_rotation(opened.tokens.as_ref(), config, self.creds, || {
             if let Some((mirror_cfg, sec_opened)) = mirror {
                 let mirror_as_config = Config {
@@ -789,7 +792,9 @@ impl Controller<'_> {
                             store: self.store,
                             scratch: &scratch,
                         };
-                        run::pull_mirrored(&pair, &ctx, *resolve, *anyway).map(|m| m.report)
+                        let report = run::pull_mirrored(&pair, &ctx, *resolve, *anyway)?.report;
+                        marked.set(sync::synced(report.sync.action));
+                        Ok(report)
                     },
                 );
             }
@@ -802,11 +807,27 @@ impl Controller<'_> {
             }
             // After Play anyway a conflict can still come: its answer goes with `anyway`.
             let report = sync::pull(&session, self.game, self.store, *resolve, *anyway)?;
+            marked.set(sync::synced(report.sync.action));
             if mirror_unauthenticated && report.sync.action != api::Action::Offline {
                 let _ = self.store.mark_mirror_pending(&self.game.manifest.id);
             }
             Ok(report)
         });
+        if result.is_err() && marked.get() {
+            // The pull marked the game as open, but it does not start: a rotated token could not
+            // be stored. The mark must not outlast a launch that ends on the next screen (#865);
+            // a retry pulls and marks again.
+            let secondary = mirror.map(|(_, sec_opened)| sync::Session {
+                remote: sec_opened.remote.as_ref(),
+                layout: layout.clone(),
+                device: config.device.clone(),
+                now,
+            });
+            let clouds: Vec<&sync::Session> = std::iter::once(&session)
+                .chain(secondary.as_ref())
+                .collect();
+            sync::undo_launch(&clouds, &self.game.manifest.id, self.store);
+        }
         *resolve = None;
         match decide(&result) {
             Action::Play => {

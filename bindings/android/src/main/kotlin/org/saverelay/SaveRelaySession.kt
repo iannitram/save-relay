@@ -5,6 +5,7 @@
 package org.saverelay
 
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -169,12 +170,24 @@ class SaveRelaySession : AutoCloseable {
      * A session destroyed while a sync ran with no prompt up has nothing to interrupt: the sync
      * finishes, then this method runs [afterGame] itself, because [onDestroy]'s final push came too
      * early to clear the open-elsewhere mark, and answers `"cancelled"`.
+     *
+     * One launch per [savesDir] at a time, over all sessions of the process: a second session of
+     * the same game waits here until the first one's launch, that final push included, has ended.
      */
-    fun beforeGame(): String {
+    fun beforeGame(): String =
+        synchronized(launchLocks.getOrPut(savesDir) { Any() }) { launchUnderLock() }
+
+    /**
+     * [beforeGame] for the holder of this [savesDir]'s launch lock. The library keeps one play
+     * session per game, not per [SaveRelaySession]: without the lock the final push here would end
+     * the play session of a newer launch. [onDestroy] never takes it, so the main thread does not
+     * wait for a launch.
+     */
+    private fun launchUnderLock(): String {
         if (destroyed) return DESTROYED_ENVELOPE
         val envelope = backend.beforeGame(manifestJson, savesDir, askBridge)
         if (!destroyed) return envelope
-        // Only for a play session this call started: a newer session of the same game may be open.
+        // Only for a play session this call started.
         if (envelope.contains("\"ok\":true")) {
             afterGame(0)
         }
@@ -496,6 +509,9 @@ class SaveRelaySession : AutoCloseable {
         private const val DESTROYED_ENVELOPE =
             "{\"ok\":false,\"command\":\"session-before-game\"," +
                 "\"error\":{\"code\":\"cancelled\",\"message\":\"the session was destroyed\"}}"
+
+        /** One lock per saves folder (one per game, so never many), held for a whole launch. */
+        private val launchLocks = ConcurrentHashMap<String, Any>()
 
         private const val HEX = "0123456789abcdef"
 

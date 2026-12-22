@@ -196,6 +196,58 @@ private fun testDestroyDuringASyncRunsTheFinalPushAfterIt() {
     check(backend.calls.size == 3) { "destroyed session synced: ${backend.calls}" }
 }
 
+/** Start [SaveRelaySession.beforeGame] and wait until it queues behind another launch of the game. */
+private fun launchBehindAnother(session: SaveRelaySession, result: AtomicReference<String>): Thread {
+    val worker = Thread { result.set(session.beforeGame()) }
+    worker.start()
+    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(SESSION_WAIT_SECONDS)
+    while (worker.state != Thread.State.BLOCKED) {
+        check(System.nanoTime() < deadline) { "the launch did not wait: ${worker.state}" }
+        Thread.sleep(1)
+    }
+    return worker
+}
+
+private fun testANewerLaunchStartsOnlyAfterTheDestroyedOnesFinalPush() {
+    val entered = CountDownLatch(1)
+    val gate = CountDownLatch(1)
+    val backend = FakeSessionBackend()
+    val synced = backend.onBeforeGame
+    backend.onBeforeGame = { bridge ->
+        entered.countDown()
+        check(gate.await(SESSION_WAIT_SECONDS, TimeUnit.SECONDS))
+        synced(bridge)
+    }
+    val first = SaveRelaySession(TEST_MANIFEST, TEST_SAVES, backend)
+    val closed = SaveRelaySession(TEST_MANIFEST, TEST_SAVES, backend)
+    val newer = SaveRelaySession(TEST_MANIFEST, TEST_SAVES, backend)
+    val firstResult = AtomicReference<String>()
+    val closedResult = AtomicReference<String>()
+    val newerResult = AtomicReference<String>()
+
+    val firstWorker = Thread { firstResult.set(first.beforeGame()) }
+    firstWorker.start()
+    check(entered.await(SESSION_WAIT_SECONDS, TimeUnit.SECONDS)) { "beforeGame did not start" }
+    val waiting = listOf(launchBehindAnother(closed, closedResult), launchBehindAnother(newer, newerResult))
+    first.onDestroy()
+    closed.onDestroy()
+    gate.countDown()
+    for (worker in waiting + firstWorker) {
+        worker.join(TimeUnit.SECONDS.toMillis(SESSION_WAIT_SECONDS))
+        check(!worker.isAlive) { "beforeGame did not end" }
+    }
+
+    // Both onDestroy calls, then the first launch's own final push, then the newer launch. The one
+    // destroyed while it waited never reached the library.
+    check(
+        backend.calls ==
+            listOf("beforeGame", "afterGame:3000", "afterGame:3000", "afterGame:0", "beforeGame"),
+    ) { "unexpected call order: ${backend.calls}" }
+    check(firstResult.get().contains(""""code":"cancelled"""")) { "bad result: ${firstResult.get()}" }
+    check(closedResult.get().contains(""""code":"cancelled"""")) { "bad result: ${closedResult.get()}" }
+    check(newerResult.get().contains(""""start":"synced"""")) { "bad result: ${newerResult.get()}" }
+}
+
 private fun testOnPauseAndOnResumeReturnAtOnceAndPreserveOrder() {
     val backend = FakeSessionBackend()
     val entered = CountDownLatch(1)
@@ -232,6 +284,7 @@ fun main() {
     testWorkerBlockingQueueAndUtf8EmojiPrompt()
     testCancelPromptAndDestroyUnblockWorkerAndDefaultTimeout()
     testDestroyDuringASyncRunsTheFinalPushAfterIt()
+    testANewerLaunchStartsOnlyAfterTheDestroyedOnesFinalPush()
     testOnPauseAndOnResumeReturnAtOnceAndPreserveOrder()
     println("ok")
 }

@@ -5,6 +5,10 @@
 use save_relay::ffi::*;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+/// Both tests install the process-wide host.
+static SERIAL: Mutex<()> = Mutex::new(());
 
 unsafe extern "C" fn cred_get(
     _: *mut c_void,
@@ -14,6 +18,15 @@ unsafe extern "C" fn cred_get(
     _: *mut usize,
 ) -> c_int {
     1
+}
+
+extern "C" {
+    fn strdup(text: *const c_char) -> *mut c_char;
+}
+
+/// The player closes the first-start sign-in: the game starts with sync off.
+unsafe extern "C" fn ask_cancel(_: *mut c_void, _: *const c_char) -> *mut c_char {
+    strdup(c"{\"answer\":\"cancel\"}".as_ptr())
 }
 
 unsafe extern "C" fn cred_set(_: *mut c_void, _: *const c_char, _: *const c_char) -> c_int {
@@ -77,6 +90,9 @@ fn reach_for_the_server() {
 
 #[test]
 fn a_thread_that_called_init_uses_the_host_another_thread_installed_later() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     static FIRST: AtomicUsize = AtomicUsize::new(0);
     static SECOND: AtomicUsize = AtomicUsize::new(0);
     let root = std::env::temp_dir().join(format!("sr-ffi-reinit-{}", std::process::id()));
@@ -100,4 +116,63 @@ fn a_thread_that_called_init_uses_the_host_another_thread_installed_later() {
         "the replaced host was called"
     );
     assert!(SECOND.load(Ordering::SeqCst) > 0);
+}
+
+/// A second init while a game runs must not lose its play session: the final push at quit would
+/// answer "not_booted" and leave the mark up.
+#[test]
+fn a_running_game_keeps_its_play_session_when_init_is_called_again() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    static REQUESTS: AtomicUsize = AtomicUsize::new(0);
+    let root = std::env::temp_dir().join(format!("sr-ffi-reinit-play-{}", std::process::id()));
+    let folder = |name: &str| {
+        let path = root.join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        CString::new(path.to_str().unwrap()).unwrap()
+    };
+    let (app, other, saves) = (folder("app"), folder("other"), folder("saves"));
+    let manifest = c"{\"format\":1,\"id\":\"reinit-game\",\"name\":\"Reinit\",\"saves\":{},\"saves_from\":\"launcher\",\"include\":[\"*.sav\"]}";
+    let booted = || {
+        let status =
+            envelope(unsafe { save_relay_session_status(manifest.as_ptr(), saves.as_ptr()) });
+        status["data"]["booted"].as_bool().unwrap()
+    };
+
+    init(&app, &REQUESTS);
+    let started = envelope(unsafe {
+        save_relay_session_before_game(
+            manifest.as_ptr(),
+            saves.as_ptr(),
+            Some(ask_cancel),
+            std::ptr::null_mut(),
+        )
+    });
+    assert_eq!(started["data"]["start"], "sync_off", "{started}");
+
+    // Other folders are another setup: the game did not start there.
+    init(&other, &REQUESTS);
+    assert!(!booted());
+
+    init(&app, &REQUESTS);
+    assert!(!booted(), "forgotten with the folders");
+    let started = envelope(unsafe {
+        save_relay_session_before_game(
+            manifest.as_ptr(),
+            saves.as_ptr(),
+            Some(ask_cancel),
+            std::ptr::null_mut(),
+        )
+    });
+    assert_eq!(started["ok"], true, "{started}");
+    std::thread::scope(|scope| {
+        scope.spawn(|| init(&app, &REQUESTS));
+    });
+    assert!(booted());
+    let ended =
+        envelope(unsafe { save_relay_session_after_game(manifest.as_ptr(), saves.as_ptr(), 0) });
+    assert_eq!(ended["data"]["state"], "sync_off", "{ended}");
+    assert!(!booted());
+    let _ = std::fs::remove_dir_all(&root);
 }

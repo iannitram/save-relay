@@ -93,7 +93,8 @@ int save_relay_http_respond(SaveRelayHttpSink *sink, uint16_t status, const char
 
 /* Tell the library what the app supplies. A second call replaces the first, on every
  * thread, except while a game-file download runs: then it answers error code "busy" and keeps the
- * first. */
+ * first. A game that is running keeps its play session (save_relay_session_*) when `data` and
+ * `config` are the same folders; with other folders the play sessions are forgotten. */
 char *save_relay_init(const SaveRelayHost *host);
 
 /* GAME IDS AND SLOTS. A manifest's `id` is 1-64 characters of a-z, 0-9 or '-', starting with
@@ -280,6 +281,9 @@ char *save_relay_mirror_sign_in_finish(const char *redirect_url);
  * answer ok after the app has closed: the host then does not start the game and calls
  * save_relay_session_after_game once save_relay_session_before_game has returned, which clears
  * the open-elsewhere mark and the play session (called before that, it answers "not_booted").
+ * Play sessions are kept per game, so the host must not call save_relay_session_before_game for
+ * that game again until this save_relay_session_after_game has returned: it would end the newer
+ * launch's play session.
  * NULL means "the screen cannot be shown right now", never a choice: the library asks again,
  * waiting longer each time (held and blocked first check the server again), and ten NULL replies
  * in a row (a little over four seconds of waiting) end the call as "quit" does. Any reply that is

@@ -4,10 +4,12 @@
 use save_relay::api::{self, Held, Side, SyncData, SyncReport};
 use save_relay::card::Card;
 use save_relay::creds::{self, CredentialStore, MemoryStore, Secret};
+use save_relay::http::{Request, Response, Transport};
 use save_relay::layout::Layout;
 use save_relay::local::{Config, LocalStore, SessionSettings, FORMAT};
 use save_relay::lock;
 use save_relay::manifest::Manifest;
+use save_relay::oauth::{self, TokenSource};
 use save_relay::platform::AppDirs;
 use save_relay::remote::{MemoryRemote, Precondition, Remote, RemoteEntry};
 use save_relay::service::{self, Service};
@@ -2034,4 +2036,176 @@ fn a_final_push_meeting_busy_behind_a_running_checkpoint_stays_push_waiting_and_
     )
     .unwrap();
     assert_eq!(read_save(&other_game.saves_dir), "v3-final");
+}
+
+/// Hands out remotes whose services just rotated their refresh tokens, so every pull ends with a
+/// token to store.
+struct RotatingConnector {
+    primary: Arc<MemoryRemote>,
+    secondary: Arc<MemoryRemote>,
+    offline: AtomicBool,
+}
+
+struct RotatingTokens;
+
+impl Transport for RotatingTokens {
+    fn send(&self, _: &Request) -> Result<Response> {
+        Ok(Response::new(
+            200,
+            br#"{"access_token":"access","expires_in":3600,"refresh_token":"rotated"}"#.to_vec(),
+        ))
+    }
+}
+
+impl Connector for RotatingConnector {
+    fn open(&self, config: &Config, _: &dyn CredentialStore) -> Result<service::Opened> {
+        let (provider, inner) = match Service::from_server(&config.server)? {
+            Service::Dropbox => (&oauth::DROPBOX, self.primary.clone()),
+            _ => (&oauth::GOOGLE, self.secondary.clone()),
+        };
+        let client = save_relay::clients::Client {
+            id: "app",
+            secret: Some("public"),
+        };
+        let refresh = Secret::new("original");
+        let tokens = TokenSource::new(provider, client, refresh, Arc::new(RotatingTokens), || NOW);
+        // Outside `storing_rotation`: the rotated token waits until the pull is done.
+        tokens.bearer()?;
+        Ok(service::Opened {
+            remote: Box::new(TestRemote {
+                inner,
+                auth_error: self
+                    .offline
+                    .load(Ordering::SeqCst)
+                    .then(|| Error::Unreachable("no route".into())),
+                broken: Arc::new(AtomicBool::new(false)),
+                put_gate: None,
+            }),
+            tokens: Some(tokens),
+        })
+    }
+}
+
+/// A credential store that reads but refuses every write.
+struct LockedStore<'a>(&'a MemoryStore);
+
+impl CredentialStore for LockedStore<'_> {
+    fn get(&self, account: &str) -> Result<Option<Secret>> {
+        self.0.get(account)
+    }
+
+    fn set(&self, _: &str, _: &Secret) -> Result<()> {
+        Err(Error::Credentials("the store is locked".into()))
+    }
+
+    fn delete(&self, account: &str) -> Result<()> {
+        self.0.delete(account)
+    }
+
+    fn kind(&self) -> &'static str {
+        "locked"
+    }
+}
+
+/// The app closes on the first blocked screen; any other screen is a failure.
+struct ClosingPrompt {
+    seen: Mutex<Vec<Blocked>>,
+}
+
+impl Prompt for ClosingPrompt {
+    fn sign_in(&self, form: &SignInForm) -> SignInAnswer {
+        panic!("unexpected sign-in screen: {form:?}")
+    }
+
+    fn conflict(&self, conflict: &Conflict) -> Resolve {
+        panic!("unexpected conflict screen: {conflict:?}")
+    }
+
+    fn held(&self, device: &str, _: &str) -> HeldAnswer {
+        panic!("unexpected held screen: {device}")
+    }
+
+    fn blocked(&self, why: &Blocked) -> BlockedAnswer {
+        self.seen.lock().unwrap().push(why.clone());
+        BlockedAnswer::Retry
+    }
+
+    fn gone(&self) -> bool {
+        !self.seen.lock().unwrap().is_empty()
+    }
+}
+
+/// #865: a launch pull that synced has marked the game as open before the credential store
+/// refuses the rotated token. The launch then ends on the error screen, and no mark or play
+/// session start is left, on either cloud.
+#[test]
+fn a_launch_abandoned_after_its_token_was_not_stored_leaves_no_mark() {
+    for mirrored in [false, true] {
+        let fx = Fx::new("token-not-stored");
+        fx.set_up_with("dropbox", "player@example.org", "dbx-token");
+        if mirrored {
+            fx.store
+                .save_mirror(&save_relay::local::MirrorConfig {
+                    format: FORMAT,
+                    server: "gdrive".into(),
+                    user: "player@example.org".into(),
+                })
+                .unwrap();
+        }
+        write_save(&fx.game.saves_dir, "local");
+        let connector = RotatingConnector {
+            primary: fx.remote.clone(),
+            secondary: Arc::new(MemoryRemote::new()),
+            offline: AtomicBool::new(false),
+        };
+        let prompt = ClosingPrompt {
+            seen: Mutex::new(Vec::new()),
+        };
+        let launch = |creds: &dyn CredentialStore| {
+            Controller {
+                game: &fx.game,
+                store: &fx.store,
+                creds,
+                connector: &connector,
+                prompt: &prompt,
+                clock: || NOW,
+                log: Box::new(|_| {}),
+            }
+            .before_play()
+        };
+        let playing = Layout::new("save-relay").unwrap().playing_path(GAME_ID);
+        let marks = || {
+            (
+                fx.remote.read(&playing).is_some(),
+                connector.secondary.read(&playing).is_some(),
+            )
+        };
+
+        assert_eq!(launch(&LockedStore(&fx.creds)), Start::Abandoned);
+        let seen = std::mem::take(&mut *prompt.seen.lock().unwrap());
+        assert!(
+            matches!(&seen[..], [Blocked::Error(why)] if why.contains("the store is locked")),
+            "{seen:?}"
+        );
+        assert_eq!(fx.history().len(), 1, "the pull itself synced");
+        assert_eq!(marks(), (false, false), "mirrored: {mirrored}");
+        assert!(fx.store.load_session(GAME_ID).unwrap().is_none());
+
+        // The store takes the token: the same launch goes through and marks.
+        assert_eq!(launch(&fx.creds), Start::Synced);
+        assert_eq!(marks(), (true, mirrored));
+        assert!(fx.store.load_session(GAME_ID).unwrap().is_some());
+
+        // Offline, the same refusal follows a launch that synced nothing: what the last one left
+        // stays, because its saves may still be only here.
+        connector.offline.store(true, Ordering::SeqCst);
+        assert_eq!(launch(&LockedStore(&fx.creds)), Start::Abandoned);
+        let seen = std::mem::take(&mut *prompt.seen.lock().unwrap());
+        assert!(
+            matches!(&seen[..], [Blocked::Error(why)] if why.contains("the store is locked")),
+            "{seen:?}"
+        );
+        assert_eq!(marks(), (true, mirrored));
+        assert!(fx.store.load_session(GAME_ID).unwrap().is_some());
+    }
 }

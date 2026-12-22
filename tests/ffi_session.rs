@@ -1133,6 +1133,12 @@ fn after_game_once_before_game_returned_clears_a_launch_the_app_closed_on() {
     let status = phone.session_status();
     assert_eq!(status["data"]["booted"], false, "{status}");
     assert_eq!(status["data"]["push_waiting"], false, "{status}");
+
+    // Only now the player presses Play again: that launch has its own play session and mark.
+    assert_eq!(phone.before_game(&FakeAsk::new(vec![]))["ok"], true);
+    assert_eq!(phone.session_status()["data"]["pulled"], true);
+    let (up, _) = remote.inner.get(&mark).unwrap();
+    assert!(String::from_utf8(up).unwrap().contains("android-phone"));
 }
 
 #[test]
