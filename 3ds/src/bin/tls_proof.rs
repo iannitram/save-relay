@@ -14,7 +14,7 @@ mod horizon_app {
     use std::io::Write;
     use std::path::Path;
 
-    /// Initialize 3DS services (`Apt`, `Gfx`, `Hid`, `RomFS`, `Soc`), run the three live TLS proof
+    /// Initialize 3DS services (`Apt`, `Gfx`, `Hid`, `RomFS`, `Soc`), run the six live TLS proof
     /// checks, print the report on screen, save it to `sdmc:/save-relay-tls-proof.txt`, and wait
     /// for `START` to return to the Homebrew Launcher.
     pub fn run() {

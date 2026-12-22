@@ -255,7 +255,7 @@ Removed from the design, with what replaced each:
 
 **Stop and revise (unchanged in spirit).** Stop and bring the route back to the owner, weakening nothing, if the console cannot validate the bridge against the paired CA as the only root and refuse every other certificate, cannot negotiate an ECDHE suite with the bridge, cannot produce 128-bit random values of acceptable quality (`getrandom` building for the 3DS target is still unchecked, #341 peer search), works only with checks off or over plaintext, or cannot move 16 KiB bodies.
 
-**Why a bridge can pass where the direct proof failed.** The bridge controls both ends: its CA, its leaf's key type and its suites. If the direct proof fails on something Dropbox-specific (its certificate chain, its suites, the size of its handshake), the bridge avoids it. If the console's mbedTLS cannot complete any modern handshake at all, the bridge's TLS fails too; see "Open question for the owner" below.
+**Why a bridge can pass where the direct proof failed.** The bridge controls both ends: its CA, its leaf's key type and its suites. If the direct proof fails on something Dropbox-specific (its certificate chain, its suites, the size of its handshake), the bridge avoids it. If the console's mbedTLS cannot complete any modern handshake at all, the bridge's TLS fails too; by owner ruling 2026-12-10 the home-network hub does not carry the bridge either (see "Still open" below).
 
 ### 2. Pairing, identity, sessions
 
