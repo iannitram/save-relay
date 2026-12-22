@@ -8,6 +8,7 @@ pub mod tree;
 
 use crate::stamp;
 use crate::state::ServerState;
+use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
 /// Which of the two clouds.
@@ -50,7 +51,18 @@ pub fn compare(primary: &Side, secondary: &Side) -> Verdict {
         },
         (Some(p), Some(s)) => {
             if p.entry == s.entry {
-                return Verdict::InSync;
+                // Only a merge renumbers an entry: the lower cloud never got its state (#857).
+                return match p.revision.cmp(&s.revision) {
+                    Ordering::Equal => Verdict::InSync,
+                    Ordering::Greater => Verdict::FastForward {
+                        from: Which::Primary,
+                        to: Which::Secondary,
+                    },
+                    Ordering::Less => Verdict::FastForward {
+                        from: Which::Secondary,
+                        to: Which::Primary,
+                    },
+                };
             }
             if primary.entries.contains(&s.entry) && p.revision > s.revision {
                 return Verdict::FastForward {

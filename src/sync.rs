@@ -387,7 +387,8 @@ fn sync_unlocked(
                 data.action = Action::Adopted;
                 local
             };
-            record_sync(s, store, id, state.revision, &files, &game.saves_dir)?;
+            let at = (state.revision, state.entry.as_str());
+            record_sync(s, store, id, at, &files, &game.saves_dir)?;
             data.revision = Some(state.revision);
             let verb = if decision == Decision::Pull {
                 "Pulled"
@@ -443,7 +444,8 @@ fn sync_unlocked(
                 return Err(error);
             }
             server_entry = Some(entry.clone());
-            record_sync(s, store, id, revision, &local, &game.saves_dir)?;
+            let at = (revision, entry.as_str());
+            record_sync(s, store, id, at, &local, &game.saves_dir)?;
             prune_after_publish(s, id, data.backup.as_deref(), &entry, revision);
             data.action = Action::Pushed;
             data.revision = Some(revision);
@@ -1066,6 +1068,7 @@ fn server_view(state: Option<&ServerState>, reachable: bool) -> ServerView {
     match state {
         Some(state) => ServerView::At {
             revision: state.revision,
+            entry: state.entry.clone(),
             files: transfer::without_reserved(&state.save_set()),
         },
         None if reachable => ServerView::Empty,
@@ -1108,8 +1111,9 @@ fn fresh_entry(now: u64, device: &str, taken: &[String]) -> String {
 /// write that creates `rev/<revision>` may write `state.json`. A refused claim or write is
 /// `Error::Changed` (or Drive's confirmed missing-claim failure), and `entry` is removed: a
 /// rejected conditional write cannot have published it. Other failures may be ambiguous, so
-/// `entry` stays in history. A failed state write releases the claim only when the claim names
-/// `entry` (its own), on a best-effort basis; a claim another machine took is never touched. A
+/// `entry` stays in history. A failed state write releases the claim only when this write created
+/// it and it still names `entry`, on a best-effort basis; a claim another machine took is never
+/// touched. A
 /// crash, a dropped link or a failed cleanup can strand it: the same machine's next push releases
 /// its own stranded claim (`claim_revision`, #242 S1), and `repair` releases the rest safely
 /// (#159, ADR 0002). After a publish on WebDAV, an entry that `repair` set aside while this push
@@ -1141,8 +1145,9 @@ fn write_state(
 /// claims `rev/<revision>` naming `entry` when `remote.needs_rev_marker()` is true, puts `bytes`
 /// to `state.json` with `pre`, records `DriveClaimEvidence` on `Error::MissingDriveClaim`, removes
 /// `history/<entry>` on a confirmed refusal only when `drop_entry_on_refusal` is true (a fresh
-/// push/restore upload, never a copied or already-held mirror history entry), releases its own
-/// `rev/<revision>` claim when the state write fails, and moves back a set-aside entry on WebDAV.
+/// push/restore upload, never a copied or already-held mirror history entry), releases the
+/// `rev/<revision>` claim when the state write fails and this call created it (never a claim a
+/// reconcile found and went ahead under, #857), and moves back a set-aside entry on WebDAV.
 /// A put that fails with anything but a refusal is checked by reading `state.json` again: when
 /// it holds `bytes`, the write was made and the failure came after it, so this is a success and
 /// the claim stays (#860).
@@ -1160,14 +1165,17 @@ pub(crate) fn publish_state_bytes(
     drop_entry_on_refusal: bool,
 ) -> Result<()> {
     let name = revision.to_string();
-    if let Err(error) = claim_revision(remote, layout, own_device, id, &name, entry) {
-        if drop_entry_on_refusal
-            && matches!(error, Error::Changed | Error::MissingDriveClaim { .. })
-        {
-            let _ = remote.delete(&layout.entry_dir(id, entry));
+    let claimed = match claim_revision(remote, layout, own_device, id, &name, entry) {
+        Ok(claimed) => claimed,
+        Err(error) => {
+            if drop_entry_on_refusal
+                && matches!(error, Error::Changed | Error::MissingDriveClaim { .. })
+            {
+                let _ = remote.delete(&layout.entry_dir(id, entry));
+            }
+            return Err(error);
         }
-        return Err(error);
-    }
+    };
     let put = remote.put(&layout.state_path(id), bytes, pre);
     // A put can store the bytes and still answer with an error: the work a backend does after
     // the write (reading the etag or the metadata back) failed, or the answer was lost. A
@@ -1208,9 +1216,9 @@ pub(crate) fn publish_state_bytes(
         {
             let _ = remote.delete(&layout.entry_dir(id, entry));
         }
-        if remote.needs_rev_marker()
-            && claim_body(remote, layout, id, &name).as_deref() == Some(entry)
-        {
+        // Only a claim this call created is released. A reconcile that went ahead under a claim
+        // it found leaves it: another reconcile may hold it, and its revision may be published.
+        if claimed && claim_body(remote, layout, id, &name).as_deref() == Some(entry) {
             let _ = remote.delete(&layout.rev_path(id, &name));
         }
         return Err(error);
@@ -1268,6 +1276,11 @@ fn restore_set_aside_entry(
 /// unless the refusing claim names this machine's own device: a push that lost its link after
 /// its claim left that claim behind, and no one else can release it, so this machine releases it
 /// and claims again (#242 S1). Another machine's claim is never released here (`repair` does that).
+/// A mirror reconcile (no `own_device`) goes ahead under a claim that already names `entry`.
+///
+/// `true` when this call created the claim. `false` when there is none to release: the backend
+/// needs no claim, or the reconcile went ahead under a claim it found, which may be another
+/// reconcile's and is not this call's to delete (#857).
 fn claim_revision(
     remote: &dyn Remote,
     layout: &Layout,
@@ -1275,13 +1288,21 @@ fn claim_revision(
     id: &str,
     name: &str,
     entry: &str,
-) -> Result<()> {
+) -> Result<bool> {
     if !remote.needs_rev_marker() {
-        return Ok(());
+        return Ok(false);
     }
     ensure_dir(remote, &layout.rev_dir(id))?;
     let path = layout.rev_path(id, name);
     match remote.put(&path, entry.as_bytes(), &Precondition::Absent) {
+        // A mirror merge or fast-forward (no device of its own) that lost its link left this
+        // claim: the same revision naming the same entry is the same publication (#857).
+        Err(Error::Changed)
+            if own_device.is_none()
+                && claim_body(remote, layout, id, name).as_deref() == Some(entry) =>
+        {
+            Ok(false)
+        }
         Err(Error::Changed)
             if own_device
                 .is_some_and(|device| own_stranded_claim(remote, layout, device, id, name)) =>
@@ -1289,9 +1310,9 @@ fn claim_revision(
             remote.delete(&path)?;
             remote
                 .put(&path, entry.as_bytes(), &Precondition::Absent)
-                .map(|_| ())
+                .map(|_| true)
         }
-        result => result.map(|_| ()),
+        result => result.map(|_| true),
     }
 }
 
@@ -1415,7 +1436,7 @@ fn record_sync(
     s: &Session,
     store: &LocalStore,
     game: &str,
-    revision: u64,
+    (revision, entry): (u64, &str),
     files: &SaveSet,
     saves_dir: &Path,
 ) -> Result<()> {
@@ -1425,6 +1446,7 @@ fn record_sync(
         revision,
         time: stamp::rfc3339(s.now),
         saves_folder: Some(canonical_saves_folder(saves_dir)),
+        entry: Some(entry.into()),
         files: files.files.clone(),
     })
 }
@@ -1587,7 +1609,9 @@ pub fn history(s: &Session, game: &str) -> Result<HistoryData> {
 /// `state.json`. Its named history entry is either incomplete or missing, and then the claim is
 /// released; or it is complete, and then the entry is moved to `set-aside/rev<n+1>-<entry>` (kept
 /// for recovery by hand, never deleted) before the claim is released. Claims above `n+1` and
-/// claims whose body is not an entry name are kept. `state.json` is checked before each change
+/// claims whose body is not an entry name are kept. A claim naming the entry `state.json` names
+/// (a two-cloud merge left it) is released whatever its number, and that entry is never moved.
+/// `state.json` is checked before each change
 /// and again after a move, so a publication that races with repair is never overwritten.
 pub fn repair(s: &Session, game: &str, release: bool) -> Result<RepairData> {
     repair_inner(s, game, release, None)
@@ -1666,10 +1690,18 @@ fn repair_inner(
             .ok()
             .and_then(|(bytes, _)| String::from_utf8(bytes).ok())
             .filter(|name| parse_entry_name(name).is_some());
-        let complete = entry
-            .as_deref()
-            .is_some_and(|name| complete_entry(s, game, name));
-        let mut status = if number != revision.saturating_add(1) {
+        // A two-cloud merge claims a new revision for an entry that already exists, so a claim
+        // can name the current one (#856): only the claim goes, at whatever number.
+        let current = state
+            .as_ref()
+            .is_some_and(|state| entry.as_deref() == Some(state.entry.as_str()));
+        let complete = !current
+            && entry
+                .as_deref()
+                .is_some_and(|name| complete_entry(s, game, name));
+        let mut status = if current {
+            "releasable"
+        } else if number != revision.saturating_add(1) {
             "kept_later"
         } else if entry.is_none() {
             "unreadable"
@@ -1943,7 +1975,8 @@ pub(crate) fn restore_unlocked(
     counts.downloaded = downloaded.downloaded;
     counts.deleted = downloaded.deleted;
     notes.extend(leftovers);
-    record_sync(s, store, id, revision, &wanted, &game.saves_dir)?;
+    let at = (revision, new_entry.as_str());
+    record_sync(s, store, id, at, &wanted, &game.saves_dir)?;
     prune_after_publish(s, id, backup.as_deref(), &new_entry, revision);
     let mut message = format!("Restored {entry} as revision {revision}.");
     for note in &notes {

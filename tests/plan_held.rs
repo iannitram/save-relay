@@ -32,6 +32,7 @@ fn last(revision: u64, hash: char) -> Option<LastSynced> {
         revision,
         time,
         saves_folder: None,
+        entry: None,
         files,
     })
 }
@@ -39,6 +40,7 @@ fn last(revision: u64, hash: char) -> Option<LastSynced> {
 fn at(revision: u64, hash: char) -> ServerView {
     ServerView::At {
         revision,
+        entry: format!("entry-{revision}"),
         files: set(hash),
     }
 }

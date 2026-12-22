@@ -5,7 +5,9 @@ mod mirror_machine;
 use mirror_machine::{history_of, layout, state_of, Machine, GAME};
 use save_relay::api::Action;
 use save_relay::layout::Layout;
-use save_relay::mirror::run::{pull_mirrored, push_mirrored, retry_pending, Ctx, Pair};
+use save_relay::mirror::run::{
+    pull_mirrored, push_mirrored, retry_each_pending, retry_pending, Ctx, Pair,
+};
 use save_relay::mirror::Which::{Primary, Secondary};
 use save_relay::remote::{MemoryRemote, Remote};
 use std::path::{Path, PathBuf};
@@ -85,8 +87,9 @@ fn a_secondary_that_is_down_is_remembered_and_caught_up_later() {
     assert_eq!(out.report.sync.action, Action::Pushed);
     assert_eq!(one.store.mirror_pending().unwrap(), vec![GAME.to_string()]);
     b.set_reachable(true);
-    let done = retry_pending(&pair(&a, &b), &ctx(&one, &lay, &s)).unwrap();
-    assert_eq!(done.len(), 1);
+    let retried = retry_each_pending(&pair(&a, &b), &ctx(&one, &lay, &s)).unwrap();
+    assert_eq!(retried.done.len(), 1);
+    assert!(retried.failed.is_empty());
     assert!(one.store.mirror_pending().unwrap().is_empty());
     assert_eq!(state_of(&b), state_of(&a));
     let v = save_relay::mirror::tree::verify_tree(&a, &b, "save-relay").unwrap();
@@ -268,4 +271,163 @@ fn a_pull_that_uploads_while_the_other_cloud_is_down_records_it_as_behind() {
     assert_eq!(out.report.sync.action, Action::Pushed);
     assert_eq!(out.pending, vec![Secondary]);
     assert_eq!(one.store.mirror_pending().unwrap(), vec![GAME.to_string()]);
+}
+
+/// #852: each cloud counts revisions on its own, so two machines that each reach only one cloud
+/// both make revision 2. Without the entry name the first machine took the other's save for its
+/// own, pulled nothing and pushed over it.
+#[test]
+fn the_same_revision_number_from_another_cloud_is_a_conflict_not_a_save_already_synced() {
+    let (a, b) = (MemoryRemote::new(), MemoryRemote::new());
+    let (one, two, lay, s) = (
+        Machine::new("device-one"),
+        Machine::new("device-two"),
+        layout(),
+        scratch(),
+    );
+    let p = pair(&a, &b);
+    one.write("base");
+    push_mirrored(&p, &ctx(&one, &lay, &s), None).unwrap();
+    pull_mirrored(&p, &ctx(&two, &lay, &s), None, true).unwrap();
+    b.set_reachable(false);
+    one.write("from-one");
+    push_mirrored(&p, &ctx(&one, &lay, &s), None).unwrap();
+    a.set_reachable(false);
+    b.set_reachable(true);
+    two.write("from-two");
+    push_mirrored(&p, &ctx(&two, &lay, &s), None).unwrap();
+    let theirs = state_of(&b).unwrap();
+    assert_eq!(theirs.revision, 2);
+
+    let out = pull_mirrored(&p, &ctx(&one, &lay, &s), None, true).unwrap();
+    assert_eq!(out.report.sync.action, Action::Conflict);
+    assert_eq!(one.saves(), "from-one");
+    one.write("from-one, more");
+    let out = push_mirrored(&p, &ctx(&one, &lay, &s), None).unwrap();
+    assert_eq!(out.report.sync.action, Action::Conflict);
+    assert_eq!(state_of(&b).unwrap(), theirs);
+}
+
+/// #852: with the primary down, a secondary that never got this machine's last push answers with
+/// an older revision. That save is not pulled over the newer one unasked, and once both clouds
+/// are back the newer save is the one they agree on.
+#[test]
+fn a_cloud_that_is_behind_does_not_replace_the_newer_synced_save_unasked() {
+    let (a, b) = (MemoryRemote::new(), MemoryRemote::new());
+    let (one, lay, s) = (Machine::new("device-one"), layout(), scratch());
+    let p = pair(&a, &b);
+    one.write("base");
+    push_mirrored(&p, &ctx(&one, &lay, &s), None).unwrap();
+    b.set_reachable(false);
+    one.write("newer");
+    push_mirrored(&p, &ctx(&one, &lay, &s), None).unwrap();
+    let newer = state_of(&a).unwrap();
+    assert_eq!(newer.revision, 2);
+    a.set_reachable(false);
+    b.set_reachable(true);
+    assert_eq!(state_of(&b).unwrap().revision, 1);
+
+    let out = pull_mirrored(&p, &ctx(&one, &lay, &s), None, false).unwrap();
+    assert_eq!(out.report.sync.action, Action::Conflict);
+    assert_eq!(one.saves(), "newer");
+
+    a.set_reachable(true);
+    let out = pull_mirrored(&p, &ctx(&one, &lay, &s), None, false).unwrap();
+    assert_eq!(out.report.sync.action, Action::Noop);
+    assert_eq!(one.saves(), "newer");
+    assert_eq!(state_of(&a), Some(newer));
+    assert_eq!(state_of(&a), state_of(&b));
+}
+
+/// #852: a merge gives the entry a machine already has a new revision number, on both clouds.
+/// That is not a server change: the machine's next edit is a plain push.
+#[test]
+fn a_merge_that_keeps_this_machines_entry_raises_no_conflict() {
+    let (a, b) = (MemoryRemote::new(), MemoryRemote::new());
+    let (one, two, lay, s) = (
+        Machine::new("device-one"),
+        Machine::new("device-two"),
+        layout(),
+        scratch(),
+    );
+    two.write("older");
+    two.push_to(&b);
+    one.clock.set(two.clock.get() + 3_600);
+    one.write("newer");
+    one.push_to(&a);
+    let report = save_relay::mirror::reconcile::reconcile_game(&a, &b, &lay, GAME, &s).unwrap();
+    assert!(report.kept_loser.is_some());
+    assert_eq!(state_of(&a).unwrap().revision, 2);
+
+    one.write("newest");
+    let out = push_mirrored(&pair(&a, &b), &ctx(&one, &lay, &s), None).unwrap();
+    assert_eq!(out.report.sync.action, Action::Pushed);
+    assert_eq!(state_of(&a), state_of(&b));
+}
+
+/// Two games pending on `one`: "another", whose state on the primary does not parse, recorded
+/// before the good game, which the secondary missed.
+fn one_bad_and_one_good_pending(a: &MemoryRemote, b: &MemoryRemote, one: &Machine, s: &Path) {
+    let lay = layout();
+    one.write("first");
+    b.set_reachable(false);
+    push_mirrored(&pair(a, b), &ctx(one, &lay, s), None).unwrap();
+    b.set_reachable(true);
+    save_relay::remote::ensure_dir(a, &lay.game_dir("another")).unwrap();
+    a.put(
+        &lay.state_path("another"),
+        b"not json",
+        &save_relay::remote::Precondition::Absent,
+    )
+    .unwrap();
+    // "another" sorts, and is recorded, before the good game.
+    one.store.clear_mirror_pending(GAME).unwrap();
+    one.store.mark_mirror_pending("another").unwrap();
+    one.store.mark_mirror_pending(GAME).unwrap();
+}
+
+/// #861: a game that cannot be reconciled does not keep the others behind.
+#[test]
+fn retry_each_pending_catches_up_the_other_games_when_one_fails() {
+    let (a, b) = (MemoryRemote::new(), MemoryRemote::new());
+    let (one, lay, s) = (Machine::new("device-one"), layout(), scratch());
+    one_bad_and_one_good_pending(&a, &b, &one, &s);
+
+    let retried = retry_each_pending(&pair(&a, &b), &ctx(&one, &lay, &s)).unwrap();
+
+    // The good game's report is handed back, so its caller can finish it; the bad one is named.
+    assert_eq!(retried.done.len(), 1);
+    assert_eq!(retried.done[0].game, GAME);
+    assert_eq!(retried.failed.len(), 1);
+    let (game, error) = &retried.failed[0];
+    assert_eq!(game, "another");
+    assert!(
+        matches!(error, save_relay::Error::StateInvalid(_)),
+        "{error}"
+    );
+    assert_eq!(
+        one.store.mirror_pending().unwrap(),
+        vec!["another".to_string()]
+    );
+    assert_eq!(state_of(&a), state_of(&b));
+}
+
+/// #861: the plain form tries every game too, and answers with the failure.
+#[test]
+fn retry_pending_catches_up_the_other_games_before_it_reports_the_failure() {
+    let (a, b) = (MemoryRemote::new(), MemoryRemote::new());
+    let (one, lay, s) = (Machine::new("device-one"), layout(), scratch());
+    one_bad_and_one_good_pending(&a, &b, &one, &s);
+
+    let error = retry_pending(&pair(&a, &b), &ctx(&one, &lay, &s)).unwrap_err();
+
+    assert!(
+        matches!(error, save_relay::Error::StateInvalid(_)),
+        "{error}"
+    );
+    assert_eq!(
+        one.store.mirror_pending().unwrap(),
+        vec!["another".to_string()]
+    );
+    assert_eq!(state_of(&a), state_of(&b));
 }

@@ -2798,6 +2798,7 @@ fn read_server_view(
                 (
                     ServerView::At {
                         revision: state.revision,
+                        entry: state.entry,
                         files,
                     },
                     Some(device),

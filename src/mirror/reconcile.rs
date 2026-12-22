@@ -89,7 +89,7 @@ fn etag_ref(cloud: &Cloud) -> Result<&str> {
 /// Bring `game`'s two clouds back together, returning what was copied and written.
 ///
 /// Both clouds are read first, so an unreachable cloud writes nothing. `Empty` and `InSync` do
-/// nothing. A seed or a fast-forward copies the ahead cloud's current entry to the other, makes
+/// nothing. A seed or a fast-forward (also the rest of a merge that reached one cloud only) copies the ahead cloud's current entry to the other, makes
 /// the game folder, and writes the source `state.json` bytes unchanged with `Absent` (no state
 /// there) or `Match` (its own etag). A divergence copies each side's current entry to the other,
 /// then writes the same merged state (the newer side's, `revision = max + 1`) to both with each
