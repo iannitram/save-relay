@@ -79,7 +79,8 @@ typedef struct SaveRelayHost {
   /* Remove `account`; a missing one is success. Return 0 on success. */
   int (*cred_delete)(void *user_data, const char *account);
   /* Send `request`, call save_relay_http_respond(sink, ...) with the answer (any status) and
-   * return 0. Return nonzero for a connection, DNS, TLS or timeout failure. */
+   * return 0. Return nonzero for a connection, DNS, TLS or timeout failure. Do not follow
+   * redirects: hand over a 3xx answer as it is, Location header included. */
   int (*http)(void *user_data, const SaveRelayHttpRequest *request, SaveRelayHttpSink *sink);
 } SaveRelayHost;
 

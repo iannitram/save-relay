@@ -3,9 +3,10 @@
 //! through the C fallback (`MirrorSource`), and pins what a resume protects and what only the
 //! engine's final size and SHA-256 check does. Each test cuts its first run deterministically by
 //! cancelling at the first durable checkpoint (no sleeps, no real network) and asserts the exact
-//! byte ranges the transport was asked for. Built with the `http` feature, like `LinkSource`.
+//! byte ranges the transport was asked for. Built with the `public-links`
+//! feature, like `LinkSource`.
 
-#![cfg(feature = "http")]
+#![cfg(feature = "public-links")]
 
 mod support_gamefiles;
 

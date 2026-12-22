@@ -107,6 +107,12 @@ jobs:
       # whole suite, not only the two files the `bindings` job runs.
       - shell: bash
         run: bash .github/scripts/run-logged.sh "cargo test --no-default-features --features ffi" cargo test --no-default-features --features ffi
+      # A phone build with public Dropbox links (#803): `LinkSource` over the app's own transport,
+      # with `url` but no ureq. The library tests and the public-source test files.
+      - shell: bash
+        run: bash .github/scripts/run-logged.sh "cargo clippy --all-targets --no-default-features --features ffi,public-links -- -D warnings" cargo clippy --all-targets --no-default-features --features ffi,public-links -- -D warnings
+      - shell: bash
+        run: bash .github/scripts/run-logged.sh "cargo test --no-default-features --features ffi,public-links" cargo test --no-default-features --features ffi,public-links --lib --test dropbox_public --test gamefiles_public_resume --test gamefiles_public_fallback --test webdav_public
       # The home-network hub (#433): its own feature, so its lint and tests run here too.
       - shell: bash
         run: bash .github/scripts/run-logged.sh "cargo clippy --all-targets --features hub -- -D warnings" cargo clippy --all-targets --features hub -- -D warnings

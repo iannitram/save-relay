@@ -159,6 +159,11 @@ fn find<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
         .map(|(_, v)| v.as_str())
 }
 
+/// The network as the caller supplies it (`UreqTransport`, or an app's own).
+///
+/// A transport must not follow redirects. It returns a 3xx answer as it is, `Location` header
+/// included: the caller judges it. `dropbox::LinkSource` checks every hop before sending to it,
+/// and a `Response` carries no final URL, so it cannot notice a hop the transport took on its own.
 pub trait Transport {
     /// Send one request and return the answer, whatever its status. A connection, DNS, TLS
     /// or timeout failure is `Error::Unreachable(<short reason>)`, never naming a header value.

@@ -158,7 +158,7 @@ Google Drive's `drive.file` scope limits downloads to already accessible files: 
 
 ### Public sources
 
-A public source is a read-only, no-sign-in `GameSource` for prepared game files: `webdav::PublicShare` reads a Nextcloud public share (`<base>/public.php/dav/files/<token>/`, always built) and `dropbox::LinkSource` reads public Dropbox shared links (one link per file path, built with the `http` feature). Neither is a save-sync service: they cannot upload, list, or sync saves, hold no account credential or refresh token, and send no `Authorization` header. A host can pair two sources behind `MirrorSources` (which delegates to `MirrorSource`) so a primary failure falls back to the second source.
+A public source is a read-only, no-sign-in `GameSource` for prepared game files: `webdav::PublicShare` reads a Nextcloud public share (`<base>/public.php/dav/files/<token>/`, always built) and `dropbox::LinkSource` reads public Dropbox shared links (one link per file path, built with the `public-links` feature, which `http` implies; a host transport must not follow redirects). Neither is a save-sync service: they cannot upload, list, or sync saves, hold no account credential or refresh token, and send no `Authorization` header. A host can pair two sources behind `MirrorSources` (which delegates to `MirrorSource`) so a primary failure falls back to the second source.
 
 - A revoked or private share (`AuthFailed`, and `ReauthNeeded`) silently falls through and serves the second source.
 - A mirror's identity is `mirror:<total>` and `If-Match` is not forwarded, so the final size and SHA-256 check is the guard.
