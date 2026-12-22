@@ -971,6 +971,23 @@ fn pull_session(
         verifier
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+
+        // A cancel that arrived while the last files were still being checked ended the verifier
+        // early. It must stop the pull here, before anything is published.
+        if options.cancel.load(Ordering::SeqCst) {
+            return Ok(Some(cancelled_outcome(
+                app_id,
+                manifest.build_id.clone(),
+                files_done,
+                files_total,
+                bytes_done,
+                bytes_total,
+                None,
+                downloaded_files,
+                skipped_files,
+                bytes_fetched,
+            )));
+        }
         Ok(None)
     })?;
     if let Some(cancelled) = stopped {

@@ -669,7 +669,7 @@ mod hub_host_tests {
     use save_relay::creds::MemoryStore;
     use save_relay::error::{Error, PairFailure};
     use save_relay::hub::channel::{handshake_peer, ChannelWire};
-    use save_relay::hub::files::{pull_hub, serve_files, FilesWire, PullOptions};
+    use save_relay::hub::files::{pull_hub, serve_files, FilesWire, PullOptions, PullOutcome};
     use save_relay::hub::host::{
         FilesHandler, HostConfig, HubHost, RequestHook, RequestRecord, MAX_CONNECTIONS,
         MAX_CONNECTIONS_PER_ADDRESS,
@@ -1515,6 +1515,162 @@ mod hub_host_tests {
             seen.windows(2).all(|pair| pair[0].0 <= pair[1].0),
             "{seen:?}"
         );
+        host.stop();
+    }
+
+    /// A hub stream that sets `cancel` when the device's request to confirm the transfer arrives:
+    /// the first bytes the hub reads after it has written `after` bytes. At that moment the device
+    /// has received every chunk and may still be checking the files.
+    struct CancelAtConfirmation<'a> {
+        inner: &'a mut dyn Stream,
+        written: usize,
+        after: usize,
+        cancel: Arc<AtomicBool>,
+    }
+
+    impl Read for CancelAtConfirmation<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let count = self.inner.read(buf)?;
+            if count > 0 && self.written >= self.after {
+                self.cancel.store(true, Ordering::SeqCst);
+            }
+            Ok(count)
+        }
+    }
+
+    impl Write for CancelAtConfirmation<'_> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let count = self.inner.write(buf)?;
+            self.written += count;
+            Ok(count)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    impl Stream for CancelAtConfirmation<'_> {
+        fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+            self.inner.set_read_timeout(timeout)
+        }
+        fn read_timeout(&self) -> io::Result<Option<Duration>> {
+            self.inner.read_timeout()
+        }
+        fn configure_transfer(&mut self) -> io::Result<()> {
+            self.inner.configure_transfer()
+        }
+    }
+
+    #[test]
+    fn a_cancel_after_the_last_chunk_still_stops_the_pull_before_it_publishes() {
+        let folders = Folders::new();
+        let hub_dir = folders.path("hub");
+        let publish_build = |name: &str, marker: u8, at: u64| {
+            let install = install_folder(&folders, name, 200_000, marker);
+            let published = publish(&hub_dir, APP, HostOs::Linux, &install, None).unwrap();
+            set_published_at(&published.build_dir, at);
+        };
+        publish_build("old", 3, 1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let serve: FilesHandler = {
+            let hub_dir = hub_dir.clone();
+            let cancel = Arc::clone(&cancel);
+            Arc::new(move |stream, peer, target| {
+                let wire = FilesWire::for_app(APP);
+                serve_files(
+                    &mut CancelAtConfirmation {
+                        inner: stream,
+                        written: 0,
+                        after: 200_000,
+                        cancel: Arc::clone(&cancel),
+                    },
+                    &wire,
+                    peer,
+                    &hub_dir,
+                    APP,
+                    target,
+                )
+            })
+        };
+        let host = HubHost::start(
+            vec![TcpListener::bind("127.0.0.1:0").unwrap()],
+            HostConfig {
+                app_id: APP.into(),
+                name: "hub".into(),
+                targets: vec![HostOs::Linux],
+                hub_dir: hub_dir.clone(),
+                store: Arc::new(MemoryStore::new()),
+                files: Some(serve),
+                pair: true,
+                announce: false,
+                on_request: None,
+            },
+        )
+        .unwrap();
+        let client_dir = folders.path("client");
+        let client_store = MemoryStore::new();
+        pair_attempt(
+            &host,
+            host.address(),
+            &client_dir,
+            &client_store,
+            "phone",
+            HostOs::Linux,
+            true,
+        )
+        .0
+        .unwrap();
+
+        let dest = folders.path("dest");
+        let pull = |cancel: &AtomicBool| {
+            let mut progress = |_, _| {};
+            let mut options = PullOptions::new(cancel, &mut progress);
+            pull_hub(
+                host.address(),
+                &RouteWire::for_app(APP),
+                &FilesWire::for_app(APP),
+                "phone",
+                HostOs::Linux,
+                Some("hub"),
+                &HubPeers {
+                    hub_dir: &client_dir,
+                    store: &client_store,
+                    app: APP,
+                },
+                &dest,
+                &folders.path("state"),
+                &mut options,
+            )
+            .unwrap()
+            .1
+        };
+        let installed = |marker: u8| {
+            assert_eq!(fs::read(dest.join("player")).unwrap(), vec![marker; 1000]);
+            assert_eq!(
+                fs::read(dest.join("lib/big.bin")).unwrap(),
+                vec![marker; 200_000]
+            );
+        };
+
+        // The existing installation: the older build, pulled with a flag nothing sets.
+        let never = AtomicBool::new(false);
+        assert!(pull(&never).is_complete());
+        installed(3);
+        publish_build("new", 7, 2);
+        cancel.store(false, Ordering::SeqCst);
+
+        let outcome = pull(&cancel);
+        assert!(cancel.load(Ordering::SeqCst), "the cancel never arrived");
+        assert!(outcome.is_cancelled(), "{outcome:?}");
+        installed(3);
+
+        // The next run finds the staged files, fetches nothing again and publishes.
+        let outcome = pull(&never);
+        match &outcome {
+            PullOutcome::Complete(report) => assert_eq!(report.bytes_fetched, 0, "{outcome:?}"),
+            PullOutcome::Cancelled(_) => panic!("{outcome:?}"),
+        }
+        installed(7);
         host.stop();
     }
 
