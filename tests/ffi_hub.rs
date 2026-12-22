@@ -119,6 +119,12 @@ fn c(text: &str) -> CString {
 }
 
 /// Consume a `*mut c_char` returned by `save_relay_*`, free it with `save_relay_free`, and parse JSON.
+/// `save_relay_init` for this thread alone (`tests/ffi_reinit.rs` covers the real one).
+fn init_here(host: &SaveRelayHost) -> Value {
+    let clients = save_relay::clients::ClientSet::shipped();
+    serde_json::from_str(&unsafe { init_with_net(host, None, None, clients) }).unwrap()
+}
+
 fn envelope(pointer: *mut c_char) -> Value {
     assert!(!pointer.is_null(), "save_relay_* returned a null pointer");
     let line = unsafe { CStr::from_ptr(pointer) }
@@ -190,7 +196,7 @@ fn without_hub_feature_every_hub_call_links_and_answers_code_hub() {
         cred_delete: Some(test_cred_delete),
         http: Some(unused_http),
     };
-    assert_eq!(envelope(unsafe { save_relay_init(&native) })["ok"], true);
+    assert_eq!(init_here(&native)["ok"], true);
 
     let app = c("demo-game");
     let addr = c("127.0.0.1:4123");
@@ -290,7 +296,8 @@ mod with_hub {
                 http: Some(unused_http),
             };
             set_hub_wait_ms_for_tests(Some(0));
-            let ans = envelope(unsafe { save_relay_init(&native) });
+            // The test variant keeps the host to this thread: these tests run at once.
+            let ans = init_here(&native);
             assert_eq!(ans["ok"], true, "save_relay_init failed: {ans}");
             Self {
                 root,

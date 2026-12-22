@@ -153,11 +153,10 @@ fn transport_for(host: &Arc<Host>) -> Arc<dyn Transport> {
 static HOST: Mutex<Option<Arc<Host>>> = Mutex::new(None);
 
 thread_local! {
-    /// The host installed on this thread by the most recent `save_relay_init` (or its test-only
-    /// variants). `host()` prefers it over the process-wide `HOST`, so two threads that each
-    /// install their own host (the tests that run at once) never see each other's callbacks,
-    /// folders or credential store. A thread that never installed one, such as a worker the app
-    /// starts after `save_relay_init`, falls back to `HOST`.
+    /// Tests only: the host this thread installed through `init_with_remote` or `init_with_net`.
+    /// `host()` prefers it over the process-wide `HOST`, so tests that run at once never see each
+    /// other's callbacks, folders or credential store. `save_relay_init` never sets it (and
+    /// clears the calling thread's), so an app's threads all use the latest host (#866).
     static THREAD_HOST: RefCell<Option<Arc<Host>>> = const { RefCell::new(None) };
 }
 
@@ -452,7 +451,8 @@ fn build_host(
     })
 }
 
-fn install(host: Host) -> Result<String> {
+/// Make `host` the process-wide one, for every thread.
+fn install(host: Host) -> Result<Arc<Host>> {
     // The run slot is taken first (the order `claim_download` uses), so a download that holds
     // the old host can never overlap a replacement: its callbacks stay valid until it returns.
     let slot = lock(&DOWNLOAD);
@@ -465,15 +465,16 @@ fn install(host: Host) -> Result<String> {
     }
     let installed = Arc::new(host);
     *lock(&HOST) = Some(installed.clone());
-    // This thread now uses the new host itself, whatever the process-wide one holds (tests each
-    // install their own on their own thread).
-    THREAD_HOST.with(|slot| *slot.borrow_mut() = Some(installed));
     drop(slot);
-    Ok(api::success("init", &serde_json::json!({})))
+    Ok(installed)
+}
+
+fn init_answer() -> String {
+    api::success("init", &serde_json::json!({}))
 }
 
 /// Tell the library what the app supplies. Call once before any other function; a second call
-/// replaces the first. Returns an envelope (`command` "init", empty `data`).
+/// replaces the first, on every thread. Returns an envelope (`command` "init", empty `data`).
 ///
 /// # Safety
 /// `host` must point to a valid `SaveRelayHost` whose text pointers are NUL-terminated.
@@ -483,7 +484,9 @@ pub unsafe extern "C" fn save_relay_init(host: *const SaveRelayHost) -> *mut c_c
         let native = host
             .as_ref()
             .ok_or_else(|| Error::Usage("host is null".into()))?;
-        install(build_host(native, None, None, ClientSet::shipped())?)
+        install(build_host(native, None, None, ClientSet::shipped())?)?;
+        THREAD_HOST.with(|slot| *slot.borrow_mut() = None);
+        Ok(init_answer())
     })
 }
 
@@ -514,7 +517,10 @@ pub unsafe fn init_with_net(
     clients: ClientSet,
 ) -> String {
     match build_host(host, remote, transport, clients).and_then(install) {
-        Ok(line) => line,
+        Ok(installed) => {
+            THREAD_HOST.with(|slot| *slot.borrow_mut() = Some(installed));
+            init_answer()
+        }
         Err(error) => api::failure("init", &error),
     }
 }

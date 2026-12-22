@@ -309,7 +309,7 @@ The JSON records `LocalStore` writes, and `steam/cloud.json` through the same wr
 | Function | Envelope `command` | Status |
 |---|---|---|
 | `save_relay_interface_version()` (returns 1, no envelope) | none | implemented, tested (`tests/ffi_interface_version.rs`, `tests/ffi_header.rs`), not released; #377 |
-| `save_relay_init(const SaveRelayHost *)` | `init` | implemented, tested (`tests/ffi.rs`), released rc.2 |
+| `save_relay_init(const SaveRelayHost *)` | `init` | implemented, tested (`tests/ffi.rs`, `tests/ffi_reinit.rs`: a later call replaces the host on every thread, #866), released rc.2 |
 | `save_relay_pull(manifest_json, saves_dir, resolve)` | `pull` | same |
 | `save_relay_push(manifest_json, saves_dir, resolve)` | `push` | same |
 | `save_relay_checkpoint(manifest_json, saves_dir, resolve)` | `push` | `push --checkpoint`; implemented, tested (`tests/ffi.rs`), not released (#364) |

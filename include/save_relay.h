@@ -91,8 +91,9 @@ typedef struct SaveRelayHost {
 int save_relay_http_respond(SaveRelayHttpSink *sink, uint16_t status, const char *headers,
                             const uint8_t *body, size_t body_len);
 
-/* Tell the library what the app supplies. A second call replaces the first, except while a
- * game-file download runs: then it answers error code "busy" and keeps the first. */
+/* Tell the library what the app supplies. A second call replaces the first, on every
+ * thread, except while a game-file download runs: then it answers error code "busy" and keeps the
+ * first. */
 char *save_relay_init(const SaveRelayHost *host);
 
 /* GAME IDS AND SLOTS. A manifest's `id` is 1-64 characters of a-z, 0-9 or '-', starting with
