@@ -140,7 +140,8 @@ private fun testCancelPromptAndDestroyUnblockWorkerAndDefaultTimeout() {
             val r2 = bridge.ask("""{"kind":"conflict","server":"deck, saved 2026-12-12 01:00 UTC, play time unknown","local":"phone, saved 2026-12-12 02:00 UTC, play time unknown"}""".encodeToByteArray())
             replies.add(r2?.decodeToString() ?: "NULL")
             workerUnblocked.countDown()
-            """{"ok":true,"command":"session-before-game","data":{"game":"demo","start":"sync_off","synced":false}}"""
+            // What the library answers to "quit".
+            """{"ok":false,"command":"session-before-game","error":{"code":"cancelled","message":"the launch was cancelled: nothing was synced"}}"""
         }
 
     var count = 0
@@ -163,6 +164,36 @@ private fun testCancelPromptAndDestroyUnblockWorkerAndDefaultTimeout() {
     check(replies == listOf("NULL", quit)) { "expected [NULL, $quit], got $replies" }
     check(backend.afterTimeouts == listOf(3000)) { "onDestroy must default to 3000 ms: ${backend.afterTimeouts}" }
     check(completed.get() == null) { "destroyed session must not fire onComplete game launch" }
+}
+
+private fun testDestroyDuringASyncRunsTheFinalPushAfterIt() {
+    val entered = CountDownLatch(1)
+    val gate = CountDownLatch(1)
+    val backend = FakeSessionBackend()
+    val synced = backend.onBeforeGame
+    backend.onBeforeGame = { bridge ->
+        entered.countDown()
+        check(gate.await(SESSION_WAIT_SECONDS, TimeUnit.SECONDS))
+        synced(bridge)
+    }
+    val session = SaveRelaySession(TEST_MANIFEST, TEST_SAVES, backend)
+    val result = AtomicReference<String>()
+    val worker = Thread { result.set(session.beforeGame()) }
+    worker.start()
+    check(entered.await(SESSION_WAIT_SECONDS, TimeUnit.SECONDS)) { "beforeGame did not start" }
+    session.onDestroy()
+    gate.countDown()
+    worker.join(TimeUnit.SECONDS.toMillis(SESSION_WAIT_SECONDS))
+    check(!worker.isAlive) { "beforeGame did not end" }
+    check(backend.calls == listOf("beforeGame", "afterGame:3000", "afterGame:0")) {
+        "the late sync must be followed by a final push: ${backend.calls}"
+    }
+    check(result.get().contains(""""code":"cancelled"""")) { "bad result: ${result.get()}" }
+
+    // A destroyed session never reaches the library again.
+    check(session.beforeGame().contains(""""code":"cancelled""""))
+    check(!session.beforeGame { })
+    check(backend.calls.size == 3) { "destroyed session synced: ${backend.calls}" }
 }
 
 private fun testOnPauseAndOnResumeReturnAtOnceAndPreserveOrder() {
@@ -200,6 +231,7 @@ private fun testOnPauseAndOnResumeReturnAtOnceAndPreserveOrder() {
 fun main() {
     testWorkerBlockingQueueAndUtf8EmojiPrompt()
     testCancelPromptAndDestroyUnblockWorkerAndDefaultTimeout()
+    testDestroyDuringASyncRunsTheFinalPushAfterIt()
     testOnPauseAndOnResumeReturnAtOnceAndPreserveOrder()
     println("ok")
 }

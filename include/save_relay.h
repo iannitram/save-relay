@@ -274,17 +274,22 @@ char *save_relay_mirror_sign_in_finish(const char *redirect_url);
  *
  * CLOSING THE SCREENS. {"answer":"quit"} is accepted for every kind and means there is nobody
  * left to ask (the app is closing): save_relay_session_before_game syncs nothing more, records
- * no play session, marks nothing, and answers error code "cancelled". The
- * game must not start on it. A host that is shutting down replies "quit" to the waiting prompt
- * and to any later one. NULL means "the screen cannot be shown right now": after the harmless
- * default the library asks again, waiting longer each time, and ten NULL replies in a row (a
- * little over four seconds of waiting) end the call as "quit" does. Any reply that is not NULL
- * starts the count again.
+ * no play session, marks nothing, and answers error code "cancelled". The game must not start on
+ * it. A host that is shutting down replies "quit" to the waiting prompt and to any later one.
+ * A sync that is already running has no prompt to answer and still finishes, so the call can
+ * answer ok after the app has closed: the host then does not start the game and calls
+ * save_relay_session_after_game once save_relay_session_before_game has returned, which clears
+ * the open-elsewhere mark and the play session (called before that, it answers "not_booted").
+ * NULL means "the screen cannot be shown right now", never a choice: the library asks again,
+ * waiting longer each time (held and blocked first check the server again), and ten NULL replies
+ * in a row (a little over four seconds of waiting) end the call as "quit" does. Any reply that is
+ * not NULL starts the count again.
  *
  * MEMORY AND EXCEPTIONS. The host allocates the NUL-terminated UTF-8 string returned from `ask`
  * with `malloc` or `strdup` (or returns NULL, see CLOSING THE SCREENS); save-relay wipes its
- * bytes and frees it with `free`. A NULL, empty or unparseable reply takes the harmless default
- * ("cancel", "check_again", "retry") after a brief pause, or re-asks on a conflict. `ask` follows
+ * bytes and frees it with `free`. An empty or unparseable reply takes the harmless default
+ * ("cancel", "check_again", "retry") after a brief pause, or re-asks on a conflict; on a first
+ * start "cancel" starts the game with sync off. `ask` follows
  * CALLBACKS RETURN NORMALLY above: never let a C++ exception, Objective-C exception or longjmp
  * leave the callback.
  * ------------------------------------------------------------------------------------------- */

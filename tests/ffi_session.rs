@@ -503,12 +503,14 @@ fn first_start_sign_in_cancel_and_not_now_and_signed_in_follow_protocol() {
     assert_eq!(pre["data"]["ready"], "not_booted");
     assert_eq!(pre["data"]["ready_code"], 5);
 
-    // 1) Missing/NULL reply defaults to Cancel: sync stays off this start, asks again next start.
-    let ask_null = FakeAsk::new(vec![AskReply::Null]);
+    // 1) A NULL reply is not a choice, so it is asked again (#865). Cancel: sync stays off this
+    // start, asks again next start.
+    let ask_null = FakeAsk::new(vec![AskReply::Null, FakeAsk::answer("cancel")]);
     let res = phone.before_game(&ask_null);
     assert_eq!(res["ok"], true);
     assert_eq!(res["data"]["start"], "sync_off");
     assert_eq!(res["data"]["synced"], false);
+    assert_eq!(ask_null.kinds(), ["sign_in", "sign_in"]);
     let req = &ask_null.requests()[0];
     assert_eq!(req["kind"], "sign_in");
     assert_eq!(req["again"], false);
@@ -1082,6 +1084,55 @@ fn ten_null_replies_in_a_row_end_before_game() {
     assert_cancelled(&phone, &res);
     assert_eq!(ask.kinds().len(), 10);
     assert_mark_is_the_decks(&remote);
+}
+
+#[test]
+fn ten_null_replies_to_the_first_sign_in_do_not_start_the_game() {
+    let _serial = serial_slots();
+    let phone = Device::new("nulls-sign-in");
+    phone.init(ControllableRemote::new(std::sync::Arc::new(
+        MemoryRemote::new(),
+    )));
+    let ask = FakeAsk::new((0..10).map(|_| AskReply::Null).collect());
+    assert_cancelled(&phone, &phone.before_game(&ask));
+    assert_eq!(ask.kinds(), ["sign_in"; 10]);
+}
+
+/// The header's rule for an app that closes while a sync runs with no prompt up: `after_game`
+/// at once is too early, and a second one after `before_game` returned clears mark and session.
+#[test]
+fn after_game_once_before_game_returned_clears_a_launch_the_app_closed_on() {
+    let _serial = serial_slots();
+    let (remote, _deck, phone) = held_pair("closed-mid-sync");
+    let gated = remote.clone();
+    let ask = FakeAsk::new(vec![AskReply::Callback(Box::new(move |_| {
+        gated.arm_put_gate();
+        Some(r#"{"answer":"play_anyway"}"#.to_string())
+    }))]);
+    let started = std::thread::scope(|scope| {
+        let closing = scope.spawn(|| {
+            remote.wait_until_put_blocked();
+            let state = phone.after_game(3000)["data"]["state"].clone();
+            remote.release_put_gate();
+            state
+        });
+        let started = phone.before_game(&ask);
+        assert_eq!(closing.join().unwrap(), "not_booted");
+        started
+    });
+    assert_eq!(started["data"]["start"], "synced", "{started}");
+    let mark = format!(
+        "{}/playing.json",
+        Layout::new("save-relay").unwrap().game_dir("session-game")
+    );
+    let (up, _) = remote.inner.get(&mark).unwrap();
+    assert!(String::from_utf8(up).unwrap().contains("android-phone"));
+
+    assert_eq!(phone.after_game(0)["ok"], true);
+    assert!(remote.inner.get(&mark).is_err(), "the mark is still up");
+    let status = phone.session_status();
+    assert_eq!(status["data"]["booted"], false, "{status}");
+    assert_eq!(status["data"]["push_waiting"], false, "{status}");
 }
 
 #[test]

@@ -1660,6 +1660,8 @@ fn describe_side(side: Option<&api::Side>, card: Option<&crate::card::Card>) -> 
 
 impl Prompt for BridgePrompt {
     /// Ask the host UI to run or skip cloud sign-in (`"kind": "sign_in"`), defaulting to `Cancel`.
+    /// A NULL is asked again: on a first start `Cancel` starts the game with sync off, which one
+    /// screen that could not be shown must not decide for the player (#865).
     fn sign_in(&self, form: &SignInForm) -> SignInAnswer {
         // Requests never hold a secret, the account's user name, or a path (#514).
         let request = serde_json::json!({
@@ -1668,13 +1670,18 @@ impl Prompt for BridgePrompt {
             "allow_not_now": form.allow_not_now,
             "message": form.message,
         });
-        match self.answer(&request).as_deref().map(String::as_str) {
-            Some("signed_in") => SignInAnswer::SignedIn,
-            Some("not_now") if form.allow_not_now => SignInAnswer::NotNow,
-            Some("cancel") => SignInAnswer::Cancel,
-            _ => {
-                self.pause_once();
-                SignInAnswer::Cancel
+        loop {
+            match self.answer(&request).as_deref().map(String::as_str) {
+                Some("signed_in") => return SignInAnswer::SignedIn,
+                Some("not_now") if form.allow_not_now => return SignInAnswer::NotNow,
+                Some("cancel") => return SignInAnswer::Cancel,
+                _ if self.gone.get() => return SignInAnswer::Cancel,
+                // The last reply was NULL (`null_reply` has waited).
+                None if self.nulls.get() > 0 => {}
+                _ => {
+                    self.pause_once();
+                    return SignInAnswer::Cancel;
+                }
             }
         }
     }
@@ -1889,7 +1896,9 @@ fn rewrite_after_game_envelope(line: String) -> Result<(String, bool)> {
 ///
 /// Blocks on the caller's worker thread until the game may start (`data.start` is `"synced"` or
 /// `"sync_off"`), or until the app's screens are gone (a `"quit"` reply, or
-/// `NULL_REPLIES_LIMIT` NULLs in a row), which answers error code `"cancelled"`. `ask` must allocate its returned UTF-8 JSON string (`{"answer":"..."}`) with
+/// `NULL_REPLIES_LIMIT` NULLs in a row), which answers error code `"cancelled"`. An app that closes
+/// while a sync runs with no prompt up calls `save_relay_session_after_game` once this returns.
+/// `ask` must allocate its returned UTF-8 JSON string (`{"answer":"..."}`) with
 /// `malloc`/`strdup` (or return null); save-relay wipes and frees it with `free`.
 ///
 /// # Safety
