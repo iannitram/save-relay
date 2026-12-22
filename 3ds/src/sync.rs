@@ -17,8 +17,9 @@ use save_relay::error::Error;
 use save_relay::layout::Layout;
 use save_relay::local::LocalStore;
 use save_relay::mirror::copy::copy_entry;
-use save_relay::mirror::reconcile::MirrorReport;
-use save_relay::mirror::run::{pull_mirrored, push_mirrored, retry_pending, Ctx, Mirrored, Pair};
+use save_relay::mirror::run::{
+    pull_mirrored, push_mirrored, retry_each_pending, Ctx, Mirrored, Pair, Retried,
+};
 use save_relay::mirror::Which;
 use save_relay::presence::{self, Hold, Mark};
 use save_relay::remote::{Precondition, Remote};
@@ -895,7 +896,9 @@ pub fn push_title_mirrored(
 
 /// Catch up every 3DS title recorded in `store.mirror_pending()` once both clouds are reachable
 /// again (X22, #730), reconciling `state.json`, current entries, marks and any non-current history
-/// backup entries across `p.primary` and `p.secondary`.
+/// backup entries across `p.primary` and `p.secondary`. A title that fails does not stop the
+/// others: every title that was caught up gets its history step, and the failed ones come back in
+/// `Retried::failed`, still pending (#861).
 pub fn retry_title_pending(
     p: &Pair,
     layout: &Layout,
@@ -903,9 +906,12 @@ pub fn retry_title_pending(
     now: u64,
     store: &LocalStore,
     scratch: &Path,
-) -> save_relay::Result<Vec<MirrorReport>> {
+) -> save_relay::Result<Retried> {
     if store.mirror_pending()?.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Retried {
+            done: Vec::new(),
+            failed: Vec::new(),
+        });
     }
     let _guard = fresh_staging(scratch)?;
     let placeholder =
@@ -923,15 +929,15 @@ pub fn retry_title_pending(
         store,
         scratch,
     };
-    let done = retry_pending(p, &ctx)?;
-    for report in &done {
+    let retried = retry_each_pending(p, &ctx)?;
+    for report in &retried.done {
         if sync_history_entries_both_ways(p.primary, p.secondary, layout, &report.game, scratch)
             .is_err()
         {
             let _ = store.mark_mirror_pending(&report.game);
         }
     }
-    Ok(done)
+    Ok(retried)
 }
 
 fn replicate_backup_entry(

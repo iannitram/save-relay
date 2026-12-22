@@ -1866,3 +1866,158 @@ fn a_title_refresh_keeps_the_record_when_the_console_holds_the_save_it_describes
     );
     assert!(!unfinished.exists());
 }
+
+/// Signs the console in to both fake clouds (Dropbox primary) and leaves it on the Titles tab
+/// with `the-game` pushed to both as revision 1.
+fn console_synced_on_both_clouds(
+    dir: &Scratch,
+    fake_dbx: &Arc<FakeDropbox>,
+    fake_drv: &Arc<FakeDrive>,
+) -> (App, FakeBackend) {
+    let mut backend = FakeBackend::new(fake_dbx.clone(), fake_drv.clone());
+    console_save(&mut backend, b"console-r1");
+    let mut app = App::new(AppPaths::under(dir.path()), test_config(), &mut backend);
+    press_checked(&mut app, PadButton::L, &mut backend, "open settings");
+    press_checked(&mut app, PadButton::A, &mut backend, "start dropbox");
+    app.set_auth_code(SIGN_IN_CODE);
+    press_checked(&mut app, PadButton::A, &mut backend, "finish dropbox");
+    press_checked(&mut app, PadButton::Down, &mut backend, "select drive row");
+    press_checked(&mut app, PadButton::A, &mut backend, "start drive signin");
+    press_checked(&mut app, PadButton::A, &mut backend, "finish drive signin");
+    assert!(app.is_dropbox_signed_in() && app.is_drive_signed_in());
+    press_checked(&mut app, PadButton::R, &mut backend, "to titles");
+    assert_eq!(app.tab(), Tab::Titles);
+    press_checked(&mut app, PadButton::A, &mut backend, "push r1 to both");
+    assert_eq!(app.notice(), Some("Pushed the-game."));
+    (app, backend)
+}
+
+/// The console's save of `the-game` holds `bytes` now.
+fn console_save(backend: &mut FakeBackend, bytes: &[u8]) {
+    backend.console.set_files(
+        ArchiveKind::SaveData { title_id: TITLE_A },
+        btree(&[("main", bytes)]),
+    );
+    backend.titles = vec![ConsoleTitleEntry {
+        title_id: TITLE_A,
+        name: "the-game".into(),
+        extdata_ids: vec![],
+    }];
+}
+
+fn console_main_save(backend: &FakeBackend) -> Vec<u8> {
+    backend
+        .console
+        .files(ArchiveKind::SaveData { title_id: TITLE_A })
+        .get("main")
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// The console pushed revisions 2 and 3 to Google Drive while Dropbox was down. Then Drive goes
+/// down, Dropbox (still at revision 1) comes back, and a tablet pushes `tablet_bytes` there as
+/// its revision 2. The console's save is unchanged since its last sync.
+fn dropbox_holds_another_revision_two(
+    dir: &Scratch,
+    fake_dbx: &Arc<FakeDropbox>,
+    fake_drv: &Arc<FakeDrive>,
+    tablet_bytes: &[u8],
+    tablet_saved_at: u64,
+) -> (App, FakeBackend) {
+    let (mut app, mut backend) = console_synced_on_both_clouds(dir, fake_dbx, fake_drv);
+    fake_dbx.set_reachable(false);
+    for (bytes, at) in [
+        (&b"console-r2"[..], T0 + 100),
+        (&b"console-r3"[..], T0 + 200),
+    ] {
+        console_save(&mut backend, bytes);
+        app.refresh_titles(&mut backend);
+        set_clock(at + 5);
+        press_checked(&mut app, PadButton::A, &mut backend, "push to drive only");
+        assert_eq!(app.notice(), Some("Pushed the-game."));
+    }
+    fake_drv.set_reachable(false);
+    fake_dbx.set_reachable(true);
+    push_from_other_device(
+        fake_dbx,
+        dir.path(),
+        "tablet",
+        TITLE_A,
+        "the-game",
+        btree(&[("main", tablet_bytes)]),
+        None,
+        tablet_saved_at,
+        tablet_saved_at + 5,
+    );
+    set_clock(T0 + 600);
+    app.refresh_titles(&mut backend);
+    (app, backend)
+}
+
+/// #852: the reachable cloud holds another device's newer save under a revision number this
+/// console already passed. A pull settles it by the newest-wins rule and takes the newer save.
+#[test]
+fn a_pull_takes_a_newer_save_from_a_cloud_whose_revision_number_is_behind() {
+    init_logger();
+    set_clock(T0);
+    let dir = Scratch::new("behind-newer");
+    let (fake_dbx, fake_drv) = (Arc::new(FakeDropbox::new()), new_fake_drive());
+    let (mut app, mut backend) =
+        dropbox_holds_another_revision_two(&dir, &fake_dbx, &fake_drv, b"tablet-newer", T0 + 500);
+
+    press_checked(&mut app, PadButton::Y, &mut backend, "pull");
+
+    assert_eq!(console_main_save(&backend), b"tablet-newer");
+    let notice = app.notice().unwrap_or_default().to_string();
+    assert!(
+        notice.starts_with("Both sides changed: kept the other copy, restore it from "),
+        "{notice}"
+    );
+    assert_eq!(app.selected_title().unwrap().status, TitleStatus::InSync);
+
+    // Google Drive comes back with the console's older revision 3: the newer save stays.
+    fake_drv.set_reachable(true);
+    set_clock(T0 + 700);
+    press_checked(
+        &mut app,
+        PadButton::Y,
+        &mut backend,
+        "pull with both clouds",
+    );
+    assert_eq!(console_main_save(&backend), b"tablet-newer");
+    assert_eq!(app.selected_title().unwrap().status, TitleStatus::InSync);
+}
+
+/// #852: the same state, but the other device's save is older than the console's. The pull keeps
+/// the console's save and publishes it; the older one stays in the history.
+#[test]
+fn a_pull_keeps_the_console_save_when_the_cloud_that_is_behind_holds_an_older_one() {
+    init_logger();
+    set_clock(T0);
+    let dir = Scratch::new("behind-older");
+    let (fake_dbx, fake_drv) = (Arc::new(FakeDropbox::new()), new_fake_drive());
+    let (mut app, mut backend) =
+        dropbox_holds_another_revision_two(&dir, &fake_dbx, &fake_drv, b"tablet-older", T0 + 50);
+
+    press_checked(&mut app, PadButton::Y, &mut backend, "pull");
+
+    assert_eq!(console_main_save(&backend), b"console-r3");
+    let notice = app.notice().unwrap_or_default().to_string();
+    assert!(
+        notice.starts_with("Both sides changed: kept the other copy, restore it from "),
+        "{notice}"
+    );
+    assert_eq!(app.selected_title().unwrap().status, TitleStatus::InSync);
+
+    // Google Drive comes back with the same save as revision 3: nothing replaces it.
+    fake_drv.set_reachable(true);
+    set_clock(T0 + 700);
+    press_checked(
+        &mut app,
+        PadButton::Y,
+        &mut backend,
+        "pull with both clouds",
+    );
+    assert_eq!(console_main_save(&backend), b"console-r3");
+    assert_eq!(app.selected_title().unwrap().status, TitleStatus::InSync);
+}
