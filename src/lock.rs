@@ -48,7 +48,15 @@ fn configured_wait() -> Duration {
 /// An OS-held lock on `<data>/locks/<game>.lock`. Dropping it releases the lock; the OS also
 /// drops it if the process dies.
 pub struct GameLock {
-    _file: File,
+    file: File,
+}
+
+impl Drop for GameLock {
+    /// Unlock before the file closes. A program another thread is starting holds a copy of the
+    /// file handle for a moment (Unix `fork`), and closing ours alone would keep the lock until then.
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
 }
 
 /// Path of the per-game lock file: `<data>/locks/<game>.lock`.
@@ -70,7 +78,7 @@ pub fn acquire_with_wait(data_dir: &Path, game: &str, wait: Duration) -> Result<
     let start = Instant::now();
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(GameLock { _file: file }),
+            Ok(()) => return Ok(GameLock { file }),
             Err(TryLockError::WouldBlock) => {
                 let elapsed = start.elapsed();
                 if elapsed >= wait {
@@ -94,7 +102,7 @@ pub fn wrap_running(data_dir: &Path, game: &str) -> Result<GameLock> {
     let file = open(&lock_path)?;
     file.lock_shared()
         .map_err(|error| cannot_lock(&lock_path, error))?;
-    Ok(GameLock { _file: file })
+    Ok(GameLock { file })
 }
 
 /// The same file held alone: `None` while a `wrap` runs the game (or another answer is being
@@ -103,7 +111,7 @@ pub fn no_wrap(data_dir: &Path, game: &str) -> Result<Option<GameLock>> {
     let lock_path = wrap_path(data_dir, game)?;
     let file = open(&lock_path)?;
     match file.try_lock() {
-        Ok(()) => Ok(Some(GameLock { _file: file })),
+        Ok(()) => Ok(Some(GameLock { file })),
         Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(error)) => Err(cannot_lock(&lock_path, error)),
     }
@@ -200,5 +208,15 @@ mod tests {
         let dir = temp_data_dir("two-games");
         let _one = acquire_with_wait(&dir, "game-one", Duration::from_millis(10)).unwrap();
         let _two = acquire_with_wait(&dir, "game-two", Duration::from_millis(10)).unwrap();
+    }
+
+    #[test]
+    fn dropping_a_lock_releases_it_while_a_copy_of_its_handle_is_open() {
+        let dir = temp_data_dir("handle-copy");
+        let guard = no_wrap(&dir, "demo").unwrap().expect("no wrap runs");
+        let _copy = guard.file.try_clone().unwrap();
+        assert!(no_wrap(&dir, "demo").unwrap().is_none());
+        drop(guard);
+        assert!(no_wrap(&dir, "demo").unwrap().is_some());
     }
 }

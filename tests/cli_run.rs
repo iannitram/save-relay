@@ -1360,29 +1360,23 @@ fn literal_slot_suffix_id_and_explicit_desktop_slot_are_distinct() {
     assert_eq!(mismatch["error"]["code"], "usage");
 }
 
-/// #853: `wrap` stopped waiting and runs the game; the choice is still pending. A late answer
-/// leaves the running game's saves alone, and the exit push still asks.
+/// Run `body` while a real `wrap` of `machine` runs its game. Then the game writes the save it had
+/// in memory ("older progress") and quits, and this returns after the exit push.
 #[cfg(unix)]
-#[test]
-fn a_late_answer_while_wrap_runs_the_game_changes_nothing() {
-    let remote = Arc::new(MemoryRemote::new());
-    let first = pushed_machine(&remote, "device-a");
-    let second = Machine::new(&remote);
-    second.setup("device-b");
-    let started = first.root.join("started");
-    let quit = first.root.join("quit");
-    let save = first.root.join("saves/slot1.sav");
+fn while_wrap_runs(machine: &Machine, body: impl FnOnce()) {
+    let started = machine.root.join("started");
+    let quit = machine.root.join("quit");
     // The game: says it runs, waits to be quit, then saves what it had in memory.
     let script = format!(
         "touch '{}'; while [ ! -e '{}' ]; do sleep 0.02; done; printf 'older progress' > '{}'",
         started.display(),
         quit.display(),
-        save.display()
+        machine.root.join("saves/slot1.sav").display()
     );
     let mut wrap: Vec<String> = format!(
         "wrap --game {GAME} --manifest {} --saves-dir {} -- sh -c",
-        first.root.join("demo.json").display(),
-        first.root.join("saves").display()
+        machine.root.join("demo.json").display(),
+        machine.root.join("saves").display()
     )
     .split_whitespace()
     .map(String::from)
@@ -1397,7 +1391,7 @@ fn a_late_answer_while_wrap_runs_the_game_changes_nothing() {
                 let _ = fs::write(self.0, "");
             }
         }
-        let running = scope.spawn(|| first.run_args(&wrap, "", T0 + 10));
+        let running = scope.spawn(|| machine.run_args(&wrap, "", T0 + 10));
         let release = Quit(&quit);
         for _ in 0..1000 {
             if started.exists() {
@@ -1406,7 +1400,24 @@ fn a_late_answer_while_wrap_runs_the_game_changes_nothing() {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(started.exists(), "the game never started");
+        body();
+        drop(release);
+        assert_eq!(running.join().unwrap().0, 0);
+    });
+}
 
+/// #853: `wrap` stopped waiting and runs the game; the choice is still pending. A late answer
+/// leaves the running game's saves alone, and the exit push still asks.
+#[cfg(unix)]
+#[test]
+fn a_late_answer_while_wrap_runs_the_game_changes_nothing() {
+    let remote = Arc::new(MemoryRemote::new());
+    let first = pushed_machine(&remote, "device-a");
+    let second = Machine::new(&remote);
+    second.setup("device-b");
+    let save = first.root.join("saves/slot1.sav");
+
+    while_wrap_runs(&first, || {
         let (code, out) = second.json(&format!("pull {} --anyway", second.game_flags()), T0 + 30);
         assert_eq!(code, 0, "{out}");
         second.write_save("slot1.sav", "device-b progress");
@@ -1422,9 +1433,6 @@ fn a_late_answer_while_wrap_runs_the_game_changes_nothing() {
             first.store.load_pending(GAME).unwrap(),
             Some(waiting_held())
         );
-
-        drop(release);
-        assert_eq!(running.join().unwrap().0, 0);
     });
 
     // Both sides changed: the exit push asks, and device-b's save is still the server's.
@@ -1432,6 +1440,63 @@ fn a_late_answer_while_wrap_runs_the_game_changes_nothing() {
     assert_eq!(choice.kind, ChoiceKind::Conflict);
     assert_eq!(choice.server.unwrap().device, "device-b");
     assert_eq!(fs::read_to_string(&save).unwrap(), "older progress");
+}
+
+/// #853: `wrap` was killed during its wait and the game started again at once. The old `waiting`
+/// flag does not make `answer` record an answer that the new `wrap` never reads.
+#[cfg(unix)]
+#[test]
+fn an_answer_is_busy_when_a_killed_wrap_left_its_flag_and_a_new_one_runs() {
+    let remote = Arc::new(MemoryRemote::new());
+    let first = pushed_machine(&remote, "device-a");
+    first.store.save_pending(&waiting_conflict()).unwrap();
+    first.store.set_waiting(GAME, true).unwrap();
+    // The new launch finds no choice to wait for.
+    remote.set_reachable(false);
+
+    while_wrap_runs(&first, || {
+        let (code, envelope) = first.json(&format!("answer {GAME} keep-server"), T0 + 90);
+        assert_eq!(code, 1, "{envelope}");
+        assert_eq!(envelope["error"]["code"], "busy");
+    });
+    assert_eq!(
+        first.store.load_pending(GAME).unwrap(),
+        Some(waiting_conflict())
+    );
+}
+
+/// #853: a second `wrap` of the game leaves the flag of one that still waits.
+#[cfg(unix)]
+#[test]
+fn a_second_wrap_keeps_the_waiting_flag_of_a_live_one() {
+    let remote = Arc::new(MemoryRemote::new());
+    let first = pushed_machine(&remote, "device-a");
+    while_wrap_runs(&first, || {
+        first.store.set_waiting(GAME, true).unwrap();
+        let (code, _) = first.run(&format!("wrap {} -- true", first.game_flags()), "", T0 + 20);
+        assert_eq!(code, 0);
+        assert!(first.store.is_waiting(GAME).unwrap());
+    });
+}
+
+/// #858: a launch that synced settles an older conflict, so an offline exit does not bring it back
+/// and no late answer runs for it.
+#[cfg(unix)]
+#[test]
+fn a_synced_launch_settles_an_old_conflict_even_when_the_exit_is_offline() {
+    let remote = Arc::new(MemoryRemote::new());
+    let (first, _second) = two_changed_machines(&remote);
+    // Settled outside `answer`: the pending file is still there.
+    let (code, out) = first.json(
+        &format!("pull {} --resolve keep-server", first.game_flags()),
+        T0 + 200,
+    );
+    assert_eq!(code, 0, "{out}");
+    first.store.save_pending(&waiting_conflict()).unwrap();
+
+    while_wrap_runs(&first, || remote.set_reachable(false));
+
+    assert_eq!(first.store.load_pending(GAME).unwrap(), None);
 }
 
 /// #853: a `waiting` flag left by a killed `wrap` does not swallow the answer.
@@ -1476,6 +1541,19 @@ fn a_late_answer_while_offline_fails_and_keeps_the_choice_pending() {
         assert!(!out.contains("Applied"), "{out}");
         assert_eq!(first.store.load_pending(GAME).unwrap(), Some(choice));
     }
+}
+
+/// #853: while a late answer is applied, the flag of a killed `wrap` is no live wait.
+#[test]
+fn a_late_answer_lowers_the_flag_a_killed_wrap_left() {
+    let remote = Arc::new(MemoryRemote::new());
+    let first = pushed_machine(&remote, "device-a");
+    first.store.save_pending(&waiting_conflict()).unwrap();
+    first.store.set_waiting(GAME, true).unwrap();
+    remote.set_reachable(false);
+    let (code, envelope) = first.json(&format!("answer {GAME} keep-server"), T0 + 90);
+    assert_eq!(code, 5, "{envelope}");
+    assert!(!first.store.is_waiting(GAME).unwrap());
 }
 
 /// `device-a` and `device-b` both changed their saves; device-a's choice waits.

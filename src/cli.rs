@@ -943,6 +943,7 @@ fn wrap_command(
         Ok(id) => id,
         Err(error) => return start_unsynced(Some(&error), command),
     };
+    clear_dead_wait(cx.store, &id);
     // Held to the end, synced or not: a late `answer` must not replace the saves under the game.
     // The game is never refused, and an `answer` that cannot lock either applies nothing.
     let _running = crate::lock::wrap_running(&cx.store.dirs().data, &id).ok();
@@ -1004,6 +1005,19 @@ fn wrap_command(
             code
         }
         None => start_unsynced(synced.as_ref().err(), command),
+    }
+}
+
+/// Lower the waiting flag a killed `wrap` of `game` left: with it up, `answer` would record an
+/// answer that this run never reads. While another `wrap` runs, the flag is that one's and stays.
+fn clear_dead_wait(store: &LocalStore, game: &str) {
+    let cleared = match crate::lock::no_wrap(&store.dirs().data, game) {
+        Ok(Some(_alone)) => store.set_waiting(game, false),
+        Ok(None) => Ok(()),
+        Err(error) => Err(error),
+    };
+    if let Err(error) = cleared {
+        eprintln!("save-relay: {error}");
     }
 }
 
@@ -1733,7 +1747,11 @@ fn answer_command(game: &str, answer: Answer, cx: &Context) -> Result<Outcome> {
     pending::check(&before, game, answer)?;
     // Held until the late answer is applied, so no `wrap` starts the game meanwhile.
     let idle = crate::lock::no_wrap(&cx.store.dirs().data, game)?;
-    // The waiting flag alone may be left over from a `wrap` that was killed.
+    if idle.is_some() {
+        // No `wrap` runs, so a waiting flag is left over from one that was killed. Another answer
+        // must not take it for a live wait while this one is applied.
+        cx.store.set_waiting(game, false)?;
+    }
     let waiting = idle.is_none() && cx.store.is_waiting(game)?;
     if idle.is_none() && !waiting {
         return Err(Error::Busy(format!(

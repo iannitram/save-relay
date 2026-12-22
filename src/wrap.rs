@@ -524,6 +524,10 @@ fn before_play(
     };
     let Some(choice) = choice_for(game, &report, now()) else {
         report_note(&report);
+        // In step with the server: an older choice is settled. Offline settles nothing.
+        if report.sync.action != Action::Offline {
+            clear_pending(store, game);
+        }
         return;
     };
     // Say this wrap is waiting before the choice is there to answer. An answer that finds the
@@ -708,7 +712,8 @@ fn after_play(engine: &dyn Engine, store: &LocalStore, game: &str, now: u64) {
 }
 
 /// A report that is not a choice clears any pending choice for `game` (it is settled; an
-/// offline one settles no conflict); a report that is one is written, left pending, and named on standard error.
+/// offline one settles no conflict); a report that is one is written, left pending, and named
+/// on standard error.
 fn settle(store: &LocalStore, game: &str, report: &SyncReport, now: u64) {
     // An unreachable server settles nothing: a conflict that was waiting still is.
     if matches!(report.sync.action, Action::Offline | Action::Deferred)
