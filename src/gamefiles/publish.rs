@@ -26,7 +26,9 @@ struct RecordFile {
     sha256: String,
 }
 
-/// The resume record: the files uploaded so far for one manifest digest.
+/// The resume record: the files uploaded so far for one manifest digest. It is only checked
+/// against sizes later, so it must not be on the service while a file it does not describe is
+/// being uploaded: the record of another manifest, or one that lists the file, is deleted first.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Record {
     #[serde(default)]
@@ -55,7 +57,8 @@ pub struct Published {
 /// remote call (a caller can edit `Manifest`'s public fields). An empty file is uploaded as an
 /// empty file. A file whose size and SHA-256 are already recorded, or listed by a published
 /// manifest of this exact digest, is skipped. Each upload is hashed while it is read, so a
-/// file that changed in place (same size) fails before the manifest is written.
+/// file that changed in place (same size) fails before the manifest is written. A resume record
+/// that cannot be read, or deleted when it has to be, fails the publish before that upload.
 pub fn publish(
     remote: &dyn Remote,
     folder: &Path,
@@ -95,14 +98,21 @@ pub fn publish(
     // manifest of this exact digest. A file counts as present only with both its size and its
     // SHA-256 matching.
     let mut known: HashMap<String, (u64, String)> = HashMap::new();
-    if let Ok((bytes, _)) = remote.get(&record_path) {
-        if let Ok(record) = serde_json::from_slice::<Record>(&bytes) {
-            if record.manifest_digest == manifest.digest {
+    // `foreign`: a record is there that is not this manifest's. `recorded`: what ours lists.
+    let mut foreign = false;
+    let mut recorded: HashSet<String> = HashSet::new();
+    match remote.get(&record_path) {
+        Ok((bytes, _)) => match serde_json::from_slice::<Record>(&bytes) {
+            Ok(record) if record.manifest_digest == manifest.digest => {
                 for file in record.files {
+                    recorded.insert(file.path.clone());
                     known.insert(file.path, (file.size, file.sha256));
                 }
             }
-        }
+            _ => foreign = true,
+        },
+        Err(Error::NotFound(_)) => {}
+        Err(error) => return Err(error),
     }
     let mut ready = match remote.get(&manifest_path) {
         Ok((bytes, _)) => {
@@ -165,6 +175,15 @@ pub fn publish(
             ));
             continue;
         }
+        // A record that would vouch for other bytes than this upload's goes first (#863).
+        if foreign || recorded.contains(&entry.path) {
+            match remote.delete(&record_path) {
+                Ok(()) | Err(Error::NotFound(_)) => {}
+                Err(error) => return Err(error),
+            }
+            foreign = false;
+            recorded.clear();
+        }
         // An earlier manifest must stop advertising readiness before any payload is replaced,
         // including a repair of an unchanged build whose recorded file is missing.
         if ready {
@@ -215,9 +234,8 @@ pub fn publish(
 
     // Last, so a partial upload is never read as ready.
     remote.put(&manifest_path, json.as_bytes(), &Precondition::Any)?;
-    // Best effort: a leftover record is harmless, its digest no longer matches once the next
-    // manifest is published, and it is ignored on an unchanged republish only through the
-    // published manifest.
+    // Best effort: a leftover record of this manifest agrees with what was just published, and
+    // a publish of another manifest deletes it before its first upload.
     let _ = remote.delete(&record_path);
     Ok(done)
 }

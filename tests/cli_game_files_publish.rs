@@ -746,6 +746,147 @@ fn an_interrupted_publish_resumes_and_uploads_only_the_missing_files() {
     }
 }
 
+/// A `Remote` on which writing, or deleting, the resume record fails.
+struct RecordFails<'a> {
+    inner: &'a dyn Remote,
+    put: bool,
+    delete: bool,
+}
+
+impl RecordFails<'_> {
+    fn check(fails: bool, path: &str) -> Result<()> {
+        if fails && path.ends_with(".publishing.json") {
+            return Err(Error::Unreachable("the record call stopped".into()));
+        }
+        Ok(())
+    }
+}
+
+impl Remote for RecordFails<'_> {
+    fn list(&self, dir: &str) -> Result<Vec<RemoteEntry>> {
+        self.inner.list(dir)
+    }
+    fn get(&self, path: &str) -> Result<(Vec<u8>, String)> {
+        self.inner.get(path)
+    }
+    fn put(&self, path: &str, bytes: &[u8], pre: &Precondition) -> Result<String> {
+        Self::check(self.put, path)?;
+        self.inner.put(path, bytes, pre)
+    }
+    fn put_file(
+        &self,
+        path: &str,
+        source: &mut dyn ReadSeek,
+        len: u64,
+        pre: &Precondition,
+    ) -> Result<String> {
+        self.inner.put_file(path, source, len, pre)
+    }
+    fn mkcol(&self, dir: &str) -> Result<()> {
+        self.inner.mkcol(dir)
+    }
+    fn copy(&self, from: &str, to: &str) -> Result<()> {
+        self.inner.copy(from, to)
+    }
+    fn move_to(&self, from: &str, to: &str) -> Result<()> {
+        self.inner.move_to(from, to)
+    }
+    fn delete(&self, path: &str) -> Result<()> {
+        Self::check(self.delete, path)?;
+        self.inner.delete(path)
+    }
+}
+
+/// #863: build B replaced a file of an interrupted publish of build A and stopped before its
+/// first record write. A's record must not vouch for B's bytes.
+#[test]
+fn a_record_of_another_build_does_not_outlive_that_builds_uploads() {
+    for backend in backends() {
+        let label = backend.label();
+        let env = Env::new();
+        let (a, b) = (env.dir("a"), env.dir("b"));
+        write_prepared(
+            &a,
+            &[("a.bin", &body(1, 1_000)), ("b.bin", &body(2, 2_000))],
+        );
+        write_prepared(
+            &b,
+            &[("a.bin", &body(7, 1_000)), ("b.bin", &body(2, 2_000))],
+        );
+        let manifest_a = Manifest::scan(&a, APP, None, None).unwrap();
+        let manifest_b = Manifest::scan(&b, APP, None, None).unwrap();
+        let remote = backend.remote();
+        let run = |remote: &dyn Remote, folder: &Path, manifest: &Manifest| {
+            publish(
+                remote,
+                folder,
+                manifest,
+                &Layout::Standard,
+                os(),
+                &mut |_| {},
+            )
+        };
+        run(&Failing::new(&*remote, 2), &a, &manifest_a).unwrap_err();
+
+        // The stale record cannot be removed: nothing is replaced.
+        let stuck = RecordFails {
+            inner: &*remote,
+            put: false,
+            delete: true,
+        };
+        run(&stuck, &b, &manifest_b).unwrap_err();
+        let file = format!("{}/files/a.bin", root(APP));
+        assert_eq!(backend.remote_file(&file), Some(body(1, 1_000)), "{label}");
+
+        // B uploads, and its record is never written.
+        let cut = RecordFails {
+            inner: &*remote,
+            put: true,
+            delete: false,
+        };
+        run(&cut, &b, &manifest_b).unwrap_err();
+        assert_eq!(backend.remote_file(&file), Some(body(7, 1_000)), "{label}");
+
+        let done = run(&*remote, &a, &manifest_a).unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert_eq!(done.files_skipped, 0, "{label}");
+        assert_eq!(backend.remote_file(&file), Some(body(1, 1_000)), "{label}");
+    }
+}
+
+/// #863: the record lists a file that is gone from the service and is uploaded again, from a
+/// folder that changed meanwhile. The record must not keep vouching for that file.
+#[test]
+fn a_recorded_file_that_is_replaced_leaves_the_record_first() {
+    for backend in backends() {
+        let label = backend.label();
+        let env = Env::new();
+        let prepared = env.dir("prepared");
+        let (first, second) = (body(1, 1_000), body(2, 2_000));
+        write_prepared(&prepared, &[("a.bin", &first), ("b.bin", &second)]);
+        let manifest = Manifest::scan(&prepared, APP, None, None).unwrap();
+        let remote = backend.remote();
+        let run = |remote: &dyn Remote| {
+            publish(
+                remote,
+                &prepared,
+                &manifest,
+                &Layout::Standard,
+                os(),
+                &mut |_| {},
+            )
+        };
+        run(&Failing::new(&*remote, 2)).unwrap_err();
+        let file = format!("{}/files/a.bin", root(APP));
+        remote.delete(&file).unwrap();
+
+        write_prepared(&prepared, &[("a.bin", &body(7, 1_000))]);
+        run(&*remote).unwrap_err();
+        write_prepared(&prepared, &[("a.bin", &first)]);
+        run(&*remote).unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert_eq!(backend.remote_file(&file), Some(first), "{label}");
+    }
+}
+
 // ---------------------------------------------------------------------------------------
 // An unchanged republish skips every file and only rewrites the manifest
 // ---------------------------------------------------------------------------------------
