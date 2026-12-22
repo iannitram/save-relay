@@ -291,3 +291,37 @@ fn a_merge_that_keeps_this_machines_entry_raises_no_conflict() {
     assert_eq!(out.report.sync.action, Action::Pushed);
     assert_eq!(state_of(&a), state_of(&b));
 }
+
+/// #861: a game that cannot be reconciled does not keep the others behind.
+#[test]
+fn retry_pending_catches_up_the_other_games_when_one_fails() {
+    let (a, b) = (MemoryRemote::new(), MemoryRemote::new());
+    let (one, lay, s) = (Machine::new("device-one"), layout(), scratch());
+    one.write("first");
+    b.set_reachable(false);
+    push_mirrored(&pair(&a, &b), &ctx(&one, &lay, &s), None).unwrap();
+    b.set_reachable(true);
+    save_relay::remote::ensure_dir(&a, &lay.game_dir("another")).unwrap();
+    a.put(
+        &lay.state_path("another"),
+        b"not json",
+        &save_relay::remote::Precondition::Absent,
+    )
+    .unwrap();
+    // "another" sorts, and is recorded, before the good game.
+    one.store.clear_mirror_pending(GAME).unwrap();
+    one.store.mark_mirror_pending("another").unwrap();
+    one.store.mark_mirror_pending(GAME).unwrap();
+
+    let error = retry_pending(&pair(&a, &b), &ctx(&one, &lay, &s)).unwrap_err();
+
+    assert!(
+        matches!(error, save_relay::Error::StateInvalid(_)),
+        "{error}"
+    );
+    assert_eq!(
+        one.store.mirror_pending().unwrap(),
+        vec!["another".to_string()]
+    );
+    assert_eq!(state_of(&a), state_of(&b));
+}

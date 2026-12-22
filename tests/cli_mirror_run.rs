@@ -10,7 +10,7 @@ use save_relay::fake::{FakeDrive, FakeDropbox, SIGN_IN_CODE};
 use save_relay::http::{Request, Response, Transport};
 use save_relay::local::LocalStore;
 use save_relay::platform::{AppDirs, PathVars};
-use save_relay::remote::MemoryRemote;
+use save_relay::remote::{ensure_dir, MemoryRemote, Precondition};
 use save_relay::service::{token_account, Service};
 use save_relay::{Error, Result};
 use serde_json::{json, Value};
@@ -554,4 +554,58 @@ fn wrap_fails_over_to_secondary_on_launch_and_reconciles_both_clouds_on_exit() {
         json!([{"game": "demo-game", "verdict": "in_sync"}])
     );
     assert_eq!(mstatus["data"]["pending"], json!([]));
+}
+
+/// #861: one game whose `state.json` does not parse is named, and every other game is still
+/// caught up.
+#[test]
+fn mirror_sync_tries_every_game_and_names_the_one_that_failed() {
+    let m = Machine::new("one-bad-game", true);
+    m.save("first");
+    assert_eq!(m.json(&format!("push {}", m.flags()), "").0, 0);
+    m.router.drv_down.store(true, Ordering::SeqCst);
+    m.save("second");
+    assert_eq!(m.json(&format!("push {}", m.flags()), "").0, 0);
+    m.router.drv_down.store(false, Ordering::SeqCst);
+    let config = m.store.load_config().unwrap().unwrap();
+    let remote = save_relay::service::open(&config, &m.creds, m.router.clone(), clock).unwrap();
+    let folder = format!("{}/another", config.root);
+    ensure_dir(&*remote, &folder).unwrap();
+    remote
+        .put(
+            &format!("{folder}/state.json"),
+            b"not json",
+            &Precondition::Any,
+        )
+        .unwrap();
+    // The bad game comes first in the pending list.
+    fs::write(
+        m.root.join("data/save-relay/mirror-pending.json"),
+        r#"["another","demo-game"]"#,
+    )
+    .unwrap();
+
+    let (code, out) = m.json("mirror sync", "");
+
+    assert_eq!(code, 5, "{out}");
+    assert_eq!(out["ok"], false);
+    assert_eq!(out["error"]["code"], "state_invalid");
+    assert!(
+        out["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("another"),
+        "{out}"
+    );
+    assert_eq!(out["data"]["synced"], json!(["demo-game"]));
+    assert_eq!(out["data"]["pending"], json!(["another"]));
+    assert_eq!(out["data"]["failed"][0]["game"], "another");
+    assert_eq!(
+        m.store.mirror_pending().unwrap(),
+        vec!["another".to_string()]
+    );
+
+    let (code, text) = m.run_args(&["mirror".into(), "sync".into()], "");
+    assert_eq!(code, 5, "{text}");
+    assert!(text.contains("Could not sync another:"), "{text}");
 }

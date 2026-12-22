@@ -398,9 +398,11 @@ fn preserve_other_mark_on_primary(p: &Pair, c: &Ctx, game: &str) {
 }
 
 /// Catch up every game whose second cloud is behind: reconcile each, and clear the record when it
-/// worked. An unreachable cloud leaves the record for the next run; another error is returned.
+/// worked. An unreachable cloud leaves the record for the next run. Another error leaves it too,
+/// and the first one is returned after every game was tried (#861).
 pub fn retry_pending(p: &Pair, c: &Ctx) -> Result<Vec<MirrorReport>> {
     let mut done = Vec::new();
+    let mut failed = None;
     for game in c.store.mirror_pending()? {
         match reconcile_game_with_store(
             p.primary,
@@ -416,10 +418,15 @@ pub fn retry_pending(p: &Pair, c: &Ctx) -> Result<Vec<MirrorReport>> {
                 done.push(report);
             }
             Err(Error::Unreachable(_)) => {}
-            Err(error) => return Err(error),
+            Err(error) => {
+                failed.get_or_insert(error);
+            }
         }
     }
-    Ok(done)
+    match failed {
+        Some(error) => Err(error),
+        None => Ok(done),
+    }
 }
 
 /// Remove this device's stale `playing.json` from the other cloud when the served cloud has none

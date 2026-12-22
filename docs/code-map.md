@@ -421,7 +421,7 @@ Exactly one line on stdout with `--json`, and the return value of every C functi
 | `remark` | `RemarkData` | `outcome` (#504) |
 | `status` (no game) | built in `cli.rs` | `configured`, `service`, `account`, `mirror` (X3: `null`, or the second cloud's `service`, `user`, `signed_in`); no network |
 | `mirror status` | built in `cli/mirror.rs` | `primary`, `secondary` (service keys), `games[]` (game, verdict), `pending[]` (the game ids whose second cloud is behind), `secondary_unreachable` (`bool`); a read-only look at both clouds (X8) |
-| `mirror sync [<game>]` | built in `cli/mirror.rs` | `synced[]` (the game ids whose reconcile ran and left the clouds level), `pending[]` (the ids still behind); with no game, every game this machine knows (X8) |
+| `mirror sync [<game>]` | built in `cli/mirror.rs` | `synced[]` (the game ids whose reconcile ran and left the clouds level), `pending[]` (the ids still behind); with no game, every game this machine knows (X8). When a game fails the rest are still tried, and the envelope is `ok: false` with `error` and `data`, which then has `failed[]` (`game`, `code`, `message`) (#861) |
 | `sign-out` | built in `cli.rs` | `revocation` (`revoked`, `failed` or `not_applicable`; #638); `sign-out --mirror` ends only the second cloud and answers the same shape (X3) |
 | `sync-off` | built in `cli.rs` | `{}` |
 | `history` | `HistoryData` | `game`, `current`, `entries[]` (entry, device, time, current, card) |
