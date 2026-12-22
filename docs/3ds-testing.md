@@ -40,6 +40,8 @@ The same tree is written under each user folder the layouts doc lists (`azahar-e
 
 `tests/threeds_fixtures.rs` (generator cases) and `tests/threeds_layout.rs` (#393's contract cases). All run in CI's `rust` job on Linux, Windows and macOS.
 
+Three of the engine cases (the round trip, the two changed copies and the interrupted pull) run on the in-memory server and on each service's fake: `FakeDropbox`, `FakeDrive`, and the real WebDAV client over the local server in `tests/common/fake_dav.rs` for Nextcloud. Each is a test per backend (`<scenario>::memory`, `::dropbox`, `::drive`, `::nextcloud`). No real service is called. The other cases through the engine run on the in-memory server only.
+
 | Case | Test | What it shows |
 |---|---|---|
 | The generator | `the_generator_is_deterministic_invented_and_inside_the_contract` | same seed, same save; invented ids only; every path maps through the contract; no file starts like a game format |
@@ -50,11 +52,11 @@ The same tree is written under each user folder the layouts doc lists (`azahar-e
 | Pending extdata | `extdata_waits_without_its_folder_and_lands_once_the_game_makes_it` | the save is written and the extdata waits in `00000001.save-relay-extdata-pending/<id>/` until the game makes the folder with its `metadata`, then lands |
 | Refusals | `an_extdata_folder_without_metadata_another_titles_extdata_and_stray_paths_are_refused` | an extdata folder without `metadata`; another title's extdata id (both ids named); another title's files on the same SD card; a stray file, shared extdata, an upper-case extdata key, extdata without a save. Nothing is written |
 | Wrong title, path escape, shared extdata, non-ASCII names | `tests/threeds_layout.rs` | refused by the contract, and by the engine (`state_invalid`, nothing uploaded) |
-| A trip through the engine | `a_console_save_reaches_the_emulator_through_the_engine_and_comes_back` | console backup → staged → `push` → `pull` on the tablet → emulator tree → played → `push` → `pull` on the console → a new backup equal to the played save; no metadata, `icon` or `boss/` file ever reaches the service |
+| A trip through the engine | `a_console_save_reaches_the_emulator_through_the_engine_and_comes_back` | on every backend: console backup → staged → `push` → `pull` on the tablet → emulator tree → played → `push` → `pull` on the console → a new backup equal to the played save; no metadata, `icon` or `boss/` file ever reaches the service. Saves with and without extdata |
 | Mis-mapped staging | `the_engine_uploads_nothing_from_a_mis_mapped_or_stray_staged_set` | an emulator tree staged as is is out of scope (nothing uploaded); an upper-case extdata key is refused |
 | First sync | `a_first_sync_prefers_the_service_copy_and_keeps_the_local_one` | no record on the tablet: `Conflict`, then `Resolve::KeepServer`; the service's copy lands and the tablet's own save is a history entry |
-| Two changed copies, clocks | `two_changed_copies_newest_wins_and_the_loser_is_kept_whatever_the_clocks_say` | newest wins by each device's own time; a tie goes to the service's copy (`threeds::tie`, PM ruling); a clock a day fast or slow picks the "newer" side wrongly, and the loser is still kept whole |
-| Interruption | `an_interrupted_pull_leaves_no_partial_save_and_the_next_one_completes` | the connection is cut after every possible number of reads: each cut leaves the staged save as it was; the next pull completes |
+| Two changed copies, clocks | `two_changed_copies_newest_wins_and_the_loser_is_kept_whatever_the_clocks_say` | newest wins by each device's own time; a tie goes to the service's copy (`threeds::tie`, PM ruling); a clock a day fast or slow picks the "newer" side wrongly, and the loser is still kept whole and restores. All five cases on the in-memory server; on each service fake, the tablet winning (with extdata) and the console winning (without) |
+| Interruption | `an_interrupted_pull_leaves_no_partial_save_and_the_next_one_completes` | on every backend: the connection is cut after every possible number of file reads (`Remote::get`, not inside one response): each cut leaves the staged save as it was; the next pull completes |
 | Corrupted data | `corrupted_data_on_the_service_is_refused_and_nothing_is_replaced` | a file changed on the service fails its hash; nothing local is replaced |
 | No game data | `tests/no_game_data.rs` | the tracked tree and the generator's output pass the check; planted names, formats, sizes and title ids fail |
 
