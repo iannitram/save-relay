@@ -24,7 +24,7 @@ use crate::plan::{self, Decision, Intent, ServerView};
 use crate::platform::{PathVars, Platform};
 use crate::presence::{self, Hold, Mark};
 use crate::remote::{ensure_dir, Precondition, Remote, RemoteEntry};
-use crate::scan::{entry_of, scan, FileEntry, SaveSet};
+use crate::scan::{entry_of, refuse_case_twins, scan, FileEntry, SaveSet};
 use crate::state::{LastSynced, ServerState, FORMAT};
 use crate::{glob, retention, stamp, threeds, transfer};
 use std::fs;
@@ -301,6 +301,12 @@ fn sync_unlocked(
                 decision = Decision::Pull;
             }
             Some(Resolve::KeepLocal) => {
+                // The set to publish holds no two names that differ only in case, checked
+                // before anything is marked, downloaded or uploaded.
+                let mut kept = local.clone();
+                kept.files.extend(left_out.iter().cloned());
+                sort_by_path(&mut kept);
+                refuse_case_twins(&kept.files)?;
                 data.backup = state.as_ref().map(|state| state.entry.clone());
                 if let Some(entry) = data.backup.as_deref() {
                     mark_conflict_loser(s, id, entry)?;
@@ -328,8 +334,7 @@ fn sync_unlocked(
                     )?;
                     data.counts.downloaded = counts.downloaded;
                     found.notes.extend(leftovers);
-                    local.files.extend(wanted.files);
-                    sort_by_path(&mut local);
+                    local = kept;
                 }
             }
             None => {}
@@ -983,7 +988,8 @@ fn synced_files(last: Option<&LastSynced>, folder: &str) -> SaveSet {
 /// (the last sync, the current revision, an entry being restored) that the manifest leaves out
 /// and that is on disk joins the local set with what is on disk, like a scanned save: unchanged,
 /// it is not read as a change; edited here, it is (M3); replaced or deleted by a pull, it is
-/// copied first (K6). A strict manifest never reads outside its patterns (ADR 0010).
+/// copied first (K6). A strict manifest never reads outside its patterns (ADR 0010). A set that
+/// then holds two names that differ only in case is refused, as in a scan.
 fn carry_left_out(mut local: SaveSet, records: &[&SaveSet], game: &Game) -> Result<SaveSet> {
     let manifest = &game.manifest;
     if manifest.strict_scope {
@@ -1015,18 +1021,24 @@ fn carry_left_out(mut local: SaveSet, records: &[&SaveSet], game: &Game) -> Resu
         }
     }
     sort_by_path(&mut local);
+    refuse_case_twins(&local.files)?;
     Ok(local)
 }
 
 /// The files of the current revision that the manifest leaves out and this machine does not
-/// have: a push refuses to go ahead without them.
+/// have: a push refuses to go ahead without them. Names compare without case on every OS: a file
+/// this machine has under another case is not missing, and both names in one revision would
+/// collide on Dropbox, Windows and macOS.
 fn missing_left_out(local: &SaveSet, server: &SaveSet, game: &Game) -> Vec<FileEntry> {
     let manifest = &game.manifest;
     server
         .files
         .iter()
         .filter(|file| {
-            !holds(local, &file.path)
+            !local
+                .files
+                .iter()
+                .any(|have| have.path.to_lowercase() == file.path.to_lowercase())
                 && !glob::selected(&manifest.include, &manifest.exclude, &file.path)
         })
         .cloned()

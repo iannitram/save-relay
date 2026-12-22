@@ -386,6 +386,95 @@ fn a_strict_manifest_never_reads_a_file_outside_its_patterns() {
     assert_eq!(fs::read(narrow.file(LEFT)).unwrap(), b"neighbor");
 }
 
+/// Another machine renames a left-out file only in case: keep-local publishes one name, never both,
+/// because the two would collide on Dropbox, Windows and macOS.
+#[test]
+fn keep_local_after_a_case_only_rename_publishes_one_name() {
+    let remote = MemoryRemote::new();
+    let (wide, narrow) = shared("kl-case", &remote);
+    fs::rename(wide.file(LEFT), wide.file("b/Extra.sav")).unwrap();
+    push(&wide, &remote, 3_000);
+    assert_eq!(server_paths(&remote), ["a/one.sav", "b/Extra.sav"]);
+    narrow.write("a/one.sav", b"mine");
+    let report = pull(&narrow, &remote, 4_000, Some(Resolve::KeepLocal));
+    assert_eq!(report.sync.action, Action::Pushed);
+    assert_eq!(server_paths(&remote), ["a/one.sav", LEFT]);
+    assert_eq!(entry_bytes(&remote, &state(&remote).entry, LEFT), b"x");
+    // The other machine still scans one name, so it can pull and push.
+    pull(&wide, &remote, 5_000, None);
+    wide.write("a/one.sav", b"later");
+    push(&wide, &remote, 6_000);
+    assert_eq!(server_paths(&remote).len(), 2);
+}
+
+/// Both names of a left-out file on disk are refused like two scanned ones, with nothing changed.
+#[cfg(not(any(windows, target_os = "macos")))]
+#[test]
+fn two_left_out_names_that_differ_only_in_case_are_refused() {
+    let remote = MemoryRemote::new();
+    let (wide, narrow) = shared("case-twins", &remote);
+    fs::rename(wide.file(LEFT), wide.file("b/Extra.sav")).unwrap();
+    push(&wide, &remote, 3_000);
+    narrow.write("b/Extra.sav", b"mine");
+    let before = state(&remote).entry;
+    for resolve in [None, Some(Resolve::KeepLocal), Some(Resolve::KeepServer)] {
+        let result = sync::pull(
+            &narrow.session(&remote, 4_000),
+            &narrow.game,
+            &narrow.store,
+            resolve,
+            false,
+        );
+        assert!(
+            matches!(&result, Err(Error::Io(message)) if message.contains("differ only in case")),
+            "{result:?}"
+        );
+    }
+    assert_eq!(state(&remote).entry, before);
+    assert_eq!(fs::read(narrow.file(LEFT)).unwrap(), b"x");
+    assert_eq!(fs::read(narrow.file("b/Extra.sav")).unwrap(), b"mine");
+}
+
+/// A left-out file renamed here only in case, into this machine's patterns, is not missing.
+#[test]
+fn a_case_only_rename_into_the_patterns_is_pushed_as_one_name() {
+    let remote = MemoryRemote::new();
+    let wide = Machine::new("case-into", "wide", r#""**/*.sav""#);
+    let narrow = Machine::new("case-into", "narrow", r#""a/*.sav""#);
+    wide.write("A/one.sav", b"1");
+    push(&wide, &remote, 1_000);
+    pull(&narrow, &remote, 2_000, None);
+    fs::rename(narrow.file("A"), narrow.file("a")).unwrap();
+    push(&narrow, &remote, 3_000);
+    assert_eq!(server_paths(&remote), ["a/one.sav"]);
+}
+
+/// A link in the place of a left-out file is never followed: the file counts as missing.
+#[cfg(unix)]
+#[test]
+fn a_link_in_the_place_of_a_left_out_file_is_not_read() {
+    let remote = MemoryRemote::new();
+    let (_wide, narrow) = shared("link", &remote);
+    let outside = narrow.root.join("outside.sav");
+    fs::write(&outside, b"private").unwrap();
+    fs::remove_file(narrow.file(LEFT)).unwrap();
+    std::os::unix::fs::symlink(&outside, narrow.file(LEFT)).unwrap();
+    narrow.write("a/one.sav", b"2");
+    let before = state(&remote).entry;
+    let result = sync::push(
+        &narrow.session(&remote, 3_000),
+        &narrow.game,
+        &narrow.store,
+        None,
+    );
+    assert!(
+        matches!(&result, Err(Error::Io(message)) if message.contains(LEFT)),
+        "{result:?}"
+    );
+    assert_eq!(state(&remote).entry, before);
+    assert_eq!(fs::read(&outside).unwrap(), b"private");
+}
+
 /// Writes `path` the first time a save is downloaded: the game saving during the pull.
 struct Writes<'a> {
     inner: &'a MemoryRemote,

@@ -250,7 +250,7 @@ pub fn scan_with_skipped_links(
 /// case-insensitive, and Windows and macOS fold case too, so a push of such a set would upload
 /// one remote path twice: one file could be lost. Named before anything is uploaded, so the
 /// server and `state.json` stay as they were.
-fn refuse_case_twins(files: &[FileEntry]) -> Result<()> {
+pub(crate) fn refuse_case_twins(files: &[FileEntry]) -> Result<()> {
     let mut seen: BTreeMap<String, &str> = BTreeMap::new();
     for file in files {
         let folded = file.path.to_lowercase();
