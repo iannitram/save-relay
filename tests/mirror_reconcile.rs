@@ -491,3 +491,40 @@ fn repair_after_an_interrupted_merge_keeps_the_current_entry_pullable() {
         assert_eq!(state_of(&a), state_of(&b), "{case}");
     }
 }
+
+/// #857: the link to the second cloud drops after the merged state reached the first. The next run
+/// finishes the merge, whichever save won and whether or not that cloud had claimed the revision.
+#[test]
+fn a_merge_written_to_one_cloud_only_is_finished_by_the_next_run() {
+    for (winner_on_primary, rev_marker) in
+        [(true, false), (false, false), (true, true), (false, true)]
+    {
+        let case = format!("{winner_on_primary} {rev_marker}");
+        let a = MemoryRemote::new();
+        let mut b = MarkedRemote::webdav();
+        b.rev_marker = rev_marker;
+        let (one, two) = (Machine::new("device-one"), Machine::new("device-two"));
+        let newer = if winner_on_primary { &one } else { &two };
+        newer.clock.set(newer.clock.get() + 86_400);
+        one.write("from-one 1");
+        one.push_to(&a);
+        one.write("from-one 2");
+        one.push_to(&a);
+        two.write("from-two");
+        two.push_to(&b);
+
+        b.drop_at_state_put = true;
+        assert!(matches!(run(&a, &b), Err(Error::Unreachable(_))), "{case}");
+        b.drop_at_state_put = false;
+        b.inner.set_reachable(true);
+        let (merged, behind) = (state_of(&a).unwrap(), state_of(&b).unwrap());
+        assert_eq!((merged.revision, behind.revision), (3, 1), "{case}");
+
+        let report = run(&a, &b).unwrap();
+
+        assert_eq!(report.state_written, vec![Secondary], "{case}");
+        assert_eq!(state_of(&a), Some(merged), "{case}");
+        assert_eq!(state_of(&b), state_of(&a), "{case}");
+        assert_eq!(run(&a, &b).unwrap().verdict, Verdict::InSync, "{case}");
+    }
+}

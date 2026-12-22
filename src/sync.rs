@@ -1146,6 +1146,7 @@ fn restore_set_aside_entry(
 /// unless the refusing claim names this machine's own device: a push that lost its link after
 /// its claim left that claim behind, and no one else can release it, so this machine releases it
 /// and claims again (#242 S1). Another machine's claim is never released here (`repair` does that).
+/// A mirror reconcile (no `own_device`) goes ahead under a claim that already names `entry`.
 fn claim_revision(
     remote: &dyn Remote,
     layout: &Layout,
@@ -1160,6 +1161,14 @@ fn claim_revision(
     ensure_dir(remote, &layout.rev_dir(id))?;
     let path = layout.rev_path(id, name);
     match remote.put(&path, entry.as_bytes(), &Precondition::Absent) {
+        // A mirror merge or fast-forward (no device of its own) that lost its link left this
+        // claim: the same revision naming the same entry is the same publication (#857).
+        Err(Error::Changed)
+            if own_device.is_none()
+                && claim_body(remote, layout, id, name).as_deref() == Some(entry) =>
+        {
+            Ok(())
+        }
         Err(Error::Changed)
             if own_device
                 .is_some_and(|device| own_stranded_claim(remote, layout, device, id, name)) =>
