@@ -669,16 +669,20 @@ mod hub_host_tests {
     use save_relay::creds::MemoryStore;
     use save_relay::error::{Error, PairFailure};
     use save_relay::hub::channel::{handshake_peer, ChannelWire};
+    use save_relay::hub::files::{pull_hub, serve_files, FilesWire, PullOptions, PullOutcome};
     use save_relay::hub::host::{
         FilesHandler, HostConfig, HubHost, RequestHook, RequestRecord, MAX_CONNECTIONS,
+        MAX_CONNECTIONS_PER_ADDRESS,
     };
     use save_relay::hub::pair::PairWire;
-    use save_relay::hub::peers::{find_peer, read_hub, read_peers, HubPeers, Peer, RememberedHub};
+    use save_relay::hub::peers::{
+        find_peer, read_hub, read_peers, remember_peer, HubPeers, Peer, RememberedHub,
+    };
     use save_relay::hub::service::{connect, pair_hub, Operation, RouteWire};
     use save_relay::hub::stream::Stream;
-    use std::io::{self, Read};
+    use std::io::{self, Read, Write};
     use std::net::{SocketAddr, TcpListener, TcpStream};
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
@@ -1132,6 +1136,545 @@ mod hub_host_tests {
     }
 
     #[test]
+    fn every_window_of_one_run_gives_new_attempt_ids_and_an_old_answer_reaches_no_later_attempt() {
+        let folders = Folders::new();
+        let host_store = Arc::new(MemoryStore::new());
+        let host = HubHost::start(
+            vec![TcpListener::bind("127.0.0.1:0").unwrap()],
+            HostConfig {
+                app_id: APP.into(),
+                name: "hub".into(),
+                targets: vec![HostOs::Linux],
+                hub_dir: folders.path("hub"),
+                store: Arc::clone(&host_store) as _,
+                files: None,
+                pair: true,
+                announce: false,
+                on_request: None,
+            },
+        )
+        .unwrap();
+
+        // One attempt per window: a success spends it, so the next device gets a new window.
+        let mut ids = Vec::new();
+        for device in ["phone", "tablet", "handheld"] {
+            let client_dir = folders.path(device);
+            let client_store = MemoryStore::new();
+            thread::scope(|s| {
+                let attempt = s.spawn(|| {
+                    let peers = HubPeers {
+                        hub_dir: &client_dir,
+                        store: &client_store,
+                        app: APP,
+                    };
+                    pair_hub(
+                        host.address(),
+                        &RouteWire::for_app(APP),
+                        &PairWire::for_app(APP),
+                        device,
+                        HostOs::Linux,
+                        "hub",
+                        &peers,
+                        |_| Ok(true),
+                    )
+                });
+                let waiting = host
+                    .wait_for_pairing(Duration::from_secs(10))
+                    .expect("no device waited on the hub");
+                for old in &ids {
+                    assert!(
+                        !host.answer_pairing(*old, true),
+                        "an earlier attempt's answer reached {device}"
+                    );
+                }
+                assert!(!ids.contains(&waiting.id), "ids repeat: {ids:?}");
+                ids.push(waiting.id);
+                assert!(host.answer_pairing(waiting.id, true));
+                attempt.join().unwrap().unwrap();
+            });
+        }
+        assert_eq!(
+            read_peers(&folders.path("hub").join(APP), &*host_store, APP)
+                .unwrap()
+                .len(),
+            3
+        );
+        host.stop();
+    }
+
+    /// A hub whose request timeout is short, so a test need not wait ten seconds.
+    fn short_hub(
+        folders: &Folders,
+        store: &Arc<MemoryStore>,
+        listeners: Vec<TcpListener>,
+        request_timeout: Duration,
+    ) -> HubHost {
+        HubHost::start_with_wires(
+            listeners,
+            HostConfig {
+                app_id: APP.into(),
+                name: "hub".into(),
+                targets: vec![HostOs::Linux],
+                hub_dir: folders.path("hub"),
+                store: Arc::clone(store) as _,
+                files: Some(published_files_handler(folders.path("hub"), APP)),
+                pair: true,
+                announce: false,
+                on_request: None,
+            },
+            RouteWire::for_app(APP),
+            PairWire::for_app(APP),
+            request_timeout,
+        )
+        .unwrap()
+    }
+
+    fn route_header(op: Operation, device: &str) -> Vec<u8> {
+        let mut header = RouteWire::for_app(APP).magic().to_vec();
+        header.extend([op.wire_byte(), 0, device.len() as u8]);
+        header.extend(device.as_bytes());
+        header
+    }
+
+    /// Send `bytes` one at a time, each well inside the request timeout, and require the hub to
+    /// drop the connection long before the last one.
+    fn assert_trickle_is_dropped(host: &HubHost, stream: &mut TcpStream, bytes: &[u8]) {
+        let started = Instant::now();
+        for byte in bytes {
+            if stream.write_all(&[*byte]).is_err() || host.active_connections() == 0 {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "the hub still holds a trickling connection after {:?}",
+                started.elapsed()
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+        wait_for_active(host, 0);
+    }
+
+    #[test]
+    fn a_trickled_request_header_handshake_or_pairing_offer_has_one_overall_deadline() {
+        let folders = Folders::new();
+        let store = Arc::new(MemoryStore::new());
+        remember_peer(
+            &folders.path("hub").join(APP),
+            &*store,
+            APP,
+            "phone",
+            &[7; 32],
+        )
+        .unwrap();
+        let host = short_hub(
+            &folders,
+            &store,
+            vec![TcpListener::bind("127.0.0.1:0").unwrap()],
+            Duration::from_millis(600),
+        );
+        let open = || {
+            let stream = TcpStream::connect(host.address()).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            wait_for_active(&host, 1);
+            stream
+        };
+
+        let mut header = open();
+        assert_trickle_is_dropped(
+            &host,
+            &mut header,
+            &route_header(Operation::Pair, &"x".repeat(60)),
+        );
+
+        // The client's salt and proof, after a header that claims a paired name.
+        let mut handshake = open();
+        handshake
+            .write_all(&route_header(Operation::Files, "phone"))
+            .unwrap();
+        let mut hello = [0u8; 40];
+        handshake.read_exact(&mut hello).unwrap();
+        assert_trickle_is_dropped(&host, &mut handshake, &[1; 64]);
+
+        let mut offer = open();
+        offer
+            .write_all(&route_header(Operation::Pair, "tablet"))
+            .unwrap();
+        let mut commit = [0u8; 41];
+        offer.read_exact(&mut commit).unwrap();
+        let mut bytes = PairWire::for_app(APP).magic().to_vec();
+        bytes.push(2);
+        bytes.extend([9; 64]);
+        assert_trickle_is_dropped(&host, &mut offer, &bytes);
+        host.stop();
+    }
+
+    #[test]
+    fn the_owner_may_take_longer_than_the_request_timeout_to_answer() {
+        let folders = Folders::new();
+        let store = Arc::new(MemoryStore::new());
+        let host = short_hub(
+            &folders,
+            &store,
+            vec![TcpListener::bind("127.0.0.1:0").unwrap()],
+            Duration::from_millis(400),
+        );
+        let client_store = MemoryStore::new();
+        let client_dir = folders.path("client");
+        thread::scope(|s| {
+            let owner = s.spawn(|| {
+                let waiting = host.wait_for_pairing(Duration::from_secs(10)).unwrap();
+                thread::sleep(Duration::from_millis(1200));
+                assert!(host.answer_pairing(waiting.id, true));
+            });
+            pair_hub(
+                host.address(),
+                &RouteWire::for_app(APP),
+                &PairWire::for_app(APP),
+                "phone",
+                HostOs::Linux,
+                "hub",
+                &HubPeers {
+                    hub_dir: &client_dir,
+                    store: &client_store,
+                    app: APP,
+                },
+                |_| Ok(true),
+            )
+            .unwrap();
+            owner.join().unwrap();
+        });
+        host.stop();
+    }
+
+    /// True when the hub closed `stream` without an answer.
+    fn closed_by_hub(stream: &mut TcpStream) -> bool {
+        stream
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        match stream.read(&mut [0u8; 1]) {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(err) => !matches!(
+                err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ),
+        }
+    }
+
+    #[test]
+    fn one_address_cannot_hold_every_connection_slot() {
+        let folders = Folders::new();
+        let store = Arc::new(MemoryStore::new());
+        let mut listeners = vec![TcpListener::bind("127.0.0.1:0").unwrap()];
+        // A second loopback address stands for a second device, where this machine has one.
+        listeners.extend(TcpListener::bind("[::1]:0").ok());
+        let host = short_hub(&folders, &store, listeners, Duration::from_secs(10));
+
+        let mut held: Vec<TcpStream> = (0..MAX_CONNECTIONS)
+            .map(|_| TcpStream::connect(host.address()).unwrap())
+            .collect();
+        wait_for_active(&host, MAX_CONNECTIONS_PER_ADDRESS);
+        // A device's own parallel connections stay open; the rest are closed.
+        for stream in &mut held[MAX_CONNECTIONS_PER_ADDRESS..] {
+            assert!(closed_by_hub(stream));
+        }
+        assert!(!closed_by_hub(&mut held[0]));
+        if let Some(&other) = host.addresses().get(1) {
+            let mut second = TcpStream::connect(other).unwrap();
+            wait_for_active(&host, MAX_CONNECTIONS_PER_ADDRESS + 1);
+            assert!(!closed_by_hub(&mut second));
+        }
+        // A finished connection gives its place back.
+        held.clear();
+        wait_for_active(&host, 0);
+        let mut again = TcpStream::connect(host.address()).unwrap();
+        wait_for_active(&host, 1);
+        assert!(!closed_by_hub(&mut again));
+        host.stop();
+    }
+
+    /// A hub stream whose transfer timeout is 300 ms instead of five minutes.
+    struct ShortTransfer<'a>(&'a mut dyn Stream);
+
+    impl Read for ShortTransfer<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+
+    impl Write for ShortTransfer<'_> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.flush()
+        }
+    }
+
+    impl Stream for ShortTransfer<'_> {
+        fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+            self.0.set_read_timeout(timeout)
+        }
+        fn read_timeout(&self) -> io::Result<Option<Duration>> {
+            self.0.read_timeout()
+        }
+        fn configure_transfer(&mut self) -> io::Result<()> {
+            self.0.set_read_timeout(Some(Duration::from_millis(300)))
+        }
+    }
+
+    #[test]
+    fn a_device_slow_to_hash_past_the_hubs_timeout_still_finishes_its_pull() {
+        let folders = Folders::new();
+        let install = install_folder(&folders, "install", 200_000, 7);
+        let hub_dir = folders.path("hub");
+        publish(&hub_dir, APP, HostOs::Linux, &install, None).unwrap();
+        let serve: FilesHandler = {
+            let hub_dir = hub_dir.clone();
+            Arc::new(move |stream, peer, target| {
+                let wire = FilesWire::for_app(APP);
+                serve_files(
+                    &mut ShortTransfer(stream),
+                    &wire,
+                    peer,
+                    &hub_dir,
+                    APP,
+                    target,
+                )
+            })
+        };
+        let host = HubHost::start(
+            vec![TcpListener::bind("127.0.0.1:0").unwrap()],
+            HostConfig {
+                app_id: APP.into(),
+                name: "hub".into(),
+                targets: vec![HostOs::Linux],
+                hub_dir,
+                store: Arc::new(MemoryStore::new()),
+                files: Some(serve),
+                pair: true,
+                announce: false,
+                on_request: None,
+            },
+        )
+        .unwrap();
+        let client_dir = folders.path("client");
+        let client_store = MemoryStore::new();
+        pair_attempt(
+            &host,
+            host.address(),
+            &client_dir,
+            &client_store,
+            "phone",
+            HostOs::Linux,
+            true,
+        )
+        .0
+        .unwrap();
+
+        // The device's work between the manifest and the have-list, slower than the hub waits.
+        let slow = Arc::new(AtomicUsize::new(0));
+        let cancel = AtomicBool::new(false);
+        let mut seen = Vec::new();
+        let mut progress = |done, total| seen.push((done, total));
+        let mut options = PullOptions::new(&cancel, &mut progress);
+        options.engine.free_space = Some(Arc::new({
+            let slow = Arc::clone(&slow);
+            move || {
+                if slow.fetch_add(1, Ordering::SeqCst) == 0 {
+                    thread::sleep(Duration::from_millis(1200));
+                }
+                None
+            }
+        }));
+        let (_, outcome) = pull_hub(
+            host.address(),
+            &RouteWire::for_app(APP),
+            &FilesWire::for_app(APP),
+            "phone",
+            HostOs::Linux,
+            Some("hub"),
+            &HubPeers {
+                hub_dir: &client_dir,
+                store: &client_store,
+                app: APP,
+            },
+            &folders.path("dest"),
+            &folders.path("state"),
+            &mut options,
+        )
+        .unwrap();
+        assert!(outcome.is_complete());
+        assert_eq!(
+            fs::read(folders.path("dest").join("lib/big.bin")).unwrap(),
+            vec![7u8; 200_000]
+        );
+        assert!(
+            seen.windows(2).all(|pair| pair[0].0 <= pair[1].0),
+            "{seen:?}"
+        );
+        host.stop();
+    }
+
+    /// A hub stream that sets `cancel` when the device's request to confirm the transfer arrives:
+    /// the first bytes the hub reads after it has written `after` bytes. At that moment the device
+    /// has received every chunk and may still be checking the files.
+    struct CancelAtConfirmation<'a> {
+        inner: &'a mut dyn Stream,
+        written: usize,
+        after: usize,
+        cancel: Arc<AtomicBool>,
+    }
+
+    impl Read for CancelAtConfirmation<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let count = self.inner.read(buf)?;
+            if count > 0 && self.written >= self.after {
+                self.cancel.store(true, Ordering::SeqCst);
+            }
+            Ok(count)
+        }
+    }
+
+    impl Write for CancelAtConfirmation<'_> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let count = self.inner.write(buf)?;
+            self.written += count;
+            Ok(count)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    impl Stream for CancelAtConfirmation<'_> {
+        fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+            self.inner.set_read_timeout(timeout)
+        }
+        fn read_timeout(&self) -> io::Result<Option<Duration>> {
+            self.inner.read_timeout()
+        }
+        fn configure_transfer(&mut self) -> io::Result<()> {
+            self.inner.configure_transfer()
+        }
+    }
+
+    #[test]
+    fn a_cancel_after_the_last_chunk_still_stops_the_pull_before_it_publishes() {
+        let folders = Folders::new();
+        let hub_dir = folders.path("hub");
+        let publish_build = |name: &str, marker: u8, at: u64| {
+            let install = install_folder(&folders, name, 200_000, marker);
+            let published = publish(&hub_dir, APP, HostOs::Linux, &install, None).unwrap();
+            set_published_at(&published.build_dir, at);
+        };
+        publish_build("old", 3, 1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let serve: FilesHandler = {
+            let hub_dir = hub_dir.clone();
+            let cancel = Arc::clone(&cancel);
+            Arc::new(move |stream, peer, target| {
+                let wire = FilesWire::for_app(APP);
+                serve_files(
+                    &mut CancelAtConfirmation {
+                        inner: stream,
+                        written: 0,
+                        after: 200_000,
+                        cancel: Arc::clone(&cancel),
+                    },
+                    &wire,
+                    peer,
+                    &hub_dir,
+                    APP,
+                    target,
+                )
+            })
+        };
+        let host = HubHost::start(
+            vec![TcpListener::bind("127.0.0.1:0").unwrap()],
+            HostConfig {
+                app_id: APP.into(),
+                name: "hub".into(),
+                targets: vec![HostOs::Linux],
+                hub_dir: hub_dir.clone(),
+                store: Arc::new(MemoryStore::new()),
+                files: Some(serve),
+                pair: true,
+                announce: false,
+                on_request: None,
+            },
+        )
+        .unwrap();
+        let client_dir = folders.path("client");
+        let client_store = MemoryStore::new();
+        pair_attempt(
+            &host,
+            host.address(),
+            &client_dir,
+            &client_store,
+            "phone",
+            HostOs::Linux,
+            true,
+        )
+        .0
+        .unwrap();
+
+        let dest = folders.path("dest");
+        let pull = |cancel: &AtomicBool| {
+            let mut progress = |_, _| {};
+            let mut options = PullOptions::new(cancel, &mut progress);
+            pull_hub(
+                host.address(),
+                &RouteWire::for_app(APP),
+                &FilesWire::for_app(APP),
+                "phone",
+                HostOs::Linux,
+                Some("hub"),
+                &HubPeers {
+                    hub_dir: &client_dir,
+                    store: &client_store,
+                    app: APP,
+                },
+                &dest,
+                &folders.path("state"),
+                &mut options,
+            )
+            .unwrap()
+            .1
+        };
+        let installed = |marker: u8| {
+            assert_eq!(fs::read(dest.join("player")).unwrap(), vec![marker; 1000]);
+            assert_eq!(
+                fs::read(dest.join("lib/big.bin")).unwrap(),
+                vec![marker; 200_000]
+            );
+        };
+
+        // The existing installation: the older build, pulled with a flag nothing sets.
+        let never = AtomicBool::new(false);
+        assert!(pull(&never).is_complete());
+        installed(3);
+        publish_build("new", 7, 2);
+        cancel.store(false, Ordering::SeqCst);
+
+        let outcome = pull(&cancel);
+        assert!(cancel.load(Ordering::SeqCst), "the cancel never arrived");
+        assert!(outcome.is_cancelled(), "{outcome:?}");
+        installed(3);
+
+        // The next run finds the staged files, fetches nothing again and publishes.
+        let outcome = pull(&never);
+        match &outcome {
+            PullOutcome::Complete(report) => assert_eq!(report.bytes_fetched, 0, "{outcome:?}"),
+            PullOutcome::Cancelled(_) => panic!("{outcome:?}"),
+        }
+        installed(7);
+        host.stop();
+    }
+
+    #[test]
     fn the_33rd_concurrent_connection_is_accepted_and_closed_without_an_answer() {
         let folders = Folders::new();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1150,6 +1693,8 @@ mod hub_host_tests {
             },
         )
         .unwrap();
+        // Every slot is filled from one address here: this tests the total limit.
+        host.set_address_limit(MAX_CONNECTIONS);
 
         let mut held: Vec<TcpStream> = (0..MAX_CONNECTIONS)
             .map(|_| TcpStream::connect(host.address()).unwrap())
@@ -1214,6 +1759,8 @@ mod hub_host_tests {
             },
         )
         .unwrap();
+        // Every slot is filled from one address here: this tests the total limit.
+        host.set_address_limit(MAX_CONNECTIONS);
 
         let _held: Vec<TcpStream> = (0..MAX_CONNECTIONS)
             .map(|_| TcpStream::connect(host.address()).unwrap())

@@ -1001,3 +1001,75 @@ fn hub_help_lists_all_subcommands_and_serve_validates_flags_json_and_in_process_
         assert!(text.contains("Hub listening; pairing off"), "{text}");
     });
 }
+
+/// #854: each device that asks during one `hub serve --pair` run is shown to the owner.
+#[test]
+fn one_serve_run_prompts_the_owner_for_each_device_that_pairs() {
+    let root = TempDir::new("two-devices");
+    let mut child = base_command(
+        &root.path().join("server"),
+        "server",
+        &[
+            "hub",
+            "serve",
+            "--app",
+            "demo-game",
+            "--name",
+            "hub",
+            "--address",
+            "127.0.0.1:0",
+            "--pair",
+        ],
+    )
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .spawn()
+    .unwrap();
+    let mut hub_in = child.stdin.take().unwrap();
+    let out = child.stdout.take().unwrap();
+    let _guard = ServeChild::new(child);
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(out).lines().map_while(|line| line.ok()) {
+            let _ = tx.send(line);
+        }
+    });
+    let wait_for = |needle: &str| -> String {
+        loop {
+            let line = rx
+                .recv_timeout(Duration::from_secs(20))
+                .unwrap_or_else(|_| panic!("the hub never printed '{needle}'"));
+            if line.contains(needle) {
+                return line;
+            }
+        }
+    };
+    let address = wait_for("Hub listening on ").replace("Hub listening on ", "");
+    for device in ["phone", "tablet"] {
+        let home = root.path().join(device);
+        let address = address.clone();
+        let pairing = std::thread::spawn(move || {
+            run_cli(
+                &home,
+                device,
+                &[
+                    "hub",
+                    "pair",
+                    "--app",
+                    "demo-game",
+                    "--address",
+                    &address,
+                    "--hub",
+                    "hub",
+                ],
+                Some("y\n"),
+            )
+        });
+        wait_for(&format!("{device} wants to pair"));
+        hub_in.write_all(b"y\n").unwrap();
+        hub_in.flush().unwrap();
+        let output = pairing.join().unwrap();
+        assert!(output.status.success(), "{device}: {output:?}");
+    }
+}

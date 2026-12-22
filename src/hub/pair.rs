@@ -45,7 +45,7 @@
 
 use super::peers::{remember_peer, HubPeers, Peer};
 use super::session::{Clock, PairingSession, Refused, SystemClock, PAIR_WAIT};
-use super::stream::Stream;
+use super::stream::{Deadline, Stream};
 use crate::error::{Error, PairFailure, Result};
 use curve25519_dalek::montgomery::MontgomeryPoint;
 use hmac::digest::CtOutput;
@@ -265,8 +265,15 @@ impl Derived {
 
 fn read_version(t: &mut dyn Stream, wire: &PairWire) -> Result<()> {
     let mut version = [0; 8];
-    t.read_exact(&mut version)
-        .map_err(|_| Error::Hub("the other device closed the connection before pairing".into()))?;
+    t.read_exact(&mut version).map_err(|_| closed_early())?;
+    check_version(&version, wire)
+}
+
+fn closed_early() -> Error {
+    Error::Hub("the other device closed the connection before pairing".into())
+}
+
+fn check_version(version: &[u8; 8], wire: &PairWire) -> Result<()> {
     if version[..7] != wire.magic || version[7] != PAIR_VERSION {
         return Err(fail(PairFailure::Update));
     }
@@ -543,9 +550,18 @@ fn hub_exchange<'a, C: Clock + 'a>(
     t.write_all(&[OPEN]).map_err(|e| (false, e.into()))?;
     t.write_all(&commit).map_err(|e| (false, e.into()))?;
     t.flush().map_err(|e| (false, e.into()))?;
-    read_version(t, wire).map_err(no_refusal)?;
+    // One deadline for the device's whole offer: it holds the window's one attempt meanwhile.
+    let offered = Deadline::start(t).map_err(|e| (false, e.into()))?;
+    let mut version = [0; 8];
+    offered
+        .read_exact(t, &mut version)
+        .map_err(|_| (false, closed_early()))?;
+    check_version(&version, wire).map_err(no_refusal)?;
     let mut offer = [0; 64];
-    t.read_exact(&mut offer).map_err(|e| (false, e.into()))?;
+    offered
+        .read_exact(t, &mut offer)
+        .map_err(|e| (false, e.into()))?;
+    offered.end(t).map_err(|e| (false, e.into()))?;
     let mut device_key = [0u8; 32];
     let mut device_nonce = [0u8; 32];
     device_key.copy_from_slice(&offer[..32]);

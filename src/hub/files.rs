@@ -18,8 +18,8 @@
 //!
 //! On the device, [`pull_files`] (and [`pull_hub`] over routed home-network TCP) parses the
 //! manifest with [`crate::gamefiles::manifest::parse`], opens [`External::begin`] so the engine's
-//! OS state lock is held for the whole pull, sweeps any leftover [`.hub-stage`](HUB_STAGE_DIR)
-//! subfolder without following links, resumes completed `.part` files, checks free space before
+//! OS state lock is held for each connection of the pull, sweeps any leftover
+//! [`.hub-stage`](HUB_STAGE_DIR) subfolder without following links, resumes completed `.part` files, checks free space before
 //! writing the first payload byte, reports monotonic `(bytes_done, bytes_total)` progress, honours
 //! cancellation between chunks, and publishes through [`External::publish`].
 
@@ -28,7 +28,7 @@ use super::net::is_home_network;
 use super::peers::{find_peer, read_peers, HubPeers, Peer, HUB_FILE};
 use super::publish::{is_build_name, newest};
 use super::service::{connect, name_ok, Operation, RouteWire};
-use super::stream::Stream;
+use super::stream::{Stream, TcpHubStream};
 use crate::creds::read_whole;
 use crate::error::{Error, Result};
 use crate::gamefiles::engine::external::External;
@@ -43,6 +43,7 @@ use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 
 /// The 8-byte wire tag of [`FilesWire::for_app`].
 pub const SAVE_RELAY_FILES_TAG: [u8; 8] = *b"SRLYDAT2";
@@ -698,8 +699,51 @@ fn cancelled_outcome(
     })
 }
 
+/// Indices of the manifest's files already complete in `dest` or staged as whole parts.
+fn on_device(
+    manifest: &Manifest,
+    ext: &External,
+    dest: &Path,
+    state_dir: &Path,
+) -> Result<BTreeSet<usize>> {
+    let mut have: BTreeSet<usize> = engine::matching_in_dest(manifest, dest, state_dir)?
+        .into_iter()
+        .collect();
+    for (i, entry) in manifest.files.iter().enumerate() {
+        if have.contains(&i) {
+            continue;
+        }
+        match ext.verify(entry) {
+            Ok(()) => {
+                have.insert(i);
+            }
+            // Missing, partial, wrong-size, or wrong-hash `.part` files are cleaned by `ext.verify`
+            // and re-fetched from the hub.
+            Err(Error::IntegrityFailed(_)) => {}
+            Err(other) => return Err(other),
+        }
+    }
+    Ok(have)
+}
+
+/// What one connection of a pull found already on this device, kept for a second connection so
+/// that it sends its have-list at once.
+#[derive(Default)]
+struct Hashed {
+    /// The manifest `have` was found for.
+    digest: String,
+    /// Indices of the files already complete on this device.
+    have: BTreeSet<usize>,
+    /// The connection failed after the hashing and before any payload arrived: the hub may have
+    /// stopped waiting for the have-list.
+    lost: bool,
+}
+
 /// Pull a published game-files build for `(app_id, target)` from an already-connected `stream`
 /// authenticated with `hub_peer`, staging and publishing through [`External`] (#523).
+///
+/// The device hashes what it already has while the hub waits for the have-list. A caller with its
+/// own stream cannot open another one here if the hub stops waiting; [`pull_hub`] does.
 #[allow(clippy::too_many_arguments)]
 pub fn pull_files(
     stream: &mut dyn Stream,
@@ -711,6 +755,33 @@ pub fn pull_files(
     state_dir: &Path,
     options: &mut PullOptions<'_>,
 ) -> Result<PullOutcome> {
+    pull_session(
+        stream,
+        wire,
+        hub_peer,
+        app_id,
+        target,
+        dest,
+        state_dir,
+        options,
+        &mut Hashed::default(),
+    )
+}
+
+/// [`pull_files`] over one connection, reusing and filling `hashed`.
+#[allow(clippy::too_many_arguments)]
+fn pull_session(
+    stream: &mut dyn Stream,
+    wire: &FilesWire,
+    hub_peer: &Peer,
+    app_id: &str,
+    target: HostOs,
+    dest: &Path,
+    state_dir: &Path,
+    options: &mut PullOptions<'_>,
+    hashed: &mut Hashed,
+) -> Result<PullOutcome> {
+    hashed.lost = false;
     manifest::check_app_id(app_id)?;
     check_target(target)?;
 
@@ -731,24 +802,11 @@ pub fn pull_files(
     let ext = External::begin(&manifest, dest, state_dir, &engine_opts)?;
     let _ = sweep_hub_stage(state_dir)?;
 
-    let mut have: BTreeSet<usize> = engine::matching_in_dest(&manifest, dest, state_dir)?
-        .into_iter()
-        .collect();
-    for (i, entry) in manifest.files.iter().enumerate() {
-        if have.contains(&i) {
-            continue;
-        }
-        match ext.verify(entry) {
-            Ok(()) => {
-                have.insert(i);
-            }
-            // Missing, partial, wrong-size, or wrong-hash `.part` files are cleaned by `ext.verify`
-            // and re-fetched from the hub.
-            Err(Error::IntegrityFailed(_)) => {}
-            Err(other) => return Err(other),
-        }
+    if hashed.digest != manifest.digest {
+        hashed.have = on_device(&manifest, &ext, dest, state_dir)?;
+        hashed.digest.clone_from(&manifest.digest);
     }
-
+    let have = hashed.have.clone();
     let already_bytes = have
         .iter()
         .fold(0u64, |sum, &i| sum.saturating_add(manifest.files[i].size));
@@ -781,7 +839,9 @@ pub fn pull_files(
     let have_list: Vec<u64> = have.iter().map(|&i| i as u64).collect();
     let have_json =
         serde_json::to_vec(&have_list).map_err(|_| hub_error("could not encode file have-list"))?;
-    channel.send(stream, wire.have_aad(), have_json)?;
+    channel
+        .send(stream, wire.have_aad(), have_json)
+        .inspect_err(|_| hashed.lost = true)?;
 
     (options.progress)(bytes_done, bytes_total);
 
@@ -800,41 +860,26 @@ pub fn pull_files(
         ));
     }
 
-    for (file_index, entry) in manifest.files.iter().enumerate() {
-        if have.contains(&file_index) {
-            continue;
-        }
-        if options.cancel.load(Ordering::SeqCst) {
-            return Ok(cancelled_outcome(
-                app_id,
-                manifest.build_id,
-                files_done,
-                files_total,
-                bytes_done,
-                bytes_total,
-                Some(entry.path.clone()),
-                downloaded_files,
-                skipped_files,
-                bytes_fetched,
-            ));
-        }
+    // Each received file is checked on a second thread: a hash must never keep the hub waiting.
+    let cancel = options.cancel;
+    let stopped = std::thread::scope(|scope| -> Result<Option<PullOutcome>> {
+        let (to_verify, received) = mpsc::channel::<&Entry>();
+        let ext = &ext;
+        let verifier = scope.spawn(move || {
+            received
+                .iter()
+                .take_while(|_| !cancel.load(Ordering::SeqCst))
+                .try_for_each(|entry| ext.verify(entry))
+        });
 
-        let part_info = ext.part(entry)?;
-        let mut out = OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(&part_info.path)
-            .map_err(|e| part_write_error("cannot open staged part for", &entry.path, e))?;
-
-        let mut remaining = entry.size;
-        let mut chunk_index = 0u64;
-        while remaining > 0 {
+        for (file_index, entry) in manifest.files.iter().enumerate() {
+            if have.contains(&file_index) {
+                continue;
+            }
             if options.cancel.load(Ordering::SeqCst) {
-                let _ = out.sync_data();
-                drop(out);
-                return Ok(cancelled_outcome(
+                return Ok(Some(cancelled_outcome(
                     app_id,
-                    manifest.build_id,
+                    manifest.build_id.clone(),
                     files_done,
                     files_total,
                     bytes_done,
@@ -843,50 +888,110 @@ pub fn pull_files(
                     downloaded_files,
                     skipped_files,
                     bytes_fetched,
-                ));
+                )));
             }
-            let len = remaining.min(CHUNK_SIZE as u64) as usize;
-            let aad = chunk_aad(&manifest.digest, file_index, chunk_index);
-            let chunk = channel.receive(stream, &aad, len)?;
-            if chunk.len() != len {
-                return Err(hub_error("hub sent a chunk of the wrong size"));
+
+            let part_info = ext.part(entry)?;
+            let mut out = OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&part_info.path)
+                .map_err(|e| part_write_error("cannot open staged part for", &entry.path, e))?;
+
+            let mut remaining = entry.size;
+            let mut chunk_index = 0u64;
+            while remaining > 0 {
+                if options.cancel.load(Ordering::SeqCst) {
+                    let _ = out.sync_data();
+                    drop(out);
+                    return Ok(Some(cancelled_outcome(
+                        app_id,
+                        manifest.build_id.clone(),
+                        files_done,
+                        files_total,
+                        bytes_done,
+                        bytes_total,
+                        Some(entry.path.clone()),
+                        downloaded_files,
+                        skipped_files,
+                        bytes_fetched,
+                    )));
+                }
+                let len = remaining.min(CHUNK_SIZE as u64) as usize;
+                let aad = chunk_aad(&manifest.digest, file_index, chunk_index);
+                let chunk = channel
+                    .receive(stream, &aad, len)
+                    .inspect_err(|_| hashed.lost = bytes_fetched == 0)?;
+                if chunk.len() != len {
+                    return Err(hub_error("hub sent a chunk of the wrong size"));
+                }
+                out.write_all(&chunk)
+                    .map_err(|e| part_write_error("cannot write", &entry.path, e))?;
+                remaining -= len as u64;
+                chunk_index += 1;
+                bytes_done += len as u64;
+                bytes_fetched += len as u64;
+                (options.progress)(bytes_done, bytes_total);
             }
-            out.write_all(&chunk)
-                .map_err(|e| part_write_error("cannot write", &entry.path, e))?;
-            remaining -= len as u64;
-            chunk_index += 1;
-            bytes_done += len as u64;
-            bytes_fetched += len as u64;
-            (options.progress)(bytes_done, bytes_total);
+            out.sync_all()
+                .map_err(|e| part_write_error("cannot sync", &entry.path, e))?;
+            drop(out);
+
+            // The verifier may have stopped on a bad part; its error is returned below.
+            let _ = to_verify.send(entry);
+            downloaded_files += 1;
+            files_done += 1;
         }
-        out.sync_all()
-            .map_err(|e| part_write_error("cannot sync", &entry.path, e))?;
-        drop(out);
 
-        ext.verify(entry)?;
-        downloaded_files += 1;
-        files_done += 1;
-    }
+        if options.cancel.load(Ordering::SeqCst) {
+            return Ok(Some(cancelled_outcome(
+                app_id,
+                manifest.build_id.clone(),
+                files_done,
+                files_total,
+                bytes_done,
+                bytes_total,
+                None,
+                downloaded_files,
+                skipped_files,
+                bytes_fetched,
+            )));
+        }
 
-    if options.cancel.load(Ordering::SeqCst) {
-        return Ok(cancelled_outcome(
-            app_id,
-            manifest.build_id,
-            files_done,
-            files_total,
-            bytes_done,
-            bytes_total,
-            None,
-            downloaded_files,
-            skipped_files,
-            bytes_fetched,
-        ));
-    }
+        let digest_aad = manifest.digest.as_bytes();
+        let answer = channel
+            .send(stream, digest_aad, vec![1])
+            .and_then(|()| channel.receive(stream, digest_aad, 1))
+            .inspect_err(|_| hashed.lost = bytes_fetched == 0)?;
+        if answer != [1] {
+            return Err(hub_error("hub did not finish the file transfer"));
+        }
 
-    let digest_aad = manifest.digest.as_bytes();
-    channel.send(stream, digest_aad, vec![1])?;
-    if channel.receive(stream, digest_aad, 1)? != [1] {
-        return Err(hub_error("hub did not finish the file transfer"));
+        drop(to_verify);
+        verifier
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+
+        // A cancel that arrived while the last files were still being checked ended the verifier
+        // early. It must stop the pull here, before anything is published.
+        if options.cancel.load(Ordering::SeqCst) {
+            return Ok(Some(cancelled_outcome(
+                app_id,
+                manifest.build_id.clone(),
+                files_done,
+                files_total,
+                bytes_done,
+                bytes_total,
+                None,
+                downloaded_files,
+                skipped_files,
+                bytes_fetched,
+            )));
+        }
+        Ok(None)
+    })?;
+    if let Some(cancelled) = stopped {
+        return Ok(cancelled);
     }
 
     let published = ext.publish()?;
@@ -944,6 +1049,10 @@ pub fn pull_files_in(
 ///
 /// Validates `addr` (non-zero port and home-network IP), `device`, `target`, and the paired hub
 /// credential before opening any socket. Returns `(hub_name, outcome)`.
+///
+/// Hashing what the device already has may outlast the hub's wait for the have-list. When the
+/// connection fails there, before any payload, a second one is opened and sends the same list at
+/// once, so no time limit of the hub ends the pull and no change of the wire is needed.
 #[allow(clippy::too_many_arguments)]
 pub fn pull_hub(
     addr: SocketAddr,
@@ -974,17 +1083,24 @@ pub fn pull_hub(
         None => hub_peer(peers)?,
     };
     let resolved_name = peer.device.clone();
-    let mut stream = connect(addr, route_wire, Operation::Files, device, target)?;
-    let outcome = pull_files(
-        &mut stream,
-        files_wire,
-        &peer,
-        peers.app,
-        target,
-        dest,
-        state_dir,
-        options,
-    )?;
+    let dial = || connect(addr, route_wire, Operation::Files, device, target);
+    let mut hashed = Hashed::default();
+    let mut session = |stream: &mut TcpHubStream, hashed: &mut Hashed| {
+        pull_session(
+            stream, files_wire, &peer, peers.app, target, dest, state_dir, options, hashed,
+        )
+    };
+    let mut stream = dial()?;
+    let outcome = match session(&mut stream, &mut hashed) {
+        Err(error) if hashed.lost => {
+            drop(stream);
+            match dial() {
+                Ok(mut again) => session(&mut again, &mut hashed)?,
+                Err(_) => return Err(error),
+            }
+        }
+        other => other?,
+    };
     Ok((resolved_name, outcome))
 }
 

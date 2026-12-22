@@ -20,7 +20,7 @@
 
 use super::pair::{ct_eq32, hmac32};
 use super::peers::{find_peer, HubPeers, Peer};
-use super::stream::Stream;
+use super::stream::{Deadline, Stream};
 use crate::error::{Error, Result};
 use chacha20poly1305::{AeadInOut, ChaCha20Poly1305, KeyInit as AeadKeyInit, Nonce};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -197,7 +197,8 @@ impl Channel {
 ///
 /// Both fresh 256-bit salts and `target` are authenticated with distinct role labels. On the
 /// server (`server == true`), an unpaired client sees only the wire tag and a random salt, never
-/// the server's proof or any frame.
+/// the server's proof or any frame. The server gives the client's salt and proof one deadline,
+/// `stream`'s read timeout, and calls [`Stream::configure_transfer`] once the proof checks out.
 pub fn handshake(
     stream: &mut dyn Stream,
     wire: &ChannelWire,
@@ -217,12 +218,17 @@ fn handshake_inner(
 ) -> Result<Channel> {
     let mut server_salt = [0u8; 32];
     let mut client_salt = [0u8; 32];
-    if server {
+    let deadline = if server {
+        Some(Deadline::start(stream)?)
+    } else {
+        None
+    };
+    if let Some(deadline) = &deadline {
         server_salt = random_salt()?;
         stream.write_all(&wire.tag)?;
         stream.write_all(&server_salt)?;
         stream.flush()?;
-        stream.read_exact(&mut client_salt)?;
+        deadline.read_exact(stream, &mut client_salt)?;
     } else {
         let mut version = [0u8; 8];
         stream.read_exact(&mut version)?;
@@ -250,8 +256,8 @@ fn handshake_inner(
     };
     let proof = derive(wire, key, send_label, &transcript);
     let mut received = [0u8; 32];
-    if server {
-        stream.read_exact(&mut received)?;
+    if let Some(deadline) = &deadline {
+        deadline.read_exact(stream, &mut received)?;
     } else {
         stream.write_all(&*proof)?;
         stream.flush()?;
@@ -262,6 +268,8 @@ fn handshake_inner(
         return Err(hub_error("this device is not paired for this target"));
     }
     if server {
+        // The device has proved the pairing key: it may now take as long as a transfer takes.
+        stream.configure_transfer()?;
         stream.write_all(&*proof)?;
         stream.flush()?;
     }

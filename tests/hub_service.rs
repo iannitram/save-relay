@@ -254,8 +254,9 @@ fn header_routes_to_right_handler_with_device_name_and_target_for_both_operation
         assert_eq!(handler.calls[0].op, Operation::Files);
         assert_eq!(handler.calls[0].device, "paired-phone");
         assert_eq!(handler.calls[0].target, target);
-        assert_eq!(handler.calls[0].read_timeout, Some(IO_TIMEOUT));
-        assert_eq!(handler.calls[0].write_timeout, Some(IO_TIMEOUT));
+        // The claimed name proves nothing yet: the long timeout waits for the handshake.
+        assert_eq!(handler.calls[0].read_timeout, Some(REQUEST_TIMEOUT));
+        assert_eq!(handler.calls[0].write_timeout, Some(REQUEST_TIMEOUT));
     }
 
     // 2. Pair routes to `pair` handler even for an unpaired device; if the handler records the
@@ -617,7 +618,7 @@ fn loopback_tcp_silent_client_is_dropped_after_shortened_request_timeout() {
 }
 
 #[test]
-fn loopback_tcp_read_timeout_is_request_timeout_before_header_and_io_timeout_after_for_files() {
+fn loopback_tcp_read_timeout_is_request_timeout_before_and_after_the_header_until_a_handshake() {
     let dir = HubDir::new();
     remember(dir.path(), &dir.1, peer("deck", 30)).unwrap();
     let w = wire();
@@ -677,12 +678,12 @@ fn loopback_tcp_read_timeout_is_request_timeout_before_header_and_io_timeout_aft
     assert_eq!(calls[0].op, Operation::Files);
     assert_eq!(calls[0].device, "deck");
     assert_eq!(calls[0].target, HostOs::Linux);
-    assert_eq!(calls[0].read_timeout, Some(IO_TIMEOUT));
-    assert_eq!(calls[0].write_timeout, Some(IO_TIMEOUT));
+    assert_eq!(calls[0].read_timeout, Some(request_timeout));
+    assert_eq!(calls[0].write_timeout, Some(request_timeout));
     assert_eq!(&reply, b"pong");
 
     // 2. Direct `TcpHubStream` without any wrapper: Pair keeps `request_timeout` inside the stub
-    //    pair handler, while Files switches to `IO_TIMEOUT` inside the stub files handler.
+    //    pair handler and inside the stub files handler, which authenticates nothing.
     let pair_calls = thread::scope(|scope| {
         let client = scope.spawn(move || {
             let _stream = connect(addr, &w, Operation::Pair, "deck", HostOs::Macos).unwrap();
@@ -730,8 +731,8 @@ fn loopback_tcp_read_timeout_is_request_timeout_before_header_and_io_timeout_aft
     });
     assert_eq!(files_calls.len(), 1);
     assert_eq!(files_calls[0].op, Operation::Files);
-    assert_eq!(files_calls[0].read_timeout, Some(IO_TIMEOUT));
-    assert_eq!(files_calls[0].write_timeout, Some(IO_TIMEOUT));
+    assert_eq!(files_calls[0].read_timeout, Some(request_timeout));
+    assert_eq!(files_calls[0].write_timeout, Some(request_timeout));
 }
 
 #[test]
