@@ -228,3 +228,16 @@ fn a_newer_entry_is_still_pulled_and_an_old_record_compares_revisions() {
     let old = last(2, v1());
     assert_eq!(both(&v1(), Some(&old), &at(2, v2())), (Noop, Noop));
 }
+
+#[test]
+fn another_entry_under_a_lower_revision_number_is_not_taken_unasked() {
+    // #852: the cloud that answers is behind (the other one is down), or it forked earlier.
+    let l = synced(3, "mine", v1());
+    assert_eq!(both(&v1(), Some(&l), &at(2, v2())), (Conflict, Noop));
+    assert_eq!(both(&v1(), Some(&l), &at(1, v2())), (Conflict, Noop));
+    // The same files under another entry are no question.
+    assert_eq!(both(&v1(), Some(&l), &at(2, v1())), (Pull, Noop));
+    // An old record without an entry behaves as before.
+    let old = last(3, v1());
+    assert_eq!(both(&v1(), Some(&old), &at(2, v2())), (Pull, Noop));
+}
