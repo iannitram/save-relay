@@ -1653,3 +1653,52 @@ fn a_pull_never_replaces_unsynced_play_whichever_of_its_first_requests_fail() {
         }
     }
 }
+
+#[test]
+fn b_pressed_at_any_frame_of_a_lost_conflict_never_makes_the_older_copy_win() {
+    let mut frame = 2;
+    loop {
+        let dir = Scratch::new("late-b");
+        let fake = Arc::new(FakeDropbox::new());
+        let (mut app, mut backend) = synced_title_b(&dir, fake.clone());
+        backend.console.set_files(
+            ArchiveKind::SaveData { title_id: TITLE_B },
+            btree(&[("main", b"console older")]),
+        );
+        backend.titles[0].saved_at = T0 + 100;
+        push_from_other_device(
+            &fake,
+            dir.path(),
+            "tablet",
+            TITLE_B,
+            "demo-quest",
+            btree(&[("main", b"tablet newer")]),
+            None,
+            T0 + 500,
+            T0 + 501,
+        );
+        set_clock(T0 + 600);
+        let mut seen = 0;
+        app.handle_button_with(PadButton::Y, &mut backend, &mut |_| {
+            seen += 1;
+            if seen == frame {
+                StepControl::Cancel
+            } else {
+                StepControl::Continue
+            }
+        });
+        let cancelled = seen >= frame;
+        press_checked(&mut app, PadButton::Y, &mut backend, "pull again");
+        assert_eq!(
+            title_b_main(&backend),
+            b"tablet newer".to_vec(),
+            "B at frame {frame}: {:?}",
+            app.notice()
+        );
+        if !cancelled {
+            break;
+        }
+        frame += 1;
+    }
+    assert!(frame > 3, "the sweep cancelled no transfer step");
+}

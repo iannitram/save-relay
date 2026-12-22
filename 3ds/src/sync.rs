@@ -656,7 +656,7 @@ pub fn pull_title(
     let _guard = fresh_staging(staging)?;
     stage_for_pull(title, staging, saved_at)?;
     let game = title_game(title, staging);
-    let local_snap = LocalPullSnapshot::capture(store, &game.manifest.id)?;
+    let local_snap = LocalSyncSnapshot::capture(store, &game.manifest.id, true)?;
     let mut report = pull(s, &game, store, None, anyway)?;
     if report.sync.action == Action::Conflict {
         if let Some(resolve) = tie::resolve_conflict(&report.sync) {
@@ -680,7 +680,8 @@ pub fn pull_title(
 /// A skip-listed title is `Error::Usage(<its reason>)` before any read or request. A conflict is
 /// settled by `threeds::tie::resolve_conflict`; when the service's copy wins it is written back
 /// into the archives (one `commit` per archive, restored on failure) and the report's action is
-/// `Pulled`, `backup` set.
+/// `Pulled`, `backup` set. When that write fails, the local sync records are rolled back too, so
+/// the next sync meets the same conflict instead of publishing the losing copy.
 pub fn push_title(
     s: &Session,
     store: &LocalStore,
@@ -692,6 +693,7 @@ pub fn push_title(
     let _guard = fresh_staging(staging)?;
     stage_archives(title, staging, saved_at)?;
     let game = title_game(title, staging);
+    let local_snap = LocalSyncSnapshot::capture(store, &game.manifest.id, false)?;
     let mut report = push(s, &game, store, None)?;
     if report.sync.action == Action::Conflict {
         if let Some(resolve) = tie::resolve_conflict(&report.sync) {
@@ -699,7 +701,10 @@ pub fn push_title(
         }
     }
     if report.sync.action == Action::Pulled {
-        write_staged_to_archives(staging, title)?;
+        if let Err(err) = write_staged_to_archives(staging, title) {
+            local_snap.restore();
+            return Err(err);
+        }
     }
     Ok(report)
 }
@@ -727,7 +732,7 @@ pub fn pull_title_mirrored(
     let _scratch_guard = fresh_staging(&mirror_scratch)?;
     stage_for_pull(title, staging, saved_at)?;
     let game = title_game(title, staging);
-    let local_snap = LocalPullSnapshot::capture(store, &game.manifest.id)?;
+    let local_snap = LocalSyncSnapshot::capture(store, &game.manifest.id, true)?;
     let ctx = Ctx {
         layout,
         device,
@@ -763,6 +768,7 @@ pub fn pull_title_mirrored(
 /// [`threeds::tie::resolve_conflict`], replicates both the winning state and any conflict-loser
 /// backup entry across both clouds (marking `store.mirror_pending()` if the other cloud cannot be
 /// reached), and writes the winning copy back into the console's archives when the service wins.
+/// When that write fails, the local sync records are rolled back, as in [`push_title`].
 #[allow(clippy::too_many_arguments)]
 pub fn push_title_mirrored(
     p: &Pair,
@@ -788,6 +794,7 @@ pub fn push_title_mirrored(
         store,
         scratch: &mirror_scratch,
     };
+    let local_snap = LocalSyncSnapshot::capture(store, &game.manifest.id, false)?;
     let mut out = push_mirrored(p, &ctx, None)?;
     if out.report.sync.action == Action::Conflict {
         if let Some(resolve) = tie::resolve_conflict(&out.report.sync) {
@@ -798,7 +805,10 @@ pub fn push_title_mirrored(
         replicate_backup_entry(p, &ctx, out.served_by, backup, &mut out.pending);
     }
     if out.report.sync.action == Action::Pulled {
-        write_staged_to_archives(staging, title)?;
+        if let Err(err) = write_staged_to_archives(staging, title) {
+            local_snap.restore();
+            return Err(err);
+        }
     }
     Ok(out)
 }
@@ -940,35 +950,41 @@ fn check_title_allowed(title: &TitleArchives) -> save_relay::Result<()> {
     Ok(())
 }
 
-/// Snapshot of the local store files `pull` updates, so an archive failure after `pull` staged its
-/// download leaves `LocalStore` unchanged for the next attempt.
-struct LocalPullSnapshot {
+/// Snapshot of the local sync records `pull` and `push` update, so an archive failure after the
+/// engine staged its download leaves them unchanged for the next attempt.
+struct LocalSyncSnapshot {
     files: Vec<(PathBuf, Option<Vec<u8>>)>,
     had_session: bool,
 }
 
-impl LocalPullSnapshot {
-    fn capture(store: &LocalStore, game_id: &str) -> save_relay::Result<Self> {
+impl LocalSyncSnapshot {
+    /// A push passes `with_mirror_pending: false`: what it sent before the write-back failed
+    /// stays on the clouds, so a second cloud recorded as behind still is.
+    fn capture(
+        store: &LocalStore,
+        game_id: &str,
+        with_mirror_pending: bool,
+    ) -> save_relay::Result<Self> {
         let data = &store.dirs().data;
         let last_path = data.join("last").join(format!("{game_id}.json"));
         let session_path = data.join("session").join(format!("{game_id}.json"));
         let push_waiting_path = data.join("push-waiting").join(format!("{game_id}.json"));
-        let mirror_pending_path = data.join("mirror-pending.json");
 
         let session_bytes = read_optional_bytes(&session_path)?;
         let had_session = session_bytes.is_some();
-        let files = vec![
+        let mut files = vec![
             (last_path.clone(), read_optional_bytes(&last_path)?),
             (session_path, session_bytes),
             (
                 push_waiting_path.clone(),
                 read_optional_bytes(&push_waiting_path)?,
             ),
-            (
-                mirror_pending_path.clone(),
-                read_optional_bytes(&mirror_pending_path)?,
-            ),
         ];
+        if with_mirror_pending {
+            let path = data.join("mirror-pending.json");
+            let bytes = read_optional_bytes(&path)?;
+            files.push((path, bytes));
+        }
         Ok(Self { files, had_session })
     }
 

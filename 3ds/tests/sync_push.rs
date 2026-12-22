@@ -704,3 +704,122 @@ fn loser_backup_exists_on_both_clouds_after_a_both_changed_mirrored_push() {
         std::fs::remove_dir_all(root).unwrap();
     }
 }
+
+/// A save archive whose writes fail, as they do when B is pressed during the write-back.
+struct Cancelled<'a>(&'a MemArchive);
+
+impl SaveArchive for Cancelled<'_> {
+    fn list_files(&self) -> std::io::Result<Vec<save_relay_3ds::sync::FileInfo>> {
+        self.0.list_files()
+    }
+    fn read_file(&self, rel: &str) -> std::io::Result<Vec<u8>> {
+        self.0.read_file(rel)
+    }
+    fn write_file(&self, _rel: &str, _data: &[u8]) -> std::io::Result<()> {
+        Err(std::io::Error::other("sync cancelled by user"))
+    }
+    fn delete_file(&self, _rel: &str) -> std::io::Result<()> {
+        Err(std::io::Error::other("sync cancelled by user"))
+    }
+    fn commit(&self) -> std::io::Result<()> {
+        Err(std::io::Error::other("sync cancelled by user"))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum WriteBack {
+    MissingExtdata,
+    LateCancel,
+}
+
+/// "first" pushes a newer save; "second" holds an older one, loses the conflict and cannot write
+/// the winner. Its next push must meet the conflict again, not publish the loser.
+fn a_failed_write_back_is_not_recorded(mirrored: bool, how: WriteBack) {
+    let case = format!("mirrored={mirrored} {how:?}");
+    let root = scratch(&format!("t12b-write-back-{mirrored}-{how:?}"));
+    let clouds = fake_clouds();
+    let pair = ConsoleCloud::Dropbox.pair(&clouds.dropbox, &clouds.drive);
+    let lay = layout();
+    let theirs = TitleSave::generate_with(70, Extdata::Default);
+    let first = console(&root, "first", &theirs);
+    let mut mine = theirs.played(1);
+    if matches!(how, WriteBack::MissingExtdata) {
+        mine.files
+            .retain(|file, _| matches!(file.archive, Archive::SaveData));
+    }
+    let second = console(&root, "second", &mine);
+
+    let push = |c: &Console, title: &TitleArchives, now: u64, saved_at: u64| {
+        if mirrored {
+            push_title_mirrored(
+                &pair, &lay, c.name, now, &c.store, title, &c.staging, saved_at,
+            )
+            .map(|m| m.report)
+        } else {
+            push_title(
+                &session(&clouds.dropbox, c, now),
+                &c.store,
+                title,
+                &c.staging,
+                saved_at,
+            )
+        }
+    };
+    push(&first, &archives(&first, &theirs), T0, T0 - 10).unwrap();
+
+    let cancelled = Cancelled(&second.save);
+    let mut title = archives(&second, &mine);
+    if matches!(how, WriteBack::LateCancel) {
+        title.save = &cancelled;
+    }
+    assert!(
+        push(&second, &title, T0 + 10, T0 - 5_000).is_err(),
+        "{case}"
+    );
+    assert_eq!(
+        second.save.files(),
+        mine.archive(Archive::SaveData),
+        "{case}"
+    );
+    let id = theirs.title.game_id();
+    assert_eq!(second.store.load_last(&id).unwrap(), None, "{case}");
+
+    // The next push meets the same conflict.
+    let _ = push(&second, &title, T0 + 20, T0 - 5_000);
+    let mut checked = vec![&clouds.dropbox as &dyn Remote];
+    if mirrored {
+        checked.push(&clouds.drive);
+    }
+    for cloud in checked {
+        let current = history(&session(cloud, &second, T0 + 30), &id)
+            .unwrap()
+            .current
+            .unwrap();
+        assert_eq!(
+            entry_main(cloud, &id, &current),
+            theirs.files[&main_file()],
+            "{case}: the winning copy must still be current"
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_write_back_that_fails_for_missing_extdata_keeps_the_conflict_on_one_cloud() {
+    a_failed_write_back_is_not_recorded(false, WriteBack::MissingExtdata);
+}
+
+#[test]
+fn a_write_back_that_fails_for_missing_extdata_keeps_the_conflict_on_two_clouds() {
+    a_failed_write_back_is_not_recorded(true, WriteBack::MissingExtdata);
+}
+
+#[test]
+fn a_late_cancel_keeps_the_conflict_on_one_cloud() {
+    a_failed_write_back_is_not_recorded(false, WriteBack::LateCancel);
+}
+
+#[test]
+fn a_late_cancel_keeps_the_conflict_on_two_clouds() {
+    a_failed_write_back_is_not_recorded(true, WriteBack::LateCancel);
+}
