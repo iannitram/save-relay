@@ -506,6 +506,10 @@ fn conditional_write_races_clean_up_only_the_losing_entry() {
     }
 }
 
+/// A failed upload or a failed state write leaves the published entry complete and nothing
+/// recorded. A state write that was stored although its answer was lost is found by reading
+/// `state.json` again and is a published push: it is recorded, so the next sync does not
+/// conflict with this machine's own save (#860).
 #[test]
 fn failed_upload_or_ambiguous_state_write_keeps_current_entry_complete() {
     for fault in [
@@ -525,7 +529,7 @@ fn failed_upload_or_ambiguous_state_write_keeps_current_entry_complete() {
             fault,
             expected_pre,
         };
-        assert!(push(&f.session(&remote, NOW), &f.game, &f.store, None).is_err());
+        let result = push(&f.session(&remote, NOW), &f.game, &f.store, None);
         let current = server_state(&f.remote);
         assert_eq!(current.revision, if committed { 6 } else { 5 });
         assert_eq!(
@@ -536,7 +540,14 @@ fn failed_upload_or_ambiguous_state_write_keeps_current_entry_complete() {
             read_record(&f.remote, &layout(), GAME, &old.entry).unwrap(),
             old.save_set()
         );
-        assert_eq!(f.store.load_last(GAME).unwrap(), previous);
+        if committed {
+            assert_eq!(result.unwrap().sync.action, Action::Pushed);
+            assert_eq!(f.store.load_last(GAME).unwrap().unwrap().revision, 6);
+            assert_eq!(f.run(Intent::Exit, None).action, Action::Noop);
+        } else {
+            assert!(result.is_err());
+            assert_eq!(f.store.load_last(GAME).unwrap(), previous);
+        }
     }
 }
 

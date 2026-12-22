@@ -1043,6 +1043,9 @@ fn write_state(
 /// `history/<entry>` on a confirmed refusal only when `drop_entry_on_refusal` is true (a fresh
 /// push/restore upload, never a copied or already-held mirror history entry), releases its own
 /// `rev/<revision>` claim when the state write fails, and moves back a set-aside entry on WebDAV.
+/// A put that fails with anything but a refusal is checked by reading `state.json` again: when
+/// it holds `bytes`, the write was made and the failure came after it, so this is a success and
+/// the claim stays (#860).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn publish_state_bytes(
     remote: &dyn Remote,
@@ -1065,7 +1068,21 @@ pub(crate) fn publish_state_bytes(
         }
         return Err(error);
     }
-    if let Err(error) = remote.put(&layout.state_path(id), bytes, pre) {
+    let put = remote.put(&layout.state_path(id), bytes, pre);
+    // A put can store the bytes and still answer with an error: the work a backend does after
+    // the write (reading the etag or the metadata back) failed, or the answer was lost. A
+    // refusal cannot have stored them; for any other error `state.json` is read again, and
+    // these exact bytes there mean the write was made (#860).
+    let put = match put {
+        Err(error)
+            if !matches!(error, Error::Changed | Error::MissingDriveClaim { .. })
+                && state_holds(remote, layout, id, bytes) =>
+        {
+            Ok(())
+        }
+        other => other.map(|_| ()),
+    };
+    if let Err(error) = put {
         if let Error::MissingDriveClaim {
             path,
             file_id,
@@ -1102,6 +1119,11 @@ pub(crate) fn publish_state_bytes(
         restore_set_aside_entry(remote, layout, id, revision, entry)?;
     }
     Ok(())
+}
+
+/// Whether `state.json` can be read and holds exactly `bytes`.
+fn state_holds(remote: &dyn Remote, layout: &Layout, id: &str, bytes: &[u8]) -> bool {
+    matches!(remote.get(&layout.state_path(id)), Ok((stored, _)) if stored == bytes)
 }
 
 /// The body of `rev/<name>` (the entry it names), when it can be read.
@@ -1929,6 +1951,11 @@ mod repair_tests {
         history_list_fails: bool,
         /// Every move fails.
         moves_fail: bool,
+        /// A put of `state.json` stores the bytes and then answers with an error, as a backend
+        /// whose read-back after the write fails.
+        state_put_lands_then_fails: bool,
+        /// A put of `state.json` fails with nothing stored.
+        state_put_fails: bool,
     }
 
     impl MarkedRemote {
@@ -1939,6 +1966,8 @@ mod repair_tests {
                 publish_at: None,
                 history_list_fails: false,
                 moves_fail: false,
+                state_put_lands_then_fails: false,
+                state_put_fails: false,
             }
         }
 
@@ -2022,6 +2051,15 @@ mod repair_tests {
             self.inner.get(p)
         }
         fn put(&self, p: &str, b: &[u8], c: &Precondition) -> Result<String> {
+            if p == "root/game/state.json" {
+                if self.state_put_fails {
+                    return Err(Error::Unreachable("cut".into()));
+                }
+                if self.state_put_lands_then_fails {
+                    self.inner.put(p, b, c)?;
+                    return Err(Error::Unreachable("cut".into()));
+                }
+            }
             self.inner.put(p, b, c)
         }
         fn mkcol(&self, p: &str) -> Result<()> {
@@ -2203,6 +2241,139 @@ mod repair_tests {
         remote.seed(false);
         remote.moves_fail = true;
         assert!(matches!(publish_taken(&remote), Err(Error::Unreachable(_))));
+    }
+
+    /// #860: a put of `state.json` that stored the bytes and then failed is a published write.
+    /// The claim stays, as after any publish.
+    #[test]
+    fn a_state_put_that_landed_and_then_failed_is_a_published_write() {
+        let mut remote = MarkedRemote::new();
+        remote.seed(true);
+        remote.state_put_lands_then_fails = true;
+        assert_eq!(publish_taken(&remote), Ok(()));
+        let (bytes, _) = remote.inner.get("root/game/state.json").unwrap();
+        assert_eq!(
+            ServerState::from_json(std::str::from_utf8(&bytes).unwrap())
+                .unwrap()
+                .revision,
+            2
+        );
+        assert_eq!(
+            remote.inner.get("root/game/rev/2").unwrap().0,
+            TAKEN.as_bytes()
+        );
+    }
+
+    /// The other side: a put that failed with nothing stored is still a failure, the claim is
+    /// released and the entry stays (the failure may be ambiguous).
+    #[test]
+    fn a_state_put_that_failed_with_nothing_stored_still_fails() {
+        let mut remote = MarkedRemote::new();
+        remote.seed(true);
+        remote.state_put_fails = true;
+        assert!(matches!(publish_taken(&remote), Err(Error::Unreachable(_))));
+        let (bytes, _) = remote.inner.get("root/game/state.json").unwrap();
+        assert_eq!(
+            ServerState::from_json(std::str::from_utf8(&bytes).unwrap())
+                .unwrap()
+                .revision,
+            1
+        );
+        assert!(remote.inner.get("root/game/rev/2").is_err());
+        assert!(remote
+            .inner
+            .get(&format!("root/game/history/{TAKEN}/{}", transfer::RECORD))
+            .is_ok());
+    }
+
+    /// A WebDAV server that keeps files in memory, sends no `ETag` on the PUT of `state.json`
+    /// and cuts every PROPFIND.
+    struct NoEtagServer {
+        files: std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>,
+        log: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl crate::http::Transport for NoEtagServer {
+        fn send(&self, request: &crate::http::Request) -> Result<crate::http::Response> {
+            use crate::http::Response;
+            let path = request
+                .url
+                .strip_prefix("https://cloud.test/dav/")
+                .unwrap()
+                .to_string();
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("{} {path}", request.method));
+            let mut files = self.files.lock().unwrap();
+            Ok(match request.method.as_str() {
+                "PROPFIND" => return Err(Error::Unreachable("cut".into())),
+                // Every folder is already there.
+                "MKCOL" => Response::new(405, ""),
+                "GET" => match files.get(&path) {
+                    Some(body) => Response::new(200, body.clone()).header("ETag", "\"e\""),
+                    None => Response::new(404, ""),
+                },
+                "PUT" => {
+                    files.insert(path.clone(), request.body.clone());
+                    let response = Response::new(201, "");
+                    if path.ends_with("state.json") {
+                        response
+                    } else {
+                        response.header("ETag", "\"e\"")
+                    }
+                }
+                "DELETE" => match files.remove(&path) {
+                    Some(_) => Response::new(204, ""),
+                    None => Response::new(404, ""),
+                },
+                _ => Response::new(404, ""),
+            })
+        }
+    }
+
+    /// #860 on WebDAV itself: the server stores `state.json` but sends no `ETag`, and the
+    /// PROPFIND that would read the etag back fails. The write is published, so the push
+    /// succeeds and its claim stays.
+    #[test]
+    fn webdav_put_without_etag_and_a_failed_propfind_is_a_published_write() {
+        let server = std::sync::Arc::new(NoEtagServer {
+            files: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            log: std::sync::Mutex::new(Vec::new()),
+        });
+        server
+            .files
+            .lock()
+            .unwrap()
+            .insert("root/game/state.json".into(), b"old".to_vec());
+        let dav = crate::webdav::WebDav::new(
+            "https://cloud.test/dav/",
+            "user",
+            crate::creds::Secret::new("password"),
+            server.clone(),
+        );
+        let layout = Layout::new("root").unwrap();
+        let result = publish_state_bytes(
+            &dav,
+            &layout,
+            Some("device"),
+            None,
+            "game",
+            2,
+            TAKEN,
+            b"new state",
+            &Precondition::Match("\"e\"".into()),
+            true,
+        );
+        let log = server.log.lock().unwrap().join(", ");
+        assert_eq!(result, Ok(()), "requests: {log}");
+        let files = server.files.lock().unwrap();
+        assert_eq!(files["root/game/state.json"], b"new state");
+        assert_eq!(
+            files["root/game/rev/2"],
+            TAKEN.as_bytes(),
+            "requests: {log}"
+        );
     }
 
     #[test]

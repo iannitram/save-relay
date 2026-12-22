@@ -27,7 +27,10 @@ server whose ETag can repeat, and costs one small file per revision on Nextcloud
 writes revision `n+1` to `state.json`, the engine creates `<game>/rev/<n+1>` with
 `Precondition::Absent` (`If-None-Match: *`); its body is the new history entry's name. A refused
 create is `Error::Changed` (exit 3), and the losing entry is removed. The state write still uses
-its original precondition. A reported state-write failure attempts to delete its marker; the
+its original precondition. A state write that fails with anything but a refusal is checked by
+reading `state.json` again, on every backend: when it holds the bytes just sent, the write was
+made (the failure came after it, such as a read-back of the etag) and counts as published, with
+its marker kept (#860). A reported state-write failure attempts to delete its marker; the
 complete history entry is retained unless the write was explicitly refused. Successful push
 and restore prune markers numerically, keeping the newest 10 through their published revision,
 never deleting that revision's marker or later claims, and ignoring odd names. Drive, Dropbox
