@@ -5,7 +5,9 @@ mod mirror_machine;
 use mirror_machine::{history_of, layout, state_of, Machine, GAME};
 use save_relay::api::Action;
 use save_relay::layout::Layout;
-use save_relay::mirror::run::{pull_mirrored, push_mirrored, retry_pending, Ctx, Pair};
+use save_relay::mirror::run::{
+    pull_mirrored, push_mirrored, retry_each_pending, retry_pending, Ctx, Pair,
+};
 use save_relay::mirror::Which::{Primary, Secondary};
 use save_relay::remote::{MemoryRemote, Remote};
 use std::path::{Path, PathBuf};
@@ -85,7 +87,7 @@ fn a_secondary_that_is_down_is_remembered_and_caught_up_later() {
     assert_eq!(out.report.sync.action, Action::Pushed);
     assert_eq!(one.store.mirror_pending().unwrap(), vec![GAME.to_string()]);
     b.set_reachable(true);
-    let retried = retry_pending(&pair(&a, &b), &ctx(&one, &lay, &s)).unwrap();
+    let retried = retry_each_pending(&pair(&a, &b), &ctx(&one, &lay, &s)).unwrap();
     assert_eq!(retried.done.len(), 1);
     assert!(retried.failed.is_empty());
     assert!(one.store.mirror_pending().unwrap().is_empty());
@@ -324,16 +326,15 @@ fn a_merge_that_keeps_this_machines_entry_raises_no_conflict() {
     assert_eq!(state_of(&a), state_of(&b));
 }
 
-/// #861: a game that cannot be reconciled does not keep the others behind.
-#[test]
-fn retry_pending_catches_up_the_other_games_when_one_fails() {
-    let (a, b) = (MemoryRemote::new(), MemoryRemote::new());
-    let (one, lay, s) = (Machine::new("device-one"), layout(), scratch());
+/// Two games pending on `one`: "another", whose state on the primary does not parse, recorded
+/// before the good game, which the secondary missed.
+fn one_bad_and_one_good_pending(a: &MemoryRemote, b: &MemoryRemote, one: &Machine, s: &Path) {
+    let lay = layout();
     one.write("first");
     b.set_reachable(false);
-    push_mirrored(&pair(&a, &b), &ctx(&one, &lay, &s), None).unwrap();
+    push_mirrored(&pair(a, b), &ctx(one, &lay, s), None).unwrap();
     b.set_reachable(true);
-    save_relay::remote::ensure_dir(&a, &lay.game_dir("another")).unwrap();
+    save_relay::remote::ensure_dir(a, &lay.game_dir("another")).unwrap();
     a.put(
         &lay.state_path("another"),
         b"not json",
@@ -344,8 +345,16 @@ fn retry_pending_catches_up_the_other_games_when_one_fails() {
     one.store.clear_mirror_pending(GAME).unwrap();
     one.store.mark_mirror_pending("another").unwrap();
     one.store.mark_mirror_pending(GAME).unwrap();
+}
 
-    let retried = retry_pending(&pair(&a, &b), &ctx(&one, &lay, &s)).unwrap();
+/// #861: a game that cannot be reconciled does not keep the others behind.
+#[test]
+fn retry_each_pending_catches_up_the_other_games_when_one_fails() {
+    let (a, b) = (MemoryRemote::new(), MemoryRemote::new());
+    let (one, lay, s) = (Machine::new("device-one"), layout(), scratch());
+    one_bad_and_one_good_pending(&a, &b, &one, &s);
+
+    let retried = retry_each_pending(&pair(&a, &b), &ctx(&one, &lay, &s)).unwrap();
 
     // The good game's report is handed back, so its caller can finish it; the bad one is named.
     assert_eq!(retried.done.len(), 1);
@@ -353,6 +362,26 @@ fn retry_pending_catches_up_the_other_games_when_one_fails() {
     assert_eq!(retried.failed.len(), 1);
     let (game, error) = &retried.failed[0];
     assert_eq!(game, "another");
+    assert!(
+        matches!(error, save_relay::Error::StateInvalid(_)),
+        "{error}"
+    );
+    assert_eq!(
+        one.store.mirror_pending().unwrap(),
+        vec!["another".to_string()]
+    );
+    assert_eq!(state_of(&a), state_of(&b));
+}
+
+/// #861: the plain form tries every game too, and answers with the failure.
+#[test]
+fn retry_pending_catches_up_the_other_games_before_it_reports_the_failure() {
+    let (a, b) = (MemoryRemote::new(), MemoryRemote::new());
+    let (one, lay, s) = (Machine::new("device-one"), layout(), scratch());
+    one_bad_and_one_good_pending(&a, &b, &one, &s);
+
+    let error = retry_pending(&pair(&a, &b), &ctx(&one, &lay, &s)).unwrap_err();
+
     assert!(
         matches!(error, save_relay::Error::StateInvalid(_)),
         "{error}"

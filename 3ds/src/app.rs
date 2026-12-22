@@ -1579,20 +1579,12 @@ impl App {
                 &scratch,
             )
         }) {
-            Ok(retried) => {
+            Ok(done) => {
                 let remaining = self.store.mirror_pending().map(|v| v.len()).unwrap_or(0);
-                if let Some((_, first)) = retried.failed.first() {
-                    // Name every title that failed; the others were caught up (#861).
-                    let games: Vec<&str> = retried.failed.iter().map(|f| f.0.as_str()).collect();
-                    self.notice = Some(format!(
-                        "Could not catch up {}: {}",
-                        games.join(", "),
-                        safe_error_message(first)
-                    ));
-                } else if remaining == 0 {
+                if remaining == 0 {
                     self.notice = Some(format!(
                         "Dropbox + Google Drive: in sync ({} caught up).",
-                        retried.done.len()
+                        done.len()
                     ));
                 } else {
                     let sec = self
