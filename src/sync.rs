@@ -178,12 +178,57 @@ pub(crate) fn checkpoint_unlocked(
     )
 }
 
+/// `pull` for a late `answer`, given while no `wrap` runs the game: it decides and transfers as
+/// `pull` does, but starts nothing, so no mark is written and no play session starts. The mark
+/// and session an ended session of this device left from before the choice (`asked`, seconds
+/// since the Unix epoch) are cleared; later ones stay.
+pub(crate) fn pull_for_answer(
+    s: &Session,
+    game: &Game,
+    store: &LocalStore,
+    resolve: Option<Resolve>,
+    anyway: bool,
+    asked: u64,
+) -> Result<SyncReport> {
+    sync(
+        s,
+        game,
+        store,
+        resolve,
+        Intent::Launch,
+        anyway,
+        Ending::Answered { asked },
+    )
+}
+
+/// Run `pull_for_answer` while the caller holds the game's lock.
+pub(crate) fn pull_for_answer_unlocked(
+    s: &Session,
+    game: &Game,
+    store: &LocalStore,
+    resolve: Option<Resolve>,
+    anyway: bool,
+    asked: u64,
+) -> Result<SyncReport> {
+    sync_unlocked(
+        s,
+        game,
+        store,
+        resolve,
+        Intent::Launch,
+        anyway,
+        Ending::Answered { asked },
+    )
+}
+
 /// How an exit-side sync ends the play session: a quit clears the mark and the session start,
-/// a checkpoint keeps both. A launch ignores it.
+/// a checkpoint keeps both. A launch ignores it, except a late answer's (`pull_for_answer`),
+/// which starts no game.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Ending {
     Quit,
     Checkpoint,
+    Answered { asked: u64 },
 }
 
 // The mark (M11) is read and written by `pull`, and cleared by `push`; the session start (M14)
@@ -453,13 +498,14 @@ fn sync_unlocked(
             );
         }
         let outcome = match (intent, ending) {
+            (Intent::Launch, Ending::Answered { asked }) => clear_ended_mark(s, id, asked),
             (Intent::Launch, _) => write_mark(s, id, data.revision),
             (Intent::Exit, Ending::Quit) => clear_mark(s, id),
-            (Intent::Exit, Ending::Checkpoint) => keep_mark(s, store, id, data.revision),
+            (Intent::Exit, _) => keep_mark(s, store, id, data.revision),
         };
         if let Err(error) = outcome {
             let verb = match (intent, ending) {
-                (Intent::Exit, Ending::Quit) => "clear",
+                (Intent::Exit, Ending::Quit) | (_, Ending::Answered { .. }) => "clear",
                 _ => "write",
             };
             // The saves are already in step; the mark is advice, so this is not the command's error.
@@ -477,6 +523,12 @@ fn sync_unlocked(
         // The playtime start follows the mark (M14): a launch that synced starts the session, an
         // exit that synced ends it. Not the command's error either.
         let session = match (intent, ending) {
+            (Intent::Launch, Ending::Answered { asked }) => {
+                store.load_session(id).and_then(|old| match old {
+                    Some(old) if old.started <= asked => store.clear_session(id),
+                    _ => Ok(()),
+                })
+            }
             (Intent::Launch, _) => store.save_session(&crate::local::Session {
                 format: crate::local::FORMAT,
                 game: id.clone(),
@@ -484,7 +536,7 @@ fn sync_unlocked(
             }),
             (Intent::Exit, Ending::Quit) => store.clear_session(id),
             // The game goes on: its session goes on too.
-            (Intent::Exit, Ending::Checkpoint) => Ok(()),
+            (Intent::Exit, _) => Ok(()),
         };
         if let Err(error) = session {
             data.message = format!(
@@ -738,6 +790,22 @@ fn clear_mark(s: &Session, game: &str) -> Result<()> {
         Err(Error::NotFound(_)) => Ok(()),
         other => other,
     }
+}
+
+/// `clear_mark` for a late answer: only a mark this device wrote no later than `asked`, when the
+/// choice was written. A newer one belongs to a session started since, which may still run.
+pub(crate) fn clear_ended_mark(s: &Session, game: &str, asked: u64) -> Result<()> {
+    let mark = match read_mark(s, game) {
+        Err(Error::Unreachable(_)) => return Ok(()),
+        other => other?,
+    };
+    let newer = mark
+        .as_ref()
+        .is_some_and(|mark| stamp::parse_rfc3339(&mark.since).is_none_or(|since| since > asked));
+    if newer {
+        return Ok(());
+    }
+    clear_mark(s, game)
 }
 
 /// After a checkpoint that synced (#490): this device's mark stays as it is. When no mark is

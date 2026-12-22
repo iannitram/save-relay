@@ -1779,15 +1779,16 @@ fn answer_command(game: &str, answer: Answer, cx: &Context) -> Result<Outcome> {
         Answer::Wait => (None, false),
     };
     // A choice that cannot be applied stays as it was.
-    let report = apply_answer(&config, &game_data, resolve, anyway, cx).and_then(|report| {
-        match report.sync.action {
-            Action::Offline => Err(Error::Unreachable(format!(
-                "{} was not applied; the choice for {game} stays pending",
-                answer.key()
-            ))),
-            _ => Ok(report),
-        }
-    });
+    let report =
+        apply_answer(&config, &game_data, resolve, anyway, &before, cx).and_then(|report| {
+            match report.sync.action {
+                Action::Offline => Err(Error::Unreachable(format!(
+                    "{} was not applied; the choice for {game} stays pending",
+                    answer.key()
+                ))),
+                _ => Ok(report),
+            }
+        });
     let report = match report {
         Ok(report) => report,
         Err(error) => {
@@ -1795,7 +1796,9 @@ fn answer_command(game: &str, answer: Answer, cx: &Context) -> Result<Outcome> {
             return Err(error);
         }
     };
-    let message = if let Some(pending) = wrap::choice_for(game, &report, cx.now) {
+    let message = if let Some(mut pending) = wrap::choice_for(game, &report, cx.now) {
+        // Still the same question: `sync::pull_for_answer` reads when it was first asked.
+        pending.time = before.time.clone();
         cx.store.save_pending(&pending)?;
         format!(
             "Still unresolved for {game}: {} The choice remains pending.",
@@ -1825,8 +1828,11 @@ fn apply_answer(
     game_data: &Game,
     resolve: Option<Resolve>,
     anyway: bool,
+    choice: &pending::PendingChoice,
     cx: &Context,
 ) -> Result<SyncReport> {
+    // `PendingChoice::from_json` checked the time.
+    let asked = stamp::parse_rfc3339(&choice.time).unwrap_or(0);
     let mirror_cfg = cx.store.load_mirror()?;
     Ok(match &mirror_cfg {
         Some(mirror_cfg) => {
@@ -1845,11 +1851,15 @@ fn apply_answer(
                             store: cx.store,
                             scratch: &scratch,
                         };
-                        Ok(run::pull_mirrored(&pair, &ctx, resolve, anyway)?.report)
+                        Ok(
+                            run::pull_mirrored_for_answer(&pair, &ctx, resolve, anyway, asked)?
+                                .report,
+                        )
                     }
                     None => {
                         let s = session(config, primary, cx)?;
-                        let r = sync::pull(&s, game_data, cx.store, resolve, anyway)?;
+                        let r =
+                            sync::pull_for_answer(&s, game_data, cx.store, resolve, anyway, asked)?;
                         let _ = cx.store.mark_mirror_pending(&game_data.manifest.id);
                         Ok(r)
                     }
@@ -1858,7 +1868,7 @@ fn apply_answer(
         }
         None => with_remote(config, cx, |remote| {
             let s = session(config, remote, cx)?;
-            sync::pull(&s, game_data, cx.store, resolve, anyway)
+            sync::pull_for_answer(&s, game_data, cx.store, resolve, anyway, asked)
         })?,
     })
 }

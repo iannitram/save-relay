@@ -1477,3 +1477,67 @@ fn a_late_answer_while_offline_fails_and_keeps_the_choice_pending() {
         assert_eq!(first.store.load_pending(GAME).unwrap(), Some(choice));
     }
 }
+
+/// `device-a` and `device-b` both changed their saves; device-a's choice waits.
+fn two_changed_machines(remote: &Arc<MemoryRemote>) -> (Machine, Machine) {
+    let first = pushed_machine(remote, "device-a");
+    let second = Machine::new(remote);
+    second.setup("device-b");
+    second.run(&format!("pull {}", second.game_flags()), "", T0 + 30);
+    second.write_save("slot1.sav", "server changed");
+    let (code, out) = second.json(&format!("push {}", second.game_flags()), T0 + 60);
+    assert_eq!(code, 0, "{out}");
+    first.write_save("slot1.sav", "local changed");
+    first.store.save_pending(&waiting_conflict()).unwrap();
+    (first, second)
+}
+
+fn put_mark(remote: &MemoryRemote, device: &str, since: u64) {
+    let mark = save_relay::presence::Mark {
+        format: save_relay::presence::FORMAT,
+        device: device.into(),
+        since: save_relay::stamp::rfc3339(since),
+        revision_read: Some(1),
+    };
+    remote
+        .put(
+            "save-relay/demo-game/playing.json",
+            mark.to_json().as_bytes(),
+            &Precondition::Any,
+        )
+        .unwrap();
+}
+
+/// #859: a late answer starts no game, so it leaves no mark and no play session.
+#[test]
+fn a_late_answer_leaves_no_mark_and_no_play_session() {
+    for answer in ["keep-server", "keep-local"] {
+        let remote = Arc::new(MemoryRemote::new());
+        let (first, second) = two_changed_machines(&remote);
+
+        let (code, envelope) = first.json(&format!("answer {GAME} {answer}"), T0 + 200);
+        assert_eq!(code, 0, "{envelope}");
+
+        assert_eq!(first.store.load_session(GAME).unwrap(), None, "{answer}");
+        let (code, envelope) = second.json(&format!("pull {}", second.game_flags()), T0 + 7200);
+        assert_eq!(code, 0, "{answer}: {envelope}");
+    }
+}
+
+/// #859: the mark an ended session left (its exit push met the conflict) goes with the answer;
+/// one written after the choice belongs to a session started since, and stays.
+#[test]
+fn a_late_answer_clears_only_the_mark_of_the_session_that_ended() {
+    // `waiting_conflict` was asked at T0 + 180.
+    for (since, held) in [(T0 + 100, false), (T0 + 600, true)] {
+        let remote = Arc::new(MemoryRemote::new());
+        let (first, second) = two_changed_machines(&remote);
+        put_mark(&remote, "device-a", since);
+
+        let (code, envelope) = first.json(&format!("answer {GAME} keep-local"), T0 + 900);
+        assert_eq!(code, 0, "{envelope}");
+
+        let (code, envelope) = second.json(&format!("pull {}", second.game_flags()), T0 + 7200);
+        assert_eq!(code == 6, held, "mark since {since}: {envelope}");
+    }
+}
