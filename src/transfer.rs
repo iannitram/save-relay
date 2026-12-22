@@ -36,7 +36,7 @@ pub(crate) fn local_path(saves_dir: &Path, path: &str) -> PathBuf {
 /// and every segment must be a plain name on this OS (no `..`, `.`, drive prefix, root or `\`
 /// separator), so `local_path` stays strictly under `saves_dir`. Anything else is
 /// `Error::StateInvalid`.
-fn check_save_path(path: &str) -> Result<()> {
+pub(crate) fn check_save_path(path: &str) -> Result<()> {
     let mut segments = path.split('/').filter(|s| !s.is_empty()).peekable();
     let plain = segments.peek().is_some()
         && segments.all(|segment| {
@@ -56,7 +56,7 @@ fn io_err(path: &Path, err: std::io::Error) -> Error {
 
 /// Refuse any symlink below the saves root on the path to a save. The root itself may be a
 /// symlink because players can move their saves folder.
-fn check_no_link(saves_dir: &Path, target: &Path) -> Result<()> {
+pub(crate) fn check_no_link(saves_dir: &Path, target: &Path) -> Result<()> {
     check_no_link_with(saves_dir, target, |path| {
         fs::symlink_metadata(path).map(|metadata| metadata.file_type().is_symlink())
     })
@@ -289,7 +289,7 @@ pub fn upload_entry(
 
 /// Names compare without case where the usual file system folds case (NTFS, and APFS by
 /// default); elsewhere they compare exactly.
-const FOLD_CASE: bool = cfg!(any(windows, target_os = "macos"));
+pub(crate) const FOLD_CASE: bool = cfg!(any(windows, target_os = "macos"));
 
 /// The prefix of a file moved aside while a download runs. A name that starts with
 /// `.save-relay-` is reserved, so a leftover aside file (after a crash) is never a save.

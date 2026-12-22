@@ -24,7 +24,7 @@ use crate::plan::{self, Decision, Intent, ServerView};
 use crate::platform::{PathVars, Platform};
 use crate::presence::{self, Hold, Mark};
 use crate::remote::{ensure_dir, Precondition, Remote, RemoteEntry};
-use crate::scan::{hash_bytes, scan, SaveSet};
+use crate::scan::{entry_of, scan, FileEntry, SaveSet};
 use crate::state::{LastSynced, ServerState, FORMAT};
 use crate::{glob, retention, stamp, threeds, transfer};
 use std::fs;
@@ -247,11 +247,15 @@ fn sync_unlocked(
             skipped_links.join(", ")
         ));
     }
-    // S12: what the current revision holds that this manifest leaves out is kept, not dropped.
-    let (local, left_out) = match state.as_ref() {
-        Some(state) => carry_left_out(local, &transfer::without_reserved(&state.save_set()), game),
-        None => (local, Vec::new()),
-    };
+    // S12: a file this manifest leaves out, but a revision holds, is part of the local set.
+    let folder = canonical_saves_folder(&game.saves_dir);
+    let synced_files = synced_files(last.as_ref(), &folder);
+    let server_files = state
+        .as_ref()
+        .map(|state| transfer::without_reserved(&state.save_set()))
+        .unwrap_or_default();
+    let mut local = carry_left_out(local, &[&synced_files, &server_files], game)?;
+    let mut left_out = missing_left_out(&local, &server_files, game);
     let has_local = !local.is_empty();
     let mut data = SyncData {
         game: id.clone(),
@@ -267,7 +271,6 @@ fn sync_unlocked(
     let mut safety_copy = None;
     // The entry `state.json` names once this command is done; `None` without a server state.
     let mut server_entry = state.as_ref().map(|state| state.entry.clone());
-    let folder = canonical_saves_folder(&game.saves_dir);
     let mut decision = plan::decide_with_mark_for_folder(
         intent,
         &hold,
@@ -303,14 +306,43 @@ fn sync_unlocked(
                     mark_conflict_loser(s, id, entry)?;
                 }
                 decision = Decision::Push;
+                // A left-out file this machine does not have comes down from the current
+                // revision first, so the new one keeps it (S12).
+                if let Some(state) = state.as_ref().filter(|_| !left_out.is_empty()) {
+                    let wanted = SaveSet {
+                        files: std::mem::take(&mut left_out),
+                    };
+                    let root = store.safety_root(id);
+                    let (counts, _, leftovers) = transfer::download_entry_guarded(
+                        s.remote,
+                        &s.layout,
+                        id,
+                        &state.entry,
+                        &wanted,
+                        &game.saves_dir,
+                        &SaveSet::default(),
+                        transfer::Safety {
+                            root: &root,
+                            now: s.now,
+                        },
+                    )?;
+                    data.counts.downloaded = counts.downloaded;
+                    found.notes.extend(leftovers);
+                    local.files.extend(wanted.files);
+                    sort_by_path(&mut local);
+                }
             }
             None => {}
         }
     }
     if decision == Decision::Push && !left_out.is_empty() {
         return Err(Error::Io(format!(
-            "not pushed: this machine's manifest leaves out {} and it is not on this machine; pull it, or make the manifests agree (docs/manifest.md)",
-            left_out.join(", ")
+            "not pushed: this machine's manifest leaves out {} and it is not on this machine; restore the current history entry, or make the manifests agree (docs/manifest.md)",
+            left_out
+                .iter()
+                .map(|file| file.path.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         )));
     }
     match decision {
@@ -370,8 +402,10 @@ fn sync_unlocked(
                 .ok_or_else(|| Error::StateInvalid("revision overflow".into()))?;
             let taken = history_names(s, id)?;
             let entry = fresh_entry(s.now, &s.device, &taken);
+            let downloaded = data.counts.downloaded;
             data.counts =
                 transfer::upload_entry(s.remote, &s.layout, id, &entry, &game.saves_dir, &local)?;
+            data.counts.downloaded = downloaded;
             // The playtime is the session's, and only an exit has one: a launch's push is no play.
             let started = match intent {
                 Intent::Exit => session_start(store, id, &mut found.notes),
@@ -933,32 +967,86 @@ fn read_server(s: &Session, id: &str) -> Result<(Option<ServerState>, Preconditi
     }
 }
 
-/// S12: the files the current revision holds that this machine's manifest leaves out, because
-/// another machine's include and exclude patterns are wider. A file still on disk with the
-/// revision's hash is carried into the local set, so a push keeps it and a launch does not read
-/// it as a change. The others come back by path (`left_out`): a push refuses to go ahead
-/// without them.
-fn carry_left_out(mut local: SaveSet, server: &SaveSet, game: &Game) -> (SaveSet, Vec<String>) {
-    let mut left_out = Vec::new();
-    for file in &server.files {
-        let manifest = &game.manifest;
-        if local.files.iter().any(|l| l.path == file.path)
+/// The files of the last sync, when its record describes `folder` (`decide_for_folder`'s rule).
+fn synced_files(last: Option<&LastSynced>, folder: &str) -> SaveSet {
+    last.filter(|last| {
+        last.saves_folder
+            .as_deref()
+            .is_none_or(|saved| saved == folder)
+    })
+    .map(|last| transfer::without_reserved(&last.save_set()))
+    .unwrap_or_default()
+}
+
+/// S12: a revision can hold files this machine's manifest leaves out, because another machine's
+/// include and exclude patterns are wider, and a pull writes them here. Each file of `records`
+/// (the last sync, the current revision, an entry being restored) that the manifest leaves out
+/// and that is on disk joins the local set with what is on disk, like a scanned save: unchanged,
+/// it is not read as a change; edited here, it is (M3); replaced or deleted by a pull, it is
+/// copied first (K6). A strict manifest never reads outside its patterns (ADR 0010).
+fn carry_left_out(mut local: SaveSet, records: &[&SaveSet], game: &Game) -> Result<SaveSet> {
+    let manifest = &game.manifest;
+    if manifest.strict_scope {
+        return Ok(local);
+    }
+    // The first record to name a file wins the spelling on a case-folding file system, so the
+    // last sync comes first: a file renamed elsewhere only in case is not a change made here.
+    for file in records.iter().flat_map(|record| &record.files) {
+        if holds(&local, &file.path)
             || glob::selected(&manifest.include, &manifest.exclude, &file.path)
         {
             continue;
         }
-        let on_disk = fs::read(transfer::local_path(&game.saves_dir, &file.path))
-            .is_ok_and(|bytes| hash_bytes(&bytes) == file.sha256);
-        if on_disk {
-            local.files.push(file.clone());
-        } else {
-            left_out.push(file.path.clone());
+        // A record's path is not trusted: it must stay inside the saves folder, and no
+        // symbolic link is followed. Such a file counts as not on this machine.
+        let path = transfer::local_path(&game.saves_dir, &file.path);
+        if transfer::check_save_path(&file.path).is_err()
+            || transfer::check_no_link(&game.saves_dir, &path).is_err()
+        {
+            continue;
+        }
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if metadata.is_file() {
+            local
+                .files
+                .push(entry_of(&path, file.path.clone(), &metadata)?);
         }
     }
-    local
+    sort_by_path(&mut local);
+    Ok(local)
+}
+
+/// The files of the current revision that the manifest leaves out and this machine does not
+/// have: a push refuses to go ahead without them.
+fn missing_left_out(local: &SaveSet, server: &SaveSet, game: &Game) -> Vec<FileEntry> {
+    let manifest = &game.manifest;
+    server
         .files
+        .iter()
+        .filter(|file| {
+            !holds(local, &file.path)
+                && !glob::selected(&manifest.include, &manifest.exclude, &file.path)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Whether `set` names `path`, without case where the file system folds it.
+fn holds(set: &SaveSet, path: &str) -> bool {
+    set.files.iter().any(|file| {
+        if transfer::FOLD_CASE {
+            file.path.to_lowercase() == path.to_lowercase()
+        } else {
+            file.path == path
+        }
+    })
+}
+
+fn sort_by_path(set: &mut SaveSet) {
+    set.files
         .sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
-    (local, left_out)
 }
 
 /// What `plan::decide_with_mark` gets as the server's side (reserved names left out).
@@ -1364,13 +1452,15 @@ pub fn status(s: &Session, game: &Game, store: &LocalStore) -> Result<StatusData
         &game.manifest.exclude,
     )?;
     check_threeds_set(game, &local, "local")?;
-    let (local, _) = match state.as_ref() {
-        Some(state) => carry_left_out(local, &transfer::without_reserved(&state.save_set()), game),
-        None => (local, Vec::new()),
-    };
     let last = store.load_last(id)?;
-    let view = server_view(state.as_ref(), reachable);
     let folder = canonical_saves_folder(&game.saves_dir);
+    let server_files = state
+        .as_ref()
+        .map(|state| transfer::without_reserved(&state.save_set()))
+        .unwrap_or_default();
+    let synced_files = synced_files(last.as_ref(), &folder);
+    let local = carry_left_out(local, &[&synced_files, &server_files], game)?;
+    let view = server_view(state.as_ref(), reachable);
     let would = plan::decide_with_mark_for_folder(
         Intent::Launch,
         &hold,
@@ -1746,6 +1836,10 @@ pub(crate) fn restore_unlocked(
     // Before the backup upload: a local 3DS set outside the contract is never uploaded.
     check_threeds_set(game, &local, "local")?;
     let last = store.load_last(id)?;
+    // S12: the files the manifest leaves out that the restore would replace or remove.
+    let folder = canonical_saves_folder(&game.saves_dir);
+    let synced_files = synced_files(last.as_ref(), &folder);
+    let local = carry_left_out(local, &[&synced_files, &wanted], game)?;
     // The entry's paths and file hashes are checked (the files downloaded into part files)
     // before the backup is uploaded or anything is published: a bad entry changes nothing.
     // Dropping `staged` on an error removes the part files.
