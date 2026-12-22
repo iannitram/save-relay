@@ -24,6 +24,15 @@ extern "C" {
     fn strdup(text: *const c_char) -> *mut c_char;
 }
 
+/// A scratch folder, removed when the test ends or panics.
+struct Scratch(std::path::PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// The player closes the first-start sign-in: the game starts with sync off.
 unsafe extern "C" fn ask_cancel(_: *mut c_void, _: *const c_char) -> *mut c_char {
     strdup(c"{\"answer\":\"cancel\"}".as_ptr())
@@ -95,8 +104,10 @@ fn a_thread_that_called_init_uses_the_host_another_thread_installed_later() {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     static FIRST: AtomicUsize = AtomicUsize::new(0);
     static SECOND: AtomicUsize = AtomicUsize::new(0);
-    let root = std::env::temp_dir().join(format!("sr-ffi-reinit-{}", std::process::id()));
-    std::fs::create_dir_all(&root).unwrap();
+    let scratch =
+        Scratch(std::env::temp_dir().join(format!("sr-ffi-reinit-{}", std::process::id())));
+    let root = &scratch.0;
+    std::fs::create_dir_all(root).unwrap();
     let folder = CString::new(root.to_str().unwrap()).unwrap();
 
     init(&folder, &FIRST);
@@ -108,7 +119,6 @@ fn a_thread_that_called_init_uses_the_host_another_thread_installed_later() {
         scope.spawn(|| init(&folder, &SECOND));
     });
     reach_for_the_server();
-    let _ = std::fs::remove_dir_all(&root);
 
     assert_eq!(
         FIRST.load(Ordering::SeqCst),
@@ -126,7 +136,9 @@ fn a_running_game_keeps_its_play_session_when_init_is_called_again() {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     static REQUESTS: AtomicUsize = AtomicUsize::new(0);
-    let root = std::env::temp_dir().join(format!("sr-ffi-reinit-play-{}", std::process::id()));
+    let scratch =
+        Scratch(std::env::temp_dir().join(format!("sr-ffi-reinit-play-{}", std::process::id())));
+    let root = &scratch.0;
     let folder = |name: &str| {
         let path = root.join(name);
         std::fs::create_dir_all(&path).unwrap();
@@ -174,5 +186,4 @@ fn a_running_game_keeps_its_play_session_when_init_is_called_again() {
         envelope(unsafe { save_relay_session_after_game(manifest.as_ptr(), saves.as_ptr(), 0) });
     assert_eq!(ended["data"]["state"], "sync_off", "{ended}");
     assert!(!booted());
-    let _ = std::fs::remove_dir_all(&root);
 }

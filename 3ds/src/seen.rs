@@ -128,10 +128,21 @@ mod tests {
         assert_eq!(seen.observe("g", "c", T + 10), T);
     }
 
+    /// A scratch folder, removed when the test ends or panics.
+    struct Scratch(std::path::PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn the_record_survives_a_restart_and_a_damaged_one_is_empty() {
-        let dir = std::env::temp_dir().join(format!("save-relay-3ds-seen-{}", std::process::id()));
-        let path = dir.join("data").join("seen.json");
+        let dir = Scratch(
+            std::env::temp_dir().join(format!("save-relay-3ds-seen-{}", std::process::id())),
+        );
+        let path = dir.0.join("data").join("seen.json");
         let mut seen = SeenSaves::load(&path);
         seen.observe("g", "a", T);
         seen.save(&path);
@@ -140,6 +151,5 @@ mod tests {
         assert_eq!(SeenSaves::load(&path).observe("g", "b", T + 50), T + 5);
         fs::write(&path, "not json").unwrap();
         assert_eq!(SeenSaves::load(&path).observe("g", "b", T + 50), 0);
-        fs::remove_dir_all(&dir).unwrap();
     }
 }

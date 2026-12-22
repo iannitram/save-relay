@@ -1846,7 +1846,7 @@ mod tests {
     #[test]
     fn the_extdata_mark_comes_once_right_before_the_first_extdata_write_or_not_at_all() {
         let dir = Scratch::new("extdata-mark");
-        let title_id = layout::TitleId::new(0x0004_0000_0e01_2300).unwrap();
+        let title_id = layout::TitleId::new(0x0004_0000_e001_2300).unwrap();
         let (one, two) = (
             layout::ExtdataId::new(0x0e01).unwrap(),
             layout::ExtdataId::new(0x0e02).unwrap(),
@@ -1904,7 +1904,7 @@ mod tests {
             config: dir.0.join("config"),
             data: dir.0.join("data"),
         });
-        let title = layout::TitleId::new(0x0004_0000_0e01_2300).unwrap();
+        let title = layout::TitleId::new(0x0004_0000_e001_2300).unwrap();
         let game = Game {
             manifest: layout::manifest(title, "a title"),
             saves_dir: dir.0.join("staging"),
