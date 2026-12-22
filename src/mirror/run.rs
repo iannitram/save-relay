@@ -191,6 +191,32 @@ pub fn pull_mirrored(
     resolve: Option<Resolve>,
     anyway: bool,
 ) -> Result<Mirrored> {
+    pull_both(p, c, resolve, anyway, None)
+}
+
+/// `pull_mirrored` for a late `answer` (`sync::pull_for_answer`): no mark is written or copied,
+/// and an ended session's mark is cleared on both clouds.
+pub(crate) fn pull_mirrored_for_answer(
+    p: &Pair,
+    c: &Ctx,
+    resolve: Option<Resolve>,
+    anyway: bool,
+    asked: u64,
+) -> Result<Mirrored> {
+    pull_both(p, c, resolve, anyway, Some(asked))
+}
+
+fn pull_both(
+    p: &Pair,
+    c: &Ctx,
+    resolve: Option<Resolve>,
+    anyway: bool,
+    answered: Option<u64>,
+) -> Result<Mirrored> {
+    let pull = |s: &sync::Session| match answered {
+        Some(asked) => sync::pull_for_answer_unlocked(s, c.game, c.store, resolve, anyway, asked),
+        None => sync::pull_unlocked(s, c.game, c.store, resolve, anyway),
+    };
     let id = &c.game.manifest.id;
     let _lock = crate::lock::acquire(&c.store.dirs().data, id)?;
     // Bring the clouds level first so the pull reads the newer save. A failure only records the
@@ -211,10 +237,10 @@ pub fn pull_mirrored(
     };
     preserve_other_mark_on_primary(p, c, id);
     let primary = session(p.primary, c);
-    let primary_report = sync::pull_unlocked(&primary, c.game, c.store, resolve, anyway)?;
+    let primary_report = pull(&primary)?;
     let (report, served_by) = if primary_report.sync.action == Action::Offline {
         let secondary = session(p.secondary, c);
-        match sync::pull_unlocked(&secondary, c.game, c.store, resolve, anyway) {
+        match pull(&secondary) {
             Ok(report) => (report, Which::Secondary),
             Err(error) if secondary_cred_unavailable(&error) => (primary_report, Which::Primary),
             Err(error) => return Err(error),
@@ -243,7 +269,15 @@ pub fn pull_mirrored(
         (mirror, reconciled)
     };
     if synced(report.sync.action) {
-        copy_mark(p, c, id, served_by);
+        match answered {
+            // Best effort, as `copy_mark`: the engine cleared the served cloud's.
+            Some(asked) => {
+                for remote in [p.primary, p.secondary] {
+                    let _ = sync::clear_ended_mark(&session(remote, c), id, asked);
+                }
+            }
+            None => copy_mark(p, c, id, served_by),
+        }
     }
     let pending = if !reconciled && report.sync.action != Action::Offline {
         let _ = c.store.mark_mirror_pending(id);

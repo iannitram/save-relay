@@ -501,6 +501,47 @@ fn status_history_where_picture_and_remark_fail_over_and_keep_marks_across_both_
     assert!(!m.store.mark_waiting("demo-game"));
 }
 
+/// #858 and #859 with two clouds: offline, a late answer fails and the choice stays; applied, it
+/// leaves no mark on either cloud.
+#[test]
+fn a_late_answer_with_two_clouds_needs_one_and_leaves_no_mark() {
+    let m = Machine::new("late-answer", true);
+    m.save("first");
+    assert_eq!(m.json(&format!("push {}", m.flags()), "").0, 0);
+    // Remember the game, as `wrap` does.
+    m.store
+        .save_game(&save_relay::local::GameRecord {
+            manifest: save_relay::manifest::Manifest::from_json(
+                &fs::read_to_string(m.root.join("demo.json")).unwrap(),
+            )
+            .unwrap(),
+            saves_dir: Some(m.root.join("saves")),
+        })
+        .unwrap();
+    let choice = save_relay::pending::PendingChoice::from_json(
+        r#"{"format":1,"game":"demo-game","kind":"conflict","server":null,"local":null,
+            "time":"2026-10-31T19:54:00Z"}"#,
+    )
+    .unwrap();
+    m.store.save_pending(&choice).unwrap();
+
+    m.router.dbx_down.store(true, Ordering::SeqCst);
+    m.router.drv_down.store(true, Ordering::SeqCst);
+    let (code, out) = m.json("answer demo-game keep-server", "");
+    assert_eq!(code, 5, "{out}");
+    assert_eq!(out["error"]["code"], "server_unreachable");
+    assert_eq!(m.store.load_pending("demo-game").unwrap(), Some(choice));
+
+    m.router.dbx_down.store(false, Ordering::SeqCst);
+    m.router.drv_down.store(false, Ordering::SeqCst);
+    let (code, out) = m.json("answer demo-game keep-server", "");
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(m.store.load_pending("demo-game").unwrap(), None);
+    assert!(m.json("where", "").1["data"]["games"][0]["held"].is_null());
+    m.router.dbx_down.store(true, Ordering::SeqCst);
+    assert!(m.json("where", "").1["data"]["games"][0]["held"].is_null());
+}
+
 #[test]
 fn wrap_fails_over_to_secondary_on_launch_and_reconciles_both_clouds_on_exit() {
     let _guard = WRAP_LOCK.lock().unwrap_or_else(|e| e.into_inner());

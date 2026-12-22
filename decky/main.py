@@ -14,9 +14,9 @@ import decky  # supplied by Decky Loader
 
 # A command that prints nothing and moves no bytes for this long is stopped (seconds).
 STALL_TIMEOUT = 60
-# Transfers (pull, restore) may run longer while they still move bytes, up to this (seconds).
+# Commands that can move saves may run longer while they still move bytes, up to this (seconds).
 TRANSFER_CEILING = 4 * 3600
-TRANSFER_COMMANDS = {"pull", "restore"}
+TRANSFER_COMMANDS = {"pull", "restore", "answer", "mirror-sync"}
 # `setup --finish` waits for the person to sign in on a phone (Google polls until the code
 # expires, about 30 minutes), so it moves almost no bytes and is stopped only past this (seconds).
 SIGN_IN_CEILING = 31 * 60

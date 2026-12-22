@@ -9,6 +9,8 @@
 //! choice (`pending`), answered from the panel or with `save-relay answer`; with no answer
 //! within `pending::ANSWER_WAIT_SECS` the game starts on the local saves and nothing on the
 //! server is overwritten. wrap never guesses. Its own notes go to standard error, one line each.
+//! `cli` holds `lock::wrap_running` around the whole run, so a late `answer` leaves a running
+//! game's saves alone.
 //!
 //! The game id is `--game`, else `steam::game_id` of the app id Steam passed
 //! (`steam::app_id_from_env`); the saves folder is `--manifest` or a manifest remembered for
@@ -522,6 +524,10 @@ fn before_play(
     };
     let Some(choice) = choice_for(game, &report, now()) else {
         report_note(&report);
+        // In step with the server: an older choice is settled. Offline settles nothing.
+        if report.sync.action != Action::Offline {
+            clear_pending(store, game);
+        }
         return;
     };
     // Say this wrap is waiting before the choice is there to answer. An answer that finds the
@@ -705,9 +711,17 @@ fn after_play(engine: &dyn Engine, store: &LocalStore, game: &str, now: u64) {
     }
 }
 
-/// A report that is not a choice clears any pending choice for `game` (it is settled); a
-/// report that is one is written, left pending, and named on standard error.
+/// A report that is not a choice clears any pending choice for `game` (it is settled; an
+/// offline one settles no conflict); a report that is one is written, left pending, and named
+/// on standard error.
 fn settle(store: &LocalStore, game: &str, report: &SyncReport, now: u64) {
+    // An unreachable server settles nothing: a conflict that was waiting still is.
+    if matches!(report.sync.action, Action::Offline | Action::Deferred)
+        && matches!(store.load_pending(game), Ok(Some(choice)) if choice.kind == ChoiceKind::Conflict)
+    {
+        clear_answer(store, game);
+        return;
+    }
     match choice_for(game, report, now) {
         Some(choice) => match store.save_pending(&choice) {
             Ok(()) => note(choice_line(game, &choice)),
