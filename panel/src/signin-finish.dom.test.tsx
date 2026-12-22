@@ -200,6 +200,31 @@ describe("App: finishing a sign-in", () => {
     expect(host.textContent).toContain("Signed in");
   });
 
+  // #73: the code field is disabled while the finish runs; focus must not jump to Back, where a
+  // second or held A would leave the sign-in and drop its result.
+  it.each(["signin-code", "finish"])("Dropbox: a second A on %s while finishing keeps the view and its result", async (id) => {
+    let answer!: (envelope: Envelope<SetupData>) => void;
+    const { bridge, calls } = recording(() => new Promise((resolve) => (answer = resolve)));
+    await openSignIn(bridge, "dropbox");
+    type(control("signin-code") as HTMLInputElement, "abc123");
+    // Enter as a browser sends it: a keydown, then a click (a button) or a submit (the field).
+    const enter = () => act(async () => {
+      const el = document.activeElement as HTMLElement;
+      const go = el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+      if (!go) return;
+      if (el instanceof HTMLButtonElement) el.click();
+      else el.closest("form")?.requestSubmit();
+    });
+    act(() => control(id)!.focus());
+    await enter();
+    expect((control("signin-code") as HTMLInputElement).disabled).toBe(true);
+    await enter();
+    expect(calls.filter(([, args]) => args.finish)).toHaveLength(1);
+    expect(control("signin-code")).not.toBeNull();
+    await act(async () => answer({ ok: true, command: "setup", data: done }));
+    expect(host.textContent).toContain("Signed in");
+  });
+
   it("Dropbox: a refused code is shown and the code can be typed again", async () => {
     const { bridge } = recording(async () => ({
       ok: false, command: "setup", error: { code: "sign_in_failed", message: "Dropbox refused the code" },
