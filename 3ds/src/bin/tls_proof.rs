@@ -14,7 +14,7 @@ mod horizon_app {
     use std::io::Write;
     use std::path::Path;
 
-    /// Initialize 3DS services (`Apt`, `Gfx`, `Hid`, `RomFS`, `Soc`), run the three live TLS proof
+    /// Initialize 3DS services (`Apt`, `Gfx`, `Hid`, `RomFS`, `Soc`), run the six live TLS proof
     /// checks, print the report on screen, save it to `sdmc:/save-relay-tls-proof.txt`, and wait
     /// for `START` to return to the Homebrew Launcher.
     pub fn run() {
@@ -37,8 +37,11 @@ mod horizon_app {
         bottom_console.clear();
         println!("Checking:");
         println!("1. api.dropboxapi.com");
-        println!("2. wrong.host.badssl.com");
-        println!("3. expired.badssl.com");
+        println!("2. content.dropboxapi.com");
+        println!("3. oauth2.googleapis.com");
+        println!("4. www.googleapis.com");
+        println!("5. wrong.host.badssl.com");
+        println!("6. expired.badssl.com");
         let _ = std::io::stdout().flush();
         gfx.wait_for_vblank();
 
