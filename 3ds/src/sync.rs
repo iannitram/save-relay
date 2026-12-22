@@ -23,7 +23,8 @@ use save_relay::mirror::Which;
 use save_relay::presence::{self, Hold, Mark};
 use save_relay::remote::{Precondition, Remote};
 use save_relay::service::Service;
-use save_relay::sync::{pull, push, Game, Session};
+use save_relay::stamp;
+use save_relay::sync::{pull, push, Game, Resolve, Session};
 use save_relay::threeds::{layout, tie};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::cell::RefCell;
@@ -367,7 +368,7 @@ fn reject_tokens_and_unknown_keys(value: &serde_json::Value) -> save_relay::Resu
     Ok(())
 }
 
-fn rename_atomic(tmp: &Path, target: &Path) -> io::Result<()> {
+pub(crate) fn rename_atomic(tmp: &Path, target: &Path) -> io::Result<()> {
     match fs::rename(tmp, target) {
         Ok(()) => Ok(()),
         #[cfg(target_os = "horizon")]
@@ -659,7 +660,7 @@ pub fn pull_title(
     let local_snap = LocalSyncSnapshot::capture(store, &game.manifest.id, true)?;
     let mut report = pull(s, &game, store, None, anyway)?;
     if report.sync.action == Action::Conflict {
-        if let Some(resolve) = tie::resolve_conflict(&report.sync) {
+        if let Some(resolve) = settle(&report, saved_at) {
             report = pull(s, &game, store, Some(resolve), anyway)?;
         }
     }
@@ -675,8 +676,9 @@ pub fn pull_title(
     Ok(report)
 }
 
-/// Push one title. `saved_at` is when the player last played it on this console (seconds since the
-/// Unix epoch); every staged file gets that modified time, so the engine's local side time is it.
+/// Push one title. `saved_at` is a time the console's save is known to have changed at or after
+/// (seconds since the Unix epoch, `0` when unknown; [`crate::seen`]): every staged file gets that
+/// modified time, and the conflict rule compares it with the service's.
 /// A skip-listed title is `Error::Usage(<its reason>)` before any read or request. A conflict is
 /// settled by `threeds::tie::resolve_conflict`; when the service's copy wins it is written back
 /// into the archives (one `commit` per archive, restored on failure) and the report's action is
@@ -696,7 +698,7 @@ pub fn push_title(
     let local_snap = LocalSyncSnapshot::capture(store, &game.manifest.id, false)?;
     let mut report = push(s, &game, store, None)?;
     if report.sync.action == Action::Conflict {
-        if let Some(resolve) = tie::resolve_conflict(&report.sync) {
+        if let Some(resolve) = settle(&report, saved_at) {
             report = push(s, &game, store, Some(resolve))?;
         }
     }
@@ -743,7 +745,7 @@ pub fn pull_title_mirrored(
     };
     let mut out = pull_mirrored(p, &ctx, None, anyway)?;
     if out.report.sync.action == Action::Conflict {
-        if let Some(resolve) = tie::resolve_conflict(&out.report.sync) {
+        if let Some(resolve) = settle(&out.report, saved_at) {
             out = pull_mirrored(p, &ctx, Some(resolve), anyway)?;
         }
     }
@@ -797,7 +799,7 @@ pub fn push_title_mirrored(
     let local_snap = LocalSyncSnapshot::capture(store, &game.manifest.id, false)?;
     let mut out = push_mirrored(p, &ctx, None)?;
     if out.report.sync.action == Action::Conflict {
-        if let Some(resolve) = tie::resolve_conflict(&out.report.sync) {
+        if let Some(resolve) = settle(&out.report, saved_at) {
             out = push_mirrored(p, &ctx, Some(resolve))?;
         }
     }
@@ -1059,6 +1061,16 @@ fn stage_archives(title: &TitleArchives, staging: &Path, saved_at: u64) -> save_
         stage_one_archive(archive, layout::Archive::ExtData(id), staging, modified)?;
     }
     Ok(())
+}
+
+/// `threeds::tie` on `report`, with `saved_at` as the console's time whatever the SD card kept as
+/// the staged files' modified time.
+fn settle(report: &SyncReport, saved_at: u64) -> Option<Resolve> {
+    let mut data = report.sync.clone();
+    if let Some(local) = data.local.as_mut() {
+        local.time = stamp::rfc3339(saved_at);
+    }
+    tie::resolve_conflict(&data)
 }
 
 /// [`stage_archives`] for a pull. A console with no save data file holds no save to protect, and

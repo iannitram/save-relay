@@ -597,19 +597,16 @@ fn app_dropbox_signin_signout_title_list_skip_push_pull_conflict_cancel_and_offl
             title_id: TITLE_A,
             name: "the-game".into(),
             extdata_ids: vec![EXT_A],
-            saved_at: T0 - 120,
         },
         ConsoleTitleEntry {
             title_id: skipped.title_id,
             name: "skipped-app".into(),
             extdata_ids: vec![],
-            saved_at: T0 - 60,
         },
         ConsoleTitleEntry {
             title_id: TITLE_B,
             name: "demo-quest".into(),
             extdata_ids: vec![],
-            saved_at: T0 - 30,
         },
     ];
 
@@ -770,11 +767,19 @@ fn app_dropbox_signin_signout_title_list_skip_push_pull_conflict_cancel_and_offl
         T0 + 150,
         T0 + 155,
     );
+    // The app is opened after the tablet's push, then the console is played: its save is
+    // certainly the newer one.
+    set_clock(T0 + 160);
+    press_checked(
+        &mut app,
+        PadButton::Select,
+        &mut backend,
+        "refresh before console play",
+    );
     backend.console.set_files(
         ArchiveKind::SaveData { title_id: TITLE_A },
         btree(&[("main", b"slot-v3-console-newer")]),
     );
-    backend.titles[0].saved_at = T0 + 200;
 
     set_clock(T0 + 210);
     let both_screen = press_checked(
@@ -797,14 +802,14 @@ fn app_dropbox_signin_signout_title_list_skip_push_pull_conflict_cancel_and_offl
     );
     let notice = app.notice().expect("conflict notice");
     assert!(
-        notice.contains("kept the older copy, restore it from ") && notice.contains("-tablet"),
+        notice.contains("kept the other copy, restore it from ") && notice.contains("-tablet"),
         "unexpected conflict notice: {notice}"
     );
     assert!(conflict_settled
         .top
         .lines
         .join(" ")
-        .contains("kept the older copy, restore it from"));
+        .contains("kept the other copy, restore it from"));
 
     // Pull also settles a two-sided change (service newer -> console's older copy kept as backup).
     push_from_other_device(
@@ -822,7 +827,6 @@ fn app_dropbox_signin_signout_title_list_skip_push_pull_conflict_cancel_and_offl
         ArchiveKind::SaveData { title_id: TITLE_A },
         btree(&[("main", b"slot-v4-console-older")]),
     );
-    backend.titles[0].saved_at = T0 + 220;
     set_clock(T0 + 240);
     let pull_conflict = press_checked(
         &mut app,
@@ -832,7 +836,7 @@ fn app_dropbox_signin_signout_title_list_skip_push_pull_conflict_cancel_and_offl
     );
     let pull_notice = app.notice().expect("pull conflict notice");
     assert!(
-        pull_notice.contains("kept the older copy, restore it from ")
+        pull_notice.contains("kept the other copy, restore it from ")
             && pull_notice.contains("-new-3ds-xl"),
         "pull conflict notice must name kept console backup: {pull_notice}"
     );
@@ -840,7 +844,7 @@ fn app_dropbox_signin_signout_title_list_skip_push_pull_conflict_cancel_and_offl
         .top
         .lines
         .join(" ")
-        .contains("kept the older copy, restore it from"));
+        .contains("kept the other copy, restore it from"));
     assert_eq!(
         backend
             .console
@@ -920,7 +924,6 @@ fn app_two_clouds_drive_signin_mirror_status_library_source_choice_cancel_resume
         title_id: TITLE_A,
         name: "the-game".into(),
         extdata_ids: vec![],
-        saved_at: T0 - 10,
     }];
 
     let paths = AppPaths::under(dir.path());
@@ -1396,7 +1399,6 @@ fn app_secrets_verifiers_codes_and_payload_bytes_never_appear_on_screen_logs_or_
         title_id: TITLE_A,
         name: "the-game".into(),
         extdata_ids: vec![],
-        saved_at: T0,
     }];
 
     let mut captured = Vec::<String>::new();
@@ -1513,7 +1515,6 @@ fn app_persists_rotated_refresh_tokens_for_dropbox_and_google_drive_even_on_api_
         title_id: TITLE_A,
         name: "the-game".into(),
         extdata_ids: vec![],
-        saved_at: T0,
     }];
 
     // Booting refreshes titles across both clouds; even though the subsequent API call returns 500,
@@ -1550,7 +1551,6 @@ fn synced_title_b(dir: &Scratch, transport: Arc<dyn Transport>) -> (App, FakeBac
         title_id: TITLE_B,
         name: "demo-quest".into(),
         extdata_ids: vec![],
-        saved_at: T0,
     }];
     let mut app = App::new(AppPaths::under(dir.path()), test_config(), &mut backend);
     press_checked(&mut app, PadButton::L, &mut backend, "settings");
@@ -1665,7 +1665,6 @@ fn b_pressed_at_any_frame_of_a_lost_conflict_never_makes_the_older_copy_win() {
             ArchiveKind::SaveData { title_id: TITLE_B },
             btree(&[("main", b"console older")]),
         );
-        backend.titles[0].saved_at = T0 + 100;
         push_from_other_device(
             &fake,
             dir.path(),
@@ -1701,4 +1700,97 @@ fn b_pressed_at_any_frame_of_a_lost_conflict_never_makes_the_older_copy_win() {
         frame += 1;
     }
     assert!(frame > 3, "the sweep cancelled no transfer step");
+}
+
+/// Another device pushes `tablet save` for `TITLE_B` at `at`.
+fn tablet_pushes(dir: &Scratch, fake: &Arc<FakeDropbox>, at: u64) {
+    push_from_other_device(
+        fake,
+        dir.path(),
+        "tablet",
+        TITLE_B,
+        "demo-quest",
+        btree(&[("main", b"tablet save")]),
+        None,
+        at,
+        at + 1,
+    );
+}
+
+fn console_plays(backend: &FakeBackend) {
+    backend.console.set_files(
+        ArchiveKind::SaveData { title_id: TITLE_B },
+        btree(&[("main", b"console save")]),
+    );
+}
+
+const DAY: u64 = 86_400;
+
+#[test]
+fn a_console_left_unsynced_for_days_loses_to_the_newer_save_of_another_device() {
+    for button in [PadButton::A, PadButton::Y] {
+        let dir = Scratch::new("stale-console");
+        let fake = Arc::new(FakeDropbox::new());
+        let (mut app, mut backend) = synced_title_b(&dir, fake.clone());
+        // Played on the console, never synced; later another device plays and pushes.
+        console_plays(&backend);
+        tablet_pushes(&dir, &fake, T0 + 3 * DAY);
+        set_clock(T0 + 4 * DAY);
+        press_checked(&mut app, PadButton::Select, &mut backend, "open the app");
+        press_checked(&mut app, button, &mut backend, "sync");
+
+        assert_eq!(title_b_main(&backend), b"tablet save".to_vec());
+        assert!(history_mains(&fake).contains(&b"console save".to_vec()));
+    }
+}
+
+#[test]
+fn a_save_changed_after_the_app_saw_the_old_one_wins_over_an_earlier_push() {
+    let dir = Scratch::new("later-console");
+    let fake = Arc::new(FakeDropbox::new());
+    let (mut app, mut backend) = synced_title_b(&dir, fake.clone());
+    tablet_pushes(&dir, &fake, T0 + DAY);
+    set_clock(T0 + 2 * DAY);
+    press_checked(&mut app, PadButton::Select, &mut backend, "old save seen");
+    // Then played on the console: its save changed after the tablet's push.
+    console_plays(&backend);
+    set_clock(T0 + 3 * DAY);
+    // A restarted app reads the same record from the card.
+    let mut app = App::new(AppPaths::under(dir.path()), test_config(), &mut backend);
+    press_checked(&mut app, PadButton::A, &mut backend, "push");
+
+    assert_eq!(title_b_main(&backend), b"console save".to_vec());
+    assert!(history_mains(&fake).contains(&b"tablet save".to_vec()));
+}
+
+#[test]
+fn a_save_with_no_trustworthy_time_does_not_win() {
+    // No record of this title yet (a new record file), and a console clock that was reset.
+    for unset_clock in [false, true] {
+        let dir = Scratch::new("no-time");
+        let fake = Arc::new(FakeDropbox::new());
+        let (mut app, mut backend) = synced_title_b(&dir, fake.clone());
+        tablet_pushes(&dir, &fake, T0 + DAY);
+        console_plays(&backend);
+        if unset_clock {
+            set_clock(946_684_800);
+        } else {
+            fs::remove_file(
+                AppPaths::under(dir.path())
+                    .store_data
+                    .join("3ds-save-seen.json"),
+            )
+            .unwrap();
+            set_clock(T0 + 2 * DAY);
+        }
+        press_checked(&mut app, PadButton::A, &mut backend, "push");
+
+        assert_eq!(
+            title_b_main(&backend),
+            b"tablet save".to_vec(),
+            "unset_clock={unset_clock}: {:?}",
+            app.notice()
+        );
+        assert!(history_mains(&fake).contains(&b"console save".to_vec()));
+    }
 }

@@ -74,7 +74,6 @@ impl ConsoleBackend for HorizonBackend {
 
     /// Enumerate SD-installed 3DS application titles with readable save archives (plus skipped titles) and probe default extdata.
     fn list_titles(&self) -> Vec<ConsoleTitleEntry> {
-        let now = stamp::now();
         let mut out = Vec::new();
         for id in list_sd_application_titles() {
             let name = format!("Title {:08X}", id as u32);
@@ -83,7 +82,6 @@ impl ConsoleBackend for HorizonBackend {
                     title_id: id,
                     name,
                     extdata_ids: Vec::new(),
-                    saved_at: now,
                 });
                 continue;
             }
@@ -111,7 +109,6 @@ impl ConsoleBackend for HorizonBackend {
                 title_id: id,
                 name,
                 extdata_ids,
-                saved_at: now,
             });
         }
         out
