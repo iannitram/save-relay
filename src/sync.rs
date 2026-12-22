@@ -1011,8 +1011,9 @@ fn fresh_entry(now: u64, device: &str, taken: &[String]) -> String {
 /// write that creates `rev/<revision>` may write `state.json`. A refused claim or write is
 /// `Error::Changed` (or Drive's confirmed missing-claim failure), and `entry` is removed: a
 /// rejected conditional write cannot have published it. Other failures may be ambiguous, so
-/// `entry` stays in history. A failed state write releases the claim only when the claim names
-/// `entry` (its own), on a best-effort basis; a claim another machine took is never touched. A
+/// `entry` stays in history. A failed state write releases the claim only when this write created
+/// it and it still names `entry`, on a best-effort basis; a claim another machine took is never
+/// touched. A
 /// crash, a dropped link or a failed cleanup can strand it: the same machine's next push releases
 /// its own stranded claim (`claim_revision`, #242 S1), and `repair` releases the rest safely
 /// (#159, ADR 0002). After a publish on WebDAV, an entry that `repair` set aside while this push
@@ -1044,8 +1045,9 @@ fn write_state(
 /// claims `rev/<revision>` naming `entry` when `remote.needs_rev_marker()` is true, puts `bytes`
 /// to `state.json` with `pre`, records `DriveClaimEvidence` on `Error::MissingDriveClaim`, removes
 /// `history/<entry>` on a confirmed refusal only when `drop_entry_on_refusal` is true (a fresh
-/// push/restore upload, never a copied or already-held mirror history entry), releases its own
-/// `rev/<revision>` claim when the state write fails, and moves back a set-aside entry on WebDAV.
+/// push/restore upload, never a copied or already-held mirror history entry), releases the
+/// `rev/<revision>` claim when the state write fails and this call created it (never a claim a
+/// reconcile found and went ahead under, #857), and moves back a set-aside entry on WebDAV.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn publish_state_bytes(
     remote: &dyn Remote,
@@ -1060,14 +1062,17 @@ pub(crate) fn publish_state_bytes(
     drop_entry_on_refusal: bool,
 ) -> Result<()> {
     let name = revision.to_string();
-    if let Err(error) = claim_revision(remote, layout, own_device, id, &name, entry) {
-        if drop_entry_on_refusal
-            && matches!(error, Error::Changed | Error::MissingDriveClaim { .. })
-        {
-            let _ = remote.delete(&layout.entry_dir(id, entry));
+    let claimed = match claim_revision(remote, layout, own_device, id, &name, entry) {
+        Ok(claimed) => claimed,
+        Err(error) => {
+            if drop_entry_on_refusal
+                && matches!(error, Error::Changed | Error::MissingDriveClaim { .. })
+            {
+                let _ = remote.delete(&layout.entry_dir(id, entry));
+            }
+            return Err(error);
         }
-        return Err(error);
-    }
+    };
     if let Err(error) = remote.put(&layout.state_path(id), bytes, pre) {
         if let Error::MissingDriveClaim {
             path,
@@ -1094,9 +1099,9 @@ pub(crate) fn publish_state_bytes(
         {
             let _ = remote.delete(&layout.entry_dir(id, entry));
         }
-        if remote.needs_rev_marker()
-            && claim_body(remote, layout, id, &name).as_deref() == Some(entry)
-        {
+        // Only a claim this call created is released. A reconcile that went ahead under a claim
+        // it found leaves it: another reconcile may hold it, and its revision may be published.
+        if claimed && claim_body(remote, layout, id, &name).as_deref() == Some(entry) {
             let _ = remote.delete(&layout.rev_path(id, &name));
         }
         return Err(error);
@@ -1147,6 +1152,10 @@ fn restore_set_aside_entry(
 /// its claim left that claim behind, and no one else can release it, so this machine releases it
 /// and claims again (#242 S1). Another machine's claim is never released here (`repair` does that).
 /// A mirror reconcile (no `own_device`) goes ahead under a claim that already names `entry`.
+///
+/// `true` when this call created the claim. `false` when there is none to release: the backend
+/// needs no claim, or the reconcile went ahead under a claim it found, which may be another
+/// reconcile's and is not this call's to delete (#857).
 fn claim_revision(
     remote: &dyn Remote,
     layout: &Layout,
@@ -1154,9 +1163,9 @@ fn claim_revision(
     id: &str,
     name: &str,
     entry: &str,
-) -> Result<()> {
+) -> Result<bool> {
     if !remote.needs_rev_marker() {
-        return Ok(());
+        return Ok(false);
     }
     ensure_dir(remote, &layout.rev_dir(id))?;
     let path = layout.rev_path(id, name);
@@ -1167,7 +1176,7 @@ fn claim_revision(
             if own_device.is_none()
                 && claim_body(remote, layout, id, name).as_deref() == Some(entry) =>
         {
-            Ok(())
+            Ok(false)
         }
         Err(Error::Changed)
             if own_device
@@ -1176,9 +1185,9 @@ fn claim_revision(
             remote.delete(&path)?;
             remote
                 .put(&path, entry.as_bytes(), &Precondition::Absent)
-                .map(|_| ())
+                .map(|_| true)
         }
-        result => result.map(|_| ()),
+        result => result.map(|_| true),
     }
 }
 

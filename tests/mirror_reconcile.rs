@@ -528,3 +528,32 @@ fn a_merge_written_to_one_cloud_only_is_finished_by_the_next_run() {
         assert_eq!(run(&a, &b).unwrap().verdict, Verdict::InSync, "{case}");
     }
 }
+
+/// #857: a run that goes ahead under a claim it found did not create it. When its state write is
+/// refused (another run of the same merge may have published first) the claim stays, so no third
+/// writer can claim that revision. `repair`, or the next run, deals with a claim left behind.
+#[test]
+fn a_claim_found_by_the_next_run_survives_a_refused_state_write() {
+    let (mut a, b) = interrupted_merge(true, 1);
+    let claim = layout().rev_path(GAME, "2");
+    let named = a.get(&claim).unwrap().0;
+    let before = a.get(&layout().state_path(GAME)).unwrap().0;
+
+    a.fail_state_put = Some(Error::Changed);
+    assert_eq!(run(&a, &b).unwrap_err(), Error::Changed);
+
+    assert_eq!(a.get(&claim).unwrap().0, named, "the claim is kept");
+    assert_eq!(
+        a.put(&claim, b"20261101T195100Z-other", &Precondition::Absent),
+        Err(Error::Changed),
+        "no other writer can claim the revision"
+    );
+    assert_eq!(a.get(&layout().state_path(GAME)).unwrap().0, before);
+
+    // The next run goes ahead under the same claim and finishes the merge.
+    a.fail_state_put = None;
+    run(&a, &b).unwrap();
+    assert_eq!(state_of(&a), state_of(&b));
+    assert_eq!(state_of(&a).unwrap().revision, 2);
+    assert_eq!(a.get(&claim).unwrap().0, named);
+}
