@@ -18,6 +18,16 @@ const flush = async () => act(async () => { await new Promise((resolve) => setTi
 const inSync: MirrorStatus = { primary: "dropbox", secondary: "gdrive", games: [{ game: "hades", verdict: "in_sync" }], pending: [] };
 const behind: MirrorStatus = { ...inSync, pending: ["hades"] };
 
+/** Enter as a browser sends it: a keydown, then a click if the focused element is a button. */
+async function pressEnter() {
+  const el = document.activeElement as HTMLElement;
+  await act(async () => {
+    const go = el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    if (go && el instanceof HTMLButtonElement) el.click();
+  });
+  await flush();
+}
+
 async function mount(node: React.ReactElement) {
   const host = document.createElement("div");
   document.body.appendChild(host);
@@ -96,27 +106,39 @@ it("lays the row out with a gap that clears the button's focus ring (6px ring, 4
   expect(rule).toContain("gap: var(--space-4);");
 });
 
-// #73 design pass: the disabled Sync now button kept focus, then the browser dropped it to the
-// page, so no ring showed and A did nothing.
-it("moves focus and the ring to a usable control while Sync now is disabled", async () => {
+// #73: Sync now is disabled while it runs. A second or held A must stay a no-op, so focus may not
+// move by itself to a control that A would press; the d-pad still brings it back.
+it("a second A while Sync now runs opens nothing, and the d-pad still moves", async () => {
   const inner = withMirror({ ok: true, command: "mirror-status", data: behind } as Envelope<MirrorStatus>);
+  const calls: string[] = [];
+  let finish!: () => void;
   const bridge: Bridge = {
     call<T>(command: ApiCommand, args: ApiArgs): Promise<Envelope<T>> {
-      if ((command as string) === "mirror-sync") return new Promise(() => {});
+      calls.push(command);
+      if (command === "mirror-sync") {
+        return new Promise((resolve) => {
+          finish = () => resolve({ ok: true, command, data: {} } as unknown as Envelope<T>);
+        });
+      }
       return inner.call<T>(command, args);
     },
   };
   const { host, done } = await mount(<App bridge={bridge} />);
   const button = host.querySelector<HTMLButtonElement>('button[data-focus="mirror-sync"]')!;
-  await act(async () => {
-    button.focus();
-    button.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
-    button.click();
-  });
-  await flush();
+  act(() => button.focus());
+  await pressEnter();
   expect(button.disabled).toBe(true);
+  const before = calls.length;
+  await pressEnter();
+  expect(calls).toHaveLength(before);
+  expect(host.querySelector("h1")?.textContent).toBe("Games");
+
+  act(() => {
+    document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
+  });
   const active = document.activeElement as HTMLElement;
   expect(active.dataset.focus).toBe("game:celeste");
   expect(active.dataset.focused).toBe("");
+  await act(async () => finish());
   done();
 });
