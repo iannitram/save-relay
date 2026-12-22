@@ -27,19 +27,24 @@ server whose ETag can repeat, and costs one small file per revision on Nextcloud
 writes revision `n+1` to `state.json`, the engine creates `<game>/rev/<n+1>` with
 `Precondition::Absent` (`If-None-Match: *`); its body is the new history entry's name. A refused
 create is `Error::Changed` (exit 3), and the losing entry is removed. The state write still uses
-its original precondition. A reported state-write failure attempts to delete its marker; the
+its original precondition. A state write that fails with anything but a refusal is checked by
+reading `state.json` again, on every backend: when it holds the bytes just sent, the write was
+made (the failure came after it, such as a read-back of the etag) and counts as published, with
+its marker kept (#860). A reported state-write failure attempts to delete its marker; the
 complete history entry is retained unless the write was explicitly refused. Successful push
 and restore prune markers numerically, keeping the newest 10 through their published revision,
 never deleting that revision's marker or later claims, and ignoring odd names. Drive, Dropbox
 and MemoryRemote create no `rev/` paths.
 
 `save-relay repair <game>` lists the claim files above the current revision `n`. It acts only on
-`rev/<n+1>`, and only after `state.json` is confirmed unchanged. Two cases:
+`rev/<n+1>` (and on a claim naming the current entry, below), and only after `state.json` is confirmed unchanged. Two cases:
 
 - The entry the claim names is missing or incomplete: nothing was published under it, so the claim is released.
 - The entry is complete. This is the usual crash (the push moves its entry into `history/` before it claims the revision): the entry is moved to `<game>/set-aside/rev<n+1>-<entry>`, never deleted, and then the claim is released. `state.json` is checked again after the move; if it moved, the entry goes back to `history/` and nothing is released.
 
-Claims above `n+1`, and claims whose body is not an entry name, are kept. Text mode asks before any change, and `--yes` approves. `--json` without `--yes` only reports; each marker carries `status` and, for a set-aside entry, `set_aside`. A server change during repair returns `changed_on_server` (exit 5). Repair assumes no machine is pushing to that game: a writer that is still alive and has not written `state.json` can publish after its claim is released, and repair cannot stop a write that lands after its last check. There is no timer-based expiry: a claim is not removed merely because it is old.
+A claim can also name the entry `state.json` already names: a two-cloud merge claims a new revision for an existing entry (ADR 0012), and a lost link can leave that claim behind. Such a claim is released, whatever its number, and the entry is never moved (#856). A later reconcile of the same merge goes ahead under the claim it finds, and deletes a claim after a failed state write only when it created that claim itself (#857).
+
+Other claims above `n+1`, and claims whose body is not an entry name, are kept. Text mode asks before any change, and `--yes` approves. `--json` without `--yes` only reports; each marker carries `status` and, for a set-aside entry, `set_aside`. A server change during repair returns `changed_on_server` (exit 5). Repair assumes no machine is pushing to that game: a writer that is still alive and has not written `state.json` can publish after its claim is released, and repair cannot stop a write that lands after its last check. There is no timer-based expiry: a claim is not removed merely because it is old.
 
 Drive's explicit recovery path is separate from ordinary pushes. A normal guarded write records local evidence only after Drive returns 409 for creating the state-named claim, GET confirms that claim is 404, and a re-read confirms the state still has the same file ID, version and claim. The evidence is per-machine and bound to that path, Drive file ID, version and claim; a missing claim without that evidence is never enough to repair, because a fresh claim ID is normally absent. Preview with `--json`; applying with `--yes` or the text prompt rechecks the evidence, state metadata, claim absence and state bytes, then rotates only `state.json`'s `appProperties` claim ID. Stop sync on every other device first. Drive v3's metadata PATCH has no conditional version write in this backend, so the single-writer requirement cannot be enforced atomically; recovery verifies the observed version and bytes after the update and fails if they differ. It never re-uploads or edits the state body. Dropbox and MemoryRemote report nothing to repair. There is no age-based cleanup of Drive claims. Fake Drive coverage includes the exact 409/404 sequence, local evidence, preview, explicit repair and a subsequent guarded push; live Drive acceptance remains separate.
 
@@ -71,7 +76,7 @@ Drive v3 has no conditional upload (no `If-Match`), so "a push never replaces sa
 4. uploads the new content with a fresh claim id;
 5. reads the metadata again: version and claim must be the ones just written (`check_written`), else `Server("state changed during the write")`.
 
-Claim files are kept for a day, so an id is never free again while a slow machine may still hold an etag that names it.
+Claim files are kept for a day, so an id is never free again while a slow machine may still hold an etag that names it. A later write removes older ones after its own write is confirmed; that cleanup is best effort and its failure does not fail the write (#860).
 
 The version `V` here is the file's revision tag, `DriveFile::etag_version`: the first 64 bits of SHA-256 of Drive's `headRevisionId`, which changes only when content is uploaded. Drive's own `version` counter also moves by itself right after an upload (background indexing, #844), so it is used only for an answer without `headRevisionId`.
 

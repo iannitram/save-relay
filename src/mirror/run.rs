@@ -12,7 +12,7 @@ use crate::mirror::reconcile::{reconcile_game_with_store, MirrorReport};
 use crate::mirror::Which;
 use crate::presence::{self, Hold, Mark};
 use crate::remote::{ensure_dir, Precondition, Remote};
-use crate::sync::{self, Game, RemarkOutcome, Resolve, Session};
+use crate::sync::{self, Ending, Game, RemarkOutcome, Resolve, Session};
 use std::path::Path;
 
 /// The two clouds a mirrored command works on.
@@ -182,14 +182,49 @@ pub fn checkpoint_mirrored(p: &Pair, c: &Ctx, resolve: Option<Resolve>) -> Resul
 }
 
 /// Pull from either cloud (X7): reconcile first (best effort), then the engine runs on the
-/// primary, or the secondary when the primary is offline; after a pull the served cloud's
-/// open-elsewhere mark is copied to the other cloud.
+/// primary, or the secondary when the primary is offline; when the engine uploaded, the clouds
+/// are reconciled again, and a cloud that could not be brought level is recorded as behind. After
+/// a pull the served cloud's open-elsewhere mark is copied to the other cloud.
 pub fn pull_mirrored(
     p: &Pair,
     c: &Ctx,
     resolve: Option<Resolve>,
     anyway: bool,
 ) -> Result<Mirrored> {
+    pull_both(p, c, resolve, anyway, Ending::Quit)
+}
+
+/// `pull_mirrored` with the player's answer to the choice a waiting `wrap` asked
+/// (`sync::pull_chosen`).
+pub(crate) fn pull_mirrored_chosen(
+    p: &Pair,
+    c: &Ctx,
+    resolve: Option<Resolve>,
+    anyway: bool,
+) -> Result<Mirrored> {
+    pull_both(p, c, resolve, anyway, Ending::Chosen)
+}
+
+/// `pull_mirrored` for a late `answer` (`sync::pull_for_answer`): no mark is written or copied,
+/// and an ended session's mark is cleared on both clouds.
+pub(crate) fn pull_mirrored_for_answer(
+    p: &Pair,
+    c: &Ctx,
+    resolve: Option<Resolve>,
+    anyway: bool,
+    asked: u64,
+) -> Result<Mirrored> {
+    pull_both(p, c, resolve, anyway, Ending::Answered { asked })
+}
+
+fn pull_both(
+    p: &Pair,
+    c: &Ctx,
+    resolve: Option<Resolve>,
+    anyway: bool,
+    ending: Ending,
+) -> Result<Mirrored> {
+    let pull = |s: &sync::Session| sync::pull_unlocked(s, c.game, c.store, resolve, anyway, ending);
     let id = &c.game.manifest.id;
     let _lock = crate::lock::acquire(&c.store.dirs().data, id)?;
     // Bring the clouds level first so the pull reads the newer save. A failure only records the
@@ -210,10 +245,10 @@ pub fn pull_mirrored(
     };
     preserve_other_mark_on_primary(p, c, id);
     let primary = session(p.primary, c);
-    let primary_report = sync::pull_unlocked(&primary, c.game, c.store, resolve, anyway)?;
+    let primary_report = pull(&primary)?;
     let (report, served_by) = if primary_report.sync.action == Action::Offline {
         let secondary = session(p.secondary, c);
-        match sync::pull_unlocked(&secondary, c.game, c.store, resolve, anyway) {
+        match pull(&secondary) {
             Ok(report) => (report, Which::Secondary),
             Err(error) if secondary_cred_unavailable(&error) => (primary_report, Which::Primary),
             Err(error) => return Err(error),
@@ -221,8 +256,36 @@ pub fn pull_mirrored(
     } else {
         (primary_report, Which::Primary)
     };
+    // A pull that uploaded (play not yet synced, or a conflict this device's copy won) put a new
+    // revision on the served cloud only: bring the other cloud level, as a push does.
+    let (mirror, reconciled) = if report.sync.action == Action::Pushed {
+        match reconcile_game_with_store(
+            p.primary,
+            p.secondary,
+            c.layout,
+            id,
+            c.scratch,
+            Some(c.store),
+        ) {
+            Ok(after) => {
+                let _ = c.store.clear_mirror_pending(id);
+                (Some(after), true)
+            }
+            Err(_) => (mirror, false),
+        }
+    } else {
+        (mirror, reconciled)
+    };
     if synced(report.sync.action) {
-        copy_mark(p, c, id, served_by);
+        match ending {
+            // Best effort, as `copy_mark`: the engine cleared the served cloud's.
+            Ending::Answered { asked } => {
+                for remote in [p.primary, p.secondary] {
+                    let _ = sync::clear_ended_mark(&session(remote, c), id, asked);
+                }
+            }
+            _ => copy_mark(p, c, id, served_by),
+        }
     }
     let pending = if !reconciled && report.sync.action != Action::Offline {
         let _ = c.store.mark_mirror_pending(id);
@@ -397,10 +460,22 @@ fn preserve_other_mark_on_primary(p: &Pair, c: &Ctx, game: &str) {
     }
 }
 
+/// What `retry_each_pending` did: the games it caught up, and the games it could not, each with
+/// its error. A caller gives every game in `done` its follow-up step whatever `failed` holds
+/// (#861).
+#[derive(Debug)]
+pub struct Retried {
+    pub done: Vec<MirrorReport>,
+    pub failed: Vec<(String, Error)>,
+}
+
 /// Catch up every game whose second cloud is behind: reconcile each, and clear the record when it
-/// worked. An unreachable cloud leaves the record for the next run; another error is returned.
-pub fn retry_pending(p: &Pair, c: &Ctx) -> Result<Vec<MirrorReport>> {
+/// worked. An unreachable cloud leaves the record for the next run. Another error leaves it too,
+/// and is reported with its game after every game was tried (#861). `Err` is only a pending list
+/// that could not be read or written.
+pub fn retry_each_pending(p: &Pair, c: &Ctx) -> Result<Retried> {
     let mut done = Vec::new();
+    let mut failed = Vec::new();
     for game in c.store.mirror_pending()? {
         match reconcile_game_with_store(
             p.primary,
@@ -416,10 +491,21 @@ pub fn retry_pending(p: &Pair, c: &Ctx) -> Result<Vec<MirrorReport>> {
                 done.push(report);
             }
             Err(Error::Unreachable(_)) => {}
-            Err(error) => return Err(error),
+            Err(error) => failed.push((game, error)),
         }
     }
-    Ok(done)
+    Ok(Retried { done, failed })
+}
+
+/// `retry_each_pending` for a caller that has nothing to do per game: every game is tried, and
+/// the first failure is the error. On an error the reports of the games caught up are not handed
+/// back, so a caller with a follow-up step per game calls `retry_each_pending` instead (#861).
+pub fn retry_pending(p: &Pair, c: &Ctx) -> Result<Vec<MirrorReport>> {
+    let Retried { done, failed } = retry_each_pending(p, c)?;
+    match failed.into_iter().next() {
+        Some((_, error)) => Err(error),
+        None => Ok(done),
+    }
 }
 
 /// Remove this device's stale `playing.json` from the other cloud when the served cloud has none

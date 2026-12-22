@@ -1,7 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
   The debug harness app (#484). Test-only: it is never shipped in a release. It has no launcher
-  icon; an agent starts it by component, after installing the APK over adb:
+  icon; an agent starts CheckActivity by component, after installing the APK over adb. The one
+  other way in is SignInReturn, the link a browser opens after a sign-in (#388):
 
     adb shell am start -n org.saverelay.example/.CheckActivity, with a string extra named check
     (the checks and their names are in docs/android.md).
@@ -24,11 +25,26 @@
     <application
         android:debuggable="true"
         android:extractNativeLibs="true">
-        <!-- No intent filter: the only entry point is an explicit `am start -n`. -->
+        <!-- No intent filter: checks start only by an explicit `am start -n`. singleTask, so a
+             later start reaches this activity even with the sign-in's browser tab above it. -->
         <activity
             android:name=".CheckActivity"
             android:exported="true"
-            android:launchMode="singleTop" />
+            android:launchMode="singleTask" />
+        <!-- The browser's way back from a sign-in: it forwards only the link's Uri. -->
+        <activity
+            android:name=".SignInReturn"
+            android:exported="true"
+            android:noHistory="true"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="saverelaycheck" android:host="signed-in" />
+            </intent-filter>
+        </activity>
         <service
             android:name="org.saverelay.GameFilesDownloadService"
             android:exported="false"

@@ -121,3 +121,24 @@ fn compare_does_not_change_its_inputs() {
     let _ = compare(&a, &b);
     assert_eq!((a, b), (a0, b0));
 }
+
+#[test]
+fn the_same_entry_at_different_revisions_is_brought_level_from_the_higher_one() {
+    // A merge that reached only one cloud (#857).
+    let merged = side(3, "eb", T2, &["ea", "eb"]);
+    let behind = side(1, "eb", T2, &["ea", "eb"]);
+    assert_eq!(
+        compare(&merged, &behind),
+        Verdict::FastForward {
+            from: Primary,
+            to: Secondary
+        }
+    );
+    assert_eq!(
+        compare(&behind, &merged),
+        Verdict::FastForward {
+            from: Secondary,
+            to: Primary
+        }
+    );
+}

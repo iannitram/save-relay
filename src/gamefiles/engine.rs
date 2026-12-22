@@ -13,7 +13,9 @@
 //! parts/<id>.json    size, SHA-256, service identity (Dropbox rev, Nextcloud strong ETag,
 //!                    Drive `<id>:<version>`) and the last durable offset
 //! installed.json     what a complete run installed (`update`)
+//! placed.jsonl       what a first install has put in place so far (`update`)
 //! update.json, old/  an update being committed (`update`)
+//! kept/<n>/          the journal and `old/` of an update whose game folder is gone (`update`)
 //! ```
 //!
 //! The library deletes inside a state folder only when it carries the ownership marker (or is
@@ -23,7 +25,8 @@
 //! file that is there must hash to the manifest's SHA-256 (it is then adopted) or the run stops
 //! with `destination_conflict`, and nothing in the destination is ever overwritten. The one
 //! exception is an update (`update`, #353): a file the record says an earlier complete run
-//! installed, and that still hashes to it, is swapped for the new manifest's under a journal.
+//! installed, or that an unfinished first install noted as placed by it, and that still hashes
+//! to that, is swapped for the new manifest's under a journal.
 //!
 //! Every destination and state path is traversed, created, opened and published through
 //! directory handles that never follow a link (`fsx` lists what each platform guarantees and
@@ -68,6 +71,8 @@ pub enum Boundary {
     Verified,
     /// The checkpoint is removed; the part is not published yet.
     CheckpointRemoved,
+    /// A first install: the file is recorded as placed; it is not in the destination yet.
+    Noted,
     /// The file is in the destination; its part is still in the state folder.
     Published,
     /// Every file is published; `session.json` does not say `ready` yet.
@@ -84,6 +89,14 @@ pub enum Boundary {
     Recorded,
     /// An update: the old files are deleted; the journal is not.
     OldRemoved,
+    /// The game folder is gone: the unfinished update's journal is renamed, not yet moved to
+    /// `kept/`.
+    SettingAside,
+    /// The unfinished update is in `kept/`; the game folder is not made again yet.
+    SetAside,
+    /// An update of a game folder that came back: `installed.json` no longer names the new
+    /// build; the journal is not written yet.
+    Reopened,
 }
 
 /// How a run behaves; `Options::default()` is what the C interface uses.
@@ -315,10 +328,13 @@ pub(crate) fn is_state_name(name: &str) -> bool {
             | MARKER
             | update::RECORD
             | "installed.json.tmp"
+            | update::PLACED
+            | "placed.jsonl.tmp"
+            | update::KEPT
             | update::JOURNAL
             | "update.json.tmp"
             | update::OLD
-    )
+    ) || update::aside_number(name).is_some()
 }
 
 /// `<32 hex>.part`, `.json` or `.json.tmp`: what the library creates under `parts/`.
@@ -1002,11 +1018,18 @@ pub fn plan(
         .unwrap_or_default();
     let state = open_existing(state_dir);
     let case_insensitive = state.as_ref().is_some_and(update::is_case_insensitive);
-    let earlier = state
-        .as_ref()
-        .and_then(|s| update::read_record(s, app_id, &dest_id))
-        .filter(|r| r.manifest_sha256 != manifest.digest);
     let dest = open_existing(dest);
+    let earlier = match &state {
+        Some(s) => update::earlier_install(
+            s,
+            dest.as_ref(),
+            &dest_id,
+            &manifest,
+            case_insensitive,
+            false,
+        )?,
+        None => None,
+    };
     let recorded = earlier.as_ref().map(|r| r.lookup(case_insensitive));
     let wanted_exact: HashSet<&str> = manifest.files.iter().map(|e| e.path.as_str()).collect();
     let wanted_folded: HashMap<String, &Entry> = if case_insensitive {
@@ -1163,10 +1186,10 @@ const ADOPT_HINT: &str =
 ///
 /// The state lock is taken first; a download in this process holding it answers `busy` without
 /// waiting. An interrupted update (`update.json`) is finished or undone before the answer, as at
-/// the start of every run. `ready` requires the record for this app id and destination, every
-/// recorded file a plain file at its recorded size (reached through the engine's no-follow
-/// probe, never through a link), and no unfinished run of that same manifest recorded in
-/// `session.json`. An older record left whole by an interrupted update still answers ready.
+/// the start of every run; while its game folder is missing it is left as it is. `ready`
+/// requires the record for this app id and destination, every recorded file a plain file at its
+/// recorded size (reached through the engine's no-follow probe, never through a link), and no
+/// unfinished run of that same manifest recorded in `session.json`. An older record left whole by an interrupted update still answers ready.
 pub fn installed(app_id: &str, dest: &Path, state_dir: &Path) -> Result<Installed> {
     installed_checked(app_id, dest, state_dir, false)
 }
@@ -1238,6 +1261,10 @@ fn installed_checked(
         answer.hint = Some(ADOPT_HINT.into());
         return Ok(answer);
     };
+    if record.manifest_sha256.is_empty() {
+        answer.hint = Some("an update has not finished; run the download again".into());
+        return Ok(answer);
+    }
     let dest_dir = Dir::open(&canonical_dest).ok();
     for file in &record.files {
         let intact = match &dest_dir {
@@ -1317,10 +1344,12 @@ fn hash_recorded(dest: &Dir, rel: &str) -> Result<Option<(u64, String)>> {
 /// anything in the game folder and never in a folder the library does not own (one without its
 /// ownership marker is refused with `destination_conflict`). The next run starts every
 /// unfinished file again. An update a kill interrupted is finished or undone first; the
-/// ownership record (`installed.json`) stays.
-pub fn cleanup(state_dir: &Path) -> Result<()> {
+/// ownership record (`installed.json`, `placed.jsonl`) stays. While that update's game folder is
+/// missing (deleted, or on a drive that is away) nothing is removed, since it may still need it
+/// all, and the answer is `false`; it is `true` when no staging is left.
+pub fn cleanup(state_dir: &Path) -> Result<bool> {
     let Ok(canonical) = std::fs::canonicalize(state_dir) else {
-        return Ok(());
+        return Ok(true);
     };
     let state = Dir::open(&canonical).map_err(|e| io("cannot open", &canonical, e))?;
     if !owned(&state)? {
@@ -1328,7 +1357,9 @@ pub fn cleanup(state_dir: &Path) -> Result<()> {
     }
     let _lock = acquire(&state)?;
     // An update a kill interrupted is finished (or undone) before its staged files go.
-    update::recover(&state, None, &None)?;
+    if update::recover(&state, None, &None)? == update::Recovery::DestMissing {
+        return Ok(false);
+    }
     match state.sub("parts", false) {
         Ok(parts) => {
             let names = parts
@@ -1349,7 +1380,8 @@ pub fn cleanup(state_dir: &Path) -> Result<()> {
     state
         .remove("session.json")
         .and_then(|_| state.sync())
-        .map_err(|e| io_in("cannot remove", "session.json", e))
+        .map_err(|e| io_in("cannot remove", "session.json", e))?;
+    Ok(true)
 }
 
 enum Fetched {
@@ -1375,6 +1407,8 @@ struct Run<'a> {
     bytes_fetched: u64,
     /// Consecutive content-host failures of this session.
     watch: HostWatch,
+    /// `placed.jsonl`, open while a first install publishes files one by one.
+    placed: Option<File>,
 }
 
 impl Run<'_> {
@@ -1764,6 +1798,11 @@ impl Run<'_> {
             let file = parts.open_read(&part_name(&entry.path)).map_err(mark)?;
             manifest::make_executable(&file).map_err(mark)?;
         }
+        // Durable before the move: a kill can never leave a placed file that is not noted.
+        if let Some(log) = &self.placed {
+            update::note_placed(log, entry)?;
+            self.boundary(Boundary::Noted)?;
+        }
         match parts.publish(&part_name(&entry.path), parent, leaf) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -1822,6 +1861,7 @@ pub fn run_report(
     // lock through the run. Read and check the manifest before any download or root creation.
     judge_roots(dest, state_dir, &options.layout, &options.protected)?;
     let mut lock = None;
+    let mut unfinished = None;
     let recovery = (|| {
         let canonical = match std::fs::canonicalize(state_dir) {
             Ok(path) => path,
@@ -1833,7 +1873,12 @@ pub fn run_report(
             return Err(not_owned());
         }
         lock = Some(acquire(&state)?);
-        update::recover(&state, Some(app_id), &options.crash_at)
+        if update::recover(&state, Some(app_id), &options.crash_at)?
+            == update::Recovery::DestMissing
+        {
+            unfinished = Some(state);
+        }
+        Ok(())
     })();
     if let Err(error) = recovery {
         let mut progress = Progress::new(app_id);
@@ -1864,6 +1909,17 @@ pub fn run_report(
             return Err(error);
         }
     };
+    // Before the game folder is made again: next to an empty one the journal would read as an
+    // update to finish there.
+    if let Some(state) = unfinished {
+        let aside = check_manifest_clear_of_saves(dest, &options.protected, &manifest)
+            .and_then(|_| update::keep_aside(&state, &options.crash_at));
+        if let Err(error) = aside {
+            progress.state = State::Error;
+            observe(&progress);
+            return Err(error);
+        }
+    }
     let dirs = prepare(dest, state_dir, &options.layout, &options.protected)?;
     let _lock = match lock {
         Some(lock) => lock,
@@ -1883,6 +1939,7 @@ pub fn run_report(
         skipped_files: 0,
         bytes_fetched: 0,
         watch,
+        placed: None,
     };
     let outcome = run.go(manifest);
     match &outcome {
@@ -1962,10 +2019,17 @@ pub fn matching_in_dest(manifest: &Manifest, dest: &Path, state_dir: &Path) -> R
         .unwrap_or_default();
     let state = open_existing(state_dir);
     let case_insensitive = state.as_ref().is_some_and(update::is_case_insensitive);
-    let earlier = state
-        .as_ref()
-        .and_then(|s| update::read_record(s, &manifest.app_id, &dest_id))
-        .filter(|r| r.manifest_sha256 != manifest.digest);
+    let earlier = match &state {
+        Some(s) => update::earlier_install(
+            s,
+            Some(&dest_dir),
+            &dest_id,
+            manifest,
+            case_insensitive,
+            true,
+        )?,
+        None => None,
+    };
     let recorded = earlier.as_ref().map(|r| r.lookup(case_insensitive));
 
     let mut matched = Vec::new();
@@ -2049,10 +2113,18 @@ impl Run<'_> {
         };
         write_json(&self.dirs.state, "session.json", &session)?;
         self.notify(0);
-        // An earlier complete run's record for another manifest makes this run an update.
-        let earlier = update::read_record(&self.dirs.state, self.app_id, &self.dirs.dest_id)
-            .filter(|r| r.manifest_sha256 != manifest.digest);
+        // An earlier complete run's record for another manifest makes this run an update, and
+        // so do files an unfinished first install placed that this manifest does not name so,
+        // and files of an interrupted update whose game folder was away and came back.
         let case_insensitive = update::is_case_insensitive(&self.dirs.state);
+        let earlier = update::earlier_install(
+            &self.dirs.state,
+            Some(&self.dirs.dest),
+            &self.dirs.dest_id,
+            &manifest,
+            case_insensitive,
+            true,
+        )?;
         // Before the first byte: the whole of what is still to fetch must fit.
         self.require_space(
             self.bytes_to_fetch(&manifest, earlier.as_ref(), case_insensitive)?,
@@ -2060,6 +2132,13 @@ impl Run<'_> {
         )?;
         if let Some(earlier) = earlier {
             return self.update(&manifest, &earlier, case_insensitive);
+        }
+        if update::read_record(&self.dirs.state, self.app_id, &self.dirs.dest_id).is_none() {
+            self.placed = Some(update::open_placed(
+                &self.dirs.state,
+                self.app_id,
+                &self.dirs.dest_id,
+            )?);
         }
         for entry in &manifest.files {
             if self.stop.load(Ordering::SeqCst) || !self.install(entry)? {
@@ -2072,6 +2151,8 @@ impl Run<'_> {
             update::RECORD,
             &Record::of(self.app_id, &self.dirs.dest_id, &manifest),
         )?;
+        self.placed = None;
+        update::forget_placed(&self.dirs.state)?;
         write_json(
             &self.dirs.state,
             "session.json",
@@ -2166,6 +2247,14 @@ impl Run<'_> {
         }
         steps.extend(retired);
         self.boundary(Boundary::Staged)?;
+        // The game folder came back with other files than the record names. Recovery takes a
+        // record of the journal's own manifest for a finished commit, so it goes first.
+        if update::read_record(&self.dirs.state, self.app_id, &self.dirs.dest_id)
+            .is_some_and(|r| r.manifest_sha256 == manifest.digest)
+        {
+            write_json(&self.dirs.state, update::RECORD, earlier)?;
+            self.boundary(Boundary::Reopened)?;
+        }
         let journal = update::Journal {
             version: 1,
             app_id: self.app_id.to_string(),

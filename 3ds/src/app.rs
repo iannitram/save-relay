@@ -20,12 +20,13 @@ use crate::drive_signin::{self, DriveSession, DRIVE_TOKEN_PATH};
 use crate::install::{
     self, install_with_chunk, InstallError, InstallTarget, Phase, Plan, Progress, DEFAULT_CHUNK,
 };
+use crate::seen::SeenSaves;
 use crate::signin::{self, SignInSession, TokenStore, DEFAULT_TOKEN_PATH};
 use crate::skip;
 use crate::sync::{
-    self, collect_title_set, pull_title, pull_title_mirrored, push_title, push_title_mirrored,
-    retry_title_pending, ArchiveKind, CloudsSettings, Console, ConsoleCloud, FileInfo, SaveArchive,
-    TitleArchives, SDMC_CLOUDS_PATH,
+    self, collect_title_set, finish_interrupted_syncs, pull_title, pull_title_mirrored, push_title,
+    push_title_mirrored, retry_title_pending, ArchiveKind, CloudsSettings, Console, ConsoleCloud,
+    FileInfo, SaveArchive, TitleArchives, SDMC_CLOUDS_PATH,
 };
 use save_relay::api::{Action, SyncReport};
 use save_relay::clients::{self, Client, GOOGLE_DEVICE};
@@ -147,8 +148,6 @@ pub struct ConsoleTitleEntry {
     pub title_id: u64,
     pub name: String,
     pub extdata_ids: Vec<u64>,
-    /// Modification timestamp (`saved_at`, Unix seconds) used when staging local saves for push.
-    pub saved_at: u64,
 }
 
 /// Comparison and availability state for one row in the title list.
@@ -196,7 +195,6 @@ pub struct TitleRow {
     pub title_id: u64,
     pub name: String,
     pub extdata_ids: Vec<u64>,
-    pub saved_at: u64,
     pub status: TitleStatus,
     pub last_pushed: Option<String>,
     pub last_pulled: Option<String>,
@@ -962,6 +960,21 @@ impl App {
         let layout = Layout::new(&self.config.layout_root)
             .unwrap_or_else(|_| Layout::new("save-relay").expect("valid default layout"));
 
+        let seen_path = self.seen_saves_path();
+        let mut seen = SeenSaves::load(&seen_path);
+        let now = backend.now();
+
+        // A sync cut short by a power loss may have left records of a save the console never
+        // got: settle each against what the console holds now, before any title is compared.
+        let console_save = |game_id: &str| {
+            let title_id = TitleId::from_game_id(game_id).ok()?.value();
+            let entry = entries.iter().find(|entry| entry.title_id == title_id)?;
+            local_save_set(backend.console(), title_id, &entry.extdata_ids).ok()
+        };
+        if let Err(err) = finish_interrupted_syncs(&self.store, &console_save) {
+            self.notice = Some(safe_error_message(&err));
+        }
+
         let mut rows = Vec::with_capacity(entries.len());
         for entry in entries {
             if let Some(sk) = skip::skipped(entry.title_id) {
@@ -969,7 +982,6 @@ impl App {
                     title_id: entry.title_id,
                     name: entry.name,
                     extdata_ids: entry.extdata_ids,
-                    saved_at: entry.saved_at,
                     status: TitleStatus::Skipped { reason: sk.reason },
                     last_pushed: None,
                     last_pulled: None,
@@ -989,7 +1001,6 @@ impl App {
                     title_id: entry.title_id,
                     name: entry.name,
                     extdata_ids: entry.extdata_ids,
-                    saved_at: entry.saved_at,
                     status: TitleStatus::SignedOut,
                     last_pushed: times.last_pushed,
                     last_pulled: times.last_pulled,
@@ -998,27 +1009,25 @@ impl App {
                 continue;
             }
 
-            let local_set = match local_save_set(
-                backend.console(),
-                entry.title_id,
-                &entry.extdata_ids,
-                entry.saved_at,
-            ) {
-                Ok(set) => set,
-                Err(_) => {
-                    rows.push(TitleRow {
-                        title_id: entry.title_id,
-                        name: entry.name,
-                        extdata_ids: entry.extdata_ids,
-                        saved_at: entry.saved_at,
-                        status: TitleStatus::Offline,
-                        last_pushed: times.last_pushed,
-                        last_pulled: times.last_pulled,
-                        device: times.device,
-                    });
-                    continue;
-                }
-            };
+            let local_set =
+                match local_save_set(backend.console(), entry.title_id, &entry.extdata_ids) {
+                    Ok(set) => set,
+                    Err(_) => {
+                        rows.push(TitleRow {
+                            title_id: entry.title_id,
+                            name: entry.name,
+                            extdata_ids: entry.extdata_ids,
+                            status: TitleStatus::Offline,
+                            last_pushed: times.last_pushed,
+                            last_pulled: times.last_pulled,
+                            device: times.device,
+                        });
+                        continue;
+                    }
+                };
+
+            // Note what each save holds now, so a later change can be dated.
+            seen.observe(&game_id, &content_hash(&local_set), now);
 
             let last = self.store.load_last(&game_id).ok().flatten();
             let (view, server_device) = open.with_rotation(|| {
@@ -1036,12 +1045,15 @@ impl App {
                 title_id: entry.title_id,
                 name: entry.name,
                 extdata_ids: entry.extdata_ids,
-                saved_at: entry.saved_at,
                 status,
                 last_pushed: times.last_pushed,
                 last_pulled: times.last_pulled,
                 device: server_device.or(times.device),
             });
+        }
+
+        if any_signed_in {
+            seen.save(&seen_path);
         }
 
         let prev_title = self.selected_title().map(|r| r.title_id);
@@ -1579,12 +1591,20 @@ impl App {
                 &scratch,
             )
         }) {
-            Ok(done) => {
+            Ok(retried) => {
                 let remaining = self.store.mirror_pending().map(|v| v.len()).unwrap_or(0);
-                if remaining == 0 {
+                if let Some((_, first)) = retried.failed.first() {
+                    // Name every title that failed; the others were caught up (#861).
+                    let games: Vec<&str> = retried.failed.iter().map(|f| f.0.as_str()).collect();
+                    self.notice = Some(format!(
+                        "Could not catch up {}: {}",
+                        games.join(", "),
+                        safe_error_message(first)
+                    ));
+                } else if remaining == 0 {
                     self.notice = Some(format!(
                         "Dropbox + Google Drive: in sync ({} caught up).",
-                        done.len()
+                        retried.done.len()
                     ));
                 } else {
                     let sec = self
@@ -1842,14 +1862,6 @@ impl App {
             }
         }
 
-        let use_push_conflict_settler = if kind == SyncKind::Pull {
-            open.with_rotation(|| {
-                self.pull_needs_conflict_settler(backend.console(), &row, &game_id, &open, &layout)
-            })
-        } else {
-            true
-        };
-
         let target_label = if open.both().is_some() {
             "Dropbox + Google Drive"
         } else if open.dropbox.is_some() {
@@ -1892,6 +1904,17 @@ impl App {
 
         let shared_obs = std::cell::RefCell::new(observer);
         let now = backend.now();
+        // A save that cannot be read has no time; the sync itself reports the failure.
+        let saved_at = match local_save_set(backend.console(), row.title_id, &row.extdata_ids) {
+            Ok(set) => {
+                let path = self.seen_saves_path();
+                let mut seen = SeenSaves::load(&path);
+                let at = seen.observe(&game_id, &content_hash(&set), now);
+                seen.save(&path);
+                at
+            }
+            Err(_) => 0,
+        };
 
         let result: save_relay::Result<SyncReport> =
             open.with_rotation(|| match (open.dropbox.as_ref(), open.drive.as_ref()) {
@@ -1909,7 +1932,7 @@ impl App {
                         observer: &shared_obs,
                     };
                     let pair = self.clouds.primary.pair(&c_dbx, &c_drv);
-                    if use_push_conflict_settler {
+                    if kind == SyncKind::Push {
                         push_title_mirrored(
                             &pair,
                             &layout,
@@ -1918,7 +1941,7 @@ impl App {
                             &self.store,
                             &title_archives,
                             &staging,
-                            row.saved_at,
+                            saved_at,
                         )
                         .map(|m| m.report)
                     } else {
@@ -1930,6 +1953,7 @@ impl App {
                             &self.store,
                             &title_archives,
                             &staging,
+                            saved_at,
                             false,
                         )
                         .map(|m| m.report)
@@ -1948,16 +1972,17 @@ impl App {
                         device: self.config.device.clone(),
                         now,
                     };
-                    if use_push_conflict_settler {
-                        push_title(
+                    if kind == SyncKind::Push {
+                        push_title(&session, &self.store, &title_archives, &staging, saved_at)
+                    } else {
+                        pull_title(
                             &session,
                             &self.store,
                             &title_archives,
                             &staging,
-                            row.saved_at,
+                            saved_at,
+                            false,
                         )
-                    } else {
-                        pull_title(&session, &self.store, &title_archives, &staging, false)
                     }
                 }
                 (None, Some(drv)) => {
@@ -1973,16 +1998,17 @@ impl App {
                         device: self.config.device.clone(),
                         now,
                     };
-                    if use_push_conflict_settler {
-                        push_title(
+                    if kind == SyncKind::Push {
+                        push_title(&session, &self.store, &title_archives, &staging, saved_at)
+                    } else {
+                        pull_title(
                             &session,
                             &self.store,
                             &title_archives,
                             &staging,
-                            row.saved_at,
+                            saved_at,
+                            false,
                         )
-                    } else {
-                        pull_title(&session, &self.store, &title_archives, &staging, false)
                     }
                 }
                 (None, None) => Err(Error::NotSetUp),
@@ -2006,30 +2032,6 @@ impl App {
                 self.refresh_titles(backend);
             }
         }
-    }
-
-    /// Check whether a requested pull faces local-newer or both-changed saves so the 3DS mtime conflict settler should run.
-    fn pull_needs_conflict_settler(
-        &self,
-        console: &dyn Console,
-        row: &TitleRow,
-        game_id: &str,
-        open: &OpenClouds,
-        layout: &Layout,
-    ) -> bool {
-        let Ok(local_set) = local_save_set(console, row.title_id, &row.extdata_ids, row.saved_at)
-        else {
-            return false;
-        };
-        if local_set.is_empty() {
-            return false;
-        }
-        let last = self.store.load_last(game_id).ok().flatten();
-        let (view, _) = read_clouds_server_view(open, self.clouds.primary, layout, game_id);
-        matches!(
-            plan::decide(Intent::Launch, &local_set, last.as_ref(), &view),
-            Decision::Conflict | Decision::Push
-        )
     }
 
     /// Record per-title push/pull timestamps and update `self.notice` from a completed `SyncReport`.
@@ -2066,7 +2068,7 @@ impl App {
 
         if let Some(backup) = report.sync.backup.as_deref() {
             self.notice = Some(format!(
-                "Both sides changed: kept the older copy, restore it from {backup}"
+                "Both sides changed: kept the other copy, restore it from {backup}"
             ));
             return;
         }
@@ -2085,6 +2087,11 @@ impl App {
             Action::Conflict => "Both sides changed; sync stopped without overwriting.".into(),
         });
         let _ = kind;
+    }
+
+    /// Path to `<store_data>/3ds-save-seen.json`, the saves last seen ([`SeenSaves`]).
+    fn seen_saves_path(&self) -> PathBuf {
+        self.paths.store_data.join("3ds-save-seen.json")
     }
 
     /// Path to `<store_data>/3ds-title-times.json` storing non-secret last-pushed/pulled timestamps.
@@ -2726,12 +2733,24 @@ fn short_stamp(rfc3339: Option<&str>) -> String {
     }
 }
 
-/// Read and SHA-256 hash a title's save and extdata archives into a `SaveSet` stamped with `saved_at`.
+/// One hash over a save set's paths and file hashes.
+fn content_hash(set: &SaveSet) -> String {
+    let mut text = String::new();
+    for file in &set.files {
+        text.push_str(&file.path);
+        text.push('\0');
+        text.push_str(&file.sha256);
+        text.push('\n');
+    }
+    hash_bytes(text.as_bytes())
+}
+
+/// Read and SHA-256 hash a title's save and extdata archives into a `SaveSet`. It carries no file
+/// times: only the contents are compared.
 fn local_save_set(
     console: &dyn Console,
     title_id: u64,
     extdata_ids: &[u64],
-    saved_at: u64,
 ) -> Result<SaveSet, sync::SyncError> {
     let set_files = collect_title_set(console, title_id, extdata_ids)?;
     let files = set_files
@@ -2739,7 +2758,7 @@ fn local_save_set(
         .map(|f| FileEntry {
             path: f.path,
             size: f.data.len() as u64,
-            mtime: saved_at,
+            mtime: 0,
             sha256: hash_bytes(&f.data),
         })
         .collect();
@@ -2787,6 +2806,7 @@ fn read_server_view(
                 (
                     ServerView::At {
                         revision: state.revision,
+                        entry: state.entry,
                         files,
                     },
                     Some(device),

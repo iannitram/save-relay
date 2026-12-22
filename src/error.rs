@@ -74,6 +74,9 @@ pub enum Error {
     SteamRunning,
     /// `answer` named a game with no pending choice on this machine (`pending`).
     NoPendingChoice(String),
+    /// The app's prompt screen is gone (`session::Prompt::gone`), so the launch ended with
+    /// nothing synced. Only the C interface raises it. Code `cancelled`, class `retryable`.
+    Cancelled,
     /// A local file operation failed.
     Io(String),
     /// Game files (docs/assets.md): the service ignored or mangled a byte range, so the file
@@ -212,6 +215,7 @@ impl Error {
             Error::SteamNotFound(_) => "steam_not_found",
             Error::SteamRunning => "steam_running",
             Error::NoPendingChoice(_) => "no_pending_choice",
+            Error::Cancelled => "cancelled",
             Error::Io(_) => "io",
             Error::RangeUnsupported(_) => "range_unsupported",
             Error::RemoteChanged(_) => "remote_changed",
@@ -235,6 +239,7 @@ impl Error {
         match self {
             Error::Unreachable(_)
             | Error::Busy(_)
+            | Error::Cancelled
             | Error::RemoteRevised(_)
             | Error::RateLimited { .. }
             | Error::Pairing(PairFailure::Busy) => Class::Retryable,
@@ -349,6 +354,7 @@ impl fmt::Display for Error {
                 "Steam is running: quit Steam, then run install-wrap again"
             ),
             Error::NoPendingChoice(g) => write!(f, "no choice is waiting for game '{g}'"),
+            Error::Cancelled => write!(f, "the launch was cancelled: nothing was synced"),
             Error::Io(m) => write!(f, "{m}"),
             Error::RangeUnsupported(m) => write!(f, "the service does not serve byte ranges: {m}"),
             Error::RemoteChanged(m) => write!(f, "the file changed on the server meanwhile: {m}"),

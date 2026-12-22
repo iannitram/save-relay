@@ -138,13 +138,13 @@ The **`GameFilesWorkerHost`** supplies everything the user sees: `notificationTi
 
 | Lifecycle call | Native C entry | Threading & behavior |
 |---|---|---|
-| `beforeGame(onComplete)` / `beforeGame()` | `save_relay_session_before_game` | Runs `session::Controller::before_play` on a worker thread (`beforeGame(onComplete)` spawns `"save-relay-before-game"` and ignores duplicate taps while running; `beforeGame()` runs synchronously on the caller's worker thread). Blocks on the internal prompt queue whenever user input is needed, then delivers the `"session-before-game"` envelope (`data.start` is `"synced"` or `"sync_off"`). |
+| `beforeGame(onComplete)` / `beforeGame()` | `save_relay_session_before_game` | Runs `session::Controller::before_play` on a worker thread (`beforeGame(onComplete)` spawns `"save-relay-before-game"` and ignores duplicate taps while running; `beforeGame()` runs synchronously on the caller's worker thread). Blocks on the internal prompt queue whenever user input is needed, then delivers the `"session-before-game"` envelope (`data.start` is `"synced"` or `"sync_off"`), or error code `"cancelled"` when the launch was abandoned: the answer was `"quit"`, the session was destroyed while a prompt was up or before the next one (`onDestroy` answers it with `"quit"`), or ten `null` replies came in a row. Nothing more is synced and nothing is marked; do not start the game. A session destroyed while a sync runs with no prompt up lets the sync finish, runs the final push on the same worker thread to clear the mark, and also answers `"cancelled"`. Launches of one `savesDir` run one at a time over all sessions, so a newer session's `beforeGame` waits for that push. |
 | `onPause(onComplete)` / `background()` | `save_relay_session_background` | Schedules a checkpoint push on `"save-relay-session-bg"` and returns at once so `Activity.onPause()` never blocks the main thread. Uploads local changes while keeping this device's open-elsewhere mark (`playing.json`) and play session. Does nothing before `beforeGame` or when the session started with save sync off. |
 | `onResume(onComplete)` / `resume()` | `save_relay_session_resume` | Schedules `Controller::resume` on `"save-relay-session-bg"` (ordered after any queued `onPause`) and returns at once. Retries `playing.json` only when a prior checkpoint left `mark_waiting` set; otherwise makes no network call. |
 | `syncNow()` | `save_relay_session_sync_now` | Starts an on-demand in-game checkpoint push ("Sync now") on the library's `SyncNowSlot` worker thread and returns at once (`data.started` is `false` when one is already running; never queued). |
 | `status()` | `save_relay_session_status` | Offline read of local session state (`ready`, `ready_code`, `outcome`, `outcome_code`, `booted`, `pulled`, `final_push_running`, `restored_ready`, `push_waiting`, `mark_waiting`, `last_synced`, `service`). Safe from any thread. |
 | `afterGame(timeoutMs = 0)` | `save_relay_session_after_game` | Runs the final push on clean game exit (`timeoutMs = 0` waits until finished), clearing the open-elsewhere mark and resetting play state so a subsequent `onDestroy()` answers `"not_booted"` instead of pushing twice. |
-| `onDestroy(timeoutMs = 3000)` / `close()` | `save_relay_session_after_game` | Detaches the prompt listener, unblocks any waiting prompt queue, shuts down the pause/resume executor, and runs the bounded final push for up to `SaveRelaySession.FINAL_PUSH_TIMEOUT_MS` (3000 ms), sharing `SaveRelay.pushBounded`'s single `session::run_bounded` slot and durable `push_waiting` flag. |
+| `onDestroy(timeoutMs = 3000)` / `close()` | `save_relay_session_after_game` | Detaches the prompt listener, answers any waiting prompt with `"quit"`, shuts down the pause/resume executor, and runs the bounded final push for up to `SaveRelaySession.FINAL_PUSH_TIMEOUT_MS` (3000 ms), sharing `SaveRelay.pushBounded`'s single `session::run_bounded` slot and durable `push_waiting` flag. |
 
 ### The JSON `ask` prompt bridge
 
@@ -153,10 +153,11 @@ During `beforeGame`, `save_relay_jni.c`'s `session_ask` attaches the Rust worker
 1. **Receive prompts and re-attach across rotation.** Pass `onPrompt` to `SaveRelaySession(relay, manifestJson, savesDir) { requestJson -> ... }`, or call `session.setPromptListener(...)` in `onStart`/`onResume` and `session.clearPromptListener()` when an Activity detaches. Attaching a non-null listener while a prompt is already waiting immediately re-delivers `session.pendingPrompt()` to the new screen.
 2. **Prompt kinds (`kind`) and valid `session.answer(choice)` tokens:**
    - `"sign_in"` (`again`, `allow_not_now`, `message`; requests never carry secrets, account usernames, or paths): complete sign-in through `SaveRelay.setup` or `LoopbackSignIn`, then call `session.answer("signed_in")`, `session.answer("not_now")` (when `allow_not_now` is `true`), or `session.answer("cancel")`.
-   - `"conflict"` (`server`, `local` summary strings `"<device>, saved <YYYY-MM-DD HH:MM UTC>, <play time>"`): call `session.answer("server")` or `session.answer("local")`. Which save to keep is always chosen explicitly; an empty or cancelled reply re-prompts until one side is picked.
+   - `"conflict"` (`server`, `local` summary strings `"<device>, saved <YYYY-MM-DD HH:MM UTC>, <play time>"`): call `session.answer("server")` or `session.answer("local")`. Which save to keep is always chosen explicitly; an empty reply or `cancelPrompt()` asks again until one side is picked, and only `"quit"` or ten `null` replies in a row end it without a choice (the launch is cancelled and both saves stay).
    - `"held"` (`device`, `since`): another device's `playing.json` mark is up; call `session.answer("play_anyway")` or `session.answer("check_again")`.
    - `"blocked"` (`why` is `"offline"`, `"error"`, or `"sign_in_cancelled"`, `message`, `can_turn_off`): call `session.answer("retry")`, `session.answer("sign_in_again")` (when `why == "sign_in_cancelled"`), or `session.answer("turn_off")` (when `can_turn_off` is `true`; offline never offers `"turn_off"`).
-3. **Defaults and cancellation.** `session.cancelPrompt()` (or a `null`/unparseable reply) unblocks the waiting prompt so the Rust bridge takes its harmless default (`cancel`, `check_again`, or `retry`) after a brief pause.
+3. **No answer.** `session.cancelPrompt()` sends a `null` reply, which means "the screen cannot be shown right now": the library asks again, waiting a little longer each time, and ten in a row (a little over four seconds) cancel the launch. An empty or unparseable reply takes the harmless default (`cancel`, `check_again`, or `retry`) after a brief pause.
+4. **Cancelling the launch.** `session.answer("quit")` ends `beforeGame` from any prompt. It and the ten `null` replies give `onComplete` an error envelope (`ok` is `false`, code `"cancelled"`), so start the game only when `ok` is `true`.
 
 ```kotlin
 val session = SaveRelaySession(relay, manifestJson, savesDir) { requestJson ->
@@ -165,7 +166,11 @@ val session = SaveRelaySession(relay, manifestJson, savesDir) { requestJson ->
 
 // Play button:
 session.beforeGame { envelope ->
-    mainHandler.post { launchGameActivity(envelope) }
+    // ok: data.start is "synced" or "sync_off". Otherwise (such as "cancelled") nothing was
+    // synced: stay on the menu.
+    if (JSONObject(envelope).getBoolean("ok")) {
+        mainHandler.post { launchGameActivity(envelope) }
+    }
 }
 
 // Activity lifecycle:
@@ -234,6 +239,28 @@ The return link needs an activity with a `BROWSABLE` filter. Give that filter to
 </activity>
 ```
 
+## Settings screen for sign-in
+
+A settings screen that shows the signed-in service and account, signs in, and signs out (the Save sync screen of Azahar-Universal, Azahar-Universal #27 and #29) uses these calls. Each name and return type is the one in `bindings/android/src/main/kotlin/org/saverelay/`:
+
+| Call | What the screen does with it |
+|---|---|
+| `SaveRelay.accountStatus(): String` | Answers the JSON envelope with `data.configured` (`true` when this device is set up), `data.service` and `data.account` (`null` when it is not). It reads local config only and makes no network call, so the screen can read it each time it opens. |
+| `LoopbackSignIn.start(service, device, root, open): Int` | Starts a browser sign-in (`dropbox` or `gdrive`) and returns its number. `open` receives the sign-in page's URL and hands it to a Custom Tab (see "Open the page in a Custom Tab" above). A newer `start` supersedes an older one. It throws `LoopbackSignIn.StartException`, whose message is the reason, when save-relay refuses the sign-in or the loopback port cannot be opened, and it rethrows whatever `open` throws. Catch both, show the reason, and keep the previous state. |
+| `LoopbackSignIn.await(gen): String?` | `null` when the sign-in finished and this device is set up. Otherwise the reason in words: `cancelled`, `another sign-in started`, or save-relay's own message. Show it, and keep the previous state. |
+| `LoopbackSignIn.cancel(gen)` | The Cancel button. |
+| `LoopbackSignIn.setForeground(active)` | `true` from `onResume` and `false` from `onPause` of the host Activity, so the helper waits for the app to be in front before it calls `signInFinish`. |
+| `SaveRelay.signInFinish(redirectUrl): String` | Completes a browser sign-in. `LoopbackSignIn` calls it for you. An app with its own loopback listener calls it itself, on a worker thread, once the app is in front (see "Required flow" above). |
+| `SaveRelay.setup(server, user, password, device, root): String` | Signs in to Nextcloud with an address, a user name and an app password, with no browser step. The wrapper clears its copy of the password after the call. |
+| `SaveRelay.signOut(): String` | Deletes the sign-in credentials and forgets the setup, and ends a second cloud's sign-in too. For Dropbox and Google Drive it first tries to revoke the token at the provider over the network; `data.revocation` answers `revoked`, `failed` or `not_applicable`, and the sign-out carries on whichever it is. Saves and the games this device remembers stay on the device. |
+
+Rules for the screen:
+
+- **Worker threads.** `LoopbackSignIn.start`, `await`, `SaveRelay.signInFinish`, `SaveRelay.setup` and `SaveRelay.signOut` block, so they run on a worker thread, never the main thread. `signOut` uses the network to revoke the token: on the main thread Android refuses that call, and the token stays valid at the provider. The screen posts its state change back to the main thread.
+- **Failures keep the previous state.** A cancelled or failed sign-in leaves the screen as it was and says why in plain words, whether `await` answered the reason or `start` threw it.
+- **The credential file stays on the device.** The refresh token and any app password are in `FileCredentialStore` (see "Credentials: `FileCredentialStore`" below). Keep it excluded from cloud backup and device transfer in the app's data-extraction rules.
+- **Nothing sensitive is logged or shown.** Never log or display the code, the `state`, a token, the redirect URL, the loopback address, or the password.
+
 ## Two clouds (`mirrorStatus` / `mirrorSync` / `mirrorOff` / `mirrorSignInStart` / `mirrorSignInFinish`)
 
 A device can hold saves on two services at once (ADR 0012, X10): a primary (`config.json`, the
@@ -292,6 +319,7 @@ Run every blocking or network call (`hubDiscover`, `hubPaired`, `hubPairStart`, 
 ## `SaveRelayHost.http` with `HttpURLConnection`
 
 - **Dropbox bodyless `POST` requests:** Android's `HttpURLConnection` sets `Content-Type: application/x-www-form-urlencoded` on a `POST` that has no `Content-Type` header, which Dropbox's download and list RPCs reject with HTTP 400 (their arguments travel in `Dropbox-API-Arg`). When `method` is `POST` and the caller did not supply `Content-Type`, set `Content-Type: application/octet-stream`.
+- **No redirects:** Set `instanceFollowRedirects = false` and return a 3xx answer as it is, `Location` included: the core judges it, and a followed redirect can carry `Authorization` to another host.
 - **Empty request bodies:** Only call `setDoOutput(true)` and `setFixedLengthStreamingMode(body.size)` when `body.isNotEmpty()`.
 - **No transparent gzip:** If the caller did not set `Accept-Encoding`, set `Accept-Encoding: identity` so response bytes and lengths match what the server sent.
 - **Diagnostics without leaking secrets:** Catch `Throwable` (not only `Exception`) and log the exception class, a sanitized message, HTTP method, and a sanitized URL. Remove the query, fragment, and userinfo; redact sensitive path components and secrets from the message as well, or omit the message/path if they cannot be safely sanitized. Never log headers, bodies, authorization codes, or tokens. Returning `null` without diagnostics reduces every failure to `"the app's network call failed"`.
@@ -350,6 +378,8 @@ Before `pushBounded` spawns its worker (and before `push` or `checkpoint` sends 
 
 Never shipped in a release; debug key; the first device run is recorded on #484.
 
+The steps for a save round trip with a PC (build from the release `.aar`, set up, pull, push, compare hashes) are in [the harness README](../bindings/android/example/README.md) (#389), with the Dropbox and Google Drive sign-in steps (#388).
+
 ```sh
 # Install it over an arm64 device, then run one check; the activity finishes by itself
 # (`gameFilesDownloadJob` once its job finishes).
@@ -361,9 +391,9 @@ adb logcat -d -s SaveRelayCheck
 adb shell run-as org.saverelay.example cat files/results/interfaceVersion.json
 ```
 
-Checks: `interfaceVersion`, `status`, `where`, `syncOff`, `setup`, `pull`, `push`, `gameFilesDownloadJob`, `gameFilesInstalled`, `gameFilesCleanup`, `hubVersion`, `hubDiscover`, `hubPaired`, `hubPairStart`, `hubPairFinish`, `hubPull`, `hubProgress`, `hubCancel`, `list`.
+Checks: `interfaceVersion`, `status`, `where`, `syncOff`, `setup`, `pull`, `push`, `gameFilesDownloadJob`, `gameFilesInstalled`, `gameFilesCleanup`, `hubVersion`, `hubDiscover`, `hubPaired`, `hubPairStart`, `hubPairFinish`, `hubPull`, `hubProgress`, `hubCancel`, `signIn`, `signInCancel`, `list`.
 
-All checks share one process-wide `SaveRelay`, and `.CheckActivity` is `singleTop`, so a second `am start` (`hubPairFinish` after `hubPairStart`, `hubProgress` or `hubCancel` while `hubPull` runs) reaches the same native host. The manifest declares the download job, its service and the seven permissions of the download section above, plus `CHANGE_WIFI_MULTICAST_STATE` for the hub (#518, #536).
+All checks share one process-wide `SaveRelay`, and `.CheckActivity` is `singleTask`, so a second `am start` (`hubPairFinish` after `hubPairStart`, `hubProgress` or `hubCancel` while `hubPull` runs) reaches the same native host. The manifest declares the download job, its service and the seven permissions of the download section above, plus `CHANGE_WIFI_MULTICAST_STATE` for the hub (#518, #536).
 
 The harness builds `CleartextTestHost`, so an `http://` URL goes out over a plain socket with any method (WebDAV's PROPFIND, MKCOL, MOVE and COPY included); every other URL still goes through `HttpUrlConnectionHost`. It is for a local test container only.
 
@@ -387,6 +417,8 @@ Each check returns the library's own JSON envelope and writes it to `<filesDir>/
 - `hubPairStart` / `hubPairFinish`: `SaveRelay.hubPairStart(app, address, hub)` from `--es app`, `--es address` and `--es hub` (all required) answers the digits; compare them with the hub's, then `hubPairFinish` with `--es accept true` or `false`.
 - `hubPull`: `relay.hubPull(context, app, address, destDir, stateDir)` for `--es app` and optional `--es address` (none: live mDNS, then the paired `hub.json`) into `<filesDir>/hub-files/<app>/dest` and `state`, logging a `PROGRESS hubPull <json>` line whenever `hubProgress` changes.
 - `hubProgress` / `hubCancel`: `SaveRelay.hubProgress()` / `SaveRelay.hubCancel()`, for a `hubPull` running from an earlier `am start`; `hubPull` again resumes.
+- `signIn` (#388): `LoopbackSignIn` over the shared `SaveRelay` for `--es service dropbox` or `gdrive` (anything else answers `usage`) and optional `--es device` and `--es root`. It opens the page, waits for the browser to come back through `SignInReturn` (`saverelaycheck://signed-in`), and answers `SaveRelay.accountStatus()`, or `sign_in_failed` with the reason. Logcat shows `LOOPBACK signIn <address>` and, when the return link arrives, `RETURN signIn`; the sign-in page, code, state and tokens are not logged. A second `signIn` while one waits answers `busy`.
+- `signInCancel`: stops a waiting `signIn`, which then writes its own result.
 - `list`: names the checks, as `{"ok":true,"command":"list","data":{"checks":[...]}}`.
 
-An unknown check answers `{"ok":false,"error":{"code":"usage",...}}`. A missing required extra answers `usage` naming the extra, never its value. The extra `arg` is reserved and ignored. No secret is written to a result or a log line.
+A start without `check` runs nothing, writes no result, and closes the activity unless a check, a sign-in or a download is still waiting. An unknown check answers `{"ok":false,"error":{"code":"usage",...}}`. A missing required extra answers `usage` naming the extra, never its value. The extra `arg` is reserved and ignored. No secret is written to a result or a log line.

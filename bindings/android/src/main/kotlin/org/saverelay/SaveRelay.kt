@@ -578,7 +578,8 @@ class SaveRelay(
 
     /**
      * Removes the checkpoints and `.part` files in [stateDir] (never the game folder). Answers
-     * `busy` while a download runs.
+     * `busy` while a download runs. `data.cleaned` is false, and nothing was removed, while an
+     * unfinished update is waiting for a game folder that is not there.
      */
     fun gameFilesCleanup(stateDir: String?): String =
         take(nativeGameFilesCleanup(stateDir?.encodeToByteArray()))

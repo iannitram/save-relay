@@ -24,7 +24,7 @@ use crate::plan::{self, Decision, Intent, ServerView};
 use crate::platform::{PathVars, Platform};
 use crate::presence::{self, Hold, Mark};
 use crate::remote::{ensure_dir, Precondition, Remote, RemoteEntry};
-use crate::scan::{hash_bytes, scan, SaveSet};
+use crate::scan::{entry_of, refuse_case_twins, scan, FileEntry, SaveSet};
 use crate::state::{LastSynced, ServerState, FORMAT};
 use crate::{glob, retention, stamp, threeds, transfer};
 use std::fs;
@@ -88,23 +88,37 @@ pub fn pull(
     )
 }
 
-/// Run `pull` while the caller holds the game's lock across a larger mirrored operation.
-pub(crate) fn pull_unlocked(
+/// `pull` with the player's answer to the choice a waiting `wrap` asked. `resolve` holds even
+/// when the server changed since the question (`Ending::holds_choice`).
+pub(crate) fn pull_chosen(
     s: &Session,
     game: &Game,
     store: &LocalStore,
     resolve: Option<Resolve>,
     anyway: bool,
 ) -> Result<SyncReport> {
-    sync_unlocked(
+    sync(
         s,
         game,
         store,
         resolve,
         Intent::Launch,
         anyway,
-        Ending::Quit,
+        Ending::Chosen,
     )
+}
+
+/// `pull` (`Ending::Quit`), `pull_chosen` (`Ending::Chosen`) or `pull_for_answer`
+/// (`Ending::Answered`) while the caller holds the game's lock across a larger mirrored operation.
+pub(crate) fn pull_unlocked(
+    s: &Session,
+    game: &Game,
+    store: &LocalStore,
+    resolve: Option<Resolve>,
+    anyway: bool,
+    ending: Ending,
+) -> Result<SyncReport> {
+    sync_unlocked(s, game, store, resolve, Intent::Launch, anyway, ending)
 }
 
 /// After the game quits (M2, M3, M5, M11). `plan::decide(Intent::Exit, ..)`, then: Push (upload,
@@ -178,12 +192,51 @@ pub(crate) fn checkpoint_unlocked(
     )
 }
 
+/// `pull` for a late `answer`, given while no `wrap` runs the game: it decides and transfers as
+/// `pull` does, but starts nothing, so no mark is written and no play session starts. The mark
+/// and session an ended session of this device left from before the choice (`asked`, seconds
+/// since the Unix epoch) are cleared; later ones stay. `resolve` holds even when the server
+/// changed since the question (`Ending::holds_choice`).
+pub(crate) fn pull_for_answer(
+    s: &Session,
+    game: &Game,
+    store: &LocalStore,
+    resolve: Option<Resolve>,
+    anyway: bool,
+    asked: u64,
+) -> Result<SyncReport> {
+    sync(
+        s,
+        game,
+        store,
+        resolve,
+        Intent::Launch,
+        anyway,
+        Ending::Answered { asked },
+    )
+}
+
 /// How an exit-side sync ends the play session: a quit clears the mark and the session start,
-/// a checkpoint keeps both. A launch ignores it.
+/// a checkpoint keeps both. A launch ignores it, except one that carries the answer to a pending
+/// choice: `Chosen` before the game starts (`pull_chosen`), `Answered` when it is late and
+/// starts no game (`pull_for_answer`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Ending {
+pub(crate) enum Ending {
     Quit,
     Checkpoint,
+    Chosen,
+    Answered { asked: u64 },
+}
+
+impl Ending {
+    /// Whether `resolve` is the player's answer to a pending choice. The server can change
+    /// between the question and the answer (a cloud that was down is back and the merge gave the
+    /// other device's save a higher revision), and the table then finds a plain pull or push
+    /// that would do the opposite of the answer (#852). Any other `resolve` only settles a
+    /// conflict the table finds, so a script that always passes one never drops a newer save.
+    fn holds_choice(self) -> bool {
+        matches!(self, Ending::Chosen | Ending::Answered { .. })
+    }
 }
 
 // The mark (M11) is read and written by `pull`, and cleared by `push`; the session start (M14)
@@ -247,11 +300,15 @@ fn sync_unlocked(
             skipped_links.join(", ")
         ));
     }
-    // S12: what the current revision holds that this manifest leaves out is kept, not dropped.
-    let (local, left_out) = match state.as_ref() {
-        Some(state) => carry_left_out(local, &transfer::without_reserved(&state.save_set()), game),
-        None => (local, Vec::new()),
-    };
+    // S12: a file this manifest leaves out, but a revision holds, is part of the local set.
+    let folder = canonical_saves_folder(&game.saves_dir);
+    let synced_files = synced_files(last.as_ref(), &folder);
+    let server_files = state
+        .as_ref()
+        .map(|state| transfer::without_reserved(&state.save_set()))
+        .unwrap_or_default();
+    let mut local = carry_left_out(local, &[&synced_files, &server_files], game)?;
+    let mut left_out = missing_left_out(&local, &server_files, game);
     let has_local = !local.is_empty();
     let mut data = SyncData {
         game: id.clone(),
@@ -267,7 +324,6 @@ fn sync_unlocked(
     let mut safety_copy = None;
     // The entry `state.json` names once this command is done; `None` without a server state.
     let mut server_entry = state.as_ref().map(|state| state.entry.clone());
-    let folder = canonical_saves_folder(&game.saves_dir);
     let mut decision = plan::decide_with_mark_for_folder(
         intent,
         &hold,
@@ -277,6 +333,23 @@ fn sync_unlocked(
         &folder,
         &view,
     );
+    let mut resolve = resolve;
+    if ending.holds_choice() {
+        match (resolve, decision) {
+            (Some(Resolve::KeepLocal), Decision::Pull) => {
+                decision = Decision::Conflict;
+                // Nothing here to keep (a folder that is not mounted): ask again rather than
+                // take the server's saves or publish a deletion.
+                if !has_local {
+                    resolve = None;
+                }
+            }
+            (Some(Resolve::KeepServer), Decision::Push) if state.is_some() => {
+                decision = Decision::Conflict;
+            }
+            _ => {}
+        }
+    }
     if decision == Decision::Conflict {
         match resolve {
             Some(Resolve::KeepServer) => {
@@ -298,19 +371,53 @@ fn sync_unlocked(
                 decision = Decision::Pull;
             }
             Some(Resolve::KeepLocal) => {
+                // The set to publish holds no two names that differ only in case, checked
+                // before anything is marked, downloaded or uploaded.
+                let mut kept = local.clone();
+                kept.files.extend(left_out.iter().cloned());
+                sort_by_path(&mut kept);
+                refuse_case_twins(&kept.files)?;
                 data.backup = state.as_ref().map(|state| state.entry.clone());
                 if let Some(entry) = data.backup.as_deref() {
                     mark_conflict_loser(s, id, entry)?;
                 }
                 decision = Decision::Push;
+                // A left-out file this machine does not have comes down from the current
+                // revision first, so the new one keeps it (S12).
+                if let Some(state) = state.as_ref().filter(|_| !left_out.is_empty()) {
+                    let wanted = SaveSet {
+                        files: std::mem::take(&mut left_out),
+                    };
+                    let root = store.safety_root(id);
+                    let (counts, _, leftovers) = transfer::download_entry_guarded(
+                        s.remote,
+                        &s.layout,
+                        id,
+                        &state.entry,
+                        &wanted,
+                        &game.saves_dir,
+                        &SaveSet::default(),
+                        transfer::Safety {
+                            root: &root,
+                            now: s.now,
+                        },
+                    )?;
+                    data.counts.downloaded = counts.downloaded;
+                    found.notes.extend(leftovers);
+                    local = kept;
+                }
             }
             None => {}
         }
     }
     if decision == Decision::Push && !left_out.is_empty() {
         return Err(Error::Io(format!(
-            "not pushed: this machine's manifest leaves out {} and it is not on this machine; pull it, or make the manifests agree (docs/manifest.md)",
-            left_out.join(", ")
+            "not pushed: this machine's manifest leaves out {} and it is not on this machine; restore the current history entry, or make the manifests agree (docs/manifest.md)",
+            left_out
+                .iter()
+                .map(|file| file.path.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         )));
     }
     match decision {
@@ -350,7 +457,8 @@ fn sync_unlocked(
                 data.action = Action::Adopted;
                 local
             };
-            record_sync(s, store, id, state.revision, &files, &game.saves_dir)?;
+            let at = (state.revision, state.entry.as_str());
+            record_sync(s, store, id, at, &files, &game.saves_dir)?;
             data.revision = Some(state.revision);
             let verb = if decision == Decision::Pull {
                 "Pulled"
@@ -370,8 +478,10 @@ fn sync_unlocked(
                 .ok_or_else(|| Error::StateInvalid("revision overflow".into()))?;
             let taken = history_names(s, id)?;
             let entry = fresh_entry(s.now, &s.device, &taken);
+            let downloaded = data.counts.downloaded;
             data.counts =
                 transfer::upload_entry(s.remote, &s.layout, id, &entry, &game.saves_dir, &local)?;
+            data.counts.downloaded = downloaded;
             // The playtime is the session's, and only an exit has one: a launch's push is no play.
             let started = match intent {
                 Intent::Exit => session_start(store, id, &mut found.notes),
@@ -404,7 +514,8 @@ fn sync_unlocked(
                 return Err(error);
             }
             server_entry = Some(entry.clone());
-            record_sync(s, store, id, revision, &local, &game.saves_dir)?;
+            let at = (revision, entry.as_str());
+            record_sync(s, store, id, at, &local, &game.saves_dir)?;
             prune_after_publish(s, id, data.backup.as_deref(), &entry, revision);
             data.action = Action::Pushed;
             data.revision = Some(revision);
@@ -453,13 +564,14 @@ fn sync_unlocked(
             );
         }
         let outcome = match (intent, ending) {
+            (Intent::Launch, Ending::Answered { asked }) => clear_ended_mark(s, id, asked),
             (Intent::Launch, _) => write_mark(s, id, data.revision),
             (Intent::Exit, Ending::Quit) => clear_mark(s, id),
-            (Intent::Exit, Ending::Checkpoint) => keep_mark(s, store, id, data.revision),
+            (Intent::Exit, _) => keep_mark(s, store, id, data.revision),
         };
         if let Err(error) = outcome {
             let verb = match (intent, ending) {
-                (Intent::Exit, Ending::Quit) => "clear",
+                (Intent::Exit, Ending::Quit) | (_, Ending::Answered { .. }) => "clear",
                 _ => "write",
             };
             // The saves are already in step; the mark is advice, so this is not the command's error.
@@ -477,6 +589,12 @@ fn sync_unlocked(
         // The playtime start follows the mark (M14): a launch that synced starts the session, an
         // exit that synced ends it. Not the command's error either.
         let session = match (intent, ending) {
+            (Intent::Launch, Ending::Answered { asked }) => {
+                store.load_session(id).and_then(|old| match old {
+                    Some(old) if old.started <= asked => store.clear_session(id),
+                    _ => Ok(()),
+                })
+            }
             (Intent::Launch, _) => store.save_session(&crate::local::Session {
                 format: crate::local::FORMAT,
                 game: id.clone(),
@@ -484,7 +602,7 @@ fn sync_unlocked(
             }),
             (Intent::Exit, Ending::Quit) => store.clear_session(id),
             // The game goes on: its session goes on too.
-            (Intent::Exit, Ending::Checkpoint) => Ok(()),
+            (Intent::Exit, _) => Ok(()),
         };
         if let Err(error) = session {
             data.message = format!(
@@ -683,7 +801,7 @@ fn held_message(held: &Held) -> String {
 /// The actions after which this machine's saves and the server's revision agree, so the mark is
 /// written (launch) or cleared (exit). Not after `offline`, `deferred`, an unresolved `conflict`
 /// or `held`: then the saves are still only here, or nothing was decided.
-fn synced(action: Action) -> bool {
+pub(crate) fn synced(action: Action) -> bool {
     matches!(
         action,
         Action::Noop | Action::Adopted | Action::Pulled | Action::Pushed
@@ -738,6 +856,22 @@ fn clear_mark(s: &Session, game: &str) -> Result<()> {
         Err(Error::NotFound(_)) => Ok(()),
         other => other,
     }
+}
+
+/// `clear_mark` for a late answer: only a mark this device wrote no later than `asked`, when the
+/// choice was written. A newer one belongs to a session started since, which may still run.
+pub(crate) fn clear_ended_mark(s: &Session, game: &str, asked: u64) -> Result<()> {
+    let mark = match read_mark(s, game) {
+        Err(Error::Unreachable(_)) => return Ok(()),
+        other => other?,
+    };
+    let newer = mark
+        .as_ref()
+        .is_some_and(|mark| stamp::parse_rfc3339(&mark.since).is_none_or(|since| since > asked));
+    if newer {
+        return Ok(());
+    }
+    clear_mark(s, game)
 }
 
 /// After a checkpoint that synced (#490): this device's mark stays as it is. When no mark is
@@ -800,6 +934,19 @@ pub(crate) fn remark_on_unlocked(
 /// Remove this device's own `playing.json` on a best-effort basis when another cloud moved on.
 pub(crate) fn clear_own_mark_best_effort(s: &Session, game: &str) {
     let _ = clear_mark(s, game);
+}
+
+/// Take back a launch that synced but whose game never starts (#865): this device's own mark on
+/// each cloud in `clouds`, and the play session start. Best effort, under the game's lock; the
+/// saves stay in step.
+pub(crate) fn undo_launch(clouds: &[&Session], game: &str, store: &LocalStore) {
+    let Ok(_lock) = crate::lock::acquire(&store.dirs().data, game) else {
+        return;
+    };
+    for cloud in clouds {
+        clear_own_mark_best_effort(cloud, game);
+    }
+    let _ = store.clear_session(game);
 }
 
 /// What happened to this machine's open-elsewhere mark in a delayed write (#490).
@@ -933,32 +1080,93 @@ fn read_server(s: &Session, id: &str) -> Result<(Option<ServerState>, Preconditi
     }
 }
 
-/// S12: the files the current revision holds that this machine's manifest leaves out, because
-/// another machine's include and exclude patterns are wider. A file still on disk with the
-/// revision's hash is carried into the local set, so a push keeps it and a launch does not read
-/// it as a change. The others come back by path (`left_out`): a push refuses to go ahead
-/// without them.
-fn carry_left_out(mut local: SaveSet, server: &SaveSet, game: &Game) -> (SaveSet, Vec<String>) {
-    let mut left_out = Vec::new();
-    for file in &server.files {
-        let manifest = &game.manifest;
-        if local.files.iter().any(|l| l.path == file.path)
+/// The files of the last sync, when its record describes `folder` (`decide_for_folder`'s rule).
+fn synced_files(last: Option<&LastSynced>, folder: &str) -> SaveSet {
+    last.filter(|last| {
+        last.saves_folder
+            .as_deref()
+            .is_none_or(|saved| saved == folder)
+    })
+    .map(|last| transfer::without_reserved(&last.save_set()))
+    .unwrap_or_default()
+}
+
+/// S12: a revision can hold files this machine's manifest leaves out, because another machine's
+/// include and exclude patterns are wider, and a pull writes them here. Each file of `records`
+/// (the last sync, the current revision, an entry being restored) that the manifest leaves out
+/// and that is on disk joins the local set with what is on disk, like a scanned save: unchanged,
+/// it is not read as a change; edited here, it is (M3); replaced or deleted by a pull, it is
+/// copied first (K6). A strict manifest never reads outside its patterns (ADR 0010). A set that
+/// then holds two names that differ only in case is refused, as in a scan.
+fn carry_left_out(mut local: SaveSet, records: &[&SaveSet], game: &Game) -> Result<SaveSet> {
+    let manifest = &game.manifest;
+    if manifest.strict_scope {
+        return Ok(local);
+    }
+    // The first record to name a file wins the spelling on a case-folding file system, so the
+    // last sync comes first: a file renamed elsewhere only in case is not a change made here.
+    for file in records.iter().flat_map(|record| &record.files) {
+        if holds(&local, &file.path)
             || glob::selected(&manifest.include, &manifest.exclude, &file.path)
         {
             continue;
         }
-        let on_disk = fs::read(transfer::local_path(&game.saves_dir, &file.path))
-            .is_ok_and(|bytes| hash_bytes(&bytes) == file.sha256);
-        if on_disk {
-            local.files.push(file.clone());
-        } else {
-            left_out.push(file.path.clone());
+        // A record's path is not trusted: it must stay inside the saves folder, and no
+        // symbolic link is followed. Such a file counts as not on this machine.
+        let path = transfer::local_path(&game.saves_dir, &file.path);
+        if transfer::check_save_path(&file.path).is_err()
+            || transfer::check_no_link(&game.saves_dir, &path).is_err()
+        {
+            continue;
+        }
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if metadata.is_file() {
+            local
+                .files
+                .push(entry_of(&path, file.path.clone(), &metadata)?);
         }
     }
-    local
+    sort_by_path(&mut local);
+    refuse_case_twins(&local.files)?;
+    Ok(local)
+}
+
+/// The files of the current revision that the manifest leaves out and this machine does not
+/// have: a push refuses to go ahead without them. Names compare without case on every OS: a file
+/// this machine has under another case is not missing, and both names in one revision would
+/// collide on Dropbox, Windows and macOS.
+fn missing_left_out(local: &SaveSet, server: &SaveSet, game: &Game) -> Vec<FileEntry> {
+    let manifest = &game.manifest;
+    server
         .files
+        .iter()
+        .filter(|file| {
+            !local
+                .files
+                .iter()
+                .any(|have| have.path.to_lowercase() == file.path.to_lowercase())
+                && !glob::selected(&manifest.include, &manifest.exclude, &file.path)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Whether `set` names `path`, without case where the file system folds it.
+fn holds(set: &SaveSet, path: &str) -> bool {
+    set.files.iter().any(|file| {
+        if transfer::FOLD_CASE {
+            file.path.to_lowercase() == path.to_lowercase()
+        } else {
+            file.path == path
+        }
+    })
+}
+
+fn sort_by_path(set: &mut SaveSet) {
+    set.files
         .sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
-    (local, left_out)
 }
 
 /// What `plan::decide_with_mark` gets as the server's side (reserved names left out).
@@ -966,6 +1174,7 @@ fn server_view(state: Option<&ServerState>, reachable: bool) -> ServerView {
     match state {
         Some(state) => ServerView::At {
             revision: state.revision,
+            entry: state.entry.clone(),
             files: transfer::without_reserved(&state.save_set()),
         },
         None if reachable => ServerView::Empty,
@@ -1008,8 +1217,9 @@ fn fresh_entry(now: u64, device: &str, taken: &[String]) -> String {
 /// write that creates `rev/<revision>` may write `state.json`. A refused claim or write is
 /// `Error::Changed` (or Drive's confirmed missing-claim failure), and `entry` is removed: a
 /// rejected conditional write cannot have published it. Other failures may be ambiguous, so
-/// `entry` stays in history. A failed state write releases the claim only when the claim names
-/// `entry` (its own), on a best-effort basis; a claim another machine took is never touched. A
+/// `entry` stays in history. A failed state write releases the claim only when this write created
+/// it and it still names `entry`, on a best-effort basis; a claim another machine took is never
+/// touched. A
 /// crash, a dropped link or a failed cleanup can strand it: the same machine's next push releases
 /// its own stranded claim (`claim_revision`, #242 S1), and `repair` releases the rest safely
 /// (#159, ADR 0002). After a publish on WebDAV, an entry that `repair` set aside while this push
@@ -1041,8 +1251,12 @@ fn write_state(
 /// claims `rev/<revision>` naming `entry` when `remote.needs_rev_marker()` is true, puts `bytes`
 /// to `state.json` with `pre`, records `DriveClaimEvidence` on `Error::MissingDriveClaim`, removes
 /// `history/<entry>` on a confirmed refusal only when `drop_entry_on_refusal` is true (a fresh
-/// push/restore upload, never a copied or already-held mirror history entry), releases its own
-/// `rev/<revision>` claim when the state write fails, and moves back a set-aside entry on WebDAV.
+/// push/restore upload, never a copied or already-held mirror history entry), releases the
+/// `rev/<revision>` claim when the state write fails and this call created it (never a claim a
+/// reconcile found and went ahead under, #857), and moves back a set-aside entry on WebDAV.
+/// A put that fails with anything but a refusal is checked by reading `state.json` again: when
+/// it holds `bytes`, the write was made and the failure came after it, so this is a success and
+/// the claim stays (#860).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn publish_state_bytes(
     remote: &dyn Remote,
@@ -1057,15 +1271,32 @@ pub(crate) fn publish_state_bytes(
     drop_entry_on_refusal: bool,
 ) -> Result<()> {
     let name = revision.to_string();
-    if let Err(error) = claim_revision(remote, layout, own_device, id, &name, entry) {
-        if drop_entry_on_refusal
-            && matches!(error, Error::Changed | Error::MissingDriveClaim { .. })
-        {
-            let _ = remote.delete(&layout.entry_dir(id, entry));
+    let claimed = match claim_revision(remote, layout, own_device, id, &name, entry) {
+        Ok(claimed) => claimed,
+        Err(error) => {
+            if drop_entry_on_refusal
+                && matches!(error, Error::Changed | Error::MissingDriveClaim { .. })
+            {
+                let _ = remote.delete(&layout.entry_dir(id, entry));
+            }
+            return Err(error);
         }
-        return Err(error);
-    }
-    if let Err(error) = remote.put(&layout.state_path(id), bytes, pre) {
+    };
+    let put = remote.put(&layout.state_path(id), bytes, pre);
+    // A put can store the bytes and still answer with an error: the work a backend does after
+    // the write (reading the etag or the metadata back) failed, or the answer was lost. A
+    // refusal cannot have stored them; for any other error `state.json` is read again, and
+    // these exact bytes there mean the write was made (#860).
+    let put = match put {
+        Err(error)
+            if !matches!(error, Error::Changed | Error::MissingDriveClaim { .. })
+                && state_holds(remote, layout, id, bytes) =>
+        {
+            Ok(())
+        }
+        other => other.map(|_| ()),
+    };
+    if let Err(error) = put {
         if let Error::MissingDriveClaim {
             path,
             file_id,
@@ -1091,9 +1322,9 @@ pub(crate) fn publish_state_bytes(
         {
             let _ = remote.delete(&layout.entry_dir(id, entry));
         }
-        if remote.needs_rev_marker()
-            && claim_body(remote, layout, id, &name).as_deref() == Some(entry)
-        {
+        // Only a claim this call created is released. A reconcile that went ahead under a claim
+        // it found leaves it: another reconcile may hold it, and its revision may be published.
+        if claimed && claim_body(remote, layout, id, &name).as_deref() == Some(entry) {
             let _ = remote.delete(&layout.rev_path(id, &name));
         }
         return Err(error);
@@ -1102,6 +1333,11 @@ pub(crate) fn publish_state_bytes(
         restore_set_aside_entry(remote, layout, id, revision, entry)?;
     }
     Ok(())
+}
+
+/// Whether `state.json` can be read and holds exactly `bytes`.
+fn state_holds(remote: &dyn Remote, layout: &Layout, id: &str, bytes: &[u8]) -> bool {
+    matches!(remote.get(&layout.state_path(id)), Ok((stored, _)) if stored == bytes)
 }
 
 /// The body of `rev/<name>` (the entry it names), when it can be read.
@@ -1115,7 +1351,9 @@ fn claim_body(remote: &dyn Remote, layout: &Layout, id: &str, name: &str) -> Opt
 /// Moves `entry` back from `set-aside/` into `history/` when `repair` moved it while this push
 /// was paused (S2). `repair` checks `state.json` after its move and moves the entry back itself
 /// when the state moved; this check covers the other order, a publish after that check. A move
-/// that finds the entry already back is not an error.
+/// that finds the entry already back is not an error. `state.json` is already published here, so
+/// an error is returned only when `history/` was listed without the entry and the move failed:
+/// a listing or move that fails with the entry's place unknown is not the push's failure (#860).
 fn restore_set_aside_entry(
     remote: &dyn Remote,
     layout: &Layout,
@@ -1123,18 +1361,19 @@ fn restore_set_aside_entry(
     revision: u64,
     entry: &str,
 ) -> Result<()> {
+    // `None`: the listing failed, so the move is tried without knowing.
     let present = match remote.list(&layout.history_dir(id)) {
-        Ok(children) => children.iter().any(|child| child.name == entry),
-        Err(Error::NotFound(_)) => false,
-        Err(error) => return Err(error),
+        Ok(children) => Some(children.iter().any(|child| child.name == entry)),
+        Err(Error::NotFound(_)) => Some(false),
+        Err(_) => None,
     };
-    if present {
+    if present == Some(true) {
         return Ok(());
     }
     let from = layout.set_aside_path(id, revision, entry);
     match remote.move_to(&from, &layout.entry_dir(id, entry)) {
-        Ok(()) | Err(Error::NotFound(_)) => Ok(()),
-        Err(error) => Err(error),
+        Err(error) if present.is_some() && !matches!(error, Error::NotFound(_)) => Err(error),
+        _ => Ok(()),
     }
 }
 
@@ -1143,6 +1382,11 @@ fn restore_set_aside_entry(
 /// unless the refusing claim names this machine's own device: a push that lost its link after
 /// its claim left that claim behind, and no one else can release it, so this machine releases it
 /// and claims again (#242 S1). Another machine's claim is never released here (`repair` does that).
+/// A mirror reconcile (no `own_device`) goes ahead under a claim that already names `entry`.
+///
+/// `true` when this call created the claim. `false` when there is none to release: the backend
+/// needs no claim, or the reconcile went ahead under a claim it found, which may be another
+/// reconcile's and is not this call's to delete (#857).
 fn claim_revision(
     remote: &dyn Remote,
     layout: &Layout,
@@ -1150,13 +1394,21 @@ fn claim_revision(
     id: &str,
     name: &str,
     entry: &str,
-) -> Result<()> {
+) -> Result<bool> {
     if !remote.needs_rev_marker() {
-        return Ok(());
+        return Ok(false);
     }
     ensure_dir(remote, &layout.rev_dir(id))?;
     let path = layout.rev_path(id, name);
     match remote.put(&path, entry.as_bytes(), &Precondition::Absent) {
+        // A mirror merge or fast-forward (no device of its own) that lost its link left this
+        // claim: the same revision naming the same entry is the same publication (#857).
+        Err(Error::Changed)
+            if own_device.is_none()
+                && claim_body(remote, layout, id, name).as_deref() == Some(entry) =>
+        {
+            Ok(false)
+        }
         Err(Error::Changed)
             if own_device
                 .is_some_and(|device| own_stranded_claim(remote, layout, device, id, name)) =>
@@ -1164,9 +1416,9 @@ fn claim_revision(
             remote.delete(&path)?;
             remote
                 .put(&path, entry.as_bytes(), &Precondition::Absent)
-                .map(|_| ())
+                .map(|_| true)
         }
-        result => result.map(|_| ()),
+        result => result.map(|_| true),
     }
 }
 
@@ -1290,7 +1542,7 @@ fn record_sync(
     s: &Session,
     store: &LocalStore,
     game: &str,
-    revision: u64,
+    (revision, entry): (u64, &str),
     files: &SaveSet,
     saves_dir: &Path,
 ) -> Result<()> {
@@ -1300,6 +1552,7 @@ fn record_sync(
         revision,
         time: stamp::rfc3339(s.now),
         saves_folder: Some(canonical_saves_folder(saves_dir)),
+        entry: Some(entry.into()),
         files: files.files.clone(),
     })
 }
@@ -1364,13 +1617,15 @@ pub fn status(s: &Session, game: &Game, store: &LocalStore) -> Result<StatusData
         &game.manifest.exclude,
     )?;
     check_threeds_set(game, &local, "local")?;
-    let (local, _) = match state.as_ref() {
-        Some(state) => carry_left_out(local, &transfer::without_reserved(&state.save_set()), game),
-        None => (local, Vec::new()),
-    };
     let last = store.load_last(id)?;
-    let view = server_view(state.as_ref(), reachable);
     let folder = canonical_saves_folder(&game.saves_dir);
+    let server_files = state
+        .as_ref()
+        .map(|state| transfer::without_reserved(&state.save_set()))
+        .unwrap_or_default();
+    let synced_files = synced_files(last.as_ref(), &folder);
+    let local = carry_left_out(local, &[&synced_files, &server_files], game)?;
+    let view = server_view(state.as_ref(), reachable);
     let would = plan::decide_with_mark_for_folder(
         Intent::Launch,
         &hold,
@@ -1460,7 +1715,9 @@ pub fn history(s: &Session, game: &str) -> Result<HistoryData> {
 /// `state.json`. Its named history entry is either incomplete or missing, and then the claim is
 /// released; or it is complete, and then the entry is moved to `set-aside/rev<n+1>-<entry>` (kept
 /// for recovery by hand, never deleted) before the claim is released. Claims above `n+1` and
-/// claims whose body is not an entry name are kept. `state.json` is checked before each change
+/// claims whose body is not an entry name are kept. A claim naming the entry `state.json` names
+/// (a two-cloud merge left it) is released whatever its number, and that entry is never moved.
+/// `state.json` is checked before each change
 /// and again after a move, so a publication that races with repair is never overwritten.
 pub fn repair(s: &Session, game: &str, release: bool) -> Result<RepairData> {
     repair_inner(s, game, release, None)
@@ -1539,10 +1796,18 @@ fn repair_inner(
             .ok()
             .and_then(|(bytes, _)| String::from_utf8(bytes).ok())
             .filter(|name| parse_entry_name(name).is_some());
-        let complete = entry
-            .as_deref()
-            .is_some_and(|name| complete_entry(s, game, name));
-        let mut status = if number != revision.saturating_add(1) {
+        // A two-cloud merge claims a new revision for an entry that already exists, so a claim
+        // can name the current one (#856): only the claim goes, at whatever number.
+        let current = state
+            .as_ref()
+            .is_some_and(|state| entry.as_deref() == Some(state.entry.as_str()));
+        let complete = !current
+            && entry
+                .as_deref()
+                .is_some_and(|name| complete_entry(s, game, name));
+        let mut status = if current {
+            "releasable"
+        } else if number != revision.saturating_add(1) {
             "kept_later"
         } else if entry.is_none() {
             "unreadable"
@@ -1746,6 +2011,10 @@ pub(crate) fn restore_unlocked(
     // Before the backup upload: a local 3DS set outside the contract is never uploaded.
     check_threeds_set(game, &local, "local")?;
     let last = store.load_last(id)?;
+    // S12: the files the manifest leaves out that the restore would replace or remove.
+    let folder = canonical_saves_folder(&game.saves_dir);
+    let synced_files = synced_files(last.as_ref(), &folder);
+    let local = carry_left_out(local, &[&synced_files, &wanted], game)?;
     // The entry's paths and file hashes are checked (the files downloaded into part files)
     // before the backup is uploaded or anything is published: a bad entry changes nothing.
     // Dropping `staged` on an error removes the part files.
@@ -1812,7 +2081,8 @@ pub(crate) fn restore_unlocked(
     counts.downloaded = downloaded.downloaded;
     counts.deleted = downloaded.deleted;
     notes.extend(leftovers);
-    record_sync(s, store, id, revision, &wanted, &game.saves_dir)?;
+    let at = (revision, new_entry.as_str());
+    record_sync(s, store, id, at, &wanted, &game.saves_dir)?;
     prune_after_publish(s, id, backup.as_deref(), &new_entry, revision);
     let mut message = format!("Restored {entry} as revision {revision}.");
     for note in &notes {
@@ -1922,6 +2192,15 @@ mod repair_tests {
         inner: MemoryRemote,
         state_reads: AtomicUsize,
         publish_at: Option<usize>,
+        /// Listing `history/` fails, as a dropped link would.
+        history_list_fails: bool,
+        /// Every move fails.
+        moves_fail: bool,
+        /// A put of `state.json` stores the bytes and then answers with an error, as a backend
+        /// whose read-back after the write fails.
+        state_put_lands_then_fails: bool,
+        /// A put of `state.json` fails with nothing stored.
+        state_put_fails: bool,
     }
 
     impl MarkedRemote {
@@ -1930,6 +2209,10 @@ mod repair_tests {
                 inner: MemoryRemote::new(),
                 state_reads: AtomicUsize::new(0),
                 publish_at: None,
+                history_list_fails: false,
+                moves_fail: false,
+                state_put_lands_then_fails: false,
+                state_put_fails: false,
             }
         }
 
@@ -1998,6 +2281,9 @@ mod repair_tests {
 
     impl Remote for MarkedRemote {
         fn list(&self, p: &str) -> Result<Vec<RemoteEntry>> {
+            if self.history_list_fails && p == "root/game/history" {
+                return Err(Error::Unreachable("cut".into()));
+            }
             self.inner.list(p)
         }
         fn get(&self, p: &str) -> Result<(Vec<u8>, String)> {
@@ -2010,6 +2296,15 @@ mod repair_tests {
             self.inner.get(p)
         }
         fn put(&self, p: &str, b: &[u8], c: &Precondition) -> Result<String> {
+            if p == "root/game/state.json" {
+                if self.state_put_fails {
+                    return Err(Error::Unreachable("cut".into()));
+                }
+                if self.state_put_lands_then_fails {
+                    self.inner.put(p, b, c)?;
+                    return Err(Error::Unreachable("cut".into()));
+                }
+            }
             self.inner.put(p, b, c)
         }
         fn mkcol(&self, p: &str) -> Result<()> {
@@ -2019,6 +2314,9 @@ mod repair_tests {
             self.inner.copy(a, b)
         }
         fn move_to(&self, a: &str, b: &str) -> Result<()> {
+            if self.moves_fail {
+                return Err(Error::Unreachable("cut".into()));
+            }
             self.inner.move_to(a, b)
         }
         fn delete(&self, p: &str) -> Result<()> {
@@ -2137,6 +2435,190 @@ mod repair_tests {
             .is_ok());
         assert!(remote.inner.get(&set_aside_path()).is_err());
         assert!(remote.inner.get("root/game/rev/2").is_ok());
+    }
+
+    /// Publishes revision 2 naming `TAKEN`, as a push whose entry is (or was) in `history/`.
+    fn publish_taken(remote: &MarkedRemote) -> Result<()> {
+        let next = ServerState {
+            format: FORMAT,
+            game: "game".into(),
+            revision: 2,
+            device: "device".into(),
+            time: "2026-11-02T19:51:00Z".into(),
+            entry: TAKEN.into(),
+            files: vec![],
+        };
+        let (_, pre, _) = read_server(&session(remote), "game").unwrap();
+        remote.inner.delete("root/game/rev/2").unwrap();
+        write_state(&session(remote), None, "game", 2, TAKEN, &next, &pre)
+    }
+
+    /// #860: the check for a set-aside entry runs after `state.json` is published, so a
+    /// failure to list `history/` there is not the push's failure.
+    #[test]
+    fn a_listing_failure_after_publish_does_not_fail_the_write() {
+        let mut remote = MarkedRemote::new();
+        remote.seed(true);
+        remote.history_list_fails = true;
+        assert_eq!(publish_taken(&remote), Ok(()));
+    }
+
+    #[test]
+    fn a_set_aside_entry_is_moved_back_even_when_history_cannot_be_listed() {
+        let mut remote = MarkedRemote::new();
+        remote.seed(true);
+        remote.inner.mkcol("root/game/set-aside").unwrap();
+        remote
+            .inner
+            .move_to(&format!("root/game/history/{TAKEN}"), &set_aside_path())
+            .unwrap();
+        remote.history_list_fails = true;
+        assert_eq!(publish_taken(&remote), Ok(()));
+        assert!(remote
+            .inner
+            .get(&format!("root/game/history/{TAKEN}/{}", transfer::RECORD))
+            .is_ok());
+    }
+
+    #[test]
+    fn an_entry_known_to_be_missing_that_cannot_be_moved_back_fails_the_write() {
+        let mut remote = MarkedRemote::new();
+        remote.seed(false);
+        remote.moves_fail = true;
+        assert!(matches!(publish_taken(&remote), Err(Error::Unreachable(_))));
+    }
+
+    /// #860: a put of `state.json` that stored the bytes and then failed is a published write.
+    /// The claim stays, as after any publish.
+    #[test]
+    fn a_state_put_that_landed_and_then_failed_is_a_published_write() {
+        let mut remote = MarkedRemote::new();
+        remote.seed(true);
+        remote.state_put_lands_then_fails = true;
+        assert_eq!(publish_taken(&remote), Ok(()));
+        let (bytes, _) = remote.inner.get("root/game/state.json").unwrap();
+        assert_eq!(
+            ServerState::from_json(std::str::from_utf8(&bytes).unwrap())
+                .unwrap()
+                .revision,
+            2
+        );
+        assert_eq!(
+            remote.inner.get("root/game/rev/2").unwrap().0,
+            TAKEN.as_bytes()
+        );
+    }
+
+    /// The other side: a put that failed with nothing stored is still a failure, the claim is
+    /// released and the entry stays (the failure may be ambiguous).
+    #[test]
+    fn a_state_put_that_failed_with_nothing_stored_still_fails() {
+        let mut remote = MarkedRemote::new();
+        remote.seed(true);
+        remote.state_put_fails = true;
+        assert!(matches!(publish_taken(&remote), Err(Error::Unreachable(_))));
+        let (bytes, _) = remote.inner.get("root/game/state.json").unwrap();
+        assert_eq!(
+            ServerState::from_json(std::str::from_utf8(&bytes).unwrap())
+                .unwrap()
+                .revision,
+            1
+        );
+        assert!(remote.inner.get("root/game/rev/2").is_err());
+        assert!(remote
+            .inner
+            .get(&format!("root/game/history/{TAKEN}/{}", transfer::RECORD))
+            .is_ok());
+    }
+
+    /// A WebDAV server that keeps files in memory, sends no `ETag` on the PUT of `state.json`
+    /// and cuts every PROPFIND.
+    struct NoEtagServer {
+        files: std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>,
+        log: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl crate::http::Transport for NoEtagServer {
+        fn send(&self, request: &crate::http::Request) -> Result<crate::http::Response> {
+            use crate::http::Response;
+            let path = request
+                .url
+                .strip_prefix("https://cloud.test/dav/")
+                .unwrap()
+                .to_string();
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("{} {path}", request.method));
+            let mut files = self.files.lock().unwrap();
+            Ok(match request.method.as_str() {
+                "PROPFIND" => return Err(Error::Unreachable("cut".into())),
+                // Every folder is already there.
+                "MKCOL" => Response::new(405, ""),
+                "GET" => match files.get(&path) {
+                    Some(body) => Response::new(200, body.clone()).header("ETag", "\"e\""),
+                    None => Response::new(404, ""),
+                },
+                "PUT" => {
+                    files.insert(path.clone(), request.body.clone());
+                    let response = Response::new(201, "");
+                    if path.ends_with("state.json") {
+                        response
+                    } else {
+                        response.header("ETag", "\"e\"")
+                    }
+                }
+                "DELETE" => match files.remove(&path) {
+                    Some(_) => Response::new(204, ""),
+                    None => Response::new(404, ""),
+                },
+                _ => Response::new(404, ""),
+            })
+        }
+    }
+
+    /// #860 on WebDAV itself: the server stores `state.json` but sends no `ETag`, and the
+    /// PROPFIND that would read the etag back fails. The write is published, so the push
+    /// succeeds and its claim stays.
+    #[test]
+    fn webdav_put_without_etag_and_a_failed_propfind_is_a_published_write() {
+        let server = std::sync::Arc::new(NoEtagServer {
+            files: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            log: std::sync::Mutex::new(Vec::new()),
+        });
+        server
+            .files
+            .lock()
+            .unwrap()
+            .insert("root/game/state.json".into(), b"old".to_vec());
+        let dav = crate::webdav::WebDav::new(
+            "https://cloud.test/dav/",
+            "user",
+            crate::creds::Secret::new("password"),
+            server.clone(),
+        );
+        let layout = Layout::new("root").unwrap();
+        let result = publish_state_bytes(
+            &dav,
+            &layout,
+            Some("device"),
+            None,
+            "game",
+            2,
+            TAKEN,
+            b"new state",
+            &Precondition::Match("\"e\"".into()),
+            true,
+        );
+        let log = server.log.lock().unwrap().join(", ");
+        assert_eq!(result, Ok(()), "requests: {log}");
+        let files = server.files.lock().unwrap();
+        assert_eq!(files["root/game/state.json"], b"new state");
+        assert_eq!(
+            files["root/game/rev/2"],
+            TAKEN.as_bytes(),
+            "requests: {log}"
+        );
     }
 
     #[test]

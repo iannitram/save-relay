@@ -141,18 +141,43 @@ describe("Decky layouts (Expectations 7-11)", () => {
   });
 });
 
+describe("Decky fit, second design pass (#73)", () => {
+  it("banners use the 16px body size, with tighter padding and a smaller icon", () => {
+    type(".banner", "16px", "22px");
+    expect(value(".banner", "padding")).toBe("8px 12px");
+    expect(value(".banner", "gap")).toBe("8px");
+    expect(value(".banner-icon", "width")).toBe("20px");
+    expect(value(".banner-icon", "height")).toBe("20px");
+  });
+
+  it("a long path or address in a banner wraps inside the menu", () => {
+    expect(value(".banner", "overflow-wrap")).toBe("anywhere");
+  });
+
+  it("the conflict cards use the Decky type scale", () => {
+    type(".choice-place", "20px", "26px");
+    for (const s of [".choice-eyebrow", ".choice-facts"]) type(s, "14px", "20px");
+    expect(value(".choice-card", "padding")).toBe("12px");
+  });
+
+  it("the Add and Remove pills inside a row count their padding in the 40px height", () => {
+    expect(value("span.btn", "box-sizing")).toBe("border-box");
+  });
+});
+
 describe("Decky overrides that must stay, and the desktop panel stays as it is", () => {
   it("keeps the earlier overrides: .screen padding, .cards one column", () => {
     expect(value(".screen", "padding")).toBe("8px");
     expect(value(".cards", "grid-template-columns")).toBe("1fr");
   });
 
+  // #73 updated the app.css hash on purpose: the desktop panel's `.mirror-row` had no rule.
   it("panel/src/app.css and tokens.css match the locked snapshot (line endings ignored)", () => {
     const sha = (rel: string) =>
       createHash("sha256")
         .update(readFileSync(new URL(rel, import.meta.url), "utf8").replace(/\r\n/g, "\n"))
         .digest("hex");
-    expect(sha("../../panel/src/app.css")).toBe("f1df80588fe016762c6ed9664557e8ba40d5c727e3ac8d47ed5cd55a5b868d42");
+    expect(sha("../../panel/src/app.css")).toBe("60ebddfec566e2362fac8b726fb2491b9aa7e2368d69b27be55f751d85ac669f");
     expect(sha("../../panel/src/tokens.css")).toBe("86de0e9afdbd2678f926c684c466dd94c28f69c0a9e1effc36c2a112377e344d");
   });
 });

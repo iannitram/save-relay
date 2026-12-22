@@ -79,6 +79,11 @@ pub struct LastSynced {
     /// Canonical local saves folder this record describes. Missing in older records.
     #[serde(default)]
     pub saves_folder: Option<String>,
+    /// The history entry `state.json` named at that revision. A revision number is counted per
+    /// cloud, so with two clouds only this name tells one revision `n` from another (#852).
+    /// Missing in older records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
     /// The local files as of that sync.
     pub files: Vec<FileEntry>,
 }

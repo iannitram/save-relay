@@ -113,6 +113,10 @@ describe("Add Games", () => {
 
     await click('[data-focus="add-all"]');
     expect(host.querySelector('[role="dialog"]')?.textContent).toContain("Add 1 game?");
+    // #73 design pass: the dialog read "These 1 selected games have".
+    expect(host.querySelector('[role="dialog"]')?.textContent).toContain(
+      "This game has no Steam Cloud and a known saves folder.",
+    );
     await click('[data-focus="bulk-confirm"]');
     expect(calls.filter(([command]) => command === "install-wrap").at(-1)?.[1]).toEqual({ "app-ids": [42] });
     expect(host.textContent).toContain("Added 1 game without Steam Cloud.");
@@ -120,6 +124,38 @@ describe("Add Games", () => {
     await click('[data-focus="steam-game:43"]');
     expect(calls.filter(([command]) => command === "install-wrap").at(-1)?.[1]).toEqual({ "app-ids": [43] });
     expect(host.textContent).toContain("Added Unknown Game.");
+  });
+
+  // #73: the row is disabled while its command runs; focus must not jump to Back, where a second
+  // or held A would leave the view and lose the result.
+  it("a second A while a game is being added stays in the view and shows the error", async () => {
+    const fixture = fixtureBridge();
+    let installs = 0;
+    let finish!: () => void;
+    await openAddGames(<T,>(command: ApiCommand, args: ApiArgs): Promise<Envelope<T>> => {
+      if (command !== "install-wrap") return fixture.call<T>(command, args);
+      installs += 1;
+      return new Promise((resolve) => {
+        finish = () => resolve({ ok: false, command, error: { code: "steam_running", message: "running" } });
+      });
+    });
+    const enter = async () => {
+      const el = document.activeElement as HTMLElement;
+      await act(async () => {
+        const go = el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+        if (go && el instanceof HTMLButtonElement) el.click();
+      });
+      await flush();
+    };
+    const row = host.querySelector<HTMLButtonElement>('[data-focus="steam-game:42"]')!;
+    act(() => row.focus());
+    await enter();
+    expect(row.disabled).toBe(true);
+    await enter();
+    expect(installs).toBe(1);
+    expect(host.querySelector("h1")?.textContent).toBe("Add games");
+    await act(async () => finish());
+    expect(host.textContent).toContain("Close Steam, then press Add again.");
   });
 
   it("shows the Steam-running recovery copy", async () => {

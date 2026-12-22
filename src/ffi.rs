@@ -84,6 +84,8 @@ pub struct SaveRelayHost {
     pub cred_delete: Option<CredDelete>,
     /// Send `request`; call `save_relay_http_respond(sink, ...)` with the answer, whatever its
     /// status, and return 0. Return nonzero for a connection, DNS, TLS or timeout failure.
+    /// Do not follow redirects: hand over a 3xx answer as it is, `Location` header included. The
+    /// library judges every hop itself and cannot see one the callback followed.
     pub http: Option<HttpSend>,
 }
 
@@ -124,7 +126,8 @@ struct Host {
     /// The build's app registrations; tests may pass their own.
     clients: ClientSet,
     /// Per-game play session state for `save_relay_session_*` (#514).
-    sessions: Mutex<BTreeMap<String, Arc<GameSession>>>,
+    /// Shared with the host a later `save_relay_init` for the same folders installs (#866).
+    sessions: Arc<Mutex<BTreeMap<String, Arc<GameSession>>>>,
 }
 
 /// A platform browser sign-in (`save_relay_sign_in_start`) waiting for the app's redirect.
@@ -153,11 +156,10 @@ fn transport_for(host: &Arc<Host>) -> Arc<dyn Transport> {
 static HOST: Mutex<Option<Arc<Host>>> = Mutex::new(None);
 
 thread_local! {
-    /// The host installed on this thread by the most recent `save_relay_init` (or its test-only
-    /// variants). `host()` prefers it over the process-wide `HOST`, so two threads that each
-    /// install their own host (the tests that run at once) never see each other's callbacks,
-    /// folders or credential store. A thread that never installed one, such as a worker the app
-    /// starts after `save_relay_init`, falls back to `HOST`.
+    /// Tests only: the host this thread installed through `init_with_remote` or `init_with_net`.
+    /// `host()` prefers it over the process-wide `HOST`, so tests that run at once never see each
+    /// other's callbacks, folders or credential store. `save_relay_init` never sets it (and
+    /// clears the calling thread's), so an app's threads all use the latest host (#866).
     static THREAD_HOST: RefCell<Option<Arc<Host>>> = const { RefCell::new(None) };
 }
 
@@ -448,11 +450,14 @@ fn build_host(
         remote,
         transport,
         clients,
-        sessions: Mutex::new(BTreeMap::new()),
+        sessions: Arc::default(),
     })
 }
 
-fn install(host: Host) -> Result<String> {
+/// Make `host` the process-wide one, for every thread. With `keep_sessions`, a game that runs
+/// under the replaced host keeps its play session when both hosts use the same folders, so its
+/// final push still runs and clears the mark (#866).
+fn install(mut host: Host, keep_sessions: bool) -> Result<Arc<Host>> {
     // The run slot is taken first (the order `claim_download` uses), so a download that holds
     // the old host can never overlap a replacement: its callbacks stay valid until it returns.
     let slot = lock(&DOWNLOAD);
@@ -463,17 +468,26 @@ fn install(host: Host) -> Result<String> {
                 .into(),
         ));
     }
+    let mut current = lock(&HOST);
+    if let Some(replaced) = current.as_ref().filter(|_| keep_sessions) {
+        if AppDirs::from_vars(&replaced.vars) == AppDirs::from_vars(&host.vars) {
+            host.sessions = replaced.sessions.clone();
+        }
+    }
     let installed = Arc::new(host);
-    *lock(&HOST) = Some(installed.clone());
-    // This thread now uses the new host itself, whatever the process-wide one holds (tests each
-    // install their own on their own thread).
-    THREAD_HOST.with(|slot| *slot.borrow_mut() = Some(installed));
+    *current = Some(installed.clone());
+    drop(current);
     drop(slot);
-    Ok(api::success("init", &serde_json::json!({})))
+    Ok(installed)
+}
+
+fn init_answer() -> String {
+    api::success("init", &serde_json::json!({}))
 }
 
 /// Tell the library what the app supplies. Call once before any other function; a second call
-/// replaces the first. Returns an envelope (`command` "init", empty `data`).
+/// replaces the first, on every thread; a game that is running keeps its play session when the
+/// folders are the same. Returns an envelope (`command` "init", empty `data`).
 ///
 /// # Safety
 /// `host` must point to a valid `SaveRelayHost` whose text pointers are NUL-terminated.
@@ -483,7 +497,9 @@ pub unsafe extern "C" fn save_relay_init(host: *const SaveRelayHost) -> *mut c_c
         let native = host
             .as_ref()
             .ok_or_else(|| Error::Usage("host is null".into()))?;
-        install(build_host(native, None, None, ClientSet::shipped())?)
+        install(build_host(native, None, None, ClientSet::shipped())?, true)?;
+        THREAD_HOST.with(|slot| *slot.borrow_mut() = None);
+        Ok(init_answer())
     })
 }
 
@@ -513,8 +529,12 @@ pub unsafe fn init_with_net(
     transport: Option<Arc<dyn Transport + Send + Sync>>,
     clients: ClientSet,
 ) -> String {
-    match build_host(host, remote, transport, clients).and_then(install) {
-        Ok(line) => line,
+    // Many tests run in one process: each starts with no play session of its own or another's.
+    match build_host(host, remote, transport, clients).and_then(|host| install(host, false)) {
+        Ok(installed) => {
+            THREAD_HOST.with(|slot| *slot.borrow_mut() = Some(installed));
+            init_answer()
+        }
         Err(error) => api::failure("init", &error),
     }
 }
@@ -1524,11 +1544,19 @@ impl Connector for HostConnector {
     }
 }
 
+/// NULL replies in a row after which `BridgePrompt` takes the app's screens to be gone. With
+/// the doubling wait between them that is a little over four seconds.
+const NULL_REPLIES_LIMIT: u32 = 10;
+
 /// JSON prompt bridge speaking ACNH-Universal's `BridgePrompt` protocol over a C callback.
 struct BridgePrompt {
     ask: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char,
     user_data: *mut c_void,
     pause: std::time::Duration,
+    /// NULL replies since the last reply that was not NULL.
+    nulls: std::cell::Cell<u32>,
+    /// Set by a `"quit"` reply or the `NULL_REPLIES_LIMIT`th NULL in a row; never unset.
+    gone: std::cell::Cell<bool>,
 }
 
 impl BridgePrompt {
@@ -1541,6 +1569,8 @@ impl BridgePrompt {
             ask,
             user_data,
             pause: std::time::Duration::from_millis(20),
+            nulls: std::cell::Cell::new(0),
+            gone: std::cell::Cell::new(false),
         }
     }
 
@@ -1552,8 +1582,10 @@ impl BridgePrompt {
         // it, wipe its bytes through a volatile write (K8), and release it with `free`.
         let raw = unsafe { (self.ask)(self.user_data, encoded.as_ptr()) };
         if raw.is_null() {
+            self.null_reply();
             return None;
         }
+        self.nulls.set(0);
         let reply = unsafe {
             let bytes = CStr::from_ptr(raw).to_bytes();
             let text = Zeroizing::new(String::from_utf8_lossy(bytes).into_owned());
@@ -1567,10 +1599,23 @@ impl BridgePrompt {
             return None;
         }
         let parsed: serde_json::Value = serde_json::from_str(&reply).ok()?;
-        parsed
-            .get("answer")
-            .and_then(serde_json::Value::as_str)
-            .map(|value| Zeroizing::new(value.to_string()))
+        let answer = parsed.get("answer").and_then(serde_json::Value::as_str)?;
+        if answer == "quit" {
+            self.gone.set(true);
+        }
+        Some(Zeroizing::new(answer.to_string()))
+    }
+
+    /// Count a NULL reply: give up at the limit, else wait longer than after the one before.
+    fn null_reply(&self) {
+        let count = self.nulls.get() + 1;
+        self.nulls.set(count);
+        if count >= NULL_REPLIES_LIMIT {
+            self.gone.set(true);
+        } else if !self.pause.is_zero() {
+            let wait = self.pause * (1 << (count - 1));
+            std::thread::sleep(wait.min(std::time::Duration::from_secs(1)));
+        }
     }
 
     /// Sleep briefly (`self.pause`) before falling back or re-prompting when the host returns no valid choice.
@@ -1629,6 +1674,8 @@ fn describe_side(side: Option<&api::Side>, card: Option<&crate::card::Card>) -> 
 
 impl Prompt for BridgePrompt {
     /// Ask the host UI to run or skip cloud sign-in (`"kind": "sign_in"`), defaulting to `Cancel`.
+    /// A NULL is asked again: on a first start `Cancel` starts the game with sync off, which one
+    /// screen that could not be shown must not decide for the player (#865).
     fn sign_in(&self, form: &SignInForm) -> SignInAnswer {
         // Requests never hold a secret, the account's user name, or a path (#514).
         let request = serde_json::json!({
@@ -1637,13 +1684,18 @@ impl Prompt for BridgePrompt {
             "allow_not_now": form.allow_not_now,
             "message": form.message,
         });
-        match self.answer(&request).as_deref().map(String::as_str) {
-            Some("signed_in") => SignInAnswer::SignedIn,
-            Some("not_now") if form.allow_not_now => SignInAnswer::NotNow,
-            Some("cancel") => SignInAnswer::Cancel,
-            _ => {
-                self.pause_once();
-                SignInAnswer::Cancel
+        loop {
+            match self.answer(&request).as_deref().map(String::as_str) {
+                Some("signed_in") => return SignInAnswer::SignedIn,
+                Some("not_now") if form.allow_not_now => return SignInAnswer::NotNow,
+                Some("cancel") => return SignInAnswer::Cancel,
+                _ if self.gone.get() => return SignInAnswer::Cancel,
+                // The last reply was NULL (`null_reply` has waited).
+                None if self.nulls.get() > 0 => {}
+                _ => {
+                    self.pause_once();
+                    return SignInAnswer::Cancel;
+                }
             }
         }
     }
@@ -1657,11 +1709,13 @@ impl Prompt for BridgePrompt {
         });
         let mut delay = self.pause;
         let max_delay = std::time::Duration::from_millis(250);
-        // Which save to keep is the player's choice alone: ask again until one is picked.
+        // Which save to keep is the player's choice alone: ask again until one is picked, or
+        // until there is nobody to ask (then the controller drops this answer).
         loop {
             match self.answer(&request).as_deref().map(String::as_str) {
                 Some("server") => return Resolve::KeepServer,
                 Some("local") => return Resolve::KeepLocal,
+                _ if self.gone.get() => return Resolve::KeepLocal,
                 _ => {
                     if !delay.is_zero() {
                         std::thread::sleep(delay);
@@ -1711,6 +1765,10 @@ impl Prompt for BridgePrompt {
                 BlockedAnswer::Retry
             }
         }
+    }
+
+    fn gone(&self) -> bool {
+        self.gone.get()
     }
 }
 
@@ -1851,7 +1909,10 @@ fn rewrite_after_game_envelope(line: String) -> Result<(String, bool)> {
 /// `held`, `blocked`) through `ask(user_data, request_json)`.
 ///
 /// Blocks on the caller's worker thread until the game may start (`data.start` is `"synced"` or
-/// `"sync_off"`). `ask` must allocate its returned UTF-8 JSON string (`{"answer":"..."}`) with
+/// `"sync_off"`), or until the app's screens are gone (a `"quit"` reply, or
+/// `NULL_REPLIES_LIMIT` NULLs in a row), which answers error code `"cancelled"`. An app that closes
+/// while a sync runs with no prompt up calls `save_relay_session_after_game` once this returns.
+/// `ask` must allocate its returned UTF-8 JSON string (`{"answer":"..."}`) with
 /// `malloc`/`strdup` (or return null); save-relay wipes and frees it with `free`.
 ///
 /// # Safety
@@ -1886,11 +1947,13 @@ pub unsafe extern "C" fn save_relay_session_before_game(
             log: Box::new(|_| {}),
         };
         let start = controller.before_play();
-        session.record_start(start, stamp::now());
         let start_name = match start {
             Start::Synced => "synced",
             Start::SyncOff => "sync_off",
+            // Nothing is recorded, so `session-after-game` pushes nothing and leaves no mark.
+            Start::Abandoned => return Err(Error::Cancelled),
         };
+        session.record_start(start, stamp::now());
         Ok(api::success(
             "session-before-game",
             &serde_json::json!({
@@ -2915,7 +2978,8 @@ pub extern "C" fn save_relay_game_files_version() -> c_int {
 
 /// Remove the library's checkpoints and `.part` files in `state_dir` (never anything in the
 /// game folder), so the next download starts every unfinished file again. Refused with `busy`
-/// while a download runs.
+/// while a download runs. `data.cleaned` is false, and nothing was removed, while an unfinished
+/// update is waiting for a game folder that is not there.
 ///
 /// # Safety
 /// `state_dir` is null (refused) or a NUL-terminated string.
@@ -2929,10 +2993,13 @@ pub unsafe extern "C" fn save_relay_game_files_cleanup(state_dir: *const c_char)
         if slot.active.is_some() {
             return Err(Error::Busy("a game-file download is running".into()));
         }
-        engine::cleanup(std::path::Path::new(state))?;
+        let cleaned = engine::cleanup(std::path::Path::new(state))?;
         *lock(&GAME_FILES_PROGRESS) = None;
         drop(slot);
-        Ok(api::success("game-files-cleanup", &serde_json::json!({})))
+        Ok(api::success(
+            "game-files-cleanup",
+            &serde_json::json!({ "cleaned": cleaned }),
+        ))
     })
 }
 
@@ -3719,7 +3786,7 @@ mod range_sink_tests {
             remote: None,
             transport: None,
             clients: ClientSet::shipped(),
-            sessions: Mutex::new(BTreeMap::new()),
+            sessions: Arc::default(),
         });
         crate::webdav::WebDav::new(
             "https://cloud.example.test/remote.php/dav/files/player",
@@ -3826,9 +3893,11 @@ mod bridge_prompt_tests {
             ]),
         };
         let prompt = BridgePrompt {
-            ask: scripted_ask_cb,
-            user_data: (&mut state as *mut ScriptedAsk).cast::<c_void>(),
             pause: std::time::Duration::ZERO,
+            ..BridgePrompt::new(
+                scripted_ask_cb,
+                (&mut state as *mut ScriptedAsk).cast::<c_void>(),
+            )
         };
 
         let form = SignInForm {

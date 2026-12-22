@@ -2,6 +2,9 @@
 //! `checkpoint` or `restore` so concurrent entry points (CLI, panel, `wrap`, C interface) never
 //! sync the same game at once while different games never wait on each other.
 //!
+//! `wrap` also holds a second file, `<data>/locks/<game>.wrap`, for as long as it runs
+//! (`wrap_running`), which a late `answer` takes alone (`no_wrap`).
+//!
 //! Uses `std::fs::File::try_lock` (stable since Rust 1.89): the OS drops the lock when the
 //! process exits or is killed, so a crash never leaves a game locked.
 
@@ -45,7 +48,15 @@ fn configured_wait() -> Duration {
 /// An OS-held lock on `<data>/locks/<game>.lock`. Dropping it releases the lock; the OS also
 /// drops it if the process dies.
 pub struct GameLock {
-    _file: File,
+    file: File,
+}
+
+impl Drop for GameLock {
+    /// Unlock before the file closes. A program another thread is starting holds a copy of the
+    /// file handle for a moment (Unix `fork`), and closing ours alone would keep the lock until then.
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
 }
 
 /// Path of the per-game lock file: `<data>/locks/<game>.lock`.
@@ -61,24 +72,13 @@ pub fn acquire(data_dir: &Path, game: &str) -> Result<GameLock> {
 
 /// Acquire the per-game lock, waiting up to `wait` before returning `Error::Busy`.
 pub fn acquire_with_wait(data_dir: &Path, game: &str, wait: Duration) -> Result<GameLock> {
-    if game.is_empty() || game.contains(['/', '\\', '\0']) || game == "." || game == ".." {
-        return Err(Error::Usage(format!("invalid game id '{game}' for lock")));
-    }
+    check_game(game)?;
     let lock_path = path(data_dir, game);
-    let parent = lock_path
-        .parent()
-        .ok_or_else(|| Error::Io("lock path has no parent folder".into()))?;
-    fs::create_dir_all(parent)?;
-    let file = File::options()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&lock_path)?;
+    let file = open(&lock_path)?;
     let start = Instant::now();
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(GameLock { _file: file }),
+            Ok(()) => return Ok(GameLock { file }),
             Err(TryLockError::WouldBlock) => {
                 let elapsed = start.elapsed();
                 if elapsed >= wait {
@@ -88,14 +88,62 @@ pub fn acquire_with_wait(data_dir: &Path, game: &str, wait: Duration) -> Result<
                 }
                 thread::sleep(POLL_INTERVAL.min(wait - elapsed));
             }
-            Err(TryLockError::Error(error)) => {
-                return Err(Error::Io(format!(
-                    "cannot lock {}: {error}",
-                    lock_path.display()
-                )));
-            }
+            Err(TryLockError::Error(error)) => return Err(cannot_lock(&lock_path, error)),
         }
     }
+}
+
+/// The lock a `wrap` holds on `<data>/locks/<game>.wrap` from before its pull until after its
+/// exit push, so `answer` knows the game may be running. Shared, so two wraps of one game do not
+/// wait on each other; it waits for a late answer that is being applied (`no_wrap`). The OS drops
+/// it when `wrap` ends, however it ends.
+pub fn wrap_running(data_dir: &Path, game: &str) -> Result<GameLock> {
+    let lock_path = wrap_path(data_dir, game)?;
+    let file = open(&lock_path)?;
+    file.lock_shared()
+        .map_err(|error| cannot_lock(&lock_path, error))?;
+    Ok(GameLock { file })
+}
+
+/// The same file held alone: `None` while a `wrap` runs the game (or another answer is being
+/// applied). While the guard lives no `wrap` of the game gets past `wrap_running`.
+pub fn no_wrap(data_dir: &Path, game: &str) -> Result<Option<GameLock>> {
+    let lock_path = wrap_path(data_dir, game)?;
+    let file = open(&lock_path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(GameLock { file })),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(cannot_lock(&lock_path, error)),
+    }
+}
+
+fn wrap_path(data_dir: &Path, game: &str) -> Result<PathBuf> {
+    check_game(game)?;
+    Ok(data_dir.join("locks").join(format!("{game}.wrap")))
+}
+
+fn open(lock_path: &Path) -> Result<File> {
+    let parent = lock_path
+        .parent()
+        .ok_or_else(|| Error::Io("lock path has no parent folder".into()))?;
+    fs::create_dir_all(parent)?;
+    Ok(File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)?)
+}
+
+fn cannot_lock(lock_path: &Path, error: std::io::Error) -> Error {
+    Error::Io(format!("cannot lock {}: {error}", lock_path.display()))
+}
+
+fn check_game(game: &str) -> Result<()> {
+    if game.is_empty() || game.contains(['/', '\\', '\0']) || game == "." || game == ".." {
+        return Err(Error::Usage(format!("invalid game id '{game}' for lock")));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -160,5 +208,15 @@ mod tests {
         let dir = temp_data_dir("two-games");
         let _one = acquire_with_wait(&dir, "game-one", Duration::from_millis(10)).unwrap();
         let _two = acquire_with_wait(&dir, "game-two", Duration::from_millis(10)).unwrap();
+    }
+
+    #[test]
+    fn dropping_a_lock_releases_it_while_a_copy_of_its_handle_is_open() {
+        let dir = temp_data_dir("handle-copy");
+        let guard = no_wrap(&dir, "demo").unwrap().expect("no wrap runs");
+        let _copy = guard.file.try_clone().unwrap();
+        assert!(no_wrap(&dir, "demo").unwrap().is_none());
+        drop(guard);
+        assert!(no_wrap(&dir, "demo").unwrap().is_some());
     }
 }

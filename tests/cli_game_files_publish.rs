@@ -6,6 +6,11 @@
 #![cfg(feature = "http")]
 #![allow(clippy::arc_with_non_send_sync)]
 
+#[path = "common/fake_dav.rs"]
+mod fake_dav;
+
+use fake_dav::{FakeDav, FILES};
+
 use save_relay::cli::{run_with_net, Net};
 use save_relay::clients::{Client, ClientSet};
 use save_relay::creds::{self, CredentialStore, MemoryStore, Secret};
@@ -22,16 +27,14 @@ use save_relay::service::{token_account, Service};
 use save_relay::webdav::WebDav;
 use save_relay::{Error, Result};
 use serde_json::Value;
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 const T0: u64 = 1_793_476_260;
 const ACCOUNT: &str = "fake@example.com";
 const APP: &str = "pub-game";
-const FILES: &str = "https://cloud.test/remote.php/dav/files/alex/";
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
@@ -61,175 +64,6 @@ fn clients() -> ClientSet {
             id: "test-dropbox-app-key",
             secret: None,
         },
-    }
-}
-
-// ---------------------------------------------------------------------------------------
-// A local WebDAV fake for Nextcloud: PROPFIND lists a folder's files, PUT stores a file,
-// GET answers a Range with a 206, DELETE removes it.
-// ---------------------------------------------------------------------------------------
-
-#[derive(Default)]
-struct DavState {
-    files: BTreeMap<String, (Vec<u8>, String)>,
-    next_etag: u64,
-}
-
-struct FakeDav {
-    state: Mutex<DavState>,
-}
-
-impl FakeDav {
-    fn new() -> Arc<FakeDav> {
-        Arc::new(FakeDav {
-            state: Mutex::new(DavState::default()),
-        })
-    }
-
-    fn file_paths(&self) -> Vec<String> {
-        self.state.lock().unwrap().files.keys().cloned().collect()
-    }
-
-    fn handle(&self, request: &Request) -> Result<Response> {
-        if request.url.contains("/remote.php/dav/uploads/") {
-            return Ok(Response::new(404, ""));
-        }
-        let mut state = self.state.lock().unwrap();
-        let raw = request
-            .url
-            .strip_prefix(FILES)
-            .unwrap_or_else(|| panic!("a files URL: {}", request.url));
-        let path = raw.split('?').next().unwrap_or(raw);
-        let path = path.split('/').map(decode).collect::<Vec<_>>().join("/");
-        match request.method.as_str() {
-            "MKCOL" => Ok(Response::new(201, "")),
-            "PROPFIND" => {
-                let dir = path.as_str();
-                let prefix = if dir.is_empty() {
-                    String::new()
-                } else {
-                    format!("{dir}/")
-                };
-                let exists =
-                    dir.is_empty() || state.files.keys().any(|key| key.starts_with(&prefix));
-                if !exists {
-                    return Ok(Response::new(404, ""));
-                }
-                let base = request
-                    .url
-                    .find("/remote.php/dav/files/")
-                    .map(|pos| &request.url[pos..])
-                    .unwrap_or(request.url.as_str());
-                let base = base.trim_end_matches('/');
-                let mut xml =
-                    String::from("<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\">");
-                xml.push_str(&format!(
-                    "<d:response><d:href>{base}/</d:href><d:propstat><d:prop>\
-                     <d:resourcetype><d:collection/></d:resourcetype>\
-                     </d:prop></d:propstat></d:response>"
-                ));
-                for (key, (bytes, etag)) in state.files.iter() {
-                    let Some(name) = key.strip_prefix(&prefix) else {
-                        continue;
-                    };
-                    if name.is_empty() || name.contains('/') {
-                        continue;
-                    }
-                    xml.push_str(&format!(
-                        "<d:response><d:href>{base}/{name}</d:href><d:propstat><d:prop>\
-                         <d:resourcetype/><d:getcontentlength>{}</d:getcontentlength>\
-                         <d:getetag>{etag}</d:getetag></d:prop></d:propstat></d:response>",
-                        bytes.len()
-                    ));
-                }
-                xml.push_str("</d:multistatus>");
-                Ok(Response::new(207, xml).header("Content-Type", "application/xml"))
-            }
-            "PUT" => {
-                state.next_etag += 1;
-                let etag = format!("\"e{}\"", state.next_etag);
-                state
-                    .files
-                    .insert(path, (request.body.clone(), etag.clone()));
-                Ok(Response::new(201, "").header("ETag", &etag))
-            }
-            "GET" => {
-                let Some((bytes, etag)) = state.files.get(&path).cloned() else {
-                    return Ok(Response::new(404, ""));
-                };
-                match request.header_value("Range") {
-                    None => Ok(Response::new(200, bytes).header("ETag", &etag)),
-                    Some(range) => {
-                        let (start, end) = parse_range(range, bytes.len());
-                        if start >= bytes.len() {
-                            return Ok(Response::new(416, "")
-                                .header("Content-Range", &format!("bytes */{}", bytes.len())));
-                        }
-                        let end = end.min(bytes.len() - 1);
-                        Ok(Response::new(206, bytes[start..=end].to_vec())
-                            .header("ETag", &etag)
-                            .header("Content-Type", "application/octet-stream")
-                            .header(
-                                "Content-Range",
-                                &format!("bytes {start}-{end}/{}", bytes.len()),
-                            ))
-                    }
-                }
-            }
-            "DELETE" => {
-                if state.files.remove(&path).is_some() {
-                    Ok(Response::new(204, ""))
-                } else {
-                    Ok(Response::new(404, ""))
-                }
-            }
-            other => panic!("unexpected WebDAV method {other}"),
-        }
-    }
-}
-
-impl Transport for FakeDav {
-    fn send(&self, request: &Request) -> Result<Response> {
-        self.handle(request)
-    }
-}
-
-fn parse_range(range: &str, len: usize) -> (usize, usize) {
-    let text = range.strip_prefix("bytes=").unwrap_or(range);
-    let (start, end) = text.split_once('-').unwrap_or((text, ""));
-    let start = start.trim().parse::<usize>().unwrap_or(0);
-    let end = if end.trim().is_empty() {
-        len.saturating_sub(1)
-    } else {
-        end.trim().parse::<usize>().unwrap_or(len.saturating_sub(1))
-    };
-    (start, end)
-}
-
-fn decode(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            if let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2])) {
-                out.push(high * 16 + low);
-                index += 3;
-                continue;
-            }
-        }
-        out.push(bytes[index]);
-        index += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
     }
 }
 
@@ -743,6 +577,147 @@ fn an_interrupted_publish_resumes_and_uploads_only_the_missing_files() {
             backend.remote_file(&manifest_path(APP)).is_some(),
             "{label}: the manifest is committed"
         );
+    }
+}
+
+/// A `Remote` on which writing, or deleting, the resume record fails.
+struct RecordFails<'a> {
+    inner: &'a dyn Remote,
+    put: bool,
+    delete: bool,
+}
+
+impl RecordFails<'_> {
+    fn check(fails: bool, path: &str) -> Result<()> {
+        if fails && path.ends_with(".publishing.json") {
+            return Err(Error::Unreachable("the record call stopped".into()));
+        }
+        Ok(())
+    }
+}
+
+impl Remote for RecordFails<'_> {
+    fn list(&self, dir: &str) -> Result<Vec<RemoteEntry>> {
+        self.inner.list(dir)
+    }
+    fn get(&self, path: &str) -> Result<(Vec<u8>, String)> {
+        self.inner.get(path)
+    }
+    fn put(&self, path: &str, bytes: &[u8], pre: &Precondition) -> Result<String> {
+        Self::check(self.put, path)?;
+        self.inner.put(path, bytes, pre)
+    }
+    fn put_file(
+        &self,
+        path: &str,
+        source: &mut dyn ReadSeek,
+        len: u64,
+        pre: &Precondition,
+    ) -> Result<String> {
+        self.inner.put_file(path, source, len, pre)
+    }
+    fn mkcol(&self, dir: &str) -> Result<()> {
+        self.inner.mkcol(dir)
+    }
+    fn copy(&self, from: &str, to: &str) -> Result<()> {
+        self.inner.copy(from, to)
+    }
+    fn move_to(&self, from: &str, to: &str) -> Result<()> {
+        self.inner.move_to(from, to)
+    }
+    fn delete(&self, path: &str) -> Result<()> {
+        Self::check(self.delete, path)?;
+        self.inner.delete(path)
+    }
+}
+
+/// #863: build B replaced a file of an interrupted publish of build A and stopped before its
+/// first record write. A's record must not vouch for B's bytes.
+#[test]
+fn a_record_of_another_build_does_not_outlive_that_builds_uploads() {
+    for backend in backends() {
+        let label = backend.label();
+        let env = Env::new();
+        let (a, b) = (env.dir("a"), env.dir("b"));
+        write_prepared(
+            &a,
+            &[("a.bin", &body(1, 1_000)), ("b.bin", &body(2, 2_000))],
+        );
+        write_prepared(
+            &b,
+            &[("a.bin", &body(7, 1_000)), ("b.bin", &body(2, 2_000))],
+        );
+        let manifest_a = Manifest::scan(&a, APP, None, None).unwrap();
+        let manifest_b = Manifest::scan(&b, APP, None, None).unwrap();
+        let remote = backend.remote();
+        let run = |remote: &dyn Remote, folder: &Path, manifest: &Manifest| {
+            publish(
+                remote,
+                folder,
+                manifest,
+                &Layout::Standard,
+                os(),
+                &mut |_| {},
+            )
+        };
+        run(&Failing::new(&*remote, 2), &a, &manifest_a).unwrap_err();
+
+        // The stale record cannot be removed: nothing is replaced.
+        let stuck = RecordFails {
+            inner: &*remote,
+            put: false,
+            delete: true,
+        };
+        run(&stuck, &b, &manifest_b).unwrap_err();
+        let file = format!("{}/files/a.bin", root(APP));
+        assert_eq!(backend.remote_file(&file), Some(body(1, 1_000)), "{label}");
+
+        // B uploads, and its record is never written.
+        let cut = RecordFails {
+            inner: &*remote,
+            put: true,
+            delete: false,
+        };
+        run(&cut, &b, &manifest_b).unwrap_err();
+        assert_eq!(backend.remote_file(&file), Some(body(7, 1_000)), "{label}");
+
+        let done = run(&*remote, &a, &manifest_a).unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert_eq!(done.files_skipped, 0, "{label}");
+        assert_eq!(backend.remote_file(&file), Some(body(1, 1_000)), "{label}");
+    }
+}
+
+/// #863: the record lists a file that is gone from the service and is uploaded again, from a
+/// folder that changed meanwhile. The record must not keep vouching for that file.
+#[test]
+fn a_recorded_file_that_is_replaced_leaves_the_record_first() {
+    for backend in backends() {
+        let label = backend.label();
+        let env = Env::new();
+        let prepared = env.dir("prepared");
+        let (first, second) = (body(1, 1_000), body(2, 2_000));
+        write_prepared(&prepared, &[("a.bin", &first), ("b.bin", &second)]);
+        let manifest = Manifest::scan(&prepared, APP, None, None).unwrap();
+        let remote = backend.remote();
+        let run = |remote: &dyn Remote| {
+            publish(
+                remote,
+                &prepared,
+                &manifest,
+                &Layout::Standard,
+                os(),
+                &mut |_| {},
+            )
+        };
+        run(&Failing::new(&*remote, 2)).unwrap_err();
+        let file = format!("{}/files/a.bin", root(APP));
+        remote.delete(&file).unwrap();
+
+        write_prepared(&prepared, &[("a.bin", &body(7, 1_000))]);
+        run(&*remote).unwrap_err();
+        write_prepared(&prepared, &[("a.bin", &first)]);
+        run(&*remote).unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert_eq!(backend.remote_file(&file), Some(first), "{label}");
     }
 }
 

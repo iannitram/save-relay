@@ -9,6 +9,7 @@
 //! that: the window, the one attempt it holds at a time, and the owner's answer. The exchange
 //! itself (the keys and the digits, `hub::pair`) drives it.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Refused or failed waiting attempts that close pairing on a hub until it is armed again.
@@ -17,6 +18,10 @@ pub const MAX_FAILED_ATTEMPTS: u32 = 3;
 pub const CODE_LIFETIME: Duration = Duration::from_secs(5 * 60);
 /// How long one attempt may wait for both Accepts after the digits are shown.
 pub const PAIR_WAIT: Duration = Duration::from_secs(2 * 60);
+
+/// The next attempt's id, shared by every window of the process: a hub arms a new window when one
+/// closes, and an answer for an attempt of an earlier window must not name one of the new window.
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// The time source a pairing session reads. Tests give their own; `SystemClock` is the real one.
 pub trait Clock: Send {
@@ -36,7 +41,8 @@ impl Clock for SystemClock {
 /// A device waiting on the hub for its owner's answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WaitingDevice {
-    /// Which attempt this is; an answer names it, so it never lands on a later one.
+    /// Which attempt this is, never repeated while the process runs; an answer names it, so it
+    /// never lands on a later one.
     pub id: u64,
     /// The name the device gave.
     pub device: String,
@@ -70,7 +76,6 @@ pub struct PairingSession<C: Clock = SystemClock> {
     clock: C,
     failures: u32,
     spent: bool,
-    next_id: u64,
     attempt: Option<Attempt>,
 }
 
@@ -97,7 +102,6 @@ impl<C: Clock> PairingSession<C> {
             clock,
             failures: 0,
             spent: false,
-            next_id: 1,
             attempt: None,
         }
     }
@@ -143,8 +147,7 @@ impl<C: Clock> PairingSession<C> {
         if self.spent || self.expired() {
             return Err(Refused::Closed);
         }
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         self.attempt = Some(Attempt {
             id,
             device: device.into(),
@@ -282,6 +285,19 @@ mod tests {
         let next = session.reserve("phone").unwrap();
         assert_eq!(session.state(next).0, None);
         assert_eq!(session.state(id).0, None);
+    }
+
+    #[test]
+    fn a_new_window_never_reuses_an_earlier_windows_id() {
+        let (mut old, _) = session();
+        let first = old.reserve("phone").unwrap();
+        old.finish(first, true);
+        let (mut new, _) = session();
+        let second = new.reserve("tablet").unwrap();
+        new.show(second, "333333");
+        assert_ne!(first, second);
+        assert!(!new.answer(first, true), "an earlier window's answer");
+        assert_eq!(new.state(second).0, None);
     }
 
     #[test]

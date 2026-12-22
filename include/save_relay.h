@@ -79,7 +79,8 @@ typedef struct SaveRelayHost {
   /* Remove `account`; a missing one is success. Return 0 on success. */
   int (*cred_delete)(void *user_data, const char *account);
   /* Send `request`, call save_relay_http_respond(sink, ...) with the answer (any status) and
-   * return 0. Return nonzero for a connection, DNS, TLS or timeout failure. */
+   * return 0. Return nonzero for a connection, DNS, TLS or timeout failure. Do not follow
+   * redirects: hand over a 3xx answer as it is, Location header included. */
   int (*http)(void *user_data, const SaveRelayHttpRequest *request, SaveRelayHttpSink *sink);
 } SaveRelayHost;
 
@@ -91,8 +92,10 @@ typedef struct SaveRelayHost {
 int save_relay_http_respond(SaveRelayHttpSink *sink, uint16_t status, const char *headers,
                             const uint8_t *body, size_t body_len);
 
-/* Tell the library what the app supplies. A second call replaces the first, except while a
- * game-file download runs: then it answers error code "busy" and keeps the first. */
+/* Tell the library what the app supplies. A second call replaces the first, on every
+ * thread, except while a game-file download runs: then it answers error code "busy" and keeps the
+ * first. A game that is running keeps its play session (save_relay_session_*) when `data` and
+ * `config` are the same folders; with other folders the play sessions are forgotten. */
 char *save_relay_init(const SaveRelayHost *host);
 
 /* GAME IDS AND SLOTS. A manifest's `id` is 1-64 characters of a-z, 0-9 or '-', starting with
@@ -271,10 +274,27 @@ char *save_relay_mirror_sign_in_finish(const char *redirect_url);
  *               Reply: {"answer":"retry"|"sign_in_again"|"turn_off"}
  *               (can_turn_off is false when offline and true on error or sign_in_cancelled).
  *
+ * CLOSING THE SCREENS. {"answer":"quit"} is accepted for every kind and means there is nobody
+ * left to ask (the app is closing): save_relay_session_before_game syncs nothing more, records
+ * no play session, marks nothing, and answers error code "cancelled". The game must not start on
+ * it. A host that is shutting down replies "quit" to the waiting prompt and to any later one.
+ * A sync that is already running has no prompt to answer and still finishes, so the call can
+ * answer ok after the app has closed: the host then does not start the game and calls
+ * save_relay_session_after_game once save_relay_session_before_game has returned, which clears
+ * the open-elsewhere mark and the play session (called before that, it answers "not_booted").
+ * Play sessions are kept per game, so the host must not call save_relay_session_before_game for
+ * that game again until this save_relay_session_after_game has returned: it would end the newer
+ * launch's play session.
+ * NULL means "the screen cannot be shown right now", never a choice: the library asks again,
+ * waiting longer each time (held and blocked first check the server again), and ten NULL replies
+ * in a row (a little over four seconds of waiting) end the call as "quit" does. Any reply that is
+ * not NULL starts the count again.
+ *
  * MEMORY AND EXCEPTIONS. The host allocates the NUL-terminated UTF-8 string returned from `ask`
- * with `malloc` or `strdup` (or returns NULL when the UI cannot be reached); save-relay wipes its
- * bytes and frees it with `free`. A NULL, empty or unparseable reply takes the harmless default
- * ("cancel", "check_again", "retry") after a brief pause, or re-asks on a conflict. `ask` follows
+ * with `malloc` or `strdup` (or returns NULL, see CLOSING THE SCREENS); save-relay wipes its
+ * bytes and frees it with `free`. An empty or unparseable reply takes the harmless default
+ * ("cancel", "check_again", "retry") after a brief pause, or re-asks on a conflict; on a first
+ * start "cancel" starts the game with sync off. `ask` follows
  * CALLBACKS RETURN NORMALLY above: never let a C++ exception, Objective-C exception or longjmp
  * leave the callback.
  * ------------------------------------------------------------------------------------------- */
@@ -282,7 +302,8 @@ typedef char *(*SaveRelayAskFn)(void *user_data, const char *request_json);
 
 /* Run the before-Play controller (command "session-before-game"): returns once the game may start,
  * with data.start set to "synced" (a pull, upload of waiting offline saves, or Play anyway
- * succeeded) or "sync_off" (save sync is off). */
+ * succeeded) or "sync_off" (save sync is off), or answers error code "cancelled" when the screens
+ * are gone (CLOSING THE SCREENS above). */
 char *save_relay_session_before_game(const char *manifest_json, const char *saves_dir,
                                      SaveRelayAskFn ask, void *user_data);
 
@@ -538,7 +559,9 @@ char *save_relay_game_files_progress(void);
 char *save_relay_game_files_cancel(void);
 
 /* Remove the checkpoints and `.part` files in `state_dir` (never the game folder), so the next
- * download starts unfinished files again. Refused (error code "busy") while a download runs. */
+ * download starts unfinished files again. Refused (error code "busy") while a download runs.
+ * data.cleaned is false, and nothing was removed, while an unfinished update is waiting for a game
+ * folder that is not there. */
 char *save_relay_game_files_cleanup(const char *state_dir);
 
 /* Plan and download for an app in a legacy folder (LEGACY ROOT above): the same answers,

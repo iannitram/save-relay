@@ -72,3 +72,14 @@ it("App sends the chosen slot on status, history and restore, and reloads on cha
     host.remove();
   }
 });
+
+// #73 design pass: the buttons read "Default 1 2 … 10" with nothing saying what they pick.
+it("SlotPicker shows what its buttons pick", async () => {
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  await act(async () => root.render(<SlotPicker slot={null} onChange={() => {}} />));
+  expect(host.querySelector('[role="group"] > p')?.textContent).toBe("Save slot");
+  act(() => root.unmount());
+  host.remove();
+});

@@ -8,7 +8,7 @@
 // rotation tests), with hub discovery/transport roots in iannitram/totk-universal at 80148e16.
 // Changes here: per-app `RouteWire` and `PairWire`, keys in `CredentialStore` with `peers.json`
 // under `<hub_dir>/<app_id>/`, pluggable `FilesHandler` (optional for pairing-only hubs), immediate
-// accept-and-close on the 33rd concurrent connection, and short-polled active-socket shutdown so
+// accept-and-close on the 33rd concurrent connection (and past a limit per address), and short-polled active-socket shutdown so
 // `stop()` wakes blocked reads promptly across Linux, macOS, and Windows.
 //! A running home-network hub (#526, #528): announces itself over mDNS when asked, binds an
 //! optional tailnet listener beside the primary home-network listener, routes incoming pairing and
@@ -44,6 +44,11 @@ use std::time::{Duration, Instant};
 /// Maximum concurrent connections served by a [`HubHost`]; a 33rd connection is accepted and
 /// immediately closed without an answer.
 pub const MAX_CONNECTIONS: usize = 32;
+
+/// Maximum concurrent connections from one address; a further one is accepted and immediately
+/// closed. Room for one device's parallel and not yet timed out connections, and never enough
+/// for one address to hold every slot.
+pub const MAX_CONNECTIONS_PER_ADDRESS: usize = 8;
 
 /// Rotate `hub.log` at 1 MiB, keeping the current file and four older numbered files (#528).
 pub const HUB_LOG_MAX_BYTES: u64 = 1024 * 1024;
@@ -434,13 +439,14 @@ impl Stream for StoppableStream<'_> {
 struct ActiveStreams {
     stopping: bool,
     next_id: u64,
-    streams: HashMap<u64, TcpStream>,
+    streams: HashMap<u64, (IpAddr, TcpStream)>,
 }
 
 /// State shared between `HubHost`, its accept loop, and per-connection worker threads.
 struct Shared {
     stop: AtomicBool,
     active: AtomicUsize,
+    address_limit: AtomicUsize,
     active_streams: Mutex<ActiveStreams>,
     wake: Condvar,
     status: Mutex<HostStatus>,
@@ -638,6 +644,7 @@ impl HubHost {
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
             active: AtomicUsize::new(0),
+            address_limit: AtomicUsize::new(MAX_CONNECTIONS_PER_ADDRESS),
             active_streams: Mutex::new(ActiveStreams {
                 stopping: false,
                 next_id: 1,
@@ -705,7 +712,8 @@ impl HubHost {
                                 drop(stream);
                                 continue;
                             }
-                            let Ok(cloned) = stream.try_clone() else {
+                            let (Ok(peer), Ok(cloned)) = (stream.peer_addr(), stream.try_clone())
+                            else {
                                 worker.active.fetch_sub(1, Ordering::SeqCst);
                                 let _ = stream.shutdown(Shutdown::Both);
                                 drop(stream);
@@ -723,9 +731,16 @@ impl HubHost {
                                     drop(stream);
                                     break;
                                 }
+                                let ip = peer.ip();
+                                let from_ip = guard.streams.values().filter(|(a, _)| *a == ip);
+                                if from_ip.count() >= worker.address_limit.load(Ordering::SeqCst) {
+                                    worker.active.fetch_sub(1, Ordering::SeqCst);
+                                    let _ = stream.shutdown(Shutdown::Both);
+                                    continue;
+                                }
                                 let id = guard.next_id;
                                 guard.next_id += 1;
-                                guard.streams.insert(id, cloned);
+                                guard.streams.insert(id, (ip, cloned));
                                 id
                             };
 
@@ -805,6 +820,12 @@ impl HubHost {
         self.shared.active.load(Ordering::SeqCst)
     }
 
+    /// Replace [`MAX_CONNECTIONS_PER_ADDRESS`] for connections accepted from now on, for a hub
+    /// whose devices all reach it through one address (a forwarder).
+    pub fn set_address_limit(&self, limit: usize) {
+        self.shared.address_limit.store(limit, Ordering::SeqCst);
+    }
+
     /// The waiting device and counts to show the owner.
     pub fn status(&self) -> HostStatus {
         let mut status = self
@@ -867,7 +888,7 @@ impl HubHost {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             guard.stopping = true;
-            for (_, stream) in guard.streams.drain() {
+            for (_, (_, stream)) in guard.streams.drain() {
                 let _ = stream.shutdown(Shutdown::Both);
             }
         }

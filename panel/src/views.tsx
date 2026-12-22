@@ -248,7 +248,11 @@ export function AddGamesView(props: {
         <div className="scrim">
           <div className="dialog" role="dialog" aria-modal="true" aria-label="Add all games without Steam Cloud?">
             <h2>Add {confirmIds.length} {confirmIds.length === 1 ? "game" : "games"}?</h2>
-            <p>These {confirmIds.length} selected games have no Steam Cloud and known saves folders.</p>
+            <p>
+              {confirmIds.length === 1
+                ? "This game has no Steam Cloud and a known saves folder."
+                : `These ${confirmIds.length} games have no Steam Cloud and known saves folders.`}
+            </p>
             <div className="dialog-actions">
               <Control data-focus="bulk-cancel" className="btn" onClick={() => setConfirmIds(null)}>Cancel</Control>
               <Control
@@ -448,6 +452,7 @@ export function SlotPicker(props: {
       aria-label="Save slot"
       style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-4)" }}
     >
+      <p className="meta" style={{ flexBasis: "100%", margin: 0 }}>Save slot</p>
       {button(null, "Default", "slot:default")}
       {SLOTS.map((slot) => button(slot, String(slot), `slot:${slot}`))}
     </div>

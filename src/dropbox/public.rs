@@ -15,7 +15,15 @@ use url::{Host, Url};
 const MAX_REDIRECTS: usize = 4;
 const LABEL: &str = "dropbox-link";
 
-/// Reads game files from public Dropbox shared links, one link per file path.
+/// Reads game files from public Dropbox shared links, one link per file path. Built with the
+/// `public-links` feature (which `http` implies).
+///
+/// The source follows redirects itself and checks every hop (`https`, a Dropbox host, at most
+/// `MAX_REDIRECTS`) before sending to it. The transport must therefore not follow redirects: it
+/// returns each 3xx answer, `Location` header included, as a `Response`. A transport that follows
+/// one reaches a host this source never checked, and the source cannot notice: a `Response`
+/// carries no final URL. `http::UreqTransport` follows none; a host transport must be set up the
+/// same way.
 pub struct LinkSource {
     links: BTreeMap<String, String>,
     transport: Arc<dyn Transport>,

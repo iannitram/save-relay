@@ -38,7 +38,7 @@ save-relay status
 **Bringing both clouds level (`mirror status`, `mirror sync`, `mirror verify`, `mirror copy`).**
 
 - `save-relay mirror status` reads both clouds for every remembered game and reports each game's reconcile verdict (`empty`, `in_sync`, `seed`, `fast_forward`, or `diverged` in `games[]`) alongside the games queued in `mirror-pending.json` (`pending[]`).
-- `save-relay mirror sync [<game>]` (or `Sync now` in the panel) catches up queued games and reconciles the named game or every known game, reporting `synced[]` and any remaining `pending[]`.
+- `save-relay mirror sync [<game>]` (or `Sync now` in the panel) catches up queued games and reconciles the named game or every known game, reporting `synced[]` and any remaining `pending[]`. A game that fails (for example, one whose `state.json` does not parse) does not stop the others: it stays in `pending[]`, is named in `failed[]` and in the error message, and the command exits with that error's code.
 - `save-relay mirror verify [--root <folder>]` streams and SHA-256-hashes every file under the save root and `game-files` on both clouds (`data`: `ok`, `files`, `bytes`, `only_primary`, `only_secondary`, `differ`), exiting `0` when all three difference lists are empty and `1` otherwise.
 - `save-relay mirror copy [--from primary|secondary] [--root <folder>] [--dry-run]` copies only files absent on the destination cloud, leaves any differing files untouched (`kept_different`), reads every copied file back to verify its SHA-256 (`verified`), never deletes anything (there is no `--delete`, `--force`, or `--overwrite` flag), and writes nothing under `--dry-run`.
 
@@ -158,9 +158,9 @@ Google Drive's `drive.file` scope limits downloads to already accessible files: 
 
 ### Public sources
 
-A public source is a read-only, no-sign-in `GameSource` for prepared game files: `webdav::PublicShare` reads a Nextcloud public share (`<base>/public.php/dav/files/<token>/`, always built) and `dropbox::LinkSource` reads public Dropbox shared links (one link per file path, built with the `http` feature). Neither is a save-sync service: they cannot upload, list, or sync saves, hold no account credential or refresh token, and send no `Authorization` header. A host can pair two sources behind `MirrorSources` (which delegates to `MirrorSource`) so a primary failure falls back to the second source.
+A public source is a read-only, no-sign-in `GameSource` for prepared game files: `webdav::PublicShare` reads a Nextcloud public share (`<base>/public.php/dav/files/<token>/`, always built) and `dropbox::LinkSource` reads public Dropbox shared links (one link per file path, built with the `public-links` feature, which `http` implies; a host transport must not follow redirects). Neither is a save-sync service: they cannot upload, list, or sync saves, hold no account credential or refresh token, and send no `Authorization` header. A host can pair two sources behind `MirrorSources` (which delegates to `MirrorSource`) so a primary failure falls back to the second source.
 
-- A revoked or private share (`AuthFailed`, and `ReauthNeeded`) silently falls through and serves the second source.
+- A share that answers 401 or 403 (`AuthFailed`), a removed Nextcloud public share (503 on Nextcloud 33, a `Server`) or a source that needs a new sign-in (`ReauthNeeded`) silently falls through and serves the second source.
 - A mirror's identity is `mirror:<total>` and `If-Match` is not forwarded, so the final size and SHA-256 check is the guard.
 - Neither source stores a secret, but every link and share token is still a secret — treat them like credentials (never log or commit them; error text omits the host, link, and token).
 

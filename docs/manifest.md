@@ -29,13 +29,10 @@ Glob patterns use these rules:
 
 The patterns are per machine: each machine reads its own manifest, and the server keeps only the file list of the current revision. When two machines' `include` or `exclude` differ, a file one machine does not scan can still be in the revision another machine pushed:
 
-- A pull writes every file of the current revision to the saves folder, whatever this machine's
-  patterns say, so the file is on disk here.
-- Each sync then carries such a file into this machine's local set when it is still on disk with
-  the revision's hash. A push keeps it, and a launch does not read its absence as a change.
-- If such a file is missing from the saves folder (deleted by hand, or never pulled), the push
-  does not go ahead: it fails with a message naming the files, and the server is left alone. Pull
-  again, or make the two manifests agree.
+- A pull writes every file of the current revision to the saves folder, whatever this machine's patterns say, so the file is on disk here.
+- Each sync, `status` and `restore` then treats such a file as part of this machine's saves, with whatever is on disk, when the current revision or the last sync names it. Unchanged since the last sync, it is not read as a change: a pull replaces it, or removes it when the other machine did, after the safety copy. Edited or deleted here, it is a change like any other: a push publishes the edit, and when the server changed too the launcher asks, and the side not kept stays in history.
+- If a file of the current revision is missing from the saves folder (deleted by hand, or never pulled), a push does not go ahead: it fails with a message naming the files, and the server is left alone. Restore the current history entry, or make the two manifests agree. Answering a conflict with "keep local" brings the missing files down from the current revision first. A file this machine has under a name that differs only in case is not missing: the new revision holds this machine's name.
+- A strict manifest (below) never reads outside its patterns, and refuses such a revision.
 
 Keep the `include` and `exclude` lists the same on every machine that shares a game, so no file is ever left out of a push.
 

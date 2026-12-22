@@ -104,6 +104,7 @@ impl Fixture {
                 revision,
                 time: stamp::rfc3339(NOW - 200),
                 saves_folder: None,
+                entry: None,
                 files,
             })
             .unwrap();
@@ -506,6 +507,10 @@ fn conditional_write_races_clean_up_only_the_losing_entry() {
     }
 }
 
+/// A failed upload or a failed state write leaves the published entry complete and nothing
+/// recorded. A state write that was stored although its answer was lost is found by reading
+/// `state.json` again and is a published push: it is recorded, so the next sync does not
+/// conflict with this machine's own save (#860).
 #[test]
 fn failed_upload_or_ambiguous_state_write_keeps_current_entry_complete() {
     for fault in [
@@ -525,7 +530,7 @@ fn failed_upload_or_ambiguous_state_write_keeps_current_entry_complete() {
             fault,
             expected_pre,
         };
-        assert!(push(&f.session(&remote, NOW), &f.game, &f.store, None).is_err());
+        let result = push(&f.session(&remote, NOW), &f.game, &f.store, None);
         let current = server_state(&f.remote);
         assert_eq!(current.revision, if committed { 6 } else { 5 });
         assert_eq!(
@@ -536,7 +541,14 @@ fn failed_upload_or_ambiguous_state_write_keeps_current_entry_complete() {
             read_record(&f.remote, &layout(), GAME, &old.entry).unwrap(),
             old.save_set()
         );
-        assert_eq!(f.store.load_last(GAME).unwrap(), previous);
+        if committed {
+            assert_eq!(result.unwrap().sync.action, Action::Pushed);
+            assert_eq!(f.store.load_last(GAME).unwrap().unwrap().revision, 6);
+            assert_eq!(f.run(Intent::Exit, None).action, Action::Noop);
+        } else {
+            assert!(result.is_err());
+            assert_eq!(f.store.load_last(GAME).unwrap(), previous);
+        }
     }
 }
 
@@ -746,4 +758,34 @@ fn pull_waits_out_a_brief_hold_on_a_save_file_on_windows() {
     assert_eq!(data.action, Action::Pulled);
     assert_eq!(fs::read_to_string(&save).unwrap(), "new");
     assert!(!aside.exists());
+}
+
+fn set_mtime_before_1970(path: &Path) {
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(UNIX_EPOCH - Duration::from_secs(3_600))
+        .unwrap();
+}
+
+/// #869: a save dated before 1970 syncs with its time counted as 0, does not look changed
+/// afterwards, and a pull can still replace it (the K6 check reads the same 0).
+#[test]
+fn a_save_dated_before_1970_pushes_stays_unchanged_and_is_replaced_by_a_pull() {
+    let fixture = Fixture::new();
+    fixture.local("old");
+    set_mtime_before_1970(&fixture.game.saves_dir.join("a.sav"));
+
+    assert_eq!(fixture.run(Intent::Exit, None).action, Action::Pushed);
+    assert_eq!(server_state(&fixture.remote).files[0].mtime, 0);
+    assert_eq!(fixture.run(Intent::Exit, None).action, Action::Noop);
+    assert_eq!(fixture.run(Intent::Launch, None).action, Action::Noop);
+
+    fixture.server("new", 2);
+    assert_eq!(fixture.run(Intent::Launch, None).action, Action::Pulled);
+    assert_eq!(
+        fs::read(fixture.game.saves_dir.join("a.sav")).unwrap(),
+        b"new"
+    );
 }

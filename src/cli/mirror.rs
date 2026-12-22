@@ -299,6 +299,17 @@ struct StatusData {
 struct SyncData {
     synced: Vec<String>,
     pending: Vec<String>,
+    /// Games that could not be reconciled; absent when there are none (#861).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    failed: Vec<FailedGame>,
+}
+
+/// One game `mirror sync` could not reconcile.
+#[derive(Serialize)]
+struct FailedGame {
+    game: String,
+    code: &'static str,
+    message: String,
 }
 
 /// `data` of `mirror verify` (X12, #720).
@@ -367,13 +378,17 @@ pub(super) fn status(cx: &Context) -> Result<Outcome> {
 }
 
 /// `save-relay mirror sync [<game>]`: retry the games known to be behind, then reconcile the named
-/// game, or every game this machine knows. `synced` names the games that were left level.
+/// game, or every game this machine knows. `synced` names the games that were left level. A game
+/// that fails does not stop the others: it stays pending, and the command answers `ok: false`
+/// with the first failure's code and exit code, every failure in the message and in `failed`
+/// (#861). A credential error is the cloud's, not the game's, and ends the run.
 pub(super) fn sync(game: Option<String>, cx: &Context) -> Result<Outcome> {
     let (config, mirror) = mirror_configs(cx)?;
     let layout = Layout::new(&config.root)?;
     let scratch = scratch_dir(cx);
     std::fs::create_dir_all(&scratch)?;
     let mut synced = Vec::new();
+    let mut failed: Vec<(String, Error)> = Vec::new();
     with_mirror(cx, &config, &mirror, |primary, secondary| {
         let pair = Pair { primary, secondary };
         let placeholder = placeholder_game();
@@ -418,15 +433,55 @@ pub(super) fn sync(game: Option<String>, cx: &Context) -> Result<Outcome> {
                 Err(Error::Unreachable(_)) => {
                     cx.store.mark_mirror_pending(&id)?;
                 }
-                Err(error) => return Err(error),
+                Err(error) if secondary_cred_unavailable(&error) => return Err(error),
+                Err(error) => {
+                    cx.store.mark_mirror_pending(&id)?;
+                    failed.push((id, error));
+                }
             }
         }
         Ok(())
     })?;
     let pending = cx.store.mirror_pending()?;
-    let data = SyncData { synced, pending };
+    let data = SyncData {
+        synced,
+        pending,
+        failed: failed
+            .iter()
+            .map(|(game, error)| FailedGame {
+                game: game.clone(),
+                code: error.code(),
+                message: error.to_string(),
+            })
+            .collect(),
+    };
     let text = sync_text(&data);
-    Ok(outcome("mirror", &data, text, 0))
+    Ok(match failed.first() {
+        None => outcome("mirror", &data, text, 0),
+        Some((_, first)) => failed_sync(&data, first, text),
+    })
+}
+
+/// The `mirror sync` answer when a game failed: the data of the games that were tried, and the
+/// `error` every `ok: false` envelope carries.
+fn failed_sync(data: &SyncData, first: &Error, text: String) -> Outcome {
+    let message = data
+        .failed
+        .iter()
+        .map(|f| format!("Could not sync {}: {}.", f.game, f.message))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let json = serde_json::json!({
+        "ok": false,
+        "command": "mirror",
+        "data": data,
+        "error": { "code": first.code(), "message": message },
+    });
+    Outcome {
+        json: json.to_string(),
+        text: format!("{text} {message}").trim_start().to_string(),
+        code: crate::api::exit_code(first),
+    }
 }
 
 /// `save-relay mirror verify [--root <folder>]`: compare every file under `--root` (or both the

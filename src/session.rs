@@ -24,6 +24,7 @@ use crate::mirror::run;
 use crate::service::{self, Service};
 use crate::stamp::Clock;
 use crate::sync::{self, Game, Resolve};
+use std::cell::Cell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -164,6 +165,11 @@ pub trait Prompt {
     /// The game does not start yet; offer Retry (and Sign in again when `SignInCancelled`;
     /// Turn off save sync when `SignInCancelled` or `Error`, never when `Offline`).
     fn blocked(&self, why: &Blocked) -> BlockedAnswer;
+    /// True once there is nobody left to ask (the app closed its screens). The controller then
+    /// ignores the answer it just got and returns [`Start::Abandoned`] without syncing again.
+    fn gone(&self) -> bool {
+        false
+    }
 }
 
 /// How the controller opens the configured service as a [`crate::remote::Remote`] and turns save
@@ -436,6 +442,8 @@ pub enum Start {
     Synced,
     /// Save sync is not set up or was turned off: the game starts with sync off.
     SyncOff,
+    /// The screens are gone ([`Prompt::gone`]): the game does not start and nothing was synced.
+    Abandoned,
 }
 
 /// What Sync now came to. `code()` is the number the C interface hands the screen.
@@ -558,7 +566,11 @@ impl PlayState {
         }
     }
 
+    /// [`Start::Abandoned`] records nothing: no game started.
     pub fn record(&self, start: Start) {
+        if start == Start::Abandoned {
+            return;
+        }
         self.pulled.store(start == Start::Synced, Ordering::SeqCst);
         self.booted.store(true, Ordering::SeqCst);
     }
@@ -623,7 +635,7 @@ impl Controller<'_> {
     /// Returns only when the game may start: after a sync succeeded (`Start::Synced`), after Play
     /// anyway resolved a held game (`Start::Synced`), or with save sync off (`Start::SyncOff`).
     /// Every other answer returns to the prompt; a panic inside the sync loop never starts the
-    /// game unsynced.
+    /// game unsynced. Once [`Prompt::gone`] is true it returns `Start::Abandoned`.
     pub fn before_play(&self) -> Start {
         loop {
             match catch_unwind(AssertUnwindSafe(|| self.sync_first())) {
@@ -636,6 +648,9 @@ impl Controller<'_> {
                         self.prompt
                             .blocked(&Blocked::Error("Save sync stopped unexpectedly.".into()))
                     }));
+                    if self.prompt.gone() {
+                        return Start::Abandoned;
+                    }
                     match shown {
                         Ok(BlockedAnswer::TurnOff) => {
                             // The way out of a setup that panics every time: forget it so the
@@ -655,6 +670,10 @@ impl Controller<'_> {
         let mut resolve: Option<Resolve> = None;
         let mut anyway = false;
         loop {
+            // Checked before every round: nothing is synced for a screen that has closed.
+            if self.prompt.gone() {
+                return Start::Abandoned;
+            }
             match self.opened() {
                 Err(Error::Unreachable(_)) => {
                     self.log("the server could not be reached: waiting to retry");
@@ -668,6 +687,9 @@ impl Controller<'_> {
                 }
                 Ok(Opened::Off) => {
                     if !self.first_start() {
+                        if self.prompt.gone() {
+                            return Start::Abandoned;
+                        }
                         self.log("save sync is off");
                         return Start::SyncOff;
                     }
@@ -722,6 +744,8 @@ impl Controller<'_> {
             device: config.device.clone(),
             now,
         };
+        // Set once a pull synced, so marked the game, whatever storing a rotated token then answers.
+        let marked = Cell::new(false);
         let result = service::storing_rotation(opened.tokens.as_ref(), config, self.creds, || {
             if let Some((mirror_cfg, sec_opened)) = mirror {
                 let mirror_as_config = Config {
@@ -768,7 +792,9 @@ impl Controller<'_> {
                             store: self.store,
                             scratch: &scratch,
                         };
-                        run::pull_mirrored(&pair, &ctx, *resolve, *anyway).map(|m| m.report)
+                        let report = run::pull_mirrored(&pair, &ctx, *resolve, *anyway)?.report;
+                        marked.set(sync::synced(report.sync.action));
+                        Ok(report)
                     },
                 );
             }
@@ -781,11 +807,27 @@ impl Controller<'_> {
             }
             // After Play anyway a conflict can still come: its answer goes with `anyway`.
             let report = sync::pull(&session, self.game, self.store, *resolve, *anyway)?;
+            marked.set(sync::synced(report.sync.action));
             if mirror_unauthenticated && report.sync.action != api::Action::Offline {
                 let _ = self.store.mark_mirror_pending(&self.game.manifest.id);
             }
             Ok(report)
         });
+        if result.is_err() && marked.get() {
+            // The pull marked the game as open, but it does not start: a rotated token could not
+            // be stored. The mark must not outlast a launch that ends on the next screen (#865);
+            // a retry pulls and marks again.
+            let secondary = mirror.map(|(_, sec_opened)| sync::Session {
+                remote: sec_opened.remote.as_ref(),
+                layout: layout.clone(),
+                device: config.device.clone(),
+                now,
+            });
+            let clouds: Vec<&sync::Session> = std::iter::once(&session)
+                .chain(secondary.as_ref())
+                .collect();
+            sync::undo_launch(&clouds, &self.game.manifest.id, self.store);
+        }
         *resolve = None;
         match decide(&result) {
             Action::Play => {
@@ -878,6 +920,9 @@ impl Controller<'_> {
                     return;
                 }
                 SignInAnswer::NotNow | SignInAnswer::Cancel => {
+                    if self.prompt.gone() {
+                        return;
+                    }
                     match self.prompt.blocked(&Blocked::SignInCancelled) {
                         BlockedAnswer::Retry => return,
                         BlockedAnswer::SignInAgain => {}

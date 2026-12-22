@@ -1,12 +1,14 @@
 //! `LinkSource` (#808): public Dropbox shared links as a `GameSource`, driven over a scripted
-//! fake `Transport`. Invented names and bytes only. Built with the `http` feature, like `LinkSource`.
+//! fake `Transport`. Invented names and bytes only. Built with the `public-links` feature, like `LinkSource`.
 
-#![cfg(feature = "http")]
+#![cfg(feature = "public-links")]
 
 use save_relay::dropbox::LinkSource;
 use save_relay::error::{Class, PairFailure};
 use save_relay::gamefiles::{GameSource, RangeAnswer};
-use save_relay::http::{Request, Response, Transport, UreqTransport};
+#[cfg(feature = "http")]
+use save_relay::http::UreqTransport;
+use save_relay::http::{Request, Response, Transport};
 use save_relay::{Error, Result};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -676,7 +678,7 @@ fn every_transport_error_variant_is_scrubbed() {
 #[test]
 fn every_error_variant_is_scrubbed_and_kept() {
     // Every variant a transport can hand back, one value each, `noisy` in every `String` field.
-    const VARIANTS: usize = 37;
+    const VARIANTS: usize = 38;
     let noisy = "connect to www.dropbox.com failed for /scl/fi/zzpathzz?rlkey=MARK123";
     let leaks = ["www.dropbox.com", "zzpathzz", "MARK123"];
     let check = |error: &Error| {
@@ -741,6 +743,7 @@ fn every_error_variant_is_scrubbed_and_kept() {
         Error::DownloadHostBlocked(noisy.into()),
         Error::Hub(noisy.into()),
         Error::Pairing(PairFailure::Mismatch),
+        Error::Cancelled,
     ];
 
     // A `match` with no `_` arm: a new variant fails to compile until it is listed here, and each
@@ -785,6 +788,7 @@ fn every_error_variant_is_scrubbed_and_kept() {
             Error::DownloadHostBlocked(_) => 34,
             Error::Hub(_) => 35,
             Error::Pairing(_) => 36,
+            Error::Cancelled => 37,
         }
     }
     let mut seen = [0usize; VARIANTS];
@@ -901,6 +905,8 @@ fn a_fragment_only_redirect_to_the_first_url_is_a_loop() {
     assert_eq!(seen.len(), 1);
 }
 
+// Needs the real transport, so `http`; the fake-transport tests above need only `public-links`.
+#[cfg(feature = "http")]
 #[test]
 fn a_real_transport_error_carries_no_host_path_or_key() {
     // A transport that sends the request the real one built the way a redirect would, with a

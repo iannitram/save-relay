@@ -17,8 +17,10 @@ const LABEL: &str = "nextcloud-public";
 
 /// A Nextcloud public share: game files read with the share token and no sign-in.
 ///
-/// A 401 or 403 is `AuthFailed`, which `MirrorSource` treats as a fall-back trigger, so a
-/// revoked share silently serves the second source.
+/// A 401 or 403 is `AuthFailed`. A removed share is not one of those on Nextcloud 33: it
+/// answers 503, a `Server` (tests/gamefiles_public_live.rs). `MirrorSource` falls back on
+/// both, so either way the second source silently serves. Without a mirror that `Server` is
+/// fatal, not retried: `Error::class` does not read a status after this source's label.
 ///
 /// The base URL and token are never in an error: a failure names the path only.
 pub struct PublicShare {

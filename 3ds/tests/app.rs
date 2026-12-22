@@ -41,11 +41,12 @@ use save_relay_3ds::sync::{
     FileInfo, SaveArchive, TitleArchives,
 };
 use sha2::{Digest, Sha256};
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const TITLE_A: u64 = 0x0004_0000_e012_3400;
@@ -55,14 +56,17 @@ const TITLE_C: u64 = 0x0004_0000_e012_3600;
 const TITLE_BIG: u64 = 0x0004_0000_e012_3700;
 const T0: u64 = 1_793_476_260;
 
-static CLOCK_NOW: AtomicU64 = AtomicU64::new(T0);
+thread_local! {
+    /// Per thread: the tests run in parallel and each sets its own time.
+    static CLOCK_NOW: Cell<u64> = const { Cell::new(T0) };
+}
 
 fn test_clock() -> u64 {
-    CLOCK_NOW.load(Ordering::Relaxed)
+    CLOCK_NOW.get()
 }
 
 fn set_clock(t: u64) {
-    CLOCK_NOW.store(t, Ordering::Relaxed);
+    CLOCK_NOW.set(t);
 }
 
 struct Scratch(PathBuf);
@@ -548,7 +552,7 @@ fn push_from_other_device(
             device: device.into(),
             now: saved_at.saturating_sub(1),
         };
-        let _ = pull_title(&pull_sess, &store, &sync_archives, &staging, true).unwrap();
+        let _ = pull_title(&pull_sess, &store, &sync_archives, &staging, saved_at, true).unwrap();
     }
     let archives = TitleArchives {
         title: tid,
@@ -593,19 +597,16 @@ fn app_dropbox_signin_signout_title_list_skip_push_pull_conflict_cancel_and_offl
             title_id: TITLE_A,
             name: "the-game".into(),
             extdata_ids: vec![EXT_A],
-            saved_at: T0 - 120,
         },
         ConsoleTitleEntry {
             title_id: skipped.title_id,
             name: "skipped-app".into(),
             extdata_ids: vec![],
-            saved_at: T0 - 60,
         },
         ConsoleTitleEntry {
             title_id: TITLE_B,
             name: "demo-quest".into(),
             extdata_ids: vec![],
-            saved_at: T0 - 30,
         },
     ];
 
@@ -766,11 +767,19 @@ fn app_dropbox_signin_signout_title_list_skip_push_pull_conflict_cancel_and_offl
         T0 + 150,
         T0 + 155,
     );
+    // The app is opened after the tablet's push, then the console is played: its save is
+    // certainly the newer one.
+    set_clock(T0 + 160);
+    press_checked(
+        &mut app,
+        PadButton::Select,
+        &mut backend,
+        "refresh before console play",
+    );
     backend.console.set_files(
         ArchiveKind::SaveData { title_id: TITLE_A },
         btree(&[("main", b"slot-v3-console-newer")]),
     );
-    backend.titles[0].saved_at = T0 + 200;
 
     set_clock(T0 + 210);
     let both_screen = press_checked(
@@ -793,14 +802,14 @@ fn app_dropbox_signin_signout_title_list_skip_push_pull_conflict_cancel_and_offl
     );
     let notice = app.notice().expect("conflict notice");
     assert!(
-        notice.contains("kept the older copy, restore it from ") && notice.contains("-tablet"),
+        notice.contains("kept the other copy, restore it from ") && notice.contains("-tablet"),
         "unexpected conflict notice: {notice}"
     );
     assert!(conflict_settled
         .top
         .lines
         .join(" ")
-        .contains("kept the older copy, restore it from"));
+        .contains("kept the other copy, restore it from"));
 
     // Pull also settles a two-sided change (service newer -> console's older copy kept as backup).
     push_from_other_device(
@@ -818,7 +827,6 @@ fn app_dropbox_signin_signout_title_list_skip_push_pull_conflict_cancel_and_offl
         ArchiveKind::SaveData { title_id: TITLE_A },
         btree(&[("main", b"slot-v4-console-older")]),
     );
-    backend.titles[0].saved_at = T0 + 220;
     set_clock(T0 + 240);
     let pull_conflict = press_checked(
         &mut app,
@@ -828,7 +836,7 @@ fn app_dropbox_signin_signout_title_list_skip_push_pull_conflict_cancel_and_offl
     );
     let pull_notice = app.notice().expect("pull conflict notice");
     assert!(
-        pull_notice.contains("kept the older copy, restore it from ")
+        pull_notice.contains("kept the other copy, restore it from ")
             && pull_notice.contains("-new-3ds-xl"),
         "pull conflict notice must name kept console backup: {pull_notice}"
     );
@@ -836,7 +844,7 @@ fn app_dropbox_signin_signout_title_list_skip_push_pull_conflict_cancel_and_offl
         .top
         .lines
         .join(" ")
-        .contains("kept the older copy, restore it from"));
+        .contains("kept the other copy, restore it from"));
     assert_eq!(
         backend
             .console
@@ -916,7 +924,6 @@ fn app_two_clouds_drive_signin_mirror_status_library_source_choice_cancel_resume
         title_id: TITLE_A,
         name: "the-game".into(),
         extdata_ids: vec![],
-        saved_at: T0 - 10,
     }];
 
     let paths = AppPaths::under(dir.path());
@@ -1392,7 +1399,6 @@ fn app_secrets_verifiers_codes_and_payload_bytes_never_appear_on_screen_logs_or_
         title_id: TITLE_A,
         name: "the-game".into(),
         extdata_ids: vec![],
-        saved_at: T0,
     }];
 
     let mut captured = Vec::<String>::new();
@@ -1509,7 +1515,6 @@ fn app_persists_rotated_refresh_tokens_for_dropbox_and_google_drive_even_on_api_
         title_id: TITLE_A,
         name: "the-game".into(),
         extdata_ids: vec![],
-        saved_at: T0,
     }];
 
     // Booting refreshes titles across both clouds; even though the subsequent API call returns 500,
@@ -1532,4 +1537,489 @@ fn app_persists_rotated_refresh_tokens_for_dropbox_and_google_drive_even_on_api_
         app.render().bottom.text()
     );
     assert!(!rendered.contains(rotated_dbx) && !rendered.contains(rotated_drv));
+}
+
+/// An app signed in to Dropbox whose one title (`TITLE_B`) holds `v1` and has pushed it.
+fn synced_title_b(dir: &Scratch, transport: Arc<dyn Transport>) -> (App, FakeBackend) {
+    set_clock(T0);
+    let mut backend = FakeBackend::new(transport, new_fake_drive());
+    backend.console.set_files(
+        ArchiveKind::SaveData { title_id: TITLE_B },
+        btree(&[("main", b"v1")]),
+    );
+    backend.titles = vec![ConsoleTitleEntry {
+        title_id: TITLE_B,
+        name: "demo-quest".into(),
+        extdata_ids: vec![],
+    }];
+    let mut app = App::new(AppPaths::under(dir.path()), test_config(), &mut backend);
+    press_checked(&mut app, PadButton::L, &mut backend, "settings");
+    press_checked(&mut app, PadButton::A, &mut backend, "start signin");
+    app.set_auth_code(SIGN_IN_CODE);
+    press_checked(&mut app, PadButton::A, &mut backend, "finish signin");
+    press_checked(&mut app, PadButton::R, &mut backend, "titles");
+    press_checked(&mut app, PadButton::A, &mut backend, "push v1");
+    assert_eq!(app.selected_title().unwrap().status, TitleStatus::InSync);
+    (app, backend)
+}
+
+fn title_b_main(backend: &FakeBackend) -> Vec<u8> {
+    backend
+        .console
+        .files(ArchiveKind::SaveData { title_id: TITLE_B })["main"]
+        .clone()
+}
+
+/// Every `savedata/main` the service's history holds for `TITLE_B`.
+fn history_mains(fake: &Arc<FakeDropbox>) -> Vec<Vec<u8>> {
+    let dbx = open_test_dropbox(fake);
+    let layout = Layout::new("save-relay").unwrap();
+    let id = TitleId::new(TITLE_B).unwrap().game_id();
+    dbx.list(&layout.history_dir(&id))
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| {
+            let dir = layout.entry_dir(&id, &e.name);
+            dbx.get(&format!("{dir}/savedata/main"))
+                .ok()
+                .map(|(bytes, _)| bytes)
+        })
+        .collect()
+}
+
+/// Fails the first `left` requests once armed.
+struct Blip {
+    inner: Arc<FakeDropbox>,
+    left: AtomicUsize,
+}
+
+impl Transport for Blip {
+    fn send(&self, request: &Request) -> save_relay::Result<Response> {
+        let failing = self
+            .left
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+        if failing.is_ok() {
+            return Err(save_relay::error::Error::Unreachable("blip".into()));
+        }
+        self.inner.send(request)
+    }
+}
+
+#[test]
+fn a_pull_never_replaces_unsynced_play_whichever_of_its_first_requests_fail() {
+    for other_device_pushed in [false, true] {
+        for failed in 0..=10 {
+            let case = format!("other_device_pushed={other_device_pushed} failed={failed}");
+            let dir = Scratch::new("blip");
+            let fake = Arc::new(FakeDropbox::new());
+            let blip = Arc::new(Blip {
+                inner: fake.clone(),
+                left: AtomicUsize::new(0),
+            });
+            let (mut app, mut backend) = synced_title_b(&dir, blip.clone());
+            if other_device_pushed {
+                push_from_other_device(
+                    &fake,
+                    dir.path(),
+                    "tablet",
+                    TITLE_B,
+                    "demo-quest",
+                    btree(&[("main", b"tablet save")]),
+                    None,
+                    T0 + 500,
+                    T0 + 501,
+                );
+            }
+            backend.console.set_files(
+                ArchiveKind::SaveData { title_id: TITLE_B },
+                btree(&[("main", b"unsynced play")]),
+            );
+            set_clock(T0 + 900);
+            blip.left.store(failed, Ordering::Relaxed);
+            press_checked(&mut app, PadButton::Y, &mut backend, "pull");
+            blip.left.store(0, Ordering::Relaxed);
+
+            let now = title_b_main(&backend);
+            if other_device_pushed {
+                assert!(
+                    now == b"unsynced play"
+                        || history_mains(&fake).contains(&b"unsynced play".to_vec()),
+                    "{case}: unsynced play is gone ({:?})",
+                    app.notice()
+                );
+            } else {
+                assert_eq!(now, b"unsynced play".to_vec(), "{case}: {:?}", app.notice());
+            }
+        }
+    }
+}
+
+#[test]
+fn b_pressed_at_any_frame_of_a_lost_conflict_never_makes_the_older_copy_win() {
+    let mut frame = 2;
+    loop {
+        let dir = Scratch::new("late-b");
+        let fake = Arc::new(FakeDropbox::new());
+        let (mut app, mut backend) = synced_title_b(&dir, fake.clone());
+        backend.console.set_files(
+            ArchiveKind::SaveData { title_id: TITLE_B },
+            btree(&[("main", b"console older")]),
+        );
+        push_from_other_device(
+            &fake,
+            dir.path(),
+            "tablet",
+            TITLE_B,
+            "demo-quest",
+            btree(&[("main", b"tablet newer")]),
+            None,
+            T0 + 500,
+            T0 + 501,
+        );
+        set_clock(T0 + 600);
+        let mut seen = 0;
+        app.handle_button_with(PadButton::Y, &mut backend, &mut |_| {
+            seen += 1;
+            if seen == frame {
+                StepControl::Cancel
+            } else {
+                StepControl::Continue
+            }
+        });
+        let cancelled = seen >= frame;
+        press_checked(&mut app, PadButton::Y, &mut backend, "pull again");
+        assert_eq!(
+            title_b_main(&backend),
+            b"tablet newer".to_vec(),
+            "B at frame {frame}: {:?}",
+            app.notice()
+        );
+        if !cancelled {
+            break;
+        }
+        frame += 1;
+    }
+    assert!(frame > 3, "the sweep cancelled no transfer step");
+}
+
+/// Another device pushes `tablet save` for `TITLE_B` at `at`.
+fn tablet_pushes(dir: &Scratch, fake: &Arc<FakeDropbox>, at: u64) {
+    push_from_other_device(
+        fake,
+        dir.path(),
+        "tablet",
+        TITLE_B,
+        "demo-quest",
+        btree(&[("main", b"tablet save")]),
+        None,
+        at,
+        at + 1,
+    );
+}
+
+fn console_plays(backend: &FakeBackend) {
+    backend.console.set_files(
+        ArchiveKind::SaveData { title_id: TITLE_B },
+        btree(&[("main", b"console save")]),
+    );
+}
+
+const DAY: u64 = 86_400;
+
+#[test]
+fn a_console_left_unsynced_for_days_loses_to_the_newer_save_of_another_device() {
+    for button in [PadButton::A, PadButton::Y] {
+        let dir = Scratch::new("stale-console");
+        let fake = Arc::new(FakeDropbox::new());
+        let (mut app, mut backend) = synced_title_b(&dir, fake.clone());
+        // Played on the console, never synced; later another device plays and pushes.
+        console_plays(&backend);
+        tablet_pushes(&dir, &fake, T0 + 3 * DAY);
+        set_clock(T0 + 4 * DAY);
+        press_checked(&mut app, PadButton::Select, &mut backend, "open the app");
+        press_checked(&mut app, button, &mut backend, "sync");
+
+        assert_eq!(title_b_main(&backend), b"tablet save".to_vec());
+        assert!(history_mains(&fake).contains(&b"console save".to_vec()));
+    }
+}
+
+#[test]
+fn a_save_changed_after_the_app_saw_the_old_one_wins_over_an_earlier_push() {
+    let dir = Scratch::new("later-console");
+    let fake = Arc::new(FakeDropbox::new());
+    let (mut app, mut backend) = synced_title_b(&dir, fake.clone());
+    tablet_pushes(&dir, &fake, T0 + DAY);
+    set_clock(T0 + 2 * DAY);
+    press_checked(&mut app, PadButton::Select, &mut backend, "old save seen");
+    // Then played on the console: its save changed after the tablet's push.
+    console_plays(&backend);
+    set_clock(T0 + 3 * DAY);
+    // A restarted app reads the same record from the card.
+    let mut app = App::new(AppPaths::under(dir.path()), test_config(), &mut backend);
+    press_checked(&mut app, PadButton::A, &mut backend, "push");
+
+    assert_eq!(title_b_main(&backend), b"console save".to_vec());
+    assert!(history_mains(&fake).contains(&b"tablet save".to_vec()));
+}
+
+#[test]
+fn a_save_with_no_trustworthy_time_does_not_win() {
+    // No record of this title yet (a new record file), and a console clock that was reset.
+    for unset_clock in [false, true] {
+        let dir = Scratch::new("no-time");
+        let fake = Arc::new(FakeDropbox::new());
+        let (mut app, mut backend) = synced_title_b(&dir, fake.clone());
+        tablet_pushes(&dir, &fake, T0 + DAY);
+        console_plays(&backend);
+        if unset_clock {
+            set_clock(946_684_800);
+        } else {
+            fs::remove_file(
+                AppPaths::under(dir.path())
+                    .store_data
+                    .join("3ds-save-seen.json"),
+            )
+            .unwrap();
+            set_clock(T0 + 2 * DAY);
+        }
+        press_checked(&mut app, PadButton::A, &mut backend, "push");
+
+        assert_eq!(
+            title_b_main(&backend),
+            b"tablet save".to_vec(),
+            "unset_clock={unset_clock}: {:?}",
+            app.notice()
+        );
+        assert!(history_mains(&fake).contains(&b"console save".to_vec()));
+    }
+}
+
+#[test]
+fn a_title_refresh_first_puts_back_the_records_of_a_sync_cut_short() {
+    let dir = Scratch::new("cut-short");
+    let fake = Arc::new(FakeDropbox::new());
+    let (mut app, mut backend) = synced_title_b(&dir, fake.clone());
+    console_plays(&backend);
+    press_checked(&mut app, PadButton::Select, &mut backend, "refresh");
+    assert_eq!(
+        app.selected_title().unwrap().status,
+        TitleStatus::NewerOnConsole
+    );
+
+    // What a sync that began with no last-synced record leaves on the card when the power goes.
+    let game_id = TitleId::new(TITLE_B).unwrap().game_id();
+    let unfinished = AppPaths::under(dir.path())
+        .store_data
+        .join("3ds-sync-unfinished")
+        .join(format!("{game_id}.json"));
+    fs::create_dir_all(unfinished.parent().unwrap()).unwrap();
+    fs::write(
+        &unfinished,
+        r#"{"format":1,"last":null,"session":null,"push_waiting":null}"#,
+    )
+    .unwrap();
+
+    let mut app = App::new(AppPaths::under(dir.path()), test_config(), &mut backend);
+    press_checked(&mut app, PadButton::Select, &mut backend, "restart");
+    assert_eq!(
+        app.selected_title().unwrap().status,
+        TitleStatus::BothChanged,
+        "the record from before the unfinished sync is the one compared"
+    );
+    assert!(!unfinished.exists());
+}
+
+#[test]
+fn a_title_refresh_keeps_the_record_when_the_console_holds_the_save_it_describes() {
+    let dir = Scratch::new("cut-short-written");
+    let fake = Arc::new(FakeDropbox::new());
+    let (mut app, mut backend) = synced_title_b(&dir, fake.clone());
+    press_checked(&mut app, PadButton::Select, &mut backend, "refresh");
+    assert_eq!(app.selected_title().unwrap().status, TitleStatus::InSync);
+    let last = AppPaths::under(dir.path())
+        .store_data
+        .join("last")
+        .join(format!("{}.json", TitleId::new(TITLE_B).unwrap().game_id()));
+    assert!(last.exists());
+
+    // What a first sync leaves on the card when the power goes right after the service's copy
+    // was written to the console: no earlier record, and a write-back that had begun.
+    let game_id = TitleId::new(TITLE_B).unwrap().game_id();
+    let unfinished = AppPaths::under(dir.path())
+        .store_data
+        .join("3ds-sync-unfinished")
+        .join(format!("{game_id}.json"));
+    fs::create_dir_all(unfinished.parent().unwrap()).unwrap();
+    fs::write(
+        &unfinished,
+        r#"{"format":1,"last":null,"session":null,"push_waiting":null}"#,
+    )
+    .unwrap();
+    let writing = unfinished.with_extension("writing");
+    fs::write(&writing, b"").unwrap();
+
+    let mut app = App::new(AppPaths::under(dir.path()), test_config(), &mut backend);
+    press_checked(&mut app, PadButton::Select, &mut backend, "restart");
+    assert_eq!(app.selected_title().unwrap().status, TitleStatus::InSync);
+    assert!(
+        last.exists(),
+        "the record describes the save the console holds, so it is kept"
+    );
+    assert!(!unfinished.exists() && !writing.exists());
+}
+
+/// Signs the console in to both fake clouds (Dropbox primary) and leaves it on the Titles tab
+/// with `the-game` pushed to both as revision 1.
+fn console_synced_on_both_clouds(
+    dir: &Scratch,
+    fake_dbx: &Arc<FakeDropbox>,
+    fake_drv: &Arc<FakeDrive>,
+) -> (App, FakeBackend) {
+    let mut backend = FakeBackend::new(fake_dbx.clone(), fake_drv.clone());
+    console_save(&mut backend, b"console-r1");
+    let mut app = App::new(AppPaths::under(dir.path()), test_config(), &mut backend);
+    press_checked(&mut app, PadButton::L, &mut backend, "open settings");
+    press_checked(&mut app, PadButton::A, &mut backend, "start dropbox");
+    app.set_auth_code(SIGN_IN_CODE);
+    press_checked(&mut app, PadButton::A, &mut backend, "finish dropbox");
+    press_checked(&mut app, PadButton::Down, &mut backend, "select drive row");
+    press_checked(&mut app, PadButton::A, &mut backend, "start drive signin");
+    press_checked(&mut app, PadButton::A, &mut backend, "finish drive signin");
+    assert!(app.is_dropbox_signed_in() && app.is_drive_signed_in());
+    press_checked(&mut app, PadButton::R, &mut backend, "to titles");
+    assert_eq!(app.tab(), Tab::Titles);
+    press_checked(&mut app, PadButton::A, &mut backend, "push r1 to both");
+    assert_eq!(app.notice(), Some("Pushed the-game."));
+    (app, backend)
+}
+
+/// The console's save of `the-game` holds `bytes` now.
+fn console_save(backend: &mut FakeBackend, bytes: &[u8]) {
+    backend.console.set_files(
+        ArchiveKind::SaveData { title_id: TITLE_A },
+        btree(&[("main", bytes)]),
+    );
+    backend.titles = vec![ConsoleTitleEntry {
+        title_id: TITLE_A,
+        name: "the-game".into(),
+        extdata_ids: vec![],
+    }];
+}
+
+fn console_main_save(backend: &FakeBackend) -> Vec<u8> {
+    backend
+        .console
+        .files(ArchiveKind::SaveData { title_id: TITLE_A })
+        .get("main")
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// The console pushed revisions 2 and 3 to Google Drive while Dropbox was down. Then Drive goes
+/// down, Dropbox (still at revision 1) comes back, and a tablet pushes `tablet_bytes` there as
+/// its revision 2. The console's save is unchanged since its last sync.
+fn dropbox_holds_another_revision_two(
+    dir: &Scratch,
+    fake_dbx: &Arc<FakeDropbox>,
+    fake_drv: &Arc<FakeDrive>,
+    tablet_bytes: &[u8],
+    tablet_saved_at: u64,
+) -> (App, FakeBackend) {
+    let (mut app, mut backend) = console_synced_on_both_clouds(dir, fake_dbx, fake_drv);
+    fake_dbx.set_reachable(false);
+    for (bytes, at) in [
+        (&b"console-r2"[..], T0 + 100),
+        (&b"console-r3"[..], T0 + 200),
+    ] {
+        console_save(&mut backend, bytes);
+        app.refresh_titles(&mut backend);
+        set_clock(at + 5);
+        press_checked(&mut app, PadButton::A, &mut backend, "push to drive only");
+        assert_eq!(app.notice(), Some("Pushed the-game."));
+    }
+    fake_drv.set_reachable(false);
+    fake_dbx.set_reachable(true);
+    push_from_other_device(
+        fake_dbx,
+        dir.path(),
+        "tablet",
+        TITLE_A,
+        "the-game",
+        btree(&[("main", tablet_bytes)]),
+        None,
+        tablet_saved_at,
+        tablet_saved_at + 5,
+    );
+    set_clock(T0 + 600);
+    app.refresh_titles(&mut backend);
+    (app, backend)
+}
+
+/// #852: the reachable cloud holds another device's newer save under a revision number this
+/// console already passed. A pull settles it by the newest-wins rule and takes the newer save.
+#[test]
+fn a_pull_takes_a_newer_save_from_a_cloud_whose_revision_number_is_behind() {
+    init_logger();
+    set_clock(T0);
+    let dir = Scratch::new("behind-newer");
+    let (fake_dbx, fake_drv) = (Arc::new(FakeDropbox::new()), new_fake_drive());
+    let (mut app, mut backend) =
+        dropbox_holds_another_revision_two(&dir, &fake_dbx, &fake_drv, b"tablet-newer", T0 + 500);
+
+    press_checked(&mut app, PadButton::Y, &mut backend, "pull");
+
+    assert_eq!(console_main_save(&backend), b"tablet-newer");
+    let notice = app.notice().unwrap_or_default().to_string();
+    assert!(
+        notice.starts_with("Both sides changed: kept the other copy, restore it from "),
+        "{notice}"
+    );
+    assert_eq!(app.selected_title().unwrap().status, TitleStatus::InSync);
+
+    // Google Drive comes back with the console's older revision 3: the newer save stays.
+    fake_drv.set_reachable(true);
+    set_clock(T0 + 700);
+    press_checked(
+        &mut app,
+        PadButton::Y,
+        &mut backend,
+        "pull with both clouds",
+    );
+    assert_eq!(console_main_save(&backend), b"tablet-newer");
+    assert_eq!(app.selected_title().unwrap().status, TitleStatus::InSync);
+}
+
+/// #852: the same state, but the other device's save is older than the console's. The pull keeps
+/// the console's save and publishes it; the older one stays in the history.
+#[test]
+fn a_pull_keeps_the_console_save_when_the_cloud_that_is_behind_holds_an_older_one() {
+    init_logger();
+    set_clock(T0);
+    let dir = Scratch::new("behind-older");
+    let (fake_dbx, fake_drv) = (Arc::new(FakeDropbox::new()), new_fake_drive());
+    let (mut app, mut backend) =
+        dropbox_holds_another_revision_two(&dir, &fake_dbx, &fake_drv, b"tablet-older", T0 + 50);
+
+    press_checked(&mut app, PadButton::Y, &mut backend, "pull");
+
+    assert_eq!(console_main_save(&backend), b"console-r3");
+    let notice = app.notice().unwrap_or_default().to_string();
+    assert!(
+        notice.starts_with("Both sides changed: kept the other copy, restore it from "),
+        "{notice}"
+    );
+    assert_eq!(app.selected_title().unwrap().status, TitleStatus::InSync);
+
+    // Google Drive comes back with the same save as revision 3: nothing replaces it.
+    fake_drv.set_reachable(true);
+    set_clock(T0 + 700);
+    press_checked(
+        &mut app,
+        PadButton::Y,
+        &mut backend,
+        "pull with both clouds",
+    );
+    assert_eq!(console_main_save(&backend), b"console-r3");
+    assert_eq!(app.selected_title().unwrap().status, TitleStatus::InSync);
 }

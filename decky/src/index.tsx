@@ -73,6 +73,12 @@ const css = scoped(panelTokens + panelCss + signInCss)
 .save-relay-decky .qr-box { width: 100%; height: auto; aspect-ratio: 1 / 1; }
 .save-relay-decky .row { flex-direction: column; align-items: flex-start; }
 .save-relay-decky .save-relay-nav > .choice-card { width: 100%; }
+.save-relay-decky .banner { gap: 8px; padding: 8px 12px; font-size: 16px; line-height: 22px; overflow-wrap: anywhere; }
+.save-relay-decky .banner-icon { width: 20px; height: 20px; margin-top: 1px; }
+.save-relay-decky .choice-card { padding: 12px; }
+.save-relay-decky .choice-place { font-size: 20px; line-height: 26px; }
+.save-relay-decky .choice-eyebrow, .save-relay-decky .choice-facts { font-size: 14px; line-height: 20px; }
+.save-relay-decky span.btn { box-sizing: border-box; }
 .save-relay-decky .save-relay-focused > .btn,
 .save-relay-decky .save-relay-focused > .choice-card,
 .save-relay-decky .save-relay-focused > .ds-choice-card {

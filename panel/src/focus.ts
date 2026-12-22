@@ -40,7 +40,8 @@ function controls(root: HTMLElement): HTMLElement[] {
   return Array.from(scope.querySelectorAll<HTMLElement>(CONTROLS));
 }
 
-/** Focus has fallen out of every control: it is on <body>, or nowhere. */
+/** Focus has fallen out of every control: it is on <body>, or nowhere. A control disabled while
+ * its command runs does not count: moving on at once would let a second A press another control. */
 function focusLost(doc: Document): boolean {
   const active = doc.activeElement;
   return active === null || active === doc.body || !active.isConnected;

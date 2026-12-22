@@ -69,6 +69,7 @@ fn last() -> LastSynced {
         revision: 7,
         time: "2026-10-31T19:51:00Z".into(),
         saves_folder: None,
+        entry: None,
         files,
     }
 }

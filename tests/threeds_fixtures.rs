@@ -4,19 +4,28 @@
 //! kept out of the set; the pull rules; and whole trips through the engine (first sync, newest
 //! wins with ties and skew, interruption, corruption). Invented title ids and random bytes only:
 //! no game data of any kind.
+//!
+//! The round trip, the conflict and the interrupted pull run over `MemoryRemote` and over each
+//! service's fake: `<scenario>::<backend>`.
+mod common;
+#[path = "common/fake_dav.rs"]
+mod fake_dav;
 #[path = "support/threeds_fixtures.rs"]
 mod threeds_fixtures;
 
+use fake_dav::{FakeDav, FILES};
 use save_relay::api::Action;
+use save_relay::creds::Secret;
 use save_relay::error::Error;
 use save_relay::layout::Layout;
 use save_relay::local::LocalStore;
 use save_relay::platform::AppDirs;
 use save_relay::remote::{MemoryRemote, Precondition, Remote, RemoteEntry};
-use save_relay::sync::{history, pull, push, Game, Resolve, Session};
+use save_relay::sync::{history, pull, push, restore, Game, Resolve, Session};
 use save_relay::threeds::layout::{self, Archive, ArchiveFile, SAVE_METADATA};
 use save_relay::threeds::tie::resolve_conflict;
 use save_relay::transfer::read_record;
+use save_relay::webdav::WebDav;
 use std::cell::Cell;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -409,19 +418,65 @@ fn stage(device: &Device, save: &TitleSave, mtime: u64) {
 }
 
 /// A file of a history entry on the service.
-fn entry_file(remote: &MemoryRemote, game: &str, entry: &str, path: &str) -> Vec<u8> {
+fn entry_file(remote: &dyn Remote, game: &str, entry: &str, path: &str) -> Vec<u8> {
+    let path = format!("{}/{path}", relay_layout().entry_dir(game, entry));
     remote
-        .read(&format!("{}/{path}", relay_layout().entry_dir(game, entry)))
-        .unwrap_or_else(|| panic!("{entry}/{path} is on the service"))
+        .get(&path)
+        .unwrap_or_else(|e| panic!("{path} is on the service: {e}"))
+        .0
+}
+
+/// Every file path on the service under `dir`, folders left out.
+fn remote_files(remote: &dyn Remote, dir: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for entry in remote.list(dir).unwrap() {
+        let path = if dir.is_empty() {
+            entry.name
+        } else {
+            format!("{dir}/{}", entry.name)
+        };
+        if entry.is_dir {
+            out.extend(remote_files(remote, &path));
+        } else {
+            out.push(path);
+        }
+    }
+    out
+}
+
+// ---- the backends ----
+
+/// The in-memory server.
+fn memory(check: impl Fn(&dyn Remote)) {
+    common::memory(|remote, _| check(remote));
+}
+
+/// Dropbox over `FakeDropbox`.
+fn dropbox(check: impl Fn(&dyn Remote)) {
+    common::dropbox(|remote, _| check(remote));
+}
+
+/// Google Drive over `FakeDrive`.
+fn drive(check: impl Fn(&dyn Remote)) {
+    common::drive(|remote, _| check(remote));
+}
+
+/// Nextcloud: the real WebDAV client over `FakeDav`.
+fn nextcloud(check: impl Fn(&dyn Remote)) {
+    check(&WebDav::new(
+        FILES,
+        "alex",
+        Secret::new("pw"),
+        FakeDav::new(),
+    ));
 }
 
 const T0: u64 = 1_793_476_260;
 
-#[test]
-fn a_console_save_reaches_the_emulator_through_the_engine_and_comes_back() {
-    let root = scratch("engine-trip");
-    let remote = MemoryRemote::new();
-    for seed in [20u64, 21, 22, 23] {
+/// Console backup, push, pull on the tablet, emulator tree, played, and back to a new console
+/// backup, for each seed (an even seed has extdata).
+fn a_console_save_round_trips(remote: &dyn Remote, root: &Path, seeds: &[u64]) {
+    for &seed in seeds {
         let save = TitleSave::generate(seed);
         let run = root.join(seed.to_string());
         let (console, tablet) = (device(&run, "console"), device(&run, "tablet"));
@@ -434,7 +489,7 @@ fn a_console_save_reaches_the_emulator_through_the_engine_and_comes_back() {
             TitleSave::read_checkpoint(&backups, save.title, &save.name, "before push").unwrap();
         stage(&console, &snap, T0 - 10);
         let sent = push(
-            &session(&remote, &console, T0),
+            &session(remote, &console, T0),
             &game(&save, &console),
             &console.store,
             None,
@@ -447,7 +502,7 @@ fn a_console_save_reaches_the_emulator_through_the_engine_and_comes_back() {
         fresh.files.values_mut().for_each(|b| b.clear());
         fresh.write_emulator(&user);
         let pulled = pull(
-            &session(&remote, &tablet, T0 + 10),
+            &session(remote, &tablet, T0 + 10),
             &game(&save, &tablet),
             &tablet.store,
             None,
@@ -468,7 +523,7 @@ fn a_console_save_reaches_the_emulator_through_the_engine_and_comes_back() {
             TitleSave::read_emulator(&user, save.title, &save.name, &save.extdata_ids());
         stage(&tablet, &read, T0 + 20);
         let sent = push(
-            &session(&remote, &tablet, T0 + 30),
+            &session(remote, &tablet, T0 + 30),
             &game(&save, &tablet),
             &tablet.store,
             None,
@@ -476,7 +531,7 @@ fn a_console_save_reaches_the_emulator_through_the_engine_and_comes_back() {
         .unwrap();
         assert_eq!(sent.sync.action, Action::Pushed);
         let back = pull(
-            &session(&remote, &console, T0 + 40),
+            &session(remote, &console, T0 + 40),
             &game(&save, &console),
             &console.store,
             None,
@@ -490,7 +545,12 @@ fn a_console_save_reaches_the_emulator_through_the_engine_and_comes_back() {
             TitleSave::read_checkpoint(&backups, save.title, &save.name, "after pull").unwrap();
         assert_eq!(after, played);
         // Nothing local-only ever reached the service.
-        for path in remote.file_paths() {
+        let sent = remote_files(remote, "");
+        assert!(
+            sent.iter().any(|path| path.ends_with("/savedata/main")),
+            "{sent:?}"
+        );
+        for path in sent {
             assert!(
                 !path.ends_with(SAVE_METADATA) && !path.contains("/boss/"),
                 "{path}"
@@ -498,7 +558,38 @@ fn a_console_save_reaches_the_emulator_through_the_engine_and_comes_back() {
             assert!(!path.ends_with("/icon"), "{path}");
         }
     }
-    fs::remove_dir_all(root).unwrap();
+}
+
+mod a_console_save_reaches_the_emulator_through_the_engine_and_comes_back {
+    use super::*;
+
+    #[test]
+    fn memory() {
+        let root = scratch("engine-trip-memory");
+        super::memory(|remote| a_console_save_round_trips(remote, &root, &[20, 21, 22, 23]));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn dropbox() {
+        let root = scratch("engine-trip-dropbox");
+        super::dropbox(|remote| a_console_save_round_trips(remote, &root, &[20, 21]));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn drive() {
+        let root = scratch("engine-trip-drive");
+        super::drive(|remote| a_console_save_round_trips(remote, &root, &[20, 21]));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn nextcloud() {
+        let root = scratch("engine-trip-nextcloud");
+        super::nextcloud(|remote| a_console_save_round_trips(remote, &root, &[20, 21]));
+        fs::remove_dir_all(root).unwrap();
+    }
 }
 
 #[test]
@@ -562,106 +653,173 @@ fn main() -> ArchiveFile {
     ArchiveFile::new(Archive::SaveData, "main").unwrap()
 }
 
-#[test]
-fn two_changed_copies_newest_wins_and_the_loser_is_kept_whatever_the_clocks_say() {
-    // (console's save time, tablet's save time, which wins). The tablet's clock may run fast
-    // or slow: the times are each device's own.
-    let cases = [
-        (T0 + 100, T0 + 200, "tablet"),
-        (T0 + 200, T0 + 100, "console"),
-        (T0 + 150, T0 + 150, "console"), // a tie: the service's copy (pushed first)
-        (T0 + 100, T0 + 86_400, "tablet"), // the tablet's clock a day fast
-        (T0 + 100, T0 - 86_400, "console"), // the tablet's clock a day slow
-    ];
-    for (n, (console_time, tablet_time, winner)) in cases.into_iter().enumerate() {
-        let root = scratch(&format!("newest-{n}"));
-        let remote = MemoryRemote::new();
-        let save = TitleSave::generate_with(40 + n as u64, Extdata::Default);
-        let (console, tablet) = (device(&root, "console"), device(&root, "tablet"));
-        stage(&console, &save, T0 - 1000);
-        push(
-            &session(&remote, &console, T0 - 900),
-            &game(&save, &console),
-            &console.store,
-            None,
-        )
-        .unwrap();
-        pull(
-            &session(&remote, &tablet, T0 - 800),
-            &game(&save, &tablet),
-            &tablet.store,
-            None,
-            false,
-        )
-        .unwrap();
+/// The console's and the tablet's save times of two copies changed since the last sync, and
+/// which wins. The tablet's clock may run fast or slow: the times are each device's own.
+const TWO_CHANGED: [(u64, u64, &str); 5] = [
+    (T0 + 100, T0 + 200, "tablet"),
+    (T0 + 200, T0 + 100, "console"),
+    (T0 + 150, T0 + 150, "console"), // a tie: the service's copy (pushed first)
+    (T0 + 100, T0 + 86_400, "tablet"), // the tablet's clock a day fast
+    (T0 + 100, T0 - 86_400, "console"), // the tablet's clock a day slow
+];
 
-        // Both play. The console pushes first, with its own clock's time.
-        let on_console = save.played(1);
-        let on_tablet = save.played(2);
-        stage(&console, &on_console, console_time);
-        push(
-            &session(&remote, &console, console_time),
-            &game(&save, &console),
-            &console.store,
-            None,
-        )
+/// One case of `TWO_CHANGED`: the winner is current, the loser is a history entry and can be
+/// restored.
+fn two_changed_copies_settle(
+    remote: &dyn Remote,
+    root: &Path,
+    n: usize,
+    seed: u64,
+    extdata: Extdata,
+) {
+    let (console_time, tablet_time, winner) = TWO_CHANGED[n];
+    let save = TitleSave::generate_with(seed, extdata);
+    let (console, tablet) = (device(root, "console"), device(root, "tablet"));
+    stage(&console, &save, T0 - 1000);
+    push(
+        &session(remote, &console, T0 - 900),
+        &game(&save, &console),
+        &console.store,
+        None,
+    )
+    .unwrap();
+    pull(
+        &session(remote, &tablet, T0 - 800),
+        &game(&save, &tablet),
+        &tablet.store,
+        None,
+        false,
+    )
+    .unwrap();
+
+    // Both play. The console pushes first, with its own clock's time.
+    let on_console = save.played(1);
+    let on_tablet = save.played(2);
+    stage(&console, &on_console, console_time);
+    push(
+        &session(remote, &console, console_time),
+        &game(&save, &console),
+        &console.store,
+        None,
+    )
+    .unwrap();
+    stage(&tablet, &on_tablet, tablet_time);
+    let now = tablet_time.max(console_time) + 1;
+    let report = push(
+        &session(remote, &tablet, now),
+        &game(&save, &tablet),
+        &tablet.store,
+        None,
+    )
+    .unwrap();
+    assert_eq!(report.sync.action, Action::Conflict, "case {n}");
+    let resolve = resolve_conflict(&report.sync).expect("both sides have a time");
+    let settled = push(
+        &session(remote, &tablet, now),
+        &game(&save, &tablet),
+        &tablet.store,
+        Some(resolve),
+    )
+    .unwrap();
+    let id = save.title.game_id();
+    let current = history(&session(remote, &tablet, now), &id)
+        .unwrap()
+        .current
         .unwrap();
-        stage(&tablet, &on_tablet, tablet_time);
-        let now = tablet_time.max(console_time) + 1;
-        let report = push(
-            &session(&remote, &tablet, now),
-            &game(&save, &tablet),
-            &tablet.store,
-            None,
-        )
-        .unwrap();
-        assert_eq!(report.sync.action, Action::Conflict, "case {n}");
-        let resolve = resolve_conflict(&report.sync).expect("both sides have a time");
-        let settled = push(
-            &session(&remote, &tablet, now),
-            &game(&save, &tablet),
-            &tablet.store,
-            Some(resolve),
-        )
-        .unwrap();
-        let id = save.title.game_id();
-        let current = history(&session(&remote, &tablet, now), &id)
-            .unwrap()
-            .current
-            .unwrap();
-        let backup = settled.sync.backup.expect("the loser is kept");
-        let (won, lost) = if winner == "tablet" {
-            (&on_tablet, &on_console)
-        } else {
-            (&on_console, &on_tablet)
-        };
-        assert_eq!(
-            entry_file(&remote, &id, &current, "savedata/main"),
-            won.files[&main()],
-            "case {n}"
-        );
-        assert_eq!(
-            entry_file(&remote, &id, &backup, "savedata/main"),
-            lost.files[&main()],
-            "case {n}"
-        );
-        assert_eq!(
-            TitleSave::read_set(&tablet.staging, save.title, &save.name).unwrap(),
-            *won
-        );
-        let kept = read_record(&remote, &relay_layout(), &id, &backup).unwrap();
-        assert_eq!(
-            kept.files.len(),
-            lost.files.len(),
-            "the whole losing set is kept"
-        );
-        fs::remove_dir_all(root).unwrap();
+    let backup = settled.sync.backup.expect("the loser is kept");
+    let (won, lost) = if winner == "tablet" {
+        (&on_tablet, &on_console)
+    } else {
+        (&on_console, &on_tablet)
+    };
+    assert_eq!(
+        entry_file(remote, &id, &current, "savedata/main"),
+        won.files[&main()],
+        "case {n}"
+    );
+    assert_eq!(
+        entry_file(remote, &id, &backup, "savedata/main"),
+        lost.files[&main()],
+        "case {n}"
+    );
+    assert_eq!(
+        TitleSave::read_set(&tablet.staging, save.title, &save.name).unwrap(),
+        *won
+    );
+    let kept = read_record(remote, &relay_layout(), &id, &backup).unwrap();
+    assert_eq!(
+        kept.files.len(),
+        lost.files.len(),
+        "the whole losing set is kept"
+    );
+    restore(
+        &session(remote, &tablet, now + 1),
+        &game(&save, &tablet),
+        &tablet.store,
+        &backup,
+    )
+    .unwrap();
+    assert_eq!(
+        TitleSave::read_set(&tablet.staging, save.title, &save.name).unwrap(),
+        *lost,
+        "case {n}: the loser is restored"
+    );
+}
+
+mod two_changed_copies_newest_wins_and_the_loser_is_kept_whatever_the_clocks_say {
+    use super::*;
+
+    #[test]
+    fn memory() {
+        for n in 0..TWO_CHANGED.len() {
+            let root = scratch(&format!("newest-memory-{n}"));
+            super::memory(|remote| {
+                two_changed_copies_settle(remote, &root, n, 40 + n as u64, Extdata::Default)
+            });
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn dropbox() {
+        // The tablet wins with extdata, the console wins without.
+        for (n, extdata) in [(0, Extdata::Default), (1, Extdata::None)] {
+            let root = scratch(&format!("newest-dropbox-{n}"));
+            super::dropbox(|remote| {
+                two_changed_copies_settle(remote, &root, n, 40 + n as u64, extdata.clone())
+            });
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn drive() {
+        // The tablet wins with extdata, the console wins without.
+        for (n, extdata) in [(0, Extdata::Default), (1, Extdata::None)] {
+            let root = scratch(&format!("newest-drive-{n}"));
+            super::drive(|remote| {
+                two_changed_copies_settle(remote, &root, n, 40 + n as u64, extdata.clone())
+            });
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn nextcloud() {
+        // The tablet wins with extdata, the console wins without.
+        for (n, extdata) in [(0, Extdata::Default), (1, Extdata::None)] {
+            let root = scratch(&format!("newest-nextcloud-{n}"));
+            super::nextcloud(|remote| {
+                two_changed_copies_settle(remote, &root, n, 40 + n as u64, extdata.clone())
+            });
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 }
 
 /// A service whose reads fail after `ok` of them, as a connection lost mid-pull.
 struct CutShort<'a> {
-    inner: &'a MemoryRemote,
+    inner: &'a dyn Remote,
     ok: Cell<usize>,
 }
 
@@ -691,24 +849,30 @@ impl Remote for CutShort<'_> {
     fn delete(&self, path: &str) -> save_relay::Result<()> {
         self.inner.delete(path)
     }
+    fn needs_rev_marker(&self) -> bool {
+        self.inner.needs_rev_marker()
+    }
 }
 
-#[test]
-fn an_interrupted_pull_leaves_no_partial_save_and_the_next_one_completes() {
-    let root = scratch("interrupted");
-    let remote = MemoryRemote::new();
-    let save = TitleSave::generate_with(50, Extdata::Default);
-    let (console, tablet) = (device(&root, "console"), device(&root, "tablet"));
+/// The tablet's pull of a newer revision is cut after every possible number of reads.
+fn an_interrupted_pull_leaves_no_partial_save(
+    remote: &dyn Remote,
+    root: &Path,
+    seed: u64,
+    extdata: Extdata,
+) {
+    let save = TitleSave::generate_with(seed, extdata);
+    let (console, tablet) = (device(root, "console"), device(root, "tablet"));
     stage(&console, &save, T0 - 100);
     push(
-        &session(&remote, &console, T0),
+        &session(remote, &console, T0),
         &game(&save, &console),
         &console.store,
         None,
     )
     .unwrap();
     pull(
-        &session(&remote, &tablet, T0 + 1),
+        &session(remote, &tablet, T0 + 1),
         &game(&save, &tablet),
         &tablet.store,
         None,
@@ -718,7 +882,7 @@ fn an_interrupted_pull_leaves_no_partial_save_and_the_next_one_completes() {
     let newer = save.played(51);
     stage(&console, &newer, T0 + 50);
     push(
-        &session(&remote, &console, T0 + 60),
+        &session(remote, &console, T0 + 60),
         &game(&save, &console),
         &console.store,
         None,
@@ -729,7 +893,7 @@ fn an_interrupted_pull_leaves_no_partial_save_and_the_next_one_completes() {
     let mut cut_at = 0;
     loop {
         let cut = CutShort {
-            inner: &remote,
+            inner: remote,
             ok: Cell::new(cut_at),
         };
         let result = pull(
@@ -768,7 +932,52 @@ fn an_interrupted_pull_leaves_no_partial_save_and_the_next_one_completes() {
         TitleSave::read_set(&tablet.staging, save.title, &save.name).unwrap(),
         newer
     );
-    fs::remove_dir_all(root).unwrap();
+}
+
+mod an_interrupted_pull_leaves_no_partial_save_and_the_next_one_completes {
+    use super::*;
+
+    #[test]
+    fn memory() {
+        let root = scratch("interrupted-memory");
+        super::memory(|remote| {
+            an_interrupted_pull_leaves_no_partial_save(remote, &root, 50, Extdata::Default)
+        });
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn dropbox() {
+        for (seed, extdata) in [(50, Extdata::Default), (51, Extdata::None)] {
+            let root = scratch(&format!("interrupted-dropbox-{seed}"));
+            super::dropbox(|remote| {
+                an_interrupted_pull_leaves_no_partial_save(remote, &root, seed, extdata.clone())
+            });
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn drive() {
+        for (seed, extdata) in [(50, Extdata::Default), (51, Extdata::None)] {
+            let root = scratch(&format!("interrupted-drive-{seed}"));
+            super::drive(|remote| {
+                an_interrupted_pull_leaves_no_partial_save(remote, &root, seed, extdata.clone())
+            });
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn nextcloud() {
+        for (seed, extdata) in [(50, Extdata::Default), (51, Extdata::None)] {
+            let root = scratch(&format!("interrupted-nextcloud-{seed}"));
+            super::nextcloud(|remote| {
+                an_interrupted_pull_leaves_no_partial_save(remote, &root, seed, extdata.clone())
+            });
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
 }
 
 #[test]

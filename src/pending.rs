@@ -3,8 +3,10 @@
 //! `<data>/save-relay/pending/<game>.json` (`local::LocalStore::save_pending`); `wrap` then
 //! waits up to `ANSWER_WAIT_SECS` for `save-relay answer <game> <answer>`, which the panel
 //! calls. With no answer the game starts on the local saves and nothing on the server is
-//! overwritten; the push at exit meets the same conflict and leaves it pending again. Never
-//! guessed. `status` and the panel show what is pending.
+//! overwritten. An unanswered conflict stays pending while the game runs (a hold does not); the
+//! push at exit writes it again, or leaves it when it finds nothing to push (#852). Never
+//! guessed. `status` and the panel show what is pending. A later `answer` applies the choice
+//! itself, unless a `wrap` still runs the game (`lock::wrap_running`).
 
 use crate::api::{Held, Side};
 use crate::card::Card;
@@ -148,6 +150,14 @@ pub fn answer(store: &LocalStore, game: &str, answer: Answer) -> Result<PendingC
     let mut choice = store
         .load_pending(game)?
         .ok_or_else(|| Error::NoPendingChoice(game.into()))?;
+    check(&choice, game, answer)?;
+    choice.answer = Some(answer);
+    store.save_pending(&choice)?;
+    Ok(choice)
+}
+
+/// The refusals of `answer`: a choice that names another game, or an answer that does not fit.
+pub(crate) fn check(choice: &PendingChoice, game: &str, answer: Answer) -> Result<()> {
     if choice.game != game {
         return Err(Error::StateInvalid(format!(
             "the pending file for '{game}' names game '{}'",
@@ -164,9 +174,7 @@ pub fn answer(store: &LocalStore, game: &str, answer: Answer) -> Result<PendingC
             answer.key()
         )));
     }
-    choice.answer = Some(answer);
-    store.save_pending(&choice)?;
-    Ok(choice)
+    Ok(())
 }
 
 /// Wait for an answer to the game's pending choice: read it every `POLL_SECS` (through

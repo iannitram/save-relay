@@ -956,6 +956,30 @@ fn ctrl_c_stops_after_a_durable_chunk_with_exit_7_and_a_later_run_continues() {
     assert!(text.contains("Run the same command again"), "{text}");
 }
 
+/// #864: with the game folder of an unfinished update missing, cleanup removes nothing and says so.
+#[test]
+fn cleanup_says_when_an_unfinished_update_still_needs_its_staging() {
+    let _turn = serial();
+    let (big, small) = two_files();
+    let m = Machine::signed_in(&[("a-big.bin", &big), ("b-small.bin", &small)]);
+    let (code, e) = m.json(&m.with("download", ""));
+    assert_eq!(code, 0, "{e}");
+    let state = m.dir("state");
+    let mut to: serde_json::Value =
+        serde_json::from_slice(&fs::read(state.join("installed.json")).unwrap()).unwrap();
+    to["manifest_sha256"] = "another".into();
+    let journal = serde_json::json!({
+        "version": 1, "app_id": to["app_id"], "from": "", "to": to, "steps": [],
+    });
+    fs::write(state.join("update.json"), journal.to_string()).unwrap();
+    fs::remove_dir_all(m.dir("game")).unwrap();
+
+    let (code, e) = m.json(&format!("game-files cleanup --state {}", state.display()));
+    assert_eq!(code, 0, "{e}");
+    assert_eq!(e["data"]["cleaned"], false);
+    assert!(state.join("update.json").exists() && state.join("session.json").exists());
+}
+
 #[test]
 fn cleanup_removes_staging_and_keeps_the_installed_files() {
     let _turn = serial();

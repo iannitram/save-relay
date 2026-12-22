@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// One save file. `path` is relative to the saves folder, with `/` between segments on every OS.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,7 +196,7 @@ fn hex(digest: impl AsRef<[u8]>) -> String {
 /// Walk `dir` and return the files `glob::selected(include, exclude, path)` keeps, sorted by
 /// path. A file with a reserved name (`card::is_reserved`: the sidecar, a part file) is never
 /// kept, before the include and exclude patterns are tried. A missing `dir` is an empty set, not an error. Symbolic links are skipped, never
-/// followed. Folders are not entries. Read errors are `Error::Io` naming the file; a `dir` that
+/// followed. Folders are not entries. A modification time before 1970 is listed as 0. Read errors are `Error::Io` naming the file; a `dir` that
 /// is a file is `Error::Io("<dir>: not a folder")`. A pattern with a `..` segment is
 /// `Error::ManifestInvalid`, and no file is read.
 pub fn scan(dir: &Path, include: &[String], exclude: &[String]) -> Result<SaveSet> {
@@ -250,7 +250,7 @@ pub fn scan_with_skipped_links(
 /// case-insensitive, and Windows and macOS fold case too, so a push of such a set would upload
 /// one remote path twice: one file could be lost. Named before anything is uploaded, so the
 /// server and `state.json` stay as they were.
-fn refuse_case_twins(files: &[FileEntry]) -> Result<()> {
+pub(crate) fn refuse_case_twins(files: &[FileEntry]) -> Result<()> {
     let mut seen: BTreeMap<String, &str> = BTreeMap::new();
     for file in files {
         let folded = file.path.to_lowercase();
@@ -294,24 +294,31 @@ fn scan_directory(
             {
                 continue;
             }
-            let sha256 = hash_file(&path)
-                .map_err(|error| Error::Io(format!("{}: {error}", path.display())))?;
-            let modified = metadata
-                .modified()
-                .map_err(|error| Error::Io(format!("{}: {error}", path.display())))?;
-            let mtime = modified
-                .duration_since(UNIX_EPOCH)
-                .map_err(|error| Error::Io(format!("{}: {error}", path.display())))?
-                .as_secs();
-            files.push(FileEntry {
-                path: relative,
-                size: metadata.len(),
-                mtime,
-                sha256,
-            });
+            files.push(entry_of(&path, relative, &metadata)?);
         }
     }
     Ok(())
+}
+
+/// The entry for the save file at `path`, listed as `relative`; `metadata` is its own.
+pub(crate) fn entry_of(
+    path: &Path,
+    relative: String,
+    metadata: &fs::Metadata,
+) -> Result<FileEntry> {
+    let io = |error: std::io::Error| Error::Io(format!("{}: {error}", path.display()));
+    Ok(FileEntry {
+        path: relative,
+        size: metadata.len(),
+        mtime: epoch_seconds(metadata.modified().map_err(io)?),
+        sha256: hash_file(path).map_err(io)?,
+    })
+}
+
+/// A file's modification time as `FileEntry::mtime`: a time before 1970 counts as 0.
+pub(crate) fn epoch_seconds(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
 }
 
 fn path_string(path: &Path) -> String {

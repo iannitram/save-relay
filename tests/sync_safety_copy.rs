@@ -106,6 +106,7 @@ impl Fixture {
                 revision: revision - 1,
                 time: stamp::rfc3339(NOW - 900),
                 saves_folder: None,
+                entry: None,
                 files: set.files,
             })
             .unwrap();
@@ -257,6 +258,7 @@ fn a_pull_that_replaces_nothing_names_no_copy() {
             revision: 1,
             time: stamp::rfc3339(NOW - 900),
             saves_folder: None,
+            entry: None,
             files: Vec::new(),
         })
         .unwrap();
@@ -444,6 +446,7 @@ fn a_file_the_game_creates_at_a_download_target_stops_the_pull() {
             revision: 1,
             time: stamp::rfc3339(NOW - 900),
             saves_folder: None,
+            entry: None,
             files: local.files,
         })
         .unwrap();
@@ -661,6 +664,7 @@ fn a_symlinked_parent_appearing_after_scan_refuses_pull_without_copying_outside(
             revision: 1,
             time: stamp::rfc3339(NOW - 900),
             saves_folder: None,
+            entry: None,
             files: local.files,
         })
         .unwrap();

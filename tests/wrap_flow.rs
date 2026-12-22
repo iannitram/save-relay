@@ -346,7 +346,7 @@ fn a_conflict_answered_keep_local_resolves_with_it() {
 }
 
 #[test]
-fn a_conflict_with_no_answer_plays_the_local_saves_and_resolves_nothing() {
+fn a_conflict_with_no_answer_plays_the_local_saves_and_stays_pending() {
     let _serial = serial();
     let fx = Fixture::new("no-answer");
     let fake = Fake::new(vec![Ok(conflict())], vec![Ok(report(Action::Noop, ""))]);
@@ -363,7 +363,71 @@ fn a_conflict_with_no_answer_plays_the_local_saves_and_resolves_nothing() {
         clock() - T0 >= ANSWER_WAIT_SECS,
         "the wait ran its full length"
     );
+    // #852: a push with nothing to do settled nothing, so the choice waits for a late answer.
+    let choice = fx.store.load_pending(GAME).unwrap().expect("still pending");
+    assert_eq!(choice.kind, ChoiceKind::Conflict);
+    assert_eq!(choice.answer, None);
+    assert!(!fx.store.is_waiting(GAME).unwrap());
+}
+
+/// #852: an answer whose pull failed settled nothing either. The exit push with nothing to do
+/// leaves the choice, open for another answer.
+#[test]
+fn a_conflict_whose_answer_could_not_be_applied_is_still_pending_after_a_quiet_exit() {
+    let _serial = serial();
+    let fx = Fixture::new("answer-failed");
+    let fake = Fake::new(
+        vec![Ok(conflict()), Err(Error::Io("the pull broke".into()))],
+        vec![Ok(report(Action::Noop, ""))],
+    );
+    let sleep = answer_then_tick(&fx.store, Answer::KeepServer);
+    let code = wrap::run(&fake, &fx.store, &child("child_exits_7"), clock, &sleep);
+    assert_eq!(code, 7);
+    assert_eq!(
+        fake.calls(),
+        ["pull none false", "pull keep-server false", "push none"]
+    );
+    let choice = fx.store.load_pending(GAME).unwrap().expect("still pending");
+    assert_eq!(choice.kind, ChoiceKind::Conflict);
+    assert_eq!(choice.answer, None);
+}
+
+/// A hold is only asked before Play: with no answer it is gone once the game has started.
+#[test]
+fn a_held_game_with_no_answer_leaves_no_choice_after_a_quiet_exit() {
+    let _serial = serial();
+    let fx = Fixture::new("held-no-answer");
+    let fake = Fake::new(vec![Ok(held())], vec![Ok(report(Action::Noop, ""))]);
+    let code = wrap::run(
+        &fake,
+        &fx.store,
+        &child("child_exits_7"),
+        clock,
+        &|secs: u64| tick(secs),
+    );
+    assert_eq!(code, 7);
+    assert_eq!(fake.calls(), ["pull none false", "push none"]);
     assert_eq!(fx.store.load_pending(GAME).unwrap(), None);
+}
+
+/// #858: a push that cannot reach the server settles nothing, so a waiting conflict stays.
+#[test]
+fn a_conflict_is_still_pending_after_an_offline_exit() {
+    let _serial = serial();
+    let fx = Fixture::new("offline-exit");
+    let fake = Fake::new(
+        vec![
+            Ok(conflict()),
+            Ok(report(Action::Offline, "Playing offline")),
+        ],
+        vec![Ok(report(Action::Deferred, "kept here"))],
+    );
+    let sleep = answer_then_tick(&fx.store, Answer::KeepServer);
+    let code = wrap::run(&fake, &fx.store, &child("child_exits_7"), clock, &sleep);
+    assert_eq!(code, 7);
+    let choice = fx.store.load_pending(GAME).unwrap().expect("still pending");
+    assert_eq!(choice.kind, ChoiceKind::Conflict);
+    assert_eq!(choice.answer, None);
 }
 
 #[test]

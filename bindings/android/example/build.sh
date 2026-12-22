@@ -62,7 +62,8 @@ step "kotlinc the harness against classes.jar and android.jar"
   -classpath "$android_jar:$classes_jar" \
   -d "$scratch/harness.jar" \
   "$here/src/org/saverelay/example/CheckActivity.kt" \
-  "$here/src/org/saverelay/example/CleartextTestHost.kt"
+  "$here/src/org/saverelay/example/CleartextTestHost.kt" \
+  "$here/src/org/saverelay/example/SignInReturn.kt"
 
 step "d8 harness.jar and classes.jar to classes.dex"
 mkdir -p "$scratch/dex"

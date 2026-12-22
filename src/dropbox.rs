@@ -23,10 +23,10 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
 
-#[cfg(feature = "http")]
+#[cfg(feature = "public-links")]
 mod public;
 mod upload;
-#[cfg(feature = "http")]
+#[cfg(feature = "public-links")]
 pub use public::LinkSource;
 pub use upload::{
     content_hash, ContentHasher, ReadSeek, UploadCursor, Uploaded, HASH_BLOCK, UPLOAD_CHUNK,

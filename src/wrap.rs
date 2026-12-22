@@ -9,6 +9,8 @@
 //! choice (`pending`), answered from the panel or with `save-relay answer`; with no answer
 //! within `pending::ANSWER_WAIT_SECS` the game starts on the local saves and nothing on the
 //! server is overwritten. wrap never guesses. Its own notes go to standard error, one line each.
+//! `cli` holds `lock::wrap_running` around the whole run, so a late `answer` leaves a running
+//! game's saves alone.
 //!
 //! The game id is `--game`, else `steam::game_id` of the app id Steam passed
 //! (`steam::app_id_from_env`); the saves folder is `--manifest` or a manifest remembered for
@@ -44,7 +46,8 @@ pub fn game_id(explicit: Option<&str>, var: &dyn Fn(&str) -> Option<String>) -> 
 /// `cli::run` passes one built over `sync::pull` / `sync::push` for one game.
 pub trait Engine {
     fn game(&self) -> &str;
-    /// `sync::pull` with `resolve` and `anyway`.
+    /// `sync::pull` with `resolve` and `anyway`. `resolve` is only given as the player's answer
+    /// to the choice `wrap` asked, and holds even when the server changed since (#852).
     fn pull(&self, resolve: Option<Resolve>, anyway: bool) -> Result<SyncReport>;
     /// `sync::push` with `resolve`.
     fn push(&self, resolve: Option<Resolve>) -> Result<SyncReport>;
@@ -460,8 +463,8 @@ fn termination_code(signal: i32) -> i32 {
 /// The whole wrap: `pull`; on a choice, write it (`store.save_pending`) and
 /// `pending::wait_for_answer`, then act on the answer or, with none, play the local saves;
 /// `play` (a termination signal ends the wait and is forwarded to the game, F80); `push` (a
-/// choice there is written and left pending, not waited for); remove a pending choice that was
-/// settled. Errors from the engine are notes on standard error, never
+/// choice there is written and left pending, not waited for; so is an unanswered conflict the
+/// push did not settle); remove a pending choice that was settled. Errors from the engine are notes on standard error, never
 /// the exit code. Returns the child's exit code (`run_child`), or 1 when it could not start.
 pub fn run(
     engine: &dyn Engine,
@@ -522,6 +525,10 @@ fn before_play(
     };
     let Some(choice) = choice_for(game, &report, now()) else {
         report_note(&report);
+        // In step with the server: an older choice is settled. Offline settles nothing.
+        if report.sync.action != Action::Offline {
+            clear_pending(store, game);
+        }
         return;
     };
     // Say this wrap is waiting before the choice is there to answer. An answer that finds the
@@ -557,7 +564,11 @@ fn before_play(
             note(format!(
                 "no answer in {ANSWER_WAIT_SECS} s; starting on this machine's saves"
             ));
-            clear_pending(store, game);
+            // A conflict nobody answered is still one: it stays for a late `answer`, which
+            // applies nothing while this wrap runs the game. A hold is only asked before Play.
+            if choice.kind == ChoiceKind::Held {
+                clear_pending(store, game);
+            }
         }
         Err(error) => {
             note(format!("{error}; starting on this machine's saves"));
@@ -694,20 +705,39 @@ fn clear_answer(store: &LocalStore, game: &str) {
     }
 }
 
-/// After the game quits: `push`. A choice it finds is written and left pending.
+/// After the game quits: `push`. A choice it finds is written and left pending. So is a
+/// conflict from before Play that a push with nothing to do did not settle: when only the
+/// server's saves differ, `plan::decide` asks at launch and answers `Noop` at exit (#852).
 fn after_play(engine: &dyn Engine, store: &LocalStore, game: &str, now: u64) {
     match engine.push(None) {
         Ok(report) => {
             report_note(&report);
+            if report.sync.action == Action::Noop {
+                if let Ok(Some(choice)) = store.load_pending(game) {
+                    if choice.kind == ChoiceKind::Conflict {
+                        clear_answer(store, game);
+                        note(choice_line(game, &choice));
+                        return;
+                    }
+                }
+            }
             settle(store, game, &report, now);
         }
         Err(error) => note(error),
     }
 }
 
-/// A report that is not a choice clears any pending choice for `game` (it is settled); a
-/// report that is one is written, left pending, and named on standard error.
+/// A report that is not a choice clears any pending choice for `game` (it is settled; an
+/// offline one settles no conflict); a report that is one is written, left pending, and named
+/// on standard error.
 fn settle(store: &LocalStore, game: &str, report: &SyncReport, now: u64) {
+    // An unreachable server settles nothing: a conflict that was waiting still is.
+    if matches!(report.sync.action, Action::Offline | Action::Deferred)
+        && matches!(store.load_pending(game), Ok(Some(choice)) if choice.kind == ChoiceKind::Conflict)
+    {
+        clear_answer(store, game);
+        return;
+    }
     match choice_for(game, report, now) {
         Some(choice) => match store.save_pending(&choice) {
             Ok(()) => note(choice_line(game, &choice)),
