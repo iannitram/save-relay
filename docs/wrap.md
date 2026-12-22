@@ -63,9 +63,9 @@ When the server has saves this machine does not, or another machine still has th
 - two versions: `keep-server` uses the server's saves, `keep-local` keeps this machine's saves.
 - open elsewhere: `wait` waits for the other machine, `play-anyway` starts now (you can lose the other machine's newest saves).
 
-With no answer in 120 seconds the game starts on this machine's saves, and nothing on the server is overwritten. `answer` with no pending choice exits 2.
+With no answer in 120 seconds the game starts on this machine's saves, and nothing on the server is overwritten. A conflict nobody answered stays pending; a held choice does not, because it is only asked before the game starts. `answer` with no pending choice exits 2.
 
-A choice still pending after the wait (the exit push asks this way) is applied by `answer` itself, at once. Such a late answer starts no game, so it writes no open-elsewhere mark, and it clears the one the ended game left. While `wrap` still runs the game, `answer` applies nothing and exits 1 (`busy`), so the running game's saves are not replaced; answer after the game quits. If the server cannot be reached, `answer` exits 5 (`server_unreachable`) and the choice stays pending.
+A choice still pending after the wait (an unanswered conflict, or one the exit push found) is applied by `answer` itself, at once. Such a late answer starts no game, so it writes no open-elsewhere mark, and it clears the one the ended game left. While `wrap` still runs the game, `answer` applies nothing and exits 1 (`busy`), so the running game's saves are not replaced; answer after the game quits. If the server cannot be reached, `answer` exits 5 (`server_unreachable`) and the choice stays pending.
 
 ```text
 save-relay answer steam-1234560 keep-server

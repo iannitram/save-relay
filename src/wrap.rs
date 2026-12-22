@@ -462,8 +462,8 @@ fn termination_code(signal: i32) -> i32 {
 /// The whole wrap: `pull`; on a choice, write it (`store.save_pending`) and
 /// `pending::wait_for_answer`, then act on the answer or, with none, play the local saves;
 /// `play` (a termination signal ends the wait and is forwarded to the game, F80); `push` (a
-/// choice there is written and left pending, not waited for); remove a pending choice that was
-/// settled. Errors from the engine are notes on standard error, never
+/// choice there is written and left pending, not waited for; so is an unanswered conflict the
+/// push did not settle); remove a pending choice that was settled. Errors from the engine are notes on standard error, never
 /// the exit code. Returns the child's exit code (`run_child`), or 1 when it could not start.
 pub fn run(
     engine: &dyn Engine,
@@ -563,7 +563,11 @@ fn before_play(
             note(format!(
                 "no answer in {ANSWER_WAIT_SECS} s; starting on this machine's saves"
             ));
-            clear_pending(store, game);
+            // A conflict nobody answered is still one: it stays for a late `answer`, which
+            // applies nothing while this wrap runs the game. A hold is only asked before Play.
+            if choice.kind == ChoiceKind::Held {
+                clear_pending(store, game);
+            }
         }
         Err(error) => {
             note(format!("{error}; starting on this machine's saves"));
@@ -700,11 +704,22 @@ fn clear_answer(store: &LocalStore, game: &str) {
     }
 }
 
-/// After the game quits: `push`. A choice it finds is written and left pending.
+/// After the game quits: `push`. A choice it finds is written and left pending. So is a
+/// conflict from before Play that a push with nothing to do did not settle: when only the
+/// server's saves differ, `plan::decide` asks at launch and answers `Noop` at exit (#852).
 fn after_play(engine: &dyn Engine, store: &LocalStore, game: &str, now: u64) {
     match engine.push(None) {
         Ok(report) => {
             report_note(&report);
+            if report.sync.action == Action::Noop {
+                if let Ok(Some(choice)) = store.load_pending(game) {
+                    if choice.kind == ChoiceKind::Conflict {
+                        clear_answer(store, game);
+                        note(choice_line(game, &choice));
+                        return;
+                    }
+                }
+            }
             settle(store, game, &report, now);
         }
         Err(error) => note(error),

@@ -3,7 +3,8 @@
 //! `<data>/save-relay/pending/<game>.json` (`local::LocalStore::save_pending`); `wrap` then
 //! waits up to `ANSWER_WAIT_SECS` for `save-relay answer <game> <answer>`, which the panel
 //! calls. With no answer the game starts on the local saves and nothing on the server is
-//! overwritten; the push at exit meets the same conflict and leaves it pending again. Never
+//! overwritten. An unanswered conflict stays pending while the game runs (a hold does not); the
+//! push at exit writes it again, or leaves it when it finds nothing to push (#852). Never
 //! guessed. `status` and the panel show what is pending. A later `answer` applies the choice
 //! itself, unless a `wrap` still runs the game (`lock::wrap_running`).
 
