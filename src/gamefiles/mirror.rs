@@ -13,7 +13,7 @@ use crate::gamefiles::{GameSource, RangeAnswer};
 
 /// A service's own answer the mirror treats as "ask the other cloud": a cloud that does not
 /// answer, does not have the file, refuses the request, is busy or needs a new sign-in.
-/// `AuthFailed` and `ReauthNeeded` are fall-back triggers, so a revoked or private share (403)
+/// `AuthFailed` and `ReauthNeeded` are fall-back triggers, so a share that answers 401 or 403
 /// answers the second source, not an error; if both fail the second source's error is returned.
 /// A hash or size mismatch is the engine's, not this module's, so it is passed through.
 fn fall_back(error: &Error) -> bool {
@@ -56,7 +56,7 @@ fn restamp(answer: RangeAnswer) -> RangeAnswer {
 
 /// A `GameSource` over two others: the primary is asked first and the secondary only for the
 /// answers `fall_back` names. `AuthFailed` and `ReauthNeeded` are fall-back triggers, so a
-/// revoked or private share (403) answers the second source, not an error; if both fail the
+/// share that answers 401 or 403 answers the second source, not an error; if both fail the
 /// second source's error is returned. `fetch_matching` does not forward the expected tag, so
 /// `If-Match` is lost through a mirror and the engine's final size and SHA-256 check is the
 /// guard. `service()` is `"mirror"`, so a saved session of one cloud never resumes as the other's,
@@ -100,8 +100,8 @@ impl GameSource for MirrorSource<'_> {
 
 /// The two sources Hangar uses (the Dropbox shared link and the Nextcloud/Drive source) owned
 /// together, so one `Box<dyn GameSource>` can be handed back while `MirrorSource` borrows both
-/// for each request. `AuthFailed` and `ReauthNeeded` are fall-back triggers, so a revoked or
-/// private share (403) answers the second source, not an error; if both fail the second source's
+/// for each request. `AuthFailed` and `ReauthNeeded` are fall-back triggers, so a share that
+/// answers 401 or 403 answers the second source, not an error; if both fail the second source's
 /// error is returned. `fetch_matching` does not forward the expected tag, so `If-Match` is lost
 /// through a mirror and the engine's final size and SHA-256 check is the guard. `content_host`
 /// stays `None`: a block on one cloud's content host cannot be told from the other's being
