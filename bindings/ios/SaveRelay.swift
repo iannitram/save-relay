@@ -787,7 +787,8 @@ public final class SaveRelay {
     /// at `downloadedFile` (an absolute path outside the game, state and saves folders). On ok
     /// the library owns the file and it is gone from that path; on an error it is still there,
     /// unless it had already reached the game folder or an update that had begun its commit.
-    /// Blocks while it hashes: never call it on the main thread.
+    /// While `data.ready` is false, `data.missing` names the first manifest file still to hand
+    /// over. Blocks while it hashes: never call it on the main thread.
     public func gameFilesPublishExternal(
         appId: String?, destDir: String?, stateDir: String?, manifestJson: String?,
         path: String?, downloadedFile: String?

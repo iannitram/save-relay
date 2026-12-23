@@ -578,21 +578,25 @@ char *save_relay_game_files_installed_with_verify(const char *app_id, const char
  * into the install (command "game-files-publish-external"; since version 6). `manifest_json` is
  * the app's manifest, the same text for every file of one install; `path` names one of its
  * entries; `downloaded_file` is the absolute path of the whole file, outside dest_dir,
- * state_dir and every saves folder. data: {path, state, files_done, files_total, ready}, with
- * state "published" (in dest_dir) or "staged" (verified and kept in state_dir).
+ * state_dir and every saves folder. data: {path, state, files_done, files_total, ready,
+ * missing}, with state "published" (in dest_dir) or "staged" (verified and kept in state_dir).
+ * `missing` is there while ready is false: the first manifest path still to hand over.
  *
  * A first install publishes each file as it comes. Over an earlier install a file is only
  * staged, because an update commits as one change: the call that brings the last file commits
- * it and writes the install record. `ready` is true then. A file already in place or staged
- * answers ok and the install is not touched. A player's file is never overwritten
- * ("destination_conflict"). save_relay_game_files_download for the same folders drops what
+ * it and writes the install record. `ready` is true then. If that call finds another staged
+ * file damaged, it commits nothing, drops that file, keeps the one you passed ("staged") and
+ * answers ok with ready false and the damaged file's path in `missing`: hand that one over
+ * again. A file already in place or staged answers ok and the install is not touched; ready is
+ * false when an installed file has gone missing or has another size. A player's file is never
+ * overwritten ("destination_conflict"). save_relay_game_files_download for the same folders drops what
  * these calls staged.
  *
  * OWNERSHIP. Before the call the file is the app's. On ok the library owns it and it is gone
  * from its old path (moved, or copied and removed across volumes). On an error it is still at
  * that path and the app owns it, unless it had already reached dest_dir or an update that had
- * begun its commit; then nothing is there, and the same call again works without it. A file
- * with the wrong size or SHA-256 is "integrity_failed" and is never moved. A link, or a file
+ * begun its commit; then nothing is there, and the same call again works without it. A passed
+ * file with the wrong size or SHA-256 is "integrity_failed" and is never moved. A link, or a file
  * with a second name, is refused.
  *
  * THREADING. Blocks while it hashes and, on the last file, publishes: never call it on a UI

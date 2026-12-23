@@ -397,7 +397,8 @@ class SaveRelay(
      * [manifestJson], with its bytes at [downloadedFile] (an absolute path outside the game,
      * state and saves folders). On ok the library owns the file and it is gone from that path;
      * on an error it is still there, unless it had already reached the game folder or an update
-     * that had begun its commit. Blocks while it hashes: call it off the main thread.
+     * that had begun its commit. While `data.ready` is false, `data.missing` names the first
+     * manifest file still to hand over. Blocks while it hashes: call it off the main thread.
      */
     fun gameFilesPublishExternal(
         appId: String?,

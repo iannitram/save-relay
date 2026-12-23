@@ -2982,7 +2982,8 @@ fn download_game_files(
 /// `manifest_json`, with its bytes at `downloaded_file` (an absolute path outside `dest_dir`,
 /// `state_dir` and every saves folder). Returns the envelope `game-files-publish-external` whose
 /// `data` is `path`, `state` (`published`: in `dest_dir`; `staged`: verified and kept for the
-/// call that brings the last file), `files_done`, `files_total` and `ready`.
+/// call that brings the last file), `files_done`, `files_total`, `ready` and, while not ready,
+/// `missing` (the first manifest path still to hand over, a staged file found damaged included).
 ///
 /// On ok the library owns the file and it is gone from its old path. On an error it is still at
 /// that path, unless it had already reached the game folder or an update that had begun its

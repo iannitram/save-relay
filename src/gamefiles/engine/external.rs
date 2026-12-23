@@ -364,6 +364,9 @@ pub struct FileOutcome {
     pub files_total: u64,
     /// The whole manifest is installed and recorded.
     pub ready: bool,
+    /// While not ready: the first manifest file the caller still has to hand over.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missing: Option<String>,
 }
 
 /// Verify one file the caller fetched itself (`downloaded`, the entry `path` of `manifest`) and
@@ -371,7 +374,9 @@ pub struct FileOutcome {
 ///
 /// A first install puts each file into the game folder as it arrives. Over an earlier install
 /// a file is only staged, because an update commits as one journal. The call that completes the
-/// set runs `External::publish` once, which writes `installed.json` and `ready`.
+/// set runs the engine's normal publication (the run `External::publish` ends with) once, which
+/// writes `installed.json` and `ready`. When that run finds another staged file damaged, the
+/// damaged part is dropped, this file stays, and the answer names the other one in `missing`.
 ///
 /// `downloaded` is moved (copied across volumes) and is gone when the call answers. When the
 /// library already holds the entry, nothing in the install is touched and a `downloaded` that
@@ -406,12 +411,12 @@ pub fn publish_file(
     view.refuse_other(entry)?;
     let in_dest = view.in_dest(entry);
     let mut moved = false;
-    if !in_dest && !view.staged(entry) {
+    if !in_dest && !view.staged_whole(entry) {
         match &mut candidate {
             Some(candidate) => moved = ext.take(entry, candidate)?,
             // A call that was killed after the move, before the checkpoint.
             // Only a whole part: `verify` would remove a download's resumable one.
-            None if ext.whole(entry) => ext.verify(entry)?,
+            None if ext.whole(entry) => ext.settle(entry)?,
             None => {
                 return Err(Error::Io(format!(
                     "there is no file at {}",
@@ -425,12 +430,24 @@ pub fn publish_file(
             ext.publish_entry(entry)?;
         }
         let view = View::read(manifest, dest, state_dir)?;
-        let complete = view.files_done()? == manifest.files.len() as u64;
-        if complete {
-            ext.with_run(|run| run.go(manifest.clone()))?;
+        if view.progress()?.1.is_some() {
+            return view.outcome(entry, false);
         }
+        let ran = ext.with_run(|run| run.go(manifest.clone()));
         let view = View::read(manifest, dest, state_dir)?;
-        view.outcome(entry, complete)
+        match ran {
+            Ok(_) => view.outcome(entry, true),
+            // The run dropped another file's damaged part before any commit: this file is
+            // good and kept, and the caller hands the other one over again.
+            Err(Error::IntegrityFailed(_))
+                if matches!(ext.dirs.state.stat(update::JOURNAL), Ok(None))
+                    && (view.in_dest(entry) || view.staged(entry))
+                    && view.progress()?.1.is_some() =>
+            {
+                view.outcome(entry, false)
+            }
+            Err(error) => Err(error),
+        }
     })();
     match outcome {
         Ok(outcome) => {
@@ -474,13 +491,13 @@ fn held_already(
     let view = View::read(manifest, dest, state_dir)?;
     view.refuse_other(entry)?;
     let in_dest = view.in_dest(entry);
-    if !in_dest && !view.staged(entry) {
+    if !in_dest && !view.staged_whole(entry) {
         return Ok(None);
     }
-    if in_dest && view.ready() {
+    if in_dest && view.ready()? {
         return view.outcome(entry, true).map(Some);
     }
-    if view.files_done()? == manifest.files.len() as u64 {
+    if view.progress()?.1.is_none() {
         return Ok(None);
     }
     view.outcome(entry, false).map(Some)
@@ -536,17 +553,37 @@ impl<'a> View<'a> {
         self.record.is_none() && self.earlier.is_none()
     }
 
-    /// Recorded as this manifest, and marked ready.
-    fn ready(&self) -> bool {
+    /// Recorded as this manifest, marked ready, and every file is still there at its size, as
+    /// `installed` checks it.
+    fn ready(&self) -> Result<bool> {
         let digest = &self.manifest.digest;
-        self.record
-            .as_ref()
-            .is_some_and(|r| r.manifest_sha256 == *digest)
-            && self
-                .state
+        let marked =
+            self.record
                 .as_ref()
-                .and_then(read_session)
-                .is_some_and(|s| s.ready && s.manifest_sha256 == *digest && s.dest == self.dest_id)
+                .is_some_and(|r| r.manifest_sha256 == *digest)
+                && self.state.as_ref().and_then(read_session).is_some_and(|s| {
+                    s.ready && s.manifest_sha256 == *digest && s.dest == self.dest_id
+                });
+        if !marked {
+            return Ok(false);
+        }
+        for entry in &self.manifest.files {
+            if !self.sized_in_dest(entry)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The game folder has a file of `entry`'s size at its path.
+    fn sized_in_dest(&self, entry: &Entry) -> Result<bool> {
+        let Some(dest) = &self.dest else {
+            return Ok(false);
+        };
+        Ok(matches!(
+            probe(dest, &entry.path)?,
+            Found::Entry(meta) if meta.kind == Kind::File && meta.len == entry.size
+        ))
     }
 
     /// The game folder holds exactly `entry`'s bytes.
@@ -570,36 +607,43 @@ impl<'a> View<'a> {
                 .is_some_and(|m| m.kind == Kind::File && m.nlink == 1 && m.len == entry.size)
     }
 
-    /// The manifest files a publication can do without a byte from the caller. A file in the
+    /// `staged`, and the part still hashes right: damage after the checkpoint does not count.
+    fn staged_whole(&self, entry: &Entry) -> bool {
+        self.staged(entry)
+            && self.parts.as_ref().is_some_and(|parts| {
+                sha256_named(parts, &part_name(&entry.path))
+                    .is_ok_and(|(_, hash)| hash == entry.sha256)
+            })
+    }
+
+    /// How many manifest files a publication can do without a byte from the caller, and the
+    /// first one it cannot (`None` when the set is complete). A file in the
     /// game folder counts by its size; it is hashed only when the record says it was another
     /// version, and the publication hashes them all. An empty file needs no bytes.
-    fn files_done(&self) -> Result<u64> {
+    fn progress(&self) -> Result<(u64, Option<String>)> {
         let recorded = self
             .earlier
             .as_ref()
             .map(|r| r.lookup(self.case_insensitive));
-        let mut done = 0;
+        let (mut done, mut missing) = (0, None);
         for entry in &self.manifest.files {
             let mut there = entry.size == 0 || self.staged(entry);
             if !there {
-                if let Some(dest) = &self.dest {
-                    there = matches!(
-                        probe(dest, &entry.path)?,
-                        Found::Entry(meta) if meta.kind == Kind::File && meta.len == entry.size
-                    );
-                    if there {
-                        if let Some(lookup) = &recorded {
-                            let changed = lookup
-                                .get(Some(dest), &entry.path)?
-                                .is_some_and(|old| old.sig != Sig::of(entry));
-                            there = !changed || self.in_dest(entry);
-                        }
-                    }
+                there = self.sized_in_dest(entry)?;
+                if let (true, Some(lookup)) = (there, &recorded) {
+                    let changed = lookup
+                        .get(self.dest.as_ref(), &entry.path)?
+                        .is_some_and(|old| old.sig != Sig::of(entry));
+                    there = !changed || self.in_dest(entry);
                 }
             }
-            done += u64::from(there);
+            if there {
+                done += 1;
+            } else if missing.is_none() {
+                missing = Some(entry.path.clone());
+            }
         }
-        Ok(done)
+        Ok((done, missing))
     }
 
     /// Refuse, before the caller's file is touched, a file in the way that neither this
@@ -629,6 +673,11 @@ impl<'a> View<'a> {
 
     fn outcome(&self, entry: &Entry, ready: bool) -> Result<FileOutcome> {
         let total = self.manifest.files.len() as u64;
+        let (files_done, missing) = if ready {
+            (total, None)
+        } else {
+            self.progress()?
+        };
         Ok(FileOutcome {
             path: entry.path.clone(),
             state: if self.in_dest(entry) {
@@ -636,9 +685,10 @@ impl<'a> View<'a> {
             } else {
                 FileState::Staged
             },
-            files_done: if ready { total } else { self.files_done()? },
+            files_done,
             files_total: total,
             ready,
+            missing,
         })
     }
 }
@@ -736,6 +786,8 @@ fn consume(candidate: Option<Candidate>) -> Result<()> {
         return Ok(());
     };
     candidate.file = None;
+    // Windows may refuse to remove a file with the read-only attribute.
+    let _ = candidate.folder.set_read_only(&candidate.leaf, false);
     candidate
         .folder
         .remove(&candidate.leaf)
@@ -777,16 +829,7 @@ impl External {
             Err(e) => return Err(io_in("cannot take", &candidate.leaf, e)),
         };
         drop(file);
-        // `verify` removes a wrong part, so a file that changed goes back before it is asked.
-        let verified = if self.whole(entry) {
-            self.verify(entry)
-        } else {
-            Err(Error::IntegrityFailed(format!(
-                "the downloaded file for {} changed while it was checked; it is left as it is",
-                entry.path
-            )))
-        };
-        match verified {
+        match self.settle(entry) {
             Ok(()) => Ok(moved),
             Err(error) => {
                 if moved {
@@ -797,6 +840,26 @@ impl External {
                 Err(error)
             }
         }
+    }
+
+    /// Make the caller's file at `entry`'s part name a part like the engine's own: writable by
+    /// its owner, since a publication opens it read-write, with its bytes on disk before the
+    /// checkpoint says so, and verified. A failure leaves the part there.
+    fn settle(&self, entry: &Entry) -> Result<()> {
+        let (parts, name) = (&self.dirs.parts, part_name(&entry.path));
+        parts
+            .set_read_only(&name, false)
+            .and_then(|_| parts.open_rw(&name, false))
+            .and_then(|file| file.sync_all())
+            .map_err(|e| io_in("cannot write", &name, e))?;
+        // `verify` removes a wrong part, so a file that changed is told apart before it.
+        if !self.whole(entry) {
+            return Err(Error::IntegrityFailed(format!(
+                "the downloaded file for {} changed while it was checked; it is left as it is",
+                entry.path
+            )));
+        }
+        self.verify(entry)
     }
 
     /// Whether `entry`'s part is a plain file holding exactly its bytes.

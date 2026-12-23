@@ -1544,6 +1544,26 @@ fn modified(path: &std::path::Path) -> std::time::SystemTime {
     std::fs::metadata(path).unwrap().modified().unwrap()
 }
 
+/// Give `path` an old modification time, so that any rewrite of it shows.
+fn backdate(path: &std::path::Path) -> std::time::SystemTime {
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.set_modified(old).unwrap();
+    drop(file);
+    modified(path)
+}
+
+/// The one part file in the state folder.
+fn only_part(rig: &Rig) -> std::path::PathBuf {
+    let mut parts: Vec<_> = std::fs::read_dir(rig.root.join("state").join("parts"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|e| e == "part"))
+        .collect();
+    assert_eq!(parts.len(), 1, "{parts:?}");
+    parts.remove(0)
+}
+
 fn installed_ready(rig: &Rig) -> bool {
     let (dest, state) = rig.folders("ios-two");
     installed_envelope(&c("ios-two"), &dest, &state)["data"]["ready"] == true
@@ -1572,39 +1592,59 @@ fn external_files_are_published_one_by_one_until_the_install_is_ready() {
         first["data"],
         serde_json::json!({
             "path": "big.bin", "state": "published",
-            "files_done": 2, "files_total": 3, "ready": false
+            "files_done": 2, "files_total": 3, "ready": false, "missing": "sub/small.bin"
         })
     );
     assert!(!big.exists(), "the library owns it");
     assert_eq!(std::fs::read(game.join("big.bin")).unwrap(), rig.big);
     assert!(!installed_ready(&rig));
 
-    // Again, with the file gone: ok, and the published file is not touched.
-    let stamp = modified(&game.join("big.bin"));
+    // Again, with the file gone: ok, and neither the published file nor the state is touched.
+    let session = rig.root.join("state").join("session.json");
+    let record = rig.root.join("state").join("installed.json");
+    let stamp = backdate(&game.join("big.bin"));
+    let session_stamp = backdate(&session);
     let again = publish_external(&rig, &manifest, "big.bin", &big);
     assert_eq!(again["data"]["state"], "published", "{again}");
     assert_eq!(again["data"]["ready"], false);
     assert_eq!(modified(&game.join("big.bin")), stamp);
+    assert_eq!(modified(&session), session_stamp);
+    assert!(!record.exists());
 
     let small = downloaded(&rig, "two.tmp", &rig.small);
     let last = publish_external(&rig, &manifest, "sub/small.bin", &small);
     assert_eq!(last["data"]["ready"], true, "{last}");
     assert_eq!(last["data"]["files_done"], 3);
+    assert!(last["data"].get("missing").is_none(), "{last}");
     assert!(!small.exists());
     assert_eq!(std::fs::read(game.join("empty.txt")).unwrap(), b"");
     assert!(installed_ready(&rig));
 
     // A second transfer of an installed file: ok, the install is untouched, the copy is taken.
-    let session = std::fs::read(rig.root.join("state").join("session.json")).unwrap();
+    let stamps = [&session, &record].map(|path| backdate(path));
     let extra = downloaded(&rig, "three.tmp", &rig.big);
     let ready = publish_external(&rig, &manifest, "big.bin", &extra);
     assert_eq!(ready["data"]["ready"], true, "{ready}");
     assert!(!extra.exists());
     assert_eq!(modified(&game.join("big.bin")), stamp);
+    assert_eq!([&session, &record].map(|path| modified(path)), stamps);
+
+    // With another file gone the install is not ready, and still nothing is touched.
+    std::fs::remove_file(game.join("sub").join("small.bin")).unwrap();
+    let partial = publish_external(&rig, &manifest, "big.bin", &extra);
     assert_eq!(
-        std::fs::read(rig.root.join("state").join("session.json")).unwrap(),
-        session
+        partial["data"],
+        serde_json::json!({
+            "path": "big.bin", "state": "published",
+            "files_done": 2, "files_total": 3, "ready": false, "missing": "sub/small.bin"
+        })
     );
+    assert!(!installed_ready(&rig));
+    assert_eq!([&session, &record].map(|path| modified(path)), stamps);
+    let small = downloaded(&rig, "small-again.tmp", &rig.small);
+    let whole = publish_external(&rig, &manifest, "sub/small.bin", &small);
+    assert_eq!(whole["data"]["ready"], true, "{whole}");
+    assert!(installed_ready(&rig));
 
     // A file that went missing is put back.
     std::fs::remove_file(game.join("big.bin")).unwrap();
@@ -1773,6 +1813,98 @@ fn an_external_update_is_staged_and_committed_by_the_last_file() {
         new_small
     );
     assert!(installed_ready(&rig));
+}
+
+/// Install two files through the call, then answer the manifest and bytes of an update to both.
+fn external_update(rig: &Rig) -> (CString, Vec<u8>, Vec<u8>) {
+    let old: &[(&str, &[u8])] = &[("big.bin", &rig.big), ("sub/small.bin", &rig.small)];
+    let manifest = external_manifest(old);
+    for (path, bytes) in old {
+        let file = downloaded(rig, "old.tmp", bytes);
+        assert_eq!(publish_external(rig, &manifest, path, &file)["ok"], true);
+    }
+    let (big, small) = (body(6, 500_000), body(7, 900));
+    let update = external_manifest(&[("big.bin", &big), ("sub/small.bin", &small)]);
+    (update, big, small)
+}
+
+#[test]
+fn a_damaged_staged_file_is_named_and_replaced() {
+    let rig = rig("ffi-external-damaged");
+    let (update, big, small) = external_update(&rig);
+    let file = downloaded(&rig, "big.tmp", &big);
+    let staged = publish_external(&rig, &update, "big.bin", &file);
+    assert_eq!(staged["data"]["state"], "staged", "{staged}");
+    let part = only_part(&rig);
+    let damage = || std::fs::write(&part, vec![0; big.len()]).unwrap();
+
+    // A good copy replaces the damaged part instead of being thrown away.
+    damage();
+    let file = downloaded(&rig, "big.tmp", &big);
+    let again = publish_external(&rig, &update, "big.bin", &file);
+    assert_eq!(again["data"]["state"], "staged", "{again}");
+    assert_eq!(std::fs::read(&part).unwrap(), big);
+
+    // Damage found by the last file: that file stays, the damaged one is asked for again.
+    damage();
+    let last = downloaded(&rig, "small.tmp", &small);
+    let answer = publish_external(&rig, &update, "sub/small.bin", &last);
+    assert_eq!(
+        answer["data"],
+        serde_json::json!({
+            "path": "sub/small.bin", "state": "staged",
+            "files_done": 1, "files_total": 2, "ready": false, "missing": "big.bin"
+        }),
+        "{answer}"
+    );
+    assert!(!last.exists());
+    let game = rig.root.join("game");
+    assert_eq!(std::fs::read(game.join("big.bin")).unwrap(), rig.big);
+
+    let file = downloaded(&rig, "big.tmp", &big);
+    let done = publish_external(&rig, &update, "big.bin", &file);
+    assert_eq!(done["data"]["ready"], true, "{done}");
+    assert_eq!(std::fs::read(game.join("big.bin")).unwrap(), big);
+    assert_eq!(std::fs::read(game.join("sub/small.bin")).unwrap(), small);
+    assert!(installed_ready(&rig));
+}
+
+#[test]
+fn a_write_protected_external_file_becomes_a_writable_part() {
+    let rig = rig("ffi-external-protected-mode");
+    let read_only = |name: &str, bytes: &[u8]| {
+        let file = downloaded(&rig, name, bytes);
+        let mut mode = std::fs::metadata(&file).unwrap().permissions();
+        mode.set_readonly(true);
+        std::fs::set_permissions(&file, mode).unwrap();
+        file
+    };
+    let writable = |path: &std::path::Path| {
+        let mode = std::fs::metadata(path).unwrap().permissions();
+        assert!(!mode.readonly(), "{}", path.display());
+    };
+    let game = rig.root.join("game");
+
+    // A first install. The mode is asserted because root may write whatever it says.
+    let manifest = external_manifest(&[("big.bin", &rig.big), ("sub/small.bin", &rig.small)]);
+    for (path, bytes) in [("big.bin", &rig.big), ("sub/small.bin", &rig.small)] {
+        let file = read_only("first.tmp", bytes);
+        let answer = publish_external(&rig, &manifest, path, &file);
+        assert_eq!(answer["data"]["state"], "published", "{answer}");
+        writable(&game.join(path));
+    }
+    assert!(installed_ready(&rig));
+
+    // An update, where the commit opens the staged part later.
+    let (update, big, small) = external_update(&rig);
+    let file = read_only("big.tmp", &big);
+    let staged = publish_external(&rig, &update, "big.bin", &file);
+    assert_eq!(staged["data"]["state"], "staged", "{staged}");
+    writable(&only_part(&rig));
+    let last = read_only("small.tmp", &small);
+    let done = publish_external(&rig, &update, "sub/small.bin", &last);
+    assert_eq!(done["data"]["ready"], true, "{done}");
+    assert_eq!(std::fs::read(game.join("big.bin")).unwrap(), big);
 }
 
 #[test]
