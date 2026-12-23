@@ -243,19 +243,31 @@ final class CheckModel: ObservableObject {
     private var listener: RedirectListener?
     private let queue = DispatchQueue(label: "relay-check")
     private var relay: SaveRelay?
-    private let manifest = #"{"format":1,"id":"relay-check","name":"Relay Check","saves":{},"saves_from":"launcher","include":["**/*"]}"#
     private let root: URL
-    private let saves: URL
 
     init() {
         let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("relay-check", isDirectory: true)
         root = directory
-        saves = directory.appendingPathComponent("saves", isDirectory: true)
+    }
+    /// The test game of the service that is set up now. Dropbox and Google Drive each get their
+    /// own game id and saves folder: what was last synced is recorded per game, not per service,
+    /// so one game taken to a second service would answer `conflict` on its first pull there.
+    /// Nextcloud (#289) keeps `relay-check` and `saves`. Call on `queue`.
+    private func testGame(_ relay: SaveRelay) throws -> (id: String, manifest: String, saves: URL) {
+        let status = Self.json(relay.accountStatus())["data"] as? [String: Any]
+        let service = status?["service"] as? String
+        let suffix = service == "dropbox" || service == "gdrive" ? "-" + (service ?? "") : ""
+        let id = "relay-check" + suffix
+        let saves = root.appendingPathComponent("saves" + suffix, isDirectory: true)
+        try FileManager.default.createDirectory(at: saves, withIntermediateDirectories: true)
+        let manifest = #"{"format":1,"id":""# + id
+            + #"","name":"Relay Check","saves":{},"saves_from":"launcher","include":["**/*"]}"#
+        return (id, manifest, saves)
     }
     // Call on `queue`.
     private func openRelay() throws -> SaveRelay {
-        try FileManager.default.createDirectory(at: saves, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         if relay == nil {
             relay = SaveRelay(home: root.path, data: root.path, config: root.path,
                               credentials: CheckCredentials(), network: CheckNetwork())
@@ -340,22 +352,25 @@ final class CheckModel: ObservableObject {
             let message: String
             do {
                 let relay = try self.openRelay()
-                let file = self.saves.appendingPathComponent("check.txt")
                 switch operation {
                 case "Setup":
                     message = relay.setup(server: url, user: account, password: secret,
                                           device: "iphone-check", root: "save-relay-ios-check")
                 case "Push":
+                    let game = try self.testGame(relay)
+                    let file = game.saves.appendingPathComponent("check.txt")
                     try Data(text.utf8).write(to: file, options: .atomic)
-                    let envelope = relay.push(manifestJson: self.manifest, savesDir: self.saves.path)
+                    let envelope = relay.push(manifestJson: game.manifest, savesDir: game.saves.path)
                     let hash = SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
-                    message = envelope + "\ncheck.txt SHA-256: " + hash
+                    message = "Game id: " + game.id + "\n" + envelope + "\ncheck.txt SHA-256: " + hash
                 default:
-                    let envelope = relay.pull(manifestJson: self.manifest, savesDir: self.saves.path)
+                    let game = try self.testGame(relay)
+                    let file = game.saves.appendingPathComponent("check.txt")
+                    let envelope = relay.pull(manifestJson: game.manifest, savesDir: game.saves.path)
                     if let data = try? Data(contentsOf: file) {
                         let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-                        message = envelope + "\ncheck.txt SHA-256: " + hash
-                    } else { message = envelope }
+                        message = "Game id: " + game.id + "\n" + envelope + "\ncheck.txt SHA-256: " + hash
+                    } else { message = "Game id: " + game.id + "\n" + envelope }
                 }
             } catch { message = "Test app error: \(error.localizedDescription)" }
             DispatchQueue.main.async { self.output = message; self.busy = false }
