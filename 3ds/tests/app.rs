@@ -1982,6 +1982,47 @@ fn sign_in_push_pull_and_sign_out_work_under_the_cards_rules() {
     assert_eq!(leftovers(token.parent().unwrap()), Vec::<PathBuf>::new());
 }
 
+/// #880: a power loss while a token is replaced leaves no token file, with the sign-in in the
+/// copies beside it. The next start shows it signed in, and sign-out leaves no copy. A token
+/// file that cannot be read shows signed out, and `X` deletes it.
+#[test]
+fn a_sign_in_cut_short_on_the_card_can_be_signed_out() {
+    let _card = CardRules::new();
+    for (name, left_beside, signed_in) in [
+        ("old", &["old"][..], true),
+        ("both", &["old", "tmp"][..], true),
+        ("unreadable", &[][..], false),
+    ] {
+        let dir = Scratch::new(&format!("app-cut-short-{name}"));
+        let fake = Arc::new(FakeDropbox::new());
+        let (_, mut backend) = synced_title_b(&dir, fake);
+        let paths = AppPaths::under(dir.path());
+        let token = paths.dropbox_token.clone();
+        let whole = fs::read(&token).unwrap();
+        fs::remove_file(&token).unwrap();
+        for ending in left_beside {
+            let file_name = token.file_name().unwrap().to_string_lossy();
+            let copy = token.with_file_name(format!(".{file_name}.{ending}"));
+            fs::write(copy, &whole).unwrap();
+        }
+        if left_beside.is_empty() {
+            fs::write(&token, &whole[..whole.len() - 2]).unwrap();
+        }
+
+        let mut app = App::new(paths, test_config(), &mut backend);
+        assert_eq!(app.is_dropbox_signed_in(), signed_in, "{name}");
+        press_checked(&mut app, PadButton::L, &mut backend, "settings");
+        press_checked(&mut app, PadButton::X, &mut backend, "sign out");
+        assert!(!app.is_dropbox_signed_in(), "{name}: {:?}", app.notice());
+        assert!(!token.exists(), "{name}");
+        assert_eq!(
+            leftovers(token.parent().unwrap()),
+            Vec::<PathBuf>::new(),
+            "{name}"
+        );
+    }
+}
+
 /// A plain `fs::rename` passes every host test and has no answer to a card that refuses one, so
 /// each file this crate replaces goes through `sync::rename_atomic`. `install.rs` moves a
 /// verified piece to a name of its own and is not such a file.

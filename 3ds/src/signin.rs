@@ -230,7 +230,7 @@ pub fn finish(
 /// Writes go to a sibling temporary file in the same folder, are flushed and synced, and are
 /// renamed into place so a crash mid-write never leaves a half-written file at `path`. On the
 /// console's card the old token is set aside first (`save_relay::local::rename_replacing`): a
-/// power loss at that point leaves no token at `path`, and the person signs in again.
+/// power loss at that point leaves no token at `path`, and [`Self::load`] puts one back.
 ///
 /// Permissions:
 /// - On Unix hosts (including host tests), newly created parent folders get mode `0700`, and both
@@ -317,64 +317,123 @@ impl TokenStore {
         Ok(())
     }
 
-    /// Read the stored refresh token, or `Ok(None)` when no token file exists.
+    /// Read the stored refresh token, or `Ok(None)` when no sign-in is stored.
     ///
-    /// Only `self.path` is read: a half-written sibling temp file is ignored. If `self.path`
-    /// itself is truncated or corrupt, returns `Error::Credentials` without echoing file bytes.
+    /// While a token file exists only that file is read; if it is truncated or corrupt, returns
+    /// `Error::Credentials` without echoing file bytes. When it is absent, a power loss while it
+    /// was being replaced may have left a whole token beside it: the newest one is put back as
+    /// the token file, and any other copy is deleted, so no sign-in stays on the card unseen.
     pub fn load(&self) -> Result<Option<Secret>> {
-        let mut file = match File::open(&self.path) {
-            Ok(file) => file,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(_) => {
-                log::warn!("3ds token file cannot be opened");
-                return Err(Error::Credentials("the token file cannot be read".into()));
+        match read_token_file(&self.path)? {
+            Some(token) => Ok(Some(token)),
+            None => self.recover(),
+        }
+    }
+
+    /// [`Self::load`] without a token file: put back a whole copy, or delete what is not one.
+    fn recover(&self) -> Result<Option<Secret>> {
+        for copy in self.copies_beside() {
+            let Ok(Some(token)) = read_token_file(&copy) else {
+                continue;
+            };
+            if crate::sync::rename_atomic(&copy, &self.path).is_ok() {
+                log::info!("3ds token file put back after an interrupted write");
+                if self.remove_beside().is_err() {
+                    log::warn!("3ds token copy cannot be removed");
+                }
+            } else {
+                // Still a sign-in: the app shows it, so sign-out can delete the copy.
+                log::warn!("3ds token file cannot be put back");
             }
-        };
-
-        let len = file
-            .metadata()
-            .map_err(|_| Error::Credentials("the token file cannot be read".into()))?
-            .len();
-        if len > MAX_TOKEN_FILE_BYTES {
-            log::warn!("3ds token file exceeds size limit");
-            return Err(Error::Credentials("the token file is too large".into()));
+            return Ok(Some(token));
         }
+        self.remove_beside()?;
+        Ok(None)
+    }
 
-        // Pre-sized and wrapped in `Secret` immediately so the raw file contents are wiped on
-        // drop whether parsing succeeds or fails.
-        let mut raw = String::with_capacity(len as usize);
-        if file.read_to_string(&mut raw).is_err() {
-            let _wipe = Secret::new(raw);
-            log::warn!("3ds token file is not readable UTF-8");
-            return Err(Error::Credentials("the token file cannot be read".into()));
-        }
-        let raw = Secret::new(raw);
-        let token = parse_token_file(raw.expose())?;
-        log::debug!("3ds token file loaded");
-        Ok(Some(Secret::new(token.to_owned())))
+    /// Where a copy of a sign-in can be beside the token file, the newest first: the temporary
+    /// file, and the old token set aside on the console's card
+    /// ([`save_relay::local::aside_path`]).
+    fn copies_beside(&self) -> Vec<PathBuf> {
+        [self.temp_path().ok(), aside_path(&self.path)]
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
+    /// Whether the token file or any copy beside it is there, readable or not.
+    pub fn has_any_copy(&self) -> bool {
+        self.copies_beside()
+            .iter()
+            .chain([&self.path])
+            .any(|path| fs::symlink_metadata(path).is_ok())
     }
 
     /// Remove the stored token file and every other copy of a sign-in beside it: the temporary
-    /// file, and the old token a power loss can leave set aside on the console's card
-    /// ([`save_relay::local::aside_path`]). Missing files are `Ok`; all three are tried.
+    /// file, and the old token set aside on the console's card. Missing files are `Ok`; all
+    /// three are tried.
     pub fn remove(&self) -> Result<()> {
-        let beside = [self.temp_path().ok(), aside_path(&self.path)];
-        let mut failed = false;
-        for path in beside.iter().flatten().chain([&self.path]) {
-            match fs::remove_file(path) {
-                Ok(()) => log::info!("3ds token file removed"),
-                Err(err) if err.kind() == ErrorKind::NotFound => {}
-                Err(_) => failed = true,
-            }
-        }
-        if failed {
-            log::warn!("3ds token file cannot be removed");
-            return Err(Error::Credentials(
-                "the token file cannot be removed".into(),
-            ));
-        }
-        Ok(())
+        let beside = self.remove_beside();
+        remove_files(std::slice::from_ref(&self.path)).and(beside)
     }
+
+    fn remove_beside(&self) -> Result<()> {
+        remove_files(&self.copies_beside())
+    }
+}
+
+/// Delete each of `paths`, trying all of them. A missing file is `Ok`.
+fn remove_files(paths: &[PathBuf]) -> Result<()> {
+    let mut failed = false;
+    for path in paths {
+        match fs::remove_file(path) {
+            Ok(()) => log::info!("3ds token file removed"),
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(_) => failed = true,
+        }
+    }
+    if failed {
+        log::warn!("3ds token file cannot be removed");
+        return Err(Error::Credentials(
+            "the token file cannot be removed".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The token in the file at `path`, or `Ok(None)` when there is no such file. No error or log
+/// line holds any byte of the file.
+fn read_token_file(path: &Path) -> Result<Option<Secret>> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => {
+            log::warn!("3ds token file cannot be opened");
+            return Err(Error::Credentials("the token file cannot be read".into()));
+        }
+    };
+
+    let len = file
+        .metadata()
+        .map_err(|_| Error::Credentials("the token file cannot be read".into()))?
+        .len();
+    if len > MAX_TOKEN_FILE_BYTES {
+        log::warn!("3ds token file exceeds size limit");
+        return Err(Error::Credentials("the token file is too large".into()));
+    }
+
+    // Pre-sized and wrapped in `Secret` immediately so the raw file contents are wiped on
+    // drop whether parsing succeeds or fails.
+    let mut raw = String::with_capacity(len as usize);
+    if file.read_to_string(&mut raw).is_err() {
+        let _wipe = Secret::new(raw);
+        log::warn!("3ds token file is not readable UTF-8");
+        return Err(Error::Credentials("the token file cannot be read".into()));
+    }
+    let raw = Secret::new(raw);
+    let token = parse_token_file(raw.expose())?;
+    log::debug!("3ds token file loaded");
+    Ok(Some(Secret::new(token.to_owned())))
 }
 
 fn is_valid_token_text(token: &str) -> bool {
@@ -974,6 +1033,46 @@ mod tests {
             let plain = dir.0.join("plain");
             fs::write(&plain, "x").unwrap();
             assert_eq!(mode(store.path()), mode(&plain));
+            let plain_dir = dir.0.join("plain-dir");
+            fs::create_dir(&plain_dir).unwrap();
+            assert_eq!(
+                mode(store.path().parent().unwrap()),
+                mode(&plain_dir),
+                "the folder's mode"
+            );
+        }
+    }
+
+    /// What a power loss can leave when the token file itself is absent: the newest whole token
+    /// is put back, and nothing is left beside it.
+    #[test]
+    fn an_interrupted_replace_is_put_back_or_cleared() {
+        let whole = |token: &str| format!("{TOKEN_FILE_HEADER}\n{token}\n{TOKEN_FILE_FOOTER}\n");
+        let half = format!("{TOKEN_FILE_HEADER}\nhalf-tok");
+        let _card = CardRules::new();
+        for (name, temp, old, expected) in [
+            ("both", Some(whole("new")), Some(whole("old")), Some("new")),
+            ("half", Some(half.clone()), Some(whole("old")), Some("old")),
+            ("old", None, Some(whole("old")), Some("old")),
+            ("temp", Some(whole("new")), None, Some("new")),
+            ("none", Some(half.clone()), Some(half), None),
+        ] {
+            let dir = Scratch::new(&format!("interrupted-{name}"));
+            let store = TokenStore::new(dir.0.join("dropbox.token"));
+            if let Some(text) = temp {
+                fs::write(store.temp_path().unwrap(), text).unwrap();
+            }
+            if let Some(text) = old {
+                fs::write(dir.0.join(".dropbox.token.old"), text).unwrap();
+            }
+            // The second read finds what the first one put back.
+            for _ in 0..2 {
+                let token = store.load().unwrap();
+                assert_eq!(token.as_ref().map(Secret::expose), expected, "{name}");
+            }
+            assert_eq!(store.path().exists(), expected.is_some(), "{name}");
+            let left = fs::read_dir(&dir.0).unwrap().count();
+            assert_eq!(left, usize::from(expected.is_some()), "{name}");
         }
     }
 

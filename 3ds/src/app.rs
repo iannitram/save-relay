@@ -838,8 +838,7 @@ impl App {
             Ok(Some(_)) => true,
             Ok(None) => false,
             Err(_) => {
-                self.notice =
-                    Some("Dropbox token file on SD card is unreadable. Sign in again.".into());
+                self.notice = Some(unreadable_token_notice("Dropbox"));
                 false
             }
         };
@@ -847,8 +846,7 @@ impl App {
             Ok(Some(_)) => true,
             Ok(None) => false,
             Err(_) => {
-                self.notice =
-                    Some("Google Drive token file on SD card is unreadable. Sign in again.".into());
+                self.notice = Some(unreadable_token_notice("Google Drive"));
                 false
             }
         };
@@ -1331,15 +1329,16 @@ impl App {
                 }
                 _ => {}
             },
-            PadButton::X => match selected_cloud {
-                ConsoleCloud::Dropbox if self.dropbox_signed_in => {
-                    self.sign_out_cloud(ConsoleCloud::Dropbox);
+            // Also when signed out with a file left that cannot be read, so none stays for good.
+            PadButton::X => {
+                let store = match selected_cloud {
+                    ConsoleCloud::Dropbox => self.dropbox_store(),
+                    ConsoleCloud::GoogleDrive => self.drive_store(),
+                };
+                if store.has_any_copy() {
+                    self.sign_out_cloud(selected_cloud);
                 }
-                ConsoleCloud::GoogleDrive if self.drive_signed_in => {
-                    self.sign_out_cloud(ConsoleCloud::GoogleDrive);
-                }
-                _ => {}
-            },
+            }
             PadButton::Y if self.dropbox_signed_in && self.drive_signed_in => {
                 self.clouds.primary = self.clouds.primary.other();
                 self.persist_clouds_settings();
@@ -2562,6 +2561,14 @@ impl App {
             }
         }
     }
+}
+
+/// What the screen says when the token file of `cloud`, or a copy beside it, cannot be read.
+fn unreadable_token_notice(cloud: &str) -> String {
+    format!(
+        "{cloud} token file on SD card is unreadable. Sign in again, \
+         or press X in Settings to delete it."
+    )
 }
 
 /// Recompute `CloudsSettings` enabled flags and primary cloud from which SD token files actually exist.
