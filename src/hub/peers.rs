@@ -140,7 +140,7 @@ fn leaves(value: &str) -> bool {
 /// Whether two peer names are one device: some credential stores (Windows) ignore letter case,
 /// so names that differ only in case would share one entry there. They are treated as one on
 /// every platform.
-fn same_peer(one: &str, other: &str) -> bool {
+pub(super) fn same_peer(one: &str, other: &str) -> bool {
     one.to_lowercase() == other.to_lowercase()
 }
 
@@ -370,7 +370,7 @@ pub fn pairing_key(
 }
 
 /// Forget the peer `name` of the app `app`: the name comes out of `peers.json` first, then the
-/// key out of `store`. Whether the name was remembered. A store that fails leaves the name gone,
+/// key out of `store`, then its line out of the fleet file. Whether the name was remembered. A store that fails leaves the name gone,
 /// and its error carries no key.
 pub fn forget_peer(
     hub_dir: &Path,
@@ -390,6 +390,9 @@ pub fn forget_peer(
     // Not the key of a device still paired under the same name in another case.
     if !names.iter().any(|known| same_peer(known, name)) {
         store.delete(&account)?;
+        // Its fleet line too (#530). A fleet file that cannot be rewritten must not turn a
+        // revocation that happened into a failure.
+        let _ = super::fleet::remove_record(hub_dir, name);
     }
     Ok(names.len() != before)
 }
@@ -597,7 +600,7 @@ fn lock() -> Result<std::sync::MutexGuard<'static, ()>> {
 /// Write `bytes` to `path` (making its folder `dir`, `0700` on Unix when it is made here) in one
 /// atomic step, private to this account (`0600` on Unix): a crash leaves the old file or the new
 /// one, never half a record.
-fn write_private(path: &Path, bytes: &[u8], dir: &Path) -> Result<()> {
+pub(super) fn write_private(path: &Path, bytes: &[u8], dir: &Path) -> Result<()> {
     create_private_dir(dir)?;
     tighten_existing(path)?;
     craft_atomic::WriteOptions::default()
@@ -631,7 +634,7 @@ fn tighten_existing(_path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn create_private_dir(dir: &Path) -> Result<()> {
+pub(super) fn create_private_dir(dir: &Path) -> Result<()> {
     if dir.is_dir() {
         return Ok(());
     }
