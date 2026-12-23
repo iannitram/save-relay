@@ -415,6 +415,112 @@ func theGateIsShutWhileAPullRuns() {
     check(helper.hasPulled, "the pulls in step opened the gate again")
 }
 
+/// Start `body` on another thread. The returned semaphore is signalled when it has returned.
+func onAnotherThread(_ body: @escaping () -> Void) -> DispatchSemaphore {
+    let returned = DispatchSemaphore(value: 0)
+    let started = DispatchSemaphore(value: 0)
+    Thread.detachNewThread {
+        started.signal()
+        body()
+        returned.signal()
+    }
+    check(started.wait(timeout: .now() + 10) == .success, "the other thread did not start")
+    return returned
+}
+
+func theNextPullWaitsForAQueuedQuitPush() {
+    for anyway in [false, true] {
+        let relay = FakeRelay(), tasks = FakeTasks()
+        relay.gate = DispatchSemaphore(value: 0)
+        let helper = lifecycle(relay, tasks)
+        _ = helper.pull()
+        let pullName = anyway ? "pullAnyway" : "pull"
+        // A checkpoint is still running when the player quits and taps Play again.
+        helper.didEnterBackground()
+        wait("the checkpoint starts") { relay.calls.last == "checkpoint" }
+        check(helper.quit(), "quit is accepted while a checkpoint runs")
+        let returned = onAnotherThread {
+            _ = anyway ? helper.pullAnyway() : helper.pull()
+        }
+        // Time for a pull that does not wait to reach the relay.
+        check(returned.wait(timeout: .now() + 0.3) == .timedOut, "the pull did not wait")
+        check(relay.calls == ["pull", "checkpoint"], "the pull overtook the quit: \(relay.calls)")
+        relay.gate!.signal()
+        relay.gate!.signal()
+        check(returned.wait(timeout: .now() + 10) == .success, "the pull never returned")
+        check(
+            relay.calls == [
+                "pull", "checkpoint", "checkpoint returned", "push", "push returned", pullName,
+            ], "calls: \(relay.calls)")
+        check(helper.hasPulled, "the new game's gate is shut")
+        check(relay.releasedInTime, "a send was not released")
+        wait("both tasks end") { tasks.ends.sorted() == [1, 2] }
+    }
+}
+
+func aPullFromACompletionRunsAtOnce() {
+    let relay = FakeRelay(), tasks = FakeTasks()
+    let helper = lifecycle(relay, tasks)
+    _ = helper.pull()
+    let done = DispatchSemaphore(value: 0)
+    // The completion runs on the worker: a pull that queued itself there would never return.
+    check(
+        helper.quit(completion: { _ in
+            _ = helper.pull()
+            _ = helper.pullAnyway()
+            done.signal()
+        }), "quit is accepted")
+    check(done.wait(timeout: .now() + 10) == .success, "a pull from a completion hung")
+    check(
+        relay.calls == ["pull", "push", "push returned", "pull", "pullAnyway"],
+        "calls: \(relay.calls)")
+    check(helper.hasPulled, "the pull from the completion opened the gate")
+    wait("the task ends") { tasks.ends == [1] }
+}
+
+func aPullOnOneHelperFromAnothersCompletionGoesToItsOwnWorker() {
+    let relayA = FakeRelay(), relayB = FakeRelay(), tasks = FakeTasks()
+    let a = lifecycle(relayA, tasks), b = lifecycle(relayB, tasks)
+    _ = a.pull()
+    _ = b.pull()
+    // B's worker is held with a quit push queued behind it.
+    let hold = DispatchSemaphore(value: 0)
+    b.worker.async { hold.wait() }
+    check(b.quit(), "quit on the second helper is accepted")
+    let done = DispatchSemaphore(value: 0)
+    check(
+        a.quit(completion: { _ in
+            _ = b.pull()
+            done.signal()
+        }), "quit on the first helper is accepted")
+    check(done.wait(timeout: .now() + 0.3) == .timedOut, "the pull did not wait for its worker")
+    check(relayB.calls == ["pull"], "the pull overtook the other helper's quit: \(relayB.calls)")
+    hold.signal()
+    check(done.wait(timeout: .now() + 10) == .success, "the pull never returned")
+    check(relayB.calls == ["pull", "push", "push returned", "pull"], "calls: \(relayB.calls)")
+    wait("both tasks end") { tasks.ends.sorted() == [1, 2] }
+}
+
+func aSyncNowDroppedByANewPullAnswersNilAndSendsNothing() {
+    let relay = FakeRelay(), tasks = FakeTasks()
+    let helper = lifecycle(relay, tasks)
+    _ = helper.pull()
+    let hold = DispatchSemaphore(value: 0)
+    helper.worker.async { hold.wait() }
+    var answers: [String?] = []
+    check(helper.syncNow(completion: { answers.append($0) }), "syncNow is accepted")
+    relay.pullEnvelope = #"{"ok":true,"command":"pull","data":{"action":"offline"}}"#
+    let returned = onAnotherThread { _ = helper.pull() }
+    wait("the new pull shuts the gate") { !helper.hasPulled }
+    hold.signal()
+    check(returned.wait(timeout: .now() + 10) == .success, "the pull never returned")
+    drainWorker(helper)
+    // nil here means "not sent", not "saved": nothing went to the server.
+    check(answers.count == 1 && answers[0] == nil, "the dropped Sync now answers nil")
+    check(relay.calls == ["pull", "pull"], "sent around an offline pull: \(relay.calls)")
+    wait("the task ends") { tasks.ends == [1] }
+}
+
 @main
 struct LifecycleTests {
     static func main() {
@@ -432,6 +538,10 @@ struct LifecycleTests {
         aCheckpointQueuedBeforeTerminateIsNotSentAfterIt()
         aLaterPullThatIsNotInStepClosesTheGate()
         theGateIsShutWhileAPullRuns()
+        theNextPullWaitsForAQueuedQuitPush()
+        aPullFromACompletionRunsAtOnce()
+        aPullOnOneHelperFromAnothersCompletionGoesToItsOwnWorker()
+        aSyncNowDroppedByANewPullAnswersNilAndSendsNothing()
         print("lifecycle tests passed")
     }
 }
