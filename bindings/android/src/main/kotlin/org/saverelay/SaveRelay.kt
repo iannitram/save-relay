@@ -398,7 +398,10 @@ class SaveRelay(
      * state and saves folders). On ok the library owns the file and it is gone from that path;
      * on an error it is still there, unless it had already reached the game folder or an update
      * that had begun its commit. While `data.ready` is false, `data.missing` names the first
-     * manifest file still to hand over. Blocks while it hashes: call it off the main thread.
+     * manifest file still to hand over. A file in the game folder that matches neither the
+     * manifest nor the install record is never replaced: its path answers `destination_conflict`
+     * until that file is moved away or removed. Blocks while it hashes: call it off the main
+     * thread.
      */
     fun gameFilesPublishExternal(
         appId: String?,

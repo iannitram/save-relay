@@ -588,9 +588,14 @@ char *save_relay_game_files_installed_with_verify(const char *app_id, const char
  * file damaged, it commits nothing, drops that file, keeps the one you passed ("staged") and
  * answers ok with ready false and the damaged file's path in `missing`: hand that one over
  * again. A file already in place or staged answers ok and the install is not touched; ready is
- * false when an installed file has gone missing or has another size. A player's file is never
- * overwritten ("destination_conflict"). save_relay_game_files_download for the same folders drops what
- * these calls staged.
+ * false when an installed file has gone missing or has another size.
+ *
+ * A file in dest_dir that matches neither the manifest nor the install record (a player's own
+ * file, or an installed one changed since, another size included) is never overwritten. Handing
+ * over its path, also when `missing` named it, is "destination_conflict", and downloading it
+ * again does not help: that file has to be moved away or removed first
+ * (save_relay_game_files_cleanup never touches dest_dir). save_relay_game_files_download for the
+ * same folders drops what these calls staged.
  *
  * OWNERSHIP. Before the call the file is the app's. On ok the library owns it and it is gone
  * from its old path (moved, or copied and removed across volumes). On an error it is still at

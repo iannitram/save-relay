@@ -2984,6 +2984,8 @@ fn download_game_files(
 /// `data` is `path`, `state` (`published`: in `dest_dir`; `staged`: verified and kept for the
 /// call that brings the last file), `files_done`, `files_total`, `ready` and, while not ready,
 /// `missing` (the first manifest path still to hand over, a staged file found damaged included).
+/// A file there that matches neither the manifest nor the install record is never replaced:
+/// handing over its path is `destination_conflict` until that file is moved away or removed.
 ///
 /// On ok the library owns the file and it is gone from its old path. On an error it is still at
 /// that path, unless it had already reached the game folder or an update that had begun its

@@ -1658,6 +1658,42 @@ fn external_files_are_published_one_by_one_until_the_install_is_ready() {
     assert_eq!(code(&unknown), "usage", "{unknown}");
 }
 
+/// `missing` can name an installed file that was changed. It is never replaced, so the caller
+/// gets a conflict until that file is out of the way; cleanup does not touch it.
+#[test]
+fn a_changed_installed_file_has_to_go_before_it_is_handed_over() {
+    let rig = rig("ffi-external-changed");
+    let manifest = external_manifest(&[("big.bin", &rig.big), ("sub/small.bin", &rig.small)]);
+    let big = downloaded(&rig, "one.tmp", &rig.big);
+    publish_external(&rig, &manifest, "big.bin", &big);
+    let small = downloaded(&rig, "two.tmp", &rig.small);
+    let done = publish_external(&rig, &manifest, "sub/small.bin", &small);
+    assert_eq!(done["data"]["ready"], true, "{done}");
+
+    let changed = rig.root.join("game").join("sub").join("small.bin");
+    std::fs::write(&changed, b"changed").unwrap();
+    let answer = publish_external(&rig, &manifest, "big.bin", &big);
+    assert_eq!(answer["data"]["ready"], false, "{answer}");
+    assert_eq!(answer["data"]["missing"], "sub/small.bin");
+
+    let small = downloaded(&rig, "three.tmp", &rig.small);
+    let state = c(rig.root.join("state").to_str().unwrap());
+    for _ in 0..2 {
+        let answer = publish_external(&rig, &manifest, "sub/small.bin", &small);
+        assert_eq!(code(&answer), "destination_conflict", "{answer}");
+        assert_eq!(std::fs::read(&small).unwrap(), rig.small);
+        assert_eq!(std::fs::read(&changed).unwrap(), b"changed");
+        let cleaned = envelope(unsafe { save_relay_game_files_cleanup(state.as_ptr()) });
+        assert_eq!(cleaned["ok"], true, "{cleaned}");
+    }
+
+    std::fs::remove_file(&changed).unwrap();
+    let answer = publish_external(&rig, &manifest, "sub/small.bin", &small);
+    assert_eq!(answer["data"]["ready"], true, "{answer}");
+    assert_eq!(std::fs::read(&changed).unwrap(), rig.small);
+    assert!(installed_ready(&rig));
+}
+
 #[test]
 fn external_files_that_fail_a_check_are_left_where_they_are() {
     let rig = rig("ffi-external-refused");

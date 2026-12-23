@@ -364,7 +364,8 @@ pub struct FileOutcome {
     pub files_total: u64,
     /// The whole manifest is installed and recorded.
     pub ready: bool,
-    /// While not ready: the first manifest file the caller still has to hand over.
+    /// While not ready: the first manifest file the caller still has to hand over. A changed
+    /// file in its place has to go first, or that call is a `destination_conflict`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub missing: Option<String>,
 }
