@@ -275,6 +275,25 @@ fn an_index_that_is_damaged_oversize_or_of_another_game_or_folder_is_ignored() {
 }
 
 #[test]
+fn an_entry_with_another_hash_than_the_manifest_is_read_again() {
+    let setup = Setup::installed("other-hash");
+    let mut index = setup.index();
+    let entry = index["files"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|f| f["path"] == CHANGED)
+        .unwrap();
+    let other = "0".repeat(64);
+    assert_ne!(entry["sha256"], other.as_str());
+    // Size and time stay as indexed: only the hash differs from the manifest's.
+    entry["sha256"] = other.into();
+    fs::write(setup.state.join(INDEX), serde_json::to_vec(&index).unwrap()).unwrap();
+    assert_eq!(setup.index(), index);
+    assert_eq!(setup.matching(), (3, 1));
+}
+
+#[test]
 fn cleanup_removes_the_index() {
     let setup = Setup::installed("cleanup");
     fs::write(setup.state.join("prepared-index.json.tmp"), b"cut off").unwrap();
