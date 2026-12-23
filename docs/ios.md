@@ -70,11 +70,11 @@ precondition(relay.isReady, relay.initialized) // refused with "busy" during a d
 
 ### Network callback (`SaveRelayNetwork`)
 
-Implement `SaveRelayNetwork.respond(to request: SaveRelayRequest) -> SaveRelayResponse?`. Return `nil` on a connection, DNS, TLS, or timeout failure; return a `SaveRelayResponse` for any HTTP status code. `bindings/ios/example/RelayCheck.swift` shows a synchronous `URLSessionDataDelegate` adapter (`CheckTransfer`) for HTTPS Nextcloud; production apps and game-file downloads must follow the rules in `include/save_relay.h` and `SaveRelay.swift`:
+Implement `SaveRelayNetwork.respond(to request: SaveRelayRequest) -> SaveRelayResponse?`. Return `nil` on a connection, DNS, TLS, or timeout failure; return a `SaveRelayResponse` for any HTTP status code. `bindings/ios/example/RelayCheck.swift` shows a synchronous `URLSessionDataDelegate` adapter (`CheckTransfer`) for HTTPS save sync; production apps and game-file downloads must follow the rules in `include/save_relay.h` and `SaveRelay.swift`:
 
 - **Do not follow redirects.** In `urlSession(_:task:willPerformHTTPRedirection:newRequest:completionHandler:)`, call `completionHandler(nil)`. The core judges 3xx responses itself; following a redirect can rewrite WebDAV methods (`PROPFIND`, `PUT`) or send `Authorization` to another host.
 - **Preserve headers and disable transparent decompression.** Forward all request headers (including `Range` and `If-Match`), send `Accept-Encoding: identity`, and return the response's headers (especially `Content-Range`, `ETag`, and `Dropbox-API-Result`) untouched.
-- **Honor `request.maxResponseBytes`.** When `maxResponseBytes > 0`, read at most `maxResponseBytes + 1` bytes, stop reading, and still hand those bytes back in `SaveRelayResponse` rather than returning `nil`. `save_relay_http_respond` refuses any body longer than `maxResponseBytes` and records it as too large (`range_unsupported` for a range response or `manifest_invalid` for a manifest) instead of retrying it as a dropped connection. (Note: `RelayCheck.swift`'s test-only `CheckTransfer` cancels on overflow as a transport failure because it only runs Nextcloud save sync.)
+- **Honor `request.maxResponseBytes`.** When `maxResponseBytes > 0`, read at most `maxResponseBytes + 1` bytes, stop reading, and still hand those bytes back in `SaveRelayResponse` rather than returning `nil`. `save_relay_http_respond` refuses any body longer than `maxResponseBytes` and records it as too large (`range_unsupported` for a range response or `manifest_invalid` for a manifest) instead of retrying it as a dropped connection. (Note: `RelayCheck.swift`'s test-only `CheckTransfer` cancels on overflow as a transport failure because it only runs save sync.)
 - **No secret logging.** Never log `Authorization` headers, cookies, tokens, or request/response bodies.
 
 ### Credentials callback (`SaveRelayCredentials`)
@@ -153,7 +153,7 @@ Each task is ended exactly once, by the work or by the expiration handler. Expir
 
 ## Device verification status
 
-`bindings/ios/example/` contains a Nextcloud-only SwiftUI test harness (`RelayCheck.swift` and `README.md`) for `#289`. The following have **not** been run or verified on an iOS device in this repo:
+`bindings/ios/example/` contains a SwiftUI test harness (`RelayCheck.swift` and `README.md`) for Nextcloud (`#289`), Dropbox and Google Drive (`#401`); it covers all three services and has still not been run on a device. The following have **not** been run or verified on an iOS device in this repo:
 
 - Nextcloud save-sync round trip on an iPhone (`#289`);
 - Google Drive and Dropbox browser sign-in (`signInStart` / `signInFinish`) on iOS;
