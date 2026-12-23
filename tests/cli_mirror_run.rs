@@ -436,6 +436,47 @@ fn restore_updates_both_clouds_and_fails_over_when_primary_is_down() {
     );
 }
 
+/// #894: a restore through two clouds, through the second one alone, or with no sign-in for the
+/// second one settles the question that waited: a late answer does not undo it.
+#[test]
+fn a_mirrored_restore_leaves_no_question_for_a_late_answer() {
+    for case in ["both", "primary-down", "no-second-sign-in"] {
+        let m = Machine::new(&format!("restore-answer-{case}"), true);
+        m.save("v1");
+        assert_eq!(m.json(&format!("push {}", m.flags()), "").0, 0);
+        let (_, history) = m.json("history demo-game", "");
+        let entry = history["data"]["current"].as_str().unwrap().to_string();
+        m.save("v2");
+        assert_eq!(m.json(&format!("push {}", m.flags()), "").0, 0);
+        let choice = save_relay::pending::PendingChoice::from_json(
+            r#"{"format":1,"game":"demo-game","kind":"conflict","server":null,"local":null,
+                "time":"2026-10-31T19:54:00Z"}"#,
+        )
+        .unwrap();
+        m.store.save_pending(&choice).unwrap();
+
+        match case {
+            "primary-down" => m.router.dbx_down.store(true, Ordering::SeqCst),
+            "no-second-sign-in" => m
+                .creds
+                .delete(&token_account(Service::Gdrive, ACCOUNT).unwrap())
+                .unwrap(),
+            _ => {}
+        }
+        let (code, out) = m.json(&format!("restore {} {entry}", m.flags()), "");
+        assert_eq!(code, 0, "{case}: {out}");
+        m.save("played after the restore");
+        let (code, out) = m.json("answer demo-game keep-server", "");
+        assert_eq!(
+            fs::read_to_string(m.root.join("saves/demo.sav")).unwrap(),
+            "played after the restore",
+            "{case}: {out}"
+        );
+        assert_eq!(code, 2, "{case}: {out}");
+        assert_eq!(out["error"]["code"], "no_pending_choice", "{case}");
+    }
+}
+
 #[test]
 fn status_history_where_picture_and_remark_fail_over_and_keep_marks_across_both_clouds() {
     let m = Machine::new("readonly-and-remark", true);

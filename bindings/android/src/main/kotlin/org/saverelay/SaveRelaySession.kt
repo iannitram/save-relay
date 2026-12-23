@@ -47,6 +47,9 @@ class SaveRelaySession : AutoCloseable {
     private var beforeGameThread: Thread? = null
     private val beforeGameRunning = AtomicBoolean(false)
 
+    /** Stands for this object in [playOwners], which must not keep an `Activity` alive. */
+    private val ownerToken = Any()
+
     @Volatile
     private var destroyed = false
 
@@ -186,9 +189,14 @@ class SaveRelaySession : AutoCloseable {
     private fun launchUnderLock(): String {
         if (destroyed) return DESTROYED_ENVELOPE
         val envelope = backend.beforeGame(manifestJson, savesDir, askBridge)
+        // Only for a play session this call started. Recorded before `destroyed` is read, so either
+        // onDestroy or this thread runs the final push.
+        val started = envelope.contains("\"ok\":true")
+        if (started) {
+            topLevelId(manifestJson)?.let { playOwners[it] = ownerToken }
+        }
         if (!destroyed) return envelope
-        // Only for a play session this call started.
-        if (envelope.contains("\"ok\":true")) {
+        if (started) {
             afterGame(0)
         }
         return DESTROYED_ENVELOPE
@@ -287,9 +295,24 @@ class SaveRelaySession : AutoCloseable {
      * is `0` (the default here, for a clean quit on a worker thread), waits until the push
      * finishes; pass a positive bound (such as [FINAL_PUSH_TIMEOUT_MS]) when called from UI
      * teardown, or call [onDestroy].
+     *
+     * Only the object whose [beforeGame] last started the game ends its play session. On any other
+     * object this changes nothing and answers `"not_booted"`, as do [onDestroy] and [close].
      */
-    fun afterGame(timeoutMs: Int = 0): String =
-        backend.afterGame(manifestJson, savesDir, timeoutMs)
+    fun afterGame(timeoutMs: Int = 0): String {
+        val game = topLevelId(manifestJson)
+        if (game != null) {
+            val owner = playOwners[game]
+            if (owner != null && owner !== ownerToken) {
+                return "{\"ok\":true,\"command\":\"session-after-game\"," +
+                    "\"data\":{\"game\":${quoteJsonString(game)},\"state\":\"not_booted\"," +
+                    "\"message\":\"another session object started this game\"}}"
+            }
+            // Before the push, so a launch that follows it keeps its own entry.
+            playOwners.remove(game, ownerToken)
+        }
+        return backend.afterGame(manifestJson, savesDir, timeoutMs)
+    }
 
     /**
      * Android `Activity.onDestroy` hook: detaches the prompt listener, answers any waiting (or
@@ -298,6 +321,7 @@ class SaveRelaySession : AutoCloseable {
      * `SaveRelay.pushBounded`'s single bounded slot) for up to [timeoutMs] (default
      * [FINAL_PUSH_TIMEOUT_MS], 3000 ms). When a [beforeGame] sync is still running this answers
      * `"not_booted"`, and [beforeGame] runs the final push on its own thread once the sync ends.
+     * It also answers `"not_booted"`, and changes nothing, when another object started the game since.
      */
     fun onDestroy(timeoutMs: Int = FINAL_PUSH_TIMEOUT_MS): String {
         val queueToWake: ArrayBlockingQueue<PromptReply>?
@@ -512,6 +536,30 @@ class SaveRelaySession : AutoCloseable {
 
         /** One lock per saves folder (one per game, so never many), held for a whole launch. */
         private val launchLocks = ConcurrentHashMap<String, Any>()
+
+        /**
+         * Per game id, as the library keeps its play sessions, the [ownerToken] of the object whose
+         * [beforeGame] last started the game. No entry: the library decides.
+         */
+        private val playOwners = ConcurrentHashMap<String, Any>()
+
+        /** A string `"id"` field, any other string, or a bracket. Braces are escaped for Android's ICU. */
+        private val ID_OR_NESTING =
+            Regex(""""id"\s*:\s*"([^"\\]*+)"|"(?:[^"\\]++|\\.)*+"|[\{\}\[\]]""")
+
+        /** The top-level `"id"` of a manifest (ids need no unescaping), or `null` if it has none. */
+        private fun topLevelId(manifestJson: String): String? {
+            var depth = 0
+            var id: String? = null
+            for (token in ID_OR_NESTING.findAll(manifestJson)) {
+                when (token.value) {
+                    "{", "[" -> depth++
+                    "}", "]" -> depth--
+                    else -> if (depth == 1) id = token.groups[1]?.value ?: id
+                }
+            }
+            return id
+        }
 
         private const val HEX = "0123456789abcdef"
 

@@ -248,6 +248,131 @@ private fun testANewerLaunchStartsOnlyAfterTheDestroyedOnesFinalPush() {
     check(newerResult.get().contains(""""start":"synced"""")) { "bad result: ${newerResult.get()}" }
 }
 
+private const val OTHER_FOLDER = "/data/user/0/org.example/files/saves/copy"
+
+/** The game of [TEST_MANIFEST] in other words, with an `"id"` in a nested object and in a string. */
+private const val SAME_GAME_MANIFEST =
+    """{"x":{"id":"nested"},"name":"a \"id\":\"text\" b","id" : "demo","y":[{"id":"nested"}],"format":1}"""
+private const val OTHER_GAME_MANIFEST = """{"format":1,"id":"other","name":"Other","saves":{},"saves_from":"launcher"}"""
+
+/** Keeps one play session per game id, whatever the folder and object, as `src/ffi.rs` does. */
+private class OneSessionPerGameBackend(
+    private val fake: FakeSessionBackend = FakeSessionBackend(),
+) : SessionBackend by fake {
+    val playing = CopyOnWriteArrayList<String>()
+    val ended = CopyOnWriteArrayList<String>()
+    var onBeforeGame: () -> Boolean = { true }
+
+    private fun gameOf(manifestJson: String?) = if (manifestJson == OTHER_GAME_MANIFEST) "other" else "demo"
+
+    override fun beforeGame(
+        manifestJson: String?,
+        savesDir: String?,
+        askBridge: JniSessionAskBridge,
+    ): String {
+        if (!onBeforeGame()) {
+            return """{"ok":false,"command":"session-before-game","error":{"code":"cancelled","message":"cancelled"}}"""
+        }
+        val game = gameOf(manifestJson)
+        playing.addIfAbsent(game)
+        return """{"ok":true,"command":"session-before-game","data":{"game":"$game","start":"synced","synced":true}}"""
+    }
+
+    override fun afterGame(
+        manifestJson: String?,
+        savesDir: String?,
+        timeoutMs: Int,
+    ): String {
+        val game = gameOf(manifestJson)
+        val state = if (playing.remove(game)) "done" else "not_booted"
+        if (state == "done") ended.add(game)
+        return """{"ok":true,"command":"session-after-game","data":{"game":"$game","state":"$state"}}"""
+    }
+}
+
+private fun checkState(envelope: String, state: String) {
+    check(
+        envelope.startsWith("""{"ok":true,"command":"session-after-game","data":{"game":"demo","state":"$state"""),
+    ) { "expected $state: $envelope" }
+}
+
+private fun testAnOlderObjectNeverEndsTheNewerPlaySession() {
+    val backend = OneSessionPerGameBackend()
+    val older = SaveRelaySession(TEST_MANIFEST, TEST_SAVES, backend)
+    val neverStarted = SaveRelaySession(TEST_MANIFEST, TEST_SAVES, backend)
+    val newer = SaveRelaySession(TEST_MANIFEST, TEST_SAVES, backend)
+
+    older.beforeGame()
+    checkState(older.afterGame(), "done")
+    newer.beforeGame()
+    checkState(older.afterGame(), "not_booted")
+    checkState(older.onDestroy(), "not_booted")
+    older.close()
+    checkState(neverStarted.onDestroy(), "not_booted")
+    check(backend.playing == listOf("demo")) { "an older object ended the newer play session" }
+
+    // The owner still ends it, once.
+    checkState(newer.onDestroy(), "done")
+    checkState(newer.onDestroy(), "not_booted")
+
+    // So does the owner's close, also when the older play session was never ended.
+    val left = SaveRelaySession(TEST_MANIFEST, TEST_SAVES, backend)
+    val last = SaveRelaySession(TEST_MANIFEST, TEST_SAVES, backend)
+    left.beforeGame()
+    last.beforeGame()
+    left.close()
+    check(backend.playing == listOf("demo")) { "an older object ended the newer play session" }
+    last.close()
+    check(backend.playing.isEmpty()) { "the owner's close did not end its play session" }
+    check(backend.ended == listOf("demo", "demo", "demo")) { "unexpected pushes: ${backend.ended}" }
+}
+
+private fun testThePlaySessionBelongsToTheGameIdNotTheFolder() {
+    val backend = OneSessionPerGameBackend()
+    val older = SaveRelaySession(TEST_MANIFEST, TEST_SAVES, backend)
+    val newer = SaveRelaySession(SAME_GAME_MANIFEST, OTHER_FOLDER, backend)
+    val otherGame = SaveRelaySession(OTHER_GAME_MANIFEST, OTHER_FOLDER, backend)
+
+    older.beforeGame()
+    newer.beforeGame()
+    // Another game in the same folder does not take the newer one's play session over.
+    otherGame.beforeGame()
+    checkState(older.onDestroy(), "not_booted")
+    check(backend.playing == listOf("demo", "other")) { "wrong play session ended: ${backend.playing}" }
+    checkState(newer.onDestroy(), "done")
+    check(otherGame.onDestroy().contains(""""state":"done""""))
+    check(backend.playing.isEmpty()) { "still playing: ${backend.playing}" }
+}
+
+private fun testOnlyALaunchThatStartedTheGameTakesThePlaySessionOver() {
+    val backend = OneSessionPerGameBackend()
+    val older = SaveRelaySession(TEST_MANIFEST, TEST_SAVES, backend)
+    val cancelled = SaveRelaySession(TEST_MANIFEST, TEST_SAVES, backend)
+    older.beforeGame()
+    backend.onBeforeGame = { false }
+    cancelled.beforeGame()
+    checkState(cancelled.onDestroy(), "not_booted")
+    check(backend.playing == listOf("demo")) { "a cancelled launch ended the running play session" }
+
+    // While a newer launch still runs, the play session is the older object's to end.
+    val entered = CountDownLatch(1)
+    val gate = CountDownLatch(1)
+    backend.onBeforeGame = {
+        entered.countDown()
+        gate.await(SESSION_WAIT_SECONDS, TimeUnit.SECONDS)
+    }
+    val newer = SaveRelaySession(TEST_MANIFEST, TEST_SAVES, backend)
+    val worker = Thread { newer.beforeGame() }
+    worker.start()
+    check(entered.await(SESSION_WAIT_SECONDS, TimeUnit.SECONDS)) { "beforeGame did not start" }
+    checkState(older.onDestroy(), "done")
+    gate.countDown()
+    worker.join(TimeUnit.SECONDS.toMillis(SESSION_WAIT_SECONDS))
+    check(!worker.isAlive) { "beforeGame did not end" }
+    check(backend.playing == listOf("demo")) { "the newer launch did not start" }
+    checkState(newer.onDestroy(), "done")
+}
+
 private fun testOnPauseAndOnResumeReturnAtOnceAndPreserveOrder() {
     val backend = FakeSessionBackend()
     val entered = CountDownLatch(1)
@@ -285,6 +410,9 @@ fun main() {
     testCancelPromptAndDestroyUnblockWorkerAndDefaultTimeout()
     testDestroyDuringASyncRunsTheFinalPushAfterIt()
     testANewerLaunchStartsOnlyAfterTheDestroyedOnesFinalPush()
+    testAnOlderObjectNeverEndsTheNewerPlaySession()
+    testThePlaySessionBelongsToTheGameIdNotTheFolder()
+    testOnlyALaunchThatStartedTheGameTakesThePlaySessionOver()
     testOnPauseAndOnResumeReturnAtOnceAndPreserveOrder()
     println("ok")
 }

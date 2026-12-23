@@ -6,7 +6,8 @@
 //! overwritten. An unanswered conflict stays pending while the game runs (a hold does not); the
 //! push at exit writes it again, or leaves it when it finds nothing to push (#852). Never
 //! guessed. `status` and the panel show what is pending. A later `answer` applies the choice
-//! itself, unless a `wrap` still runs the game (`lock::wrap_running`).
+//! itself, unless a `wrap` still runs the game (`lock::wrap_running`). A `pull`, `push` or
+//! `restore` run by hand that settles the choice removes it (#894).
 
 use crate::api::{Held, Side};
 use crate::card::Card;

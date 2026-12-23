@@ -75,6 +75,8 @@ When the server has saves this machine does not, or another machine still has th
 
 With no answer in 120 seconds the game starts on this machine's saves, and nothing on the server is overwritten. A conflict nobody answered stays pending; a held choice does not, because it is only asked before the game starts. `answer` with no pending choice exits 2.
 
+A `pull` or `push` run by hand that leaves the saves in step, or a `restore` that succeeds, removes the pending choice, so a later `answer` exits 2. The choice stays after a conflict, a held game, a server that cannot be reached or a `restore` that failed, and after a `push` with nothing to do. While `wrap` waits for the answer, an answer it has not read yet stays too, and a `push` or `restore` does not remove a held choice.
+
 A choice still pending after the wait (an unanswered conflict, or one the exit push found) is applied by `answer` itself, at once. Such a late answer starts no game, so it writes no open-elsewhere mark, and it clears the one the ended game left. While `wrap` still runs the game, `answer` applies nothing and exits 1 (`busy`), so the running game's saves are not replaced; answer after the game quits. An answer holds even when the server changed after the question, for example because the second cloud came back: `keep-local` publishes this machine's saves over a newer save from another device, and that save stays in the history. If the server cannot be reached, `answer` exits 5 (`server_unreachable`) and the choice stays pending.
 
 ```text

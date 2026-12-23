@@ -1675,3 +1675,303 @@ fn a_late_answer_holds_when_only_the_other_side_changed() {
     let (_, history) = first.json(&format!("history {GAME}"), T0 + 260);
     assert_eq!(history["data"]["entries"].as_array().unwrap().len(), 2);
 }
+
+/// Every history entry on the server and the current revision, to see that nothing was published.
+fn server_state(machine: &Machine, now: u64) -> (Value, Value) {
+    let (_, history) = machine.json(&format!("history {GAME}"), now);
+    let (_, status) = machine.json(&format!("status {}", machine.game_flags()), now);
+    (history["data"].clone(), status["data"]["server"].clone())
+}
+
+/// #894: a conflict settled with `--resolve` asks nothing any more. A late `answer` finds no
+/// choice, so it neither publishes this machine's saves over newer ones nor replaces new play.
+#[test]
+fn a_conflict_settled_by_hand_leaves_no_question_for_a_late_answer() {
+    for command in ["pull", "push"] {
+        for resolve in ["keep-server", "keep-local"] {
+            let case = format!("{command} --resolve {resolve}");
+            let remote = Arc::new(MemoryRemote::new());
+            let (first, second) = two_changed_machines(&remote);
+            let (code, out) = first.json(
+                &format!("{command} {} --resolve {resolve}", first.game_flags()),
+                T0 + 200,
+            );
+            assert_eq!(code, 0, "{case}: {out}");
+            let done = if resolve == "keep-server" {
+                "pulled"
+            } else {
+                "pushed"
+            };
+            assert_eq!(out["data"]["action"], done, "{case}");
+            let (_, status) = first.json(&format!("status {}", first.game_flags()), T0 + 210);
+            assert!(status["data"]["pending"].is_null(), "{case}: {status}");
+
+            // The other machine publishes a newer save, and this one is played on.
+            let flags = second.game_flags();
+            let (code, out) = second.json(&format!("pull {flags} --anyway"), T0 + 300);
+            assert_eq!(code, 0, "{case}: {out}");
+            second.write_save("slot1.sav", "newer on the server");
+            let (code, out) = second.json(&format!("push {flags}"), T0 + 360);
+            assert_eq!(code, 0, "{case}: {out}");
+            first.write_save("slot1.sav", "newer here");
+            let before = server_state(&first, T0 + 400);
+
+            for answer in ["keep-local", "keep-server"] {
+                let (code, out) = first.json(&format!("answer {GAME} {answer}"), T0 + 420);
+                assert_eq!(code, 2, "{case}, {answer}: {out}");
+                assert_eq!(out["error"]["code"], "no_pending_choice", "{case}");
+            }
+            assert_eq!(server_state(&first, T0 + 400), before, "{case}");
+            assert_eq!(
+                fs::read_to_string(first.root.join("saves/slot1.sav")).unwrap(),
+                "newer here",
+                "{case}"
+            );
+        }
+    }
+}
+
+/// #894: a sync that needed no `--resolve` but left the saves in step settles the question too.
+#[test]
+fn a_sync_that_leaves_the_saves_in_step_clears_the_question() {
+    // This machine's save ("chapter one" is revision 1), the command, and what it answers.
+    for (local, command, action) in [
+        ("chapter one", "pull", "noop"),
+        ("local changed", "pull", "pushed"),
+        ("local changed", "push", "pushed"),
+        ("local changed", "push --checkpoint", "pushed"),
+    ] {
+        for choice in [waiting_conflict(), waiting_held()] {
+            let first = pushed_machine(&Arc::new(MemoryRemote::new()), "device-a");
+            first.write_save("slot1.sav", local);
+            first.store.save_pending(&choice).unwrap();
+            let (code, out) = first.json(&format!("{command} {}", first.game_flags()), T0 + 200);
+            assert_eq!(code, 0, "{command}: {out}");
+            assert_eq!(out["data"]["action"], action, "{command}");
+            assert_eq!(first.store.load_pending(GAME).unwrap(), None, "{command}");
+        }
+    }
+
+    // The same files as the server's: adopted.
+    for command in ["pull", "push"] {
+        let (first, _second) = two_changed_machines(&Arc::new(MemoryRemote::new()));
+        first.write_save("slot1.sav", "server changed");
+        let (code, out) = first.json(&format!("{command} {}", first.game_flags()), T0 + 200);
+        assert_eq!(code, 0, "{command}: {out}");
+        assert_eq!(out["data"]["action"], "adopted", "{command}");
+        assert_eq!(first.store.load_pending(GAME).unwrap(), None, "{command}");
+    }
+}
+
+/// #894: a sync that settled nothing keeps the question. So does a `push` with nothing to do,
+/// which is also the answer while only the server's saves differ (#852).
+#[test]
+fn a_sync_that_settles_nothing_keeps_the_question() {
+    let kept = |machine: &Machine, line: &str, code: i32, action: &str| {
+        let before = machine.store.load_pending(GAME).unwrap();
+        assert!(before.is_some(), "{line}");
+        let (got, out) = machine.json(&format!("{line} {}", machine.game_flags()), T0 + 200);
+        assert_eq!(got, code, "{line}: {out}");
+        assert_eq!(out["data"]["action"], action, "{line}");
+        assert_eq!(machine.store.load_pending(GAME).unwrap(), before, "{line}");
+    };
+
+    let remote = Arc::new(MemoryRemote::new());
+    let (first, _second) = two_changed_machines(&remote);
+    kept(&first, "pull", 3, "conflict");
+    kept(&first, "push", 3, "conflict");
+    put_mark(&remote, "device-b", T0 + 100);
+    kept(&first, "pull", 6, "held");
+    // Only the server's save differs.
+    first.write_save("slot1.sav", "chapter one");
+    kept(&first, "push", 0, "noop");
+    remote.set_reachable(false);
+    kept(&first, "pull", 0, "offline");
+    kept(&first, "push", 0, "deferred");
+}
+
+/// #894 while a `wrap` waits on the question: an answer it has not read yet stays for it, and so
+/// does a hold a push says nothing about. A conflict nobody answered yet is settled and goes. A
+/// `wrap` waits only while it runs with its flag up: a killed one left the flag, and one that
+/// runs the game has none, so then an old answer goes too.
+#[test]
+fn a_sync_beside_a_waiting_wrap_never_takes_its_answer() {
+    let mut answered = waiting_conflict();
+    answered.answer = Some(Answer::KeepServer);
+    let push = "push --resolve keep-local";
+    let pull = "pull --anyway --resolve keep-local";
+    for (choice, command, runs, waits, stays) in [
+        (answered.clone(), push, true, true, true),
+        (answered.clone(), push, false, true, false),
+        (answered, push, true, false, false),
+        (waiting_held(), push, true, true, true),
+        (waiting_held(), pull, true, true, false),
+        (waiting_conflict(), push, true, true, false),
+    ] {
+        let (first, _second) = two_changed_machines(&Arc::new(MemoryRemote::new()));
+        let data = &first.store.dirs().data;
+        let _running = runs.then(|| save_relay::lock::wrap_running(data, GAME).unwrap());
+        first.store.save_pending(&choice).unwrap();
+        first.store.set_waiting(GAME, waits).unwrap();
+        let (code, out) = first.json(&format!("{command} {}", first.game_flags()), T0 + 200);
+        assert_eq!(code, 0, "{command}: {out}");
+        assert_eq!(out["data"]["action"], "pushed", "{command}");
+        assert_eq!(
+            first.store.load_pending(GAME).unwrap(),
+            stays.then_some(choice.clone()),
+            "{command}, runs {runs}, waits {waits}: {choice:?}"
+        );
+    }
+}
+
+/// #894: only the question that was there before the sync is settled by it. One that another
+/// process writes while the sync runs stays.
+#[test]
+fn a_question_written_during_the_sync_stays() {
+    /// Writes a newer question the first time the sync reads the server.
+    struct AsksMeanwhile<'a> {
+        inner: &'a MemoryRemote,
+        store: &'a LocalStore,
+        choice: PendingChoice,
+    }
+    impl Remote for AsksMeanwhile<'_> {
+        fn list(&self, path: &str) -> Result<Vec<RemoteEntry>> {
+            self.inner.list(path)
+        }
+        fn get(&self, path: &str) -> Result<(Vec<u8>, String)> {
+            self.store.save_pending(&self.choice)?;
+            self.inner.get(path)
+        }
+        fn put(&self, path: &str, bytes: &[u8], pre: &Precondition) -> Result<String> {
+            self.inner.put(path, bytes, pre)
+        }
+        fn mkcol(&self, path: &str) -> Result<()> {
+            self.inner.mkcol(path)
+        }
+        fn copy(&self, from: &str, to: &str) -> Result<()> {
+            self.inner.copy(from, to)
+        }
+        fn move_to(&self, from: &str, to: &str) -> Result<()> {
+            self.inner.move_to(from, to)
+        }
+        fn delete(&self, path: &str) -> Result<()> {
+            self.inner.delete(path)
+        }
+    }
+
+    let remote = Arc::new(MemoryRemote::new());
+    let (first, _second) = two_changed_machines(&remote);
+    let mut newer = waiting_conflict();
+    newer.time = "2026-10-31T19:55:00Z".into();
+    let asks = AsksMeanwhile {
+        inner: &remote,
+        store: &first.store,
+        choice: newer.clone(),
+    };
+    let args: Vec<String> = format!("pull {} --resolve keep-server", first.game_flags())
+        .split_whitespace()
+        .map(String::from)
+        .collect();
+    let (code, out) = first.run_on(&asks, &args, "", T0 + 200);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(first.store.load_pending(GAME).unwrap(), Some(newer));
+}
+
+/// The entry of revision 1 ("chapter one"), the oldest in the history.
+fn first_entry(machine: &Machine) -> String {
+    let (_, history) = machine.json(&format!("history {GAME}"), T0 + 190);
+    let entries = history["data"]["entries"].as_array().unwrap();
+    entries.last().unwrap()["entry"].as_str().unwrap().into()
+}
+
+/// #894: a restore puts this machine and the server on the restored save, so the question that
+/// waited before it is settled: a late `answer` neither undoes the restore nor publishes over it.
+#[test]
+fn a_restore_leaves_no_question_for_a_late_answer() {
+    for (choice, answers) in [
+        (waiting_conflict(), ["keep-server", "keep-local"]),
+        (waiting_held(), ["play-anyway", "wait"]),
+    ] {
+        for answer in answers {
+            let (first, second) = two_changed_machines(&Arc::new(MemoryRemote::new()));
+            first.store.save_pending(&choice).unwrap();
+            let entry = first_entry(&first);
+            let (code, out) =
+                first.json(&format!("restore {} {entry}", first.game_flags()), T0 + 200);
+            assert_eq!(code, 0, "{out}");
+            let save = first.root.join("saves/slot1.sav");
+            assert_eq!(fs::read_to_string(&save).unwrap(), "chapter one");
+
+            // The other machine goes on from the restored save, and so does this one.
+            let flags = second.game_flags();
+            second.json(&format!("pull {flags} --resolve keep-server"), T0 + 300);
+            second.write_save("slot1.sav", "newer on the server");
+            let (code, out) = second.json(&format!("push {flags}"), T0 + 360);
+            assert_eq!(code, 0, "{out}");
+            first.write_save("slot1.sav", "newer here");
+            let before = server_state(&first, T0 + 400);
+
+            let (code, out) = first.json(&format!("answer {GAME} {answer}"), T0 + 420);
+            assert_eq!(server_state(&first, T0 + 430), before, "{answer}: {out}");
+            assert_eq!(
+                fs::read_to_string(&save).unwrap(),
+                "newer here",
+                "{answer}: {out}"
+            );
+            assert_eq!(code, 2, "{answer}: {out}");
+            assert_eq!(out["error"]["code"], "no_pending_choice", "{answer}");
+        }
+    }
+}
+
+/// #894: a restore that failed settled nothing.
+#[test]
+fn a_restore_that_fails_keeps_the_question() {
+    let remote = Arc::new(MemoryRemote::new());
+    let (first, _second) = two_changed_machines(&remote);
+    let entry = first_entry(&first);
+    let flags = first.game_flags();
+    let (code, out) = first.json(
+        &format!("restore {flags} 20260101T000000Z-nowhere"),
+        T0 + 200,
+    );
+    assert_eq!(out["error"]["code"], "no_such_entry", "{code} {out}");
+    remote.set_reachable(false);
+    let (code, out) = first.json(&format!("restore {flags} {entry}"), T0 + 210);
+    assert_eq!(code, 5, "{out}");
+    assert_eq!(
+        first.store.load_pending(GAME).unwrap(),
+        Some(waiting_conflict())
+    );
+}
+
+/// #894 while a `wrap` runs: as for a push, an answer a waiting `wrap` has not read yet stays for
+/// it, and so does a hold, because a restore leaves the other machine's mark. A conflict goes, and
+/// so does an old answer when no `wrap` waits: a killed one left its flag, or one runs the game.
+#[test]
+fn a_restore_beside_a_wrap_never_takes_its_answer() {
+    let mut answered = waiting_conflict();
+    answered.answer = Some(Answer::KeepLocal);
+    for (choice, runs, waits, stays) in [
+        (answered.clone(), true, true, true),
+        (answered.clone(), false, true, false),
+        (answered, true, false, false),
+        (waiting_held(), true, true, true),
+        (waiting_conflict(), true, true, false),
+        (waiting_conflict(), true, false, false),
+    ] {
+        let (first, _second) = two_changed_machines(&Arc::new(MemoryRemote::new()));
+        let entry = first_entry(&first);
+        let data = &first.store.dirs().data;
+        let _running = runs.then(|| save_relay::lock::wrap_running(data, GAME).unwrap());
+        first.store.save_pending(&choice).unwrap();
+        first.store.set_waiting(GAME, waits).unwrap();
+        let (code, out) = first.json(&format!("restore {} {entry}", first.game_flags()), T0 + 200);
+        assert_eq!(code, 0, "{out}");
+        assert_eq!(
+            first.store.load_pending(GAME).unwrap(),
+            stays.then_some(choice.clone()),
+            "runs {runs}, waits {waits}: {choice:?}"
+        );
+    }
+}

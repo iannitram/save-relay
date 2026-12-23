@@ -387,6 +387,46 @@ fn two_changed_copies_newest_wins_and_a_tie_goes_to_the_service() {
     }
 }
 
+/// #894: the `3ds` commands never ask, so neither a settled conflict nor a held game leaves a
+/// pending choice that a late `answer` could apply.
+#[test]
+fn a_conflict_and_a_held_game_leave_no_question_for_answer() {
+    let root = scratch("cli-no-question");
+    let remote = MemoryRemote::new();
+    let save = TitleSave::generate_with(41, Extdata::None);
+    let title = save.title.to_string();
+    let game = save.title.game_id();
+    let one = desktop_machine(&root, "one", Platform::Linux);
+    let two = desktop_machine(&root, "two", Platform::Linux);
+    let asks_nothing = |after: &str| {
+        assert_eq!(two.store.load_pending(&game).unwrap(), None, "{after}");
+        for answer in ["keep-local", "keep-server", "play-anyway"] {
+            let (code, out) = two.run(&remote, T0 + 9000, &["answer", &game, answer, "--json"]);
+            assert_eq!(code, 2, "{after}: {out}");
+            assert!(out.contains("no_pending_choice"), "{after}: {out}");
+        }
+    };
+    one.plays(&save, T0 - 100);
+    one.ok(&remote, T0, &["3ds", "push", &title]);
+    two.started(&save);
+    two.ok(&remote, T0 + 10, &["3ds", "pull", &title]);
+    two.ok(&remote, T0 + 20, &["3ds", "push", &title]);
+
+    one.plays(&save.played(1), T0 + 900);
+    one.ok(&remote, T0 + 1000, &["3ds", "push", &title]);
+    two.plays(&save.played(2), T0 + 1100);
+    let data = two.ok(&remote, T0 + 2000, &["3ds", "pull", &title]);
+    assert!(data["backup"].is_string(), "both changed: {data}");
+    asks_nothing("a conflict");
+    two.ok(&remote, T0 + 2100, &["3ds", "push", &title]);
+
+    one.ok(&remote, T0 + 3000, &["3ds", "pull", &title]);
+    let (code, out) = two.run(&remote, T0 + 4000, &["3ds", "pull", &title]);
+    assert_eq!(code, 6, "{out}");
+    asks_nothing("a held game");
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn a_running_azahar_and_a_game_never_started_are_refused_with_nothing_written() {
     let root = scratch("cli-refused");
