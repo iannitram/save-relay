@@ -7,8 +7,11 @@
 import { act, forwardRef, useEffect, useRef, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import answered from "../../panel/src/fixtures/answer.json";
 import where from "../../panel/src/fixtures/where.json";
 import status from "../../panel/src/fixtures/status-idle.json";
+import conflict from "../../panel/src/fixtures/status-pending.json";
+import held from "../../panel/src/fixtures/status-pending-held.json";
 import history from "../../panel/src/fixtures/history.json";
 import steamGames from "../../panel/src/fixtures/steam-games.json";
 import setup from "../../panel/src/fixtures/setup-gdrive.json";
@@ -471,6 +474,76 @@ describe("Steam navigation tree drives every panel control directly (#475, Desig
     expect(steamFocusId()).toBe("back");
     expect(ringedFocusId()).toBe("back");
     expect(document.activeElement).toBe(sim.focused!.el);
+  });
+
+  it("sends one command for two A presses on a choice or a sign-in service, and keeps Steam's focus there (#896)", async () => {
+    for (const { pending, path, control, command } of [
+      { pending: conflict, path: ["pending", "choice:hades"], control: "keep-server", command: "answer" },
+      { pending: held, path: ["pending", "choice:celeste"], control: "wait", command: "answer" },
+      { pending: held, path: ["pending", "choice:celeste"], control: "anyway", command: "answer" },
+      { pending: status, path: ["signin"], control: "gdrive", command: "setup" },
+      { pending: status, path: ["signin"], control: "dropbox", command: "setup" },
+    ]) {
+      let reply!: (text: string) => void;
+      sim.run.mockReset();
+      sim.run.mockImplementation((name: string, args: { game?: string }) => {
+        if (name === command) return new Promise<string>((resolve) => { reply = resolve; });
+        const fixture = name === "where" ? where
+          : args.game === pending.data.game ? pending
+          : { ...status, data: { ...status.data, game: args.game } };
+        return Promise.resolve(JSON.stringify(fixture));
+      });
+      const sent = () => sim.run.mock.calls.filter(([name]) => name === command);
+      headerBtn.focus();
+      await act(async () => root.render(plugin().content!));
+      await settle();
+      for (const id of [...path, control]) {
+        for (let i = 0; i < 9 && steamFocusId() !== id; i++) await steamPress(DIR_DOWN);
+        expect(steamFocusId()).toBe(id);
+        await steamPress(OK);
+      }
+      // The command runs: the second A changes nothing, and the control still holds the focus.
+      await steamPress(OK);
+      expect(sent(), control).toHaveLength(1);
+      expect(container.querySelector<HTMLButtonElement>(`[data-focus="${control}"]`)!.disabled).toBe(true);
+      expect(steamFocusId()).toBe(control);
+      expect(ringedFocusId()).toBe(control);
+
+      await act(async () => reply(JSON.stringify({
+        ok: false, command, error: { code: "server_error", message: "It did not work" },
+      })));
+      await settle();
+      expect(container.querySelector(".banner-danger")).not.toBeNull();
+      expect(steamFocusId()).toBe(control);
+      expect(ringedFocusId()).toBe(control);
+      expect(document.activeElement).toBe(sim.focused!.el);
+      await steamPress(OK);
+      expect(sent(), control).toHaveLength(2);
+
+      // An accepted answer keeps the control off, and one more A neither sends nor goes back.
+      if (command === "answer") {
+        await act(async () => reply(JSON.stringify(answered)));
+        await settle();
+        expect(container.querySelector(".banner-success")).not.toBeNull();
+        expect(steamFocusId()).toBe(control);
+        await steamPress(OK);
+        expect(sent(), control).toHaveLength(2);
+        expect(steamFocusId()).toBe(control);
+      }
+
+      // Steam can leave a control that is off, and B still goes back.
+      await steamPress(DIR_UP);
+      expect(steamFocusId()).not.toBe(control);
+      expect(steamFocusId()).not.toBeNull();
+      await steamPress(CANCEL);
+      expect(container.querySelector(`[data-focus="${control}"]`)).toBeNull();
+
+      await act(async () => root.unmount());
+      sim.nodes.clear();
+      sim.focused = null;
+      sim.wrapper = null;
+      root = createRoot(container);
+    }
   });
 
   it("fires a pointer click on an inner button only once even when it bubbles to Focusable", async () => {

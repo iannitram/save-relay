@@ -1,5 +1,5 @@
 //! A local WebDAV server for the Nextcloud client, over `http::Transport` with no network:
-//! folders and files with fresh ETags, PROPFIND (Depth: 1), MKCOL, GET with Range, PUT with
+//! folders and files with fresh ETags, PROPFIND (Depth: 0 or 1), MKCOL, GET with Range, PUT with
 //! `If-Match` and `If-None-Match: *`, COPY, MOVE and DELETE. Chunked upload answers 404, as a
 //! server without it. Included by path from the tests that use it, so no other test compiles it.
 
@@ -9,7 +9,9 @@ use save_relay::Result;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
-/// The files URL of the one user this server knows.
+/// The files URL of the one user this server knows. The server also answers as an install in a
+/// subfolder of its site, `https://cloud.test/<folder>/remote.php/dav/files/alex/`.
+#[allow(dead_code)]
 pub const FILES: &str = "https://cloud.test/remote.php/dav/files/alex/";
 
 #[derive(Default)]
@@ -111,11 +113,12 @@ impl FakeDav {
                 status(201)
             }
             "PROPFIND" => {
-                if !state.is_dir(&path) {
+                if !state.exists(&path) {
                     return status(404);
                 }
-                Ok(Response::new(207, multistatus(&state, &request.url, &path))
-                    .header("Content-Type", "application/xml"))
+                let children = request.header_value("Depth") != Some("0");
+                let body = multistatus(&state, &request.url, &path, children);
+                Ok(Response::new(207, body).header("Content-Type", "application/xml"))
             }
             "PUT" => {
                 // Nextcloud answers a PUT under a missing folder with 404.
@@ -169,23 +172,27 @@ impl Transport for FakeDav {
 
 /// The decoded path under the files root that `url` names, with no trailing `/`.
 fn files_path(url: &str) -> String {
-    let raw = url
-        .strip_prefix(FILES)
+    let (_, raw) = href(url)
+        .split_once("/remote.php/dav/files/alex/")
         .unwrap_or_else(|| panic!("a files URL: {url}"));
     let path = raw.split('?').next().unwrap_or(raw).trim_end_matches('/');
     path.split('/').map(decode).collect::<Vec<_>>().join("/")
+}
+
+/// The whole path of `url`, which is what a server names in an href.
+fn href(url: &str) -> &str {
+    url.strip_prefix("https://cloud.test")
+        .unwrap_or_else(|| panic!("a URL on this server: {url}"))
 }
 
 fn parent(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(parent, _)| parent)
 }
 
-/// The `207` body for folder `dir` at `url`: itself, then its direct children.
-fn multistatus(state: &DavState, url: &str, dir: &str) -> String {
-    let base = url
-        .find("/remote.php/dav/files/")
-        .map_or(url, |pos| &url[pos..])
-        .trim_end_matches('/');
+/// The `207` body for the file or folder `dir` at `url`: itself, then with `children` a
+/// folder's direct children.
+fn multistatus(state: &DavState, url: &str, dir: &str, children: bool) -> String {
+    let base = href(url).trim_end_matches('/');
     let name_in_dir = |key: &str| {
         let name = if dir.is_empty() {
             key
@@ -201,19 +208,26 @@ fn multistatus(state: &DavState, url: &str, dir: &str) -> String {
         )
     };
     let folder = "<d:resourcetype><d:collection/></d:resourcetype>";
+    let file = |bytes: &[u8], etag: &str| {
+        format!(
+            "<d:resourcetype/><d:getcontentlength>{}</d:getcontentlength>\
+             <d:getetag>{etag}</d:getetag>",
+            bytes.len()
+        )
+    };
     let mut xml = String::from("<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\">");
-    xml.push_str(&response(format!("{base}/"), folder.into()));
-    for name in state.dirs.iter().filter_map(|key| name_in_dir(key)) {
-        xml.push_str(&response(format!("{base}/{name}/"), folder.into()));
+    match state.files.get(dir) {
+        Some((bytes, etag)) => xml.push_str(&response(base.to_string(), file(bytes, etag))),
+        None => xml.push_str(&response(format!("{base}/"), folder.into())),
     }
-    for (key, (bytes, etag)) in &state.files {
-        if let Some(name) = name_in_dir(key) {
-            let props = format!(
-                "<d:resourcetype/><d:getcontentlength>{}</d:getcontentlength>\
-                 <d:getetag>{etag}</d:getetag>",
-                bytes.len()
-            );
-            xml.push_str(&response(format!("{base}/{name}"), props));
+    if children {
+        for name in state.dirs.iter().filter_map(|key| name_in_dir(key)) {
+            xml.push_str(&response(format!("{base}/{name}/"), folder.into()));
+        }
+        for (key, (bytes, etag)) in &state.files {
+            if let Some(name) = name_in_dir(key) {
+                xml.push_str(&response(format!("{base}/{name}"), file(bytes, etag)));
+            }
         }
     }
     xml.push_str("</d:multistatus>");

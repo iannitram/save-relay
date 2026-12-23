@@ -106,7 +106,7 @@ fn chunk_name(number: u64) -> String {
 }
 
 /// The path part of `url` (from the first `/` after the host), for `parse_propfind`.
-fn href_of(url: &str) -> &str {
+pub(super) fn href_of(url: &str) -> &str {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     rest.find('/').map_or("/", |at| &rest[at..])
 }

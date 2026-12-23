@@ -57,6 +57,11 @@ export function App({ bridge, pictureUrl, token }: AppProps) {
   const [mirror, setMirror] = useState<MirrorStatus | null>(null);
   const [mirrorBusy, setMirrorBusy] = useState(false);
   const [slot, setSlot] = useState<Slot | null>(null);
+  const [answering, setAnswering] = useState(false);
+  const answerInFlight = useRef(false);
+  // The game whose choice took an answer in the view now shown. A waiting launch reads that answer
+  // up to a second later, so another press here would replace it (#896).
+  const [answered, setAnswered] = useState<string | null>(null);
 
   // The last rows shown: a `status` that fails keeps that game's pending choice from them.
   const shown = useRef<GameRow[]>([]);
@@ -109,6 +114,7 @@ export function App({ bridge, pictureUrl, token }: AppProps) {
   const go = (next: Route) => {
     setError(null);
     setNotice(null);
+    setAnswered(null);
     setRoute(next);
   };
   const home = (initial?: string) => {
@@ -152,23 +158,35 @@ export function App({ bridge, pictureUrl, token }: AppProps) {
     case "choice": {
       const { choice } = route;
       const back = () => (route.from === "pending" ? go({ view: "pending" }) : home(`game:${choice.game}`));
-      const answer = (a: Answer) =>
-        choose(bridge, { game: choice.game, pending: true }, a, slot).then(
+      const off = answering || answered === choice.game;
+      const answer = (a: Answer) => {
+        if (answerInFlight.current || off) return;
+        answerInFlight.current = true;
+        setAnswering(true);
+        setError(null);
+        setNotice(null);
+        void choose(bridge, { game: choice.game, pending: true }, a, slot).then(
           (r) => {
             setError(null);
             setNotice(r.message);
+            setAnswered(choice.game);
             void load();
           },
           (e) => setError(message(e)),
-        );
+        ).finally(() => {
+          answerInFlight.current = false;
+          setAnswering(false);
+        });
+      };
       return choice.kind === "conflict" ? (
-        <ConflictView choice={choice} error={error} notice={notice} onAnswer={answer} onBack={back} />
+        <ConflictView choice={choice} error={error} notice={notice} busy={off} onAnswer={answer} onBack={back} />
       ) : (
         <HeldView
           game={choice.game}
           held={choice.held ?? { device: "another machine", since: choice.time }}
           error={error}
           notice={notice}
+          busy={off}
           onAnswer={answer}
           onBack={back}
         />
@@ -420,6 +438,9 @@ function SignIn(props: { bridge: Bridge; onBack: () => void }) {
   const [error, setError] = useState<string | null>(null);
   const [finishing, setFinishing] = useState(false);
   const [done, setDone] = useState<SetupData | null>(null);
+  // The services whose sign-in is starting. The other one can still be picked: it takes over.
+  const [picking, setPicking] = useState<readonly string[]>([]);
+  const picksInFlight = useRef(new Set<string>());
   // Each sign-in shown is one session; an answer for a session the person has left is dropped.
   const session = useRef(0);
   useEffect(() => () => { session.current += 1; }, []);
@@ -450,13 +471,20 @@ function SignIn(props: { bridge: Bridge; onBack: () => void }) {
       error={error}
       finishing={finishing}
       done={done}
+      picking={picking}
       onPick={(service) => {
+        if (picksInFlight.current.has(service)) return;
+        picksInFlight.current.add(service);
+        setPicking([...picksInFlight.current]);
         const mine = ++session.current;
         setError(null);
         signIn(props.bridge, service).then(
           (next) => mine === session.current && show(next),
           (e) => mine === session.current && setError(message(e)),
-        );
+        ).finally(() => {
+          picksInFlight.current.delete(service);
+          setPicking([...picksInFlight.current]);
+        });
       }}
       onFinish={(code) => prompt && finish(prompt, code)}
       onBack={() => (prompt ? show(null) : props.onBack())}

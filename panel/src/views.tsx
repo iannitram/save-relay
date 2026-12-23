@@ -279,6 +279,7 @@ export function ChoiceCard(props: {
   action: string;
   side: Side | null;
   card: Card | null;
+  disabled?: boolean;
   onPick: () => void;
 }) {
   const { side, card } = props;
@@ -288,6 +289,7 @@ export function ChoiceCard(props: {
       type="button"
       data-focus={props.focus}
       className="choice-card ds-choice-card"
+      disabled={props.disabled}
       onClick={props.onPick}
     >
       <p className="choice-eyebrow ds-choice-eyebrow">{props.eyebrow}</p>
@@ -336,6 +338,8 @@ export function ConflictView(props: {
   choice: PendingChoice;
   error: string | null;
   notice: string | null;
+  /** True while an answer is being sent, and after one was accepted: no other can be picked. */
+  busy?: boolean;
   onAnswer: (answer: Answer) => void;
   onBack: () => void;
 }) {
@@ -352,6 +356,7 @@ export function ConflictView(props: {
           action="Keep server"
           side={choice.server}
           card={choice.server_card}
+          disabled={props.busy}
           onPick={() => props.onAnswer("keep_server")}
         />
         <ChoiceCard
@@ -360,6 +365,7 @@ export function ConflictView(props: {
           action="Keep local"
           side={choice.local}
           card={choice.local_card}
+          disabled={props.busy}
           onPick={() => props.onAnswer("keep_local")}
         />
       </div>
@@ -372,6 +378,8 @@ export function HeldView(props: {
   held: Held;
   error: string | null;
   notice: string | null;
+  /** True while an answer is being sent, and after one was accepted: no other can be picked. */
+  busy?: boolean;
   onAnswer: (answer: Answer) => void;
   onBack: () => void;
 }) {
@@ -383,10 +391,10 @@ export function HeldView(props: {
         Playing anyway can lose the other machine's newest saves.
       </Banner>
       <footer>
-        <Control data-focus="wait" className="btn btn-primary" onClick={() => props.onAnswer("wait")}>
+        <Control data-focus="wait" className="btn btn-primary" disabled={props.busy} onClick={() => props.onAnswer("wait")}>
           Wait
         </Control>
-        <Control data-focus="anyway" className="btn btn-danger" onClick={() => props.onAnswer("play_anyway")}>
+        <Control data-focus="anyway" className="btn btn-danger" disabled={props.busy} onClick={() => props.onAnswer("play_anyway")}>
           Play anyway
         </Control>
       </footer>
@@ -607,6 +615,8 @@ export function SignInView(props: {
   done?: SetupData | null;
   /** Finish the sign-in: Dropbox with the code its page showed, Google with none (a retry). */
   onFinish?: (code?: string) => void;
+  /** The services whose sign-in is starting: they cannot be picked again until it answers. */
+  picking?: readonly string[];
   onPick: (service: "gdrive" | "dropbox") => void;
   onBack: () => void;
 }) {
@@ -618,10 +628,10 @@ export function SignInView(props: {
         <ErrorBanner message={props.error} />
         <Banner tone="info">Nextcloud is set up on the command line, not here.</Banner>
         <footer>
-          <Control data-focus="gdrive" className="btn" onClick={() => props.onPick("gdrive")}>
+          <Control data-focus="gdrive" className="btn" disabled={props.picking?.includes("gdrive")} onClick={() => props.onPick("gdrive")}>
             Google Drive
           </Control>
-          <Control data-focus="dropbox" className="btn" onClick={() => props.onPick("dropbox")}>
+          <Control data-focus="dropbox" className="btn" disabled={props.picking?.includes("dropbox")} onClick={() => props.onPick("dropbox")}>
             Dropbox
           </Control>
         </footer>
