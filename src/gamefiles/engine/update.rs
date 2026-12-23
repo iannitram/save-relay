@@ -15,6 +15,8 @@
 //!                  and folder, then one per file, synced before that file moves into place
 //! update.json      the journal of an update being committed (absent otherwise)
 //! old/<id>         a replaced or retired file between its move out and the end of the commit
+//! safety/<stamp>/  verified copies of the protected folders in the game folder, taken before a
+//!                  commit (#496); the newest 10 are kept, and `cleanup` leaves them
 //! update.aside.<n>.json, kept/<n>/
 //!                  the journal and `old/` of an update whose game folder is gone, on their
 //!                  way to `kept/<n>/` and there: never deleted by the library, and read as
@@ -28,6 +30,111 @@ pub(super) const JOURNAL: &str = "update.json";
 pub(super) const OLD: &str = "old";
 pub(super) const PLACED: &str = "placed.jsonl";
 pub(super) const KEPT: &str = "kept";
+pub(super) const SAFETY: &str = "safety";
+
+/// The safety copy an update took before it moved anything (#496), kept in its journal.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub(super) struct Safety {
+    /// The copy's folder under `state/safety/`.
+    copy: String,
+    /// Each copied folder and the regular files it held then.
+    folders: Vec<Counted>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+struct Counted {
+    path: String,
+    files: u64,
+}
+
+/// The regular files below `folder`; none when it is not a folder any more.
+fn files_in(folder: &Path) -> Result<u64> {
+    match std::fs::symlink_metadata(folder) {
+        Ok(meta) if meta.is_dir() => crate::safety::count_files(folder),
+        Ok(_) => Ok(0),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(io("cannot read", folder, e)),
+    }
+}
+
+impl Safety {
+    /// Copy the `protected` folders that lie inside `dest` (the only ones an update can reach;
+    /// the list also holds other games' saves and this program's own folders) into
+    /// `state/safety/`, then keep the newest copies. `None` when none of them holds a file.
+    pub(super) fn take(state: &Path, dest: &Path, protected: &[PathBuf]) -> Result<Option<Safety>> {
+        let dest = fsx::resolve_lenient(dest).map_err(|e| io("cannot resolve", dest, e))?;
+        let depth = dest.components().count();
+        let mut folders: Vec<PathBuf> = Vec::new();
+        let mut counted = Vec::new();
+        for saves in protected {
+            let saves = fsx::resolve_lenient(saves).unwrap_or_else(|_| saves.clone());
+            if !within(&saves, &dest)
+                || saves.components().count() == depth
+                || folders.contains(&saves)
+            {
+                continue;
+            }
+            let files = files_in(&saves)?;
+            if files == 0 {
+                continue;
+            }
+            counted.push(Counted {
+                path: saves.to_string_lossy().into_owned(),
+                files,
+            });
+            folders.push(saves);
+        }
+        if folders.is_empty() {
+            return Ok(None);
+        }
+        let root = state.join(SAFETY);
+        let copy = crate::safety::copy_all_verified(&folders, &root, crate::stamp::now())?;
+        fsx::sync_folder(state);
+        // Best effort: a copy too many is no reason to stop the update.
+        let _ =
+            crate::safety::prune_keeping(&root, crate::safety::GAMEFILES_SAFETY_KEEP, Some(&copy));
+        Ok(Some(Safety {
+            copy: copy.to_string_lossy().into_owned(),
+            folders: counted,
+        }))
+    }
+
+    /// Refuse an outcome that left a folder with fewer files than before the commit.
+    fn recount(&self) -> Result<()> {
+        for folder in &self.folders {
+            let now = files_in(Path::new(&folder.path))?;
+            if now < folder.files {
+                return Err(Error::Io(format!(
+                    "{} has fewer files than before the update ({now}, was {})",
+                    folder.path, folder.files
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `error` with the safety copy to restore from named at its end; the variant stays.
+pub(super) fn name_copy(safety: Option<&Safety>, error: Error) -> Error {
+    let Some(safety) = safety else {
+        return error;
+    };
+    let suffix = format!("; restore {}", safety.copy);
+    // Once: a recovery passes its errors through here at two levels.
+    let name = |text: String| {
+        if text.ends_with(&suffix) {
+            text
+        } else {
+            text + &suffix
+        }
+    };
+    match error {
+        Error::Io(text) => Error::Io(name(text)),
+        Error::DestinationConflict(text) => Error::DestinationConflict(name(text)),
+        Error::StorageFull(text) => Error::StorageFull(name(text)),
+        other => other,
+    }
+}
 
 /// The journal's name while it is on its way to `kept/<n>/`.
 fn aside_name(n: u32) -> String {
@@ -617,6 +724,9 @@ pub(super) struct Journal {
     /// The record once the commit is done.
     pub to: Record,
     pub steps: Vec<Step>,
+    /// The safety copy taken before the commit, when there was anything to copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safety: Option<Safety>,
 }
 
 /// What is at a name, read without following anything.
@@ -707,9 +817,20 @@ impl Swap<'_> {
 
     /// Write the journal, then commit it.
     pub(super) fn commit(&self, journal: &Journal) -> Result<()> {
-        write_json(self.state, JOURNAL, journal)?;
-        self.boundary(Boundary::JournalWritten)?;
-        self.forward(journal)
+        self.checked(journal, || {
+            write_json(self.state, JOURNAL, journal)?;
+            self.boundary(Boundary::JournalWritten)?;
+            self.forward(journal)
+        })
+    }
+
+    /// Run a commit or a recovery, then count the protected folders again: the journal is
+    /// gone by then, so a loss is reported once. Every error names the safety copy.
+    fn checked(&self, journal: &Journal, run: impl FnOnce() -> Result<()>) -> Result<()> {
+        let safety = journal.safety.as_ref();
+        run()
+            .and_then(|_| safety.map_or(Ok(()), Safety::recount))
+            .map_err(|e| name_copy(safety, e))
     }
 
     /// Whether every file the journal moves in is still at hand: in its part, in `old/<id>` (for
@@ -1423,14 +1544,20 @@ pub(super) fn recover(state: &Dir, app_id: Option<&str>, crash_at: &Hook) -> Res
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Recovery::DestMissing),
         Err(e) => return Err(io("cannot open", Path::new(&journal.to.dest), e)),
     };
+    finish_or_undo(state, &dest, &journal, crash_at)
+        .map_err(|e| name_copy(journal.safety.as_ref(), e))
+}
+
+/// `recover`, once the journal and its game folder are open.
+fn finish_or_undo(state: &Dir, dest: &Dir, journal: &Journal, crash_at: &Hook) -> Result<Recovery> {
     // After step 4, `installed.json` already records `journal.to`: only finish step 5
     // (deleting leftovers in `old/`, `update.json` and `old/`), never roll back.
     let recorded = read_record(state, &journal.app_id, &journal.to.dest)
         .is_some_and(|r| r.manifest_sha256 == journal.to.manifest_sha256);
     let case_insensitive = is_case_insensitive(state);
     if !recorded
-        && (made_again(state, &dest, &journal)?
-            || another_came_back(state, &dest, &journal, case_insensitive)?)
+        && (made_again(state, dest, journal)?
+            || another_came_back(state, dest, journal, case_insensitive)?)
     {
         return Ok(Recovery::DestMissing);
     }
@@ -1438,18 +1565,21 @@ pub(super) fn recover(state: &Dir, app_id: Option<&str>, crash_at: &Hook) -> Res
         .sub("parts", true)
         .map_err(|e| io_in("cannot open", "parts", e))?;
     let swap = Swap {
-        dest: &dest,
+        dest,
         state,
         parts: &parts,
         crash_at,
         case_insensitive,
     };
-    if recorded {
-        swap.finish_recorded(&journal)?;
-    } else if swap.can_finish(&journal)? {
-        swap.forward(&journal)?;
-    } else {
-        swap.back(&journal)?;
-    }
+    let can_finish = !recorded && swap.can_finish(journal)?;
+    swap.checked(journal, || {
+        if recorded {
+            swap.finish_recorded(journal)
+        } else if can_finish {
+            swap.forward(journal)
+        } else {
+            swap.back(journal)
+        }
+    })?;
     Ok(Recovery::Done)
 }

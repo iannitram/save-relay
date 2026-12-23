@@ -246,3 +246,22 @@ fn count_files_of_a_missing_folder_is_an_io_error() {
     let error = count_files(&base.join("nope")).unwrap_err();
     assert!(matches!(error, Error::Io(_)), "{error:?}");
 }
+
+#[test]
+fn prune_orders_the_suffixes_of_one_second_by_number_and_never_reuses_one() {
+    let base = temp_dir("prune-suffix");
+    let source = base.join("saves");
+    write(&source, "a.bin", b"x");
+    let root = base.join("safety");
+    for _ in 0..11 {
+        copy_verified(&source, &root, T0).unwrap();
+    }
+    prune(&root, GAMEFILES_SAFETY_KEEP).unwrap();
+    let stamp = entry_stamp(T0);
+    let left = names(&root);
+    assert!(!left.contains(&stamp), "{left:?}");
+    assert!(left.contains(&format!("{stamp}-2")), "{left:?}");
+    assert!(left.contains(&format!("{stamp}-11")), "{left:?}");
+    let next = copy_verified(&source, &root, T0).unwrap();
+    assert_eq!(next, root.join(format!("{stamp}-12")));
+}

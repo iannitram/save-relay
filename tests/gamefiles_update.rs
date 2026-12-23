@@ -2241,3 +2241,210 @@ fn a_returned_folder_whose_file_is_now_a_folder_is_updated() {
     run("a/d", b"below", &options).unwrap();
     assert_eq!(fs::read(dest.join("a/d")).unwrap(), b"below");
 }
+
+// #496: a verified safety copy of the protected folders before an update touches the install.
+
+/// The safety copies in the state folder, oldest first by name; staging folders included.
+fn safety_copies(state: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(state.join("safety")) else {
+        return Vec::new();
+    };
+    let mut found: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    found.sort();
+    found
+}
+
+fn only_copy(state: &Path) -> PathBuf {
+    let copies = safety_copies(state);
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    fs::canonicalize(&copies[0]).unwrap()
+}
+
+/// Every file below `dir`, as text.
+fn all_bytes(dir: &Path, out: &mut Vec<Vec<u8>>) {
+    for entry in fs::read_dir(dir).unwrap().flatten() {
+        if entry.path().is_dir() {
+            all_bytes(&entry.path(), out);
+        } else {
+            out.push(fs::read(entry.path()).unwrap());
+        }
+    }
+}
+
+fn assert_restore(error: &Error, copy: &Path) {
+    let text = error.to_string();
+    assert!(
+        text.ends_with(&format!("; restore {}", copy.display())),
+        "{text}"
+    );
+}
+
+/// Options whose run deletes `victim` when it first reaches `at`, and goes on.
+fn delete_at(options: &Options, at: Boundary, victim: PathBuf) -> Options {
+    Options {
+        crash_at: Some(Arc::new(move |b| {
+            if b == at {
+                let _ = fs::remove_file(&victim);
+            }
+            false
+        })),
+        ..options.clone()
+    }
+}
+
+#[test]
+fn at_the_journal_a_copy_of_each_protected_folder_in_the_game_folder_exists() {
+    let mut game = installed_v1("safety-at-journal");
+    let config = game.dest.parent().unwrap().join("config");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("token"), b"a secret outside the game folder").unwrap();
+    fs::create_dir_all(game.dest.join("empty")).unwrap();
+    game.options.protected = vec![
+        game.dest.join("saves"),
+        config,
+        game.dest.join("empty"),
+        game.dest.join("not-there"),
+    ];
+    let error = game
+        .run(
+            &game.b.v2(),
+            &crash_at(&game.options, Boundary::JournalWritten, 1),
+        )
+        .unwrap_err();
+    game.assert_v1();
+    let copy = only_copy(&game.state);
+    assert_restore(&error, &copy);
+    assert_eq!(dir_names(&copy), ["1"]);
+    assert_eq!(
+        fs::read(copy.join("1/slot1.sav")).unwrap(),
+        b"a protected saves folder"
+    );
+    let mut kept = Vec::new();
+    all_bytes(&game.state.join("safety"), &mut kept);
+    assert_eq!(
+        kept.len(),
+        1,
+        "only the saves folder inside the game folder"
+    );
+    // The recovering run finishes the update and the copy stays.
+    game.run(&game.b.v2(), &game.options).unwrap();
+    game.assert_v2_and_clean();
+    assert_eq!(only_copy(&game.state), copy);
+}
+
+#[test]
+fn eleven_updates_keep_ten_copies() {
+    let game = installed_v1("safety-keep");
+    for i in 0..11 {
+        let source = if i % 2 == 0 { game.b.v2() } else { game.b.v1() };
+        fs::write(game.dest.join("saves/slot1.sav"), format!("save {i}")).unwrap();
+        game.run(&source, &game.options).unwrap();
+    }
+    let copies = safety_copies(&game.state);
+    assert_eq!(copies.len(), 10, "{copies:?}");
+    let mut held: Vec<String> = copies
+        .iter()
+        .map(|c| fs::read_to_string(c.join("1/slot1.sav")).unwrap())
+        .collect();
+    held.sort_by_key(|s| s[5..].parse::<u32>().unwrap());
+    let want: Vec<String> = (1..11).map(|i| format!("save {i}")).collect();
+    assert_eq!(held, want, "the oldest copy went, the newest stayed");
+}
+
+#[test]
+fn a_first_install_and_a_rerun_and_no_protected_files_make_no_safety_folder() {
+    let mut game = installed_v1("safety-none");
+    assert!(!game.state.join("safety").exists(), "first install");
+    game.run(&game.b.v1(), &game.options).unwrap();
+    assert!(!game.state.join("safety").exists(), "nothing changed");
+    fs::create_dir_all(game.dest.join("empty/folder")).unwrap();
+    game.options.protected = vec![game.dest.join("empty"), game.dest.join("not-there")];
+    game.run(&game.b.v2(), &game.options).unwrap();
+    assert!(!game.state.join("safety").exists(), "no files to copy");
+}
+
+#[test]
+fn a_staging_folder_a_kill_left_is_removed_and_not_counted() {
+    let game = installed_v1("safety-staging");
+    let left = game.state.join("safety/.backup-staging-20200101T000000Z");
+    fs::create_dir_all(left.join("1")).unwrap();
+    fs::write(left.join("1/half"), b"half").unwrap();
+    game.run(&game.b.v2(), &game.options).unwrap();
+    assert!(!left.exists());
+    only_copy(&game.state);
+}
+
+#[test]
+fn a_protected_file_lost_during_the_update_is_an_error_naming_the_copy_once() {
+    let game = installed_v1("safety-lost");
+    let victim = game.dest.join("saves/slot1.sav");
+    let error = game
+        .run(
+            &game.b.v2(),
+            &delete_at(&game.options, Boundary::MovedIn, victim),
+        )
+        .unwrap_err();
+    let copy = only_copy(&game.state);
+    assert_restore(&error, &copy);
+    assert!(error.to_string().contains("fewer files"), "{error}");
+    assert!(
+        !game.state.join("update.json").exists(),
+        "the update is over"
+    );
+    assert_eq!(
+        fs::read(copy.join("1/slot1.sav")).unwrap(),
+        b"a protected saves folder"
+    );
+    game.run(&game.b.v2(), &game.options).unwrap();
+}
+
+#[test]
+fn a_recovering_run_still_counts_the_files_and_names_the_copy() {
+    let game = installed_v1("safety-recover");
+    assert!(game
+        .run(
+            &game.b.v2(),
+            &crash_at(&game.options, Boundary::MovedOut, 1)
+        )
+        .is_err());
+    let copy = only_copy(&game.state);
+    fs::remove_file(game.dest.join("saves/slot1.sav")).unwrap();
+    // The next caller has no options at all: the journal knows.
+    let error = engine::cleanup(&game.state).unwrap_err();
+    assert_restore(&error, &copy);
+    assert!(!game.state.join("update.json").exists());
+    engine::cleanup(&game.state).unwrap();
+    assert!(copy.join("1/slot1.sav").is_file(), "cleanup keeps the copy");
+}
+
+#[test]
+fn a_commit_that_fails_after_the_copy_names_it_and_keeps_its_code() {
+    let game = installed_v1("safety-conflict");
+    let blocker = game.dest.join("add/new.bin");
+    let options = Options {
+        crash_at: Some(Arc::new(move |b| {
+            if b == Boundary::JournalWritten {
+                fs::create_dir_all(blocker.parent().unwrap()).unwrap();
+                fs::write(&blocker, b"someone else's").unwrap();
+            }
+            false
+        })),
+        ..game.options.clone()
+    };
+    let error = game.run(&game.b.v2(), &options).unwrap_err();
+    assert_eq!(error.code(), "destination_conflict", "{error:?}");
+    assert_restore(&error, &only_copy(&game.state));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_in_a_saves_folder_stops_the_update_before_any_move() {
+    let game = installed_v1("safety-link");
+    std::os::unix::fs::symlink("elsewhere", game.dest.join("saves/link")).unwrap();
+    let error = game.run(&game.b.v2(), &game.options).unwrap_err();
+    assert!(error.to_string().contains("saves/link"), "{error}");
+    assert!(error.to_string().contains("link"), "{error}");
+    game.assert_v1();
+    assert!(!game.state.join("update.json").exists());
+    assert!(safety_copies(&game.state).is_empty());
+}

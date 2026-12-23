@@ -15,6 +15,7 @@
 //! installed.json     what a complete run installed (`update`)
 //! placed.jsonl       what a first install has put in place so far (`update`)
 //! update.json, old/  an update being committed (`update`)
+//! safety/<stamp>/    a verified copy of the protected folders from before an update (#496)
 //! kept/<n>/          the journal and `old/` of an update whose game folder is gone (`update`)
 //! ```
 //!
@@ -195,6 +196,8 @@ struct Dirs {
     dest: Dir,
     state: Dir,
     parts: Dir,
+    /// The canonical state folder.
+    state_path: PathBuf,
     /// The canonical destination, recorded in the session.
     dest_id: String,
 }
@@ -334,6 +337,7 @@ pub(crate) fn is_state_name(name: &str) -> bool {
             | update::JOURNAL
             | "update.json.tmp"
             | update::OLD
+            | update::SAFETY
     ) || update::aside_number(name).is_some()
 }
 
@@ -461,6 +465,7 @@ fn prepare(dest: &Path, state: &Path, layout: &Layout, protected: &[PathBuf]) ->
         dest: dest_dir,
         state: state_dir,
         parts,
+        state_path: state_c,
         dest_id: dest_c.to_string_lossy().into_owned(),
     })
 }
@@ -2247,13 +2252,24 @@ impl Run<'_> {
         }
         steps.extend(retired);
         self.boundary(Boundary::Staged)?;
+        // Before anything is written or moved, so a failed copy stops the update here.
+        let safety = if steps.is_empty() {
+            None
+        } else {
+            update::Safety::take(
+                &self.dirs.state_path,
+                Path::new(&self.dirs.dest_id),
+                &self.options.protected,
+            )?
+        };
         // The game folder came back with other files than the record names. Recovery takes a
         // record of the journal's own manifest for a finished commit, so it goes first.
         if update::read_record(&self.dirs.state, self.app_id, &self.dirs.dest_id)
             .is_some_and(|r| r.manifest_sha256 == manifest.digest)
         {
-            write_json(&self.dirs.state, update::RECORD, earlier)?;
-            self.boundary(Boundary::Reopened)?;
+            write_json(&self.dirs.state, update::RECORD, earlier)
+                .and_then(|_| self.boundary(Boundary::Reopened))
+                .map_err(|e| update::name_copy(safety.as_ref(), e))?;
         }
         let journal = update::Journal {
             version: 1,
@@ -2261,6 +2277,7 @@ impl Run<'_> {
             from: earlier.manifest_sha256.clone(),
             to: Record::of(self.app_id, &self.dirs.dest_id, manifest),
             steps,
+            safety,
         };
         update::Swap {
             dest: &self.dirs.dest,
