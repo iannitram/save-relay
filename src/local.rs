@@ -448,6 +448,17 @@ impl LocalStore {
         )
     }
 
+    /// Forgets `game`'s last-synced record; none is no error.
+    pub fn clear_last(&self, game: &str) -> Result<()> {
+        let path = self.dirs.data.join("last").join(format!("{game}.json"));
+        match std::fs::remove_file(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                Err(Error::Io(format!("{}: {error}", path.display())))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// `None` when `game` was never seen here.
     pub fn load_game(&self, game: &str) -> Result<Option<GameRecord>> {
         read_json(&self.dirs.data.join("games").join(format!("{game}.json")))
