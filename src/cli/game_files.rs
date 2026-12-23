@@ -80,7 +80,7 @@ pub enum GameFilesCommand {
         legacy_root: Option<String>,
     },
     /// `game-files publish <app-id> <os> --folder <dir> [--build-id <label>] [--abi <label>]
-    /// [--legacy-root <root>] [--mirror]`
+    /// [--legacy-root <root>] [--mirror | --into-folder <synced app folder>]`
     Publish {
         app_id: String,
         os: HostOs,
@@ -89,6 +89,8 @@ pub enum GameFilesCommand {
         abi: Option<String>,
         legacy_root: Option<String>,
         mirror: bool,
+        /// Lay the files out in this locally synced folder instead of uploading them (#508).
+        into_folder: Option<PathBuf>,
     },
 }
 
@@ -241,18 +243,42 @@ pub(super) fn parse(args: &[&str]) -> Result<GameFilesCommand> {
         "publish" => {
             let flags = super::split(
                 rest,
-                &["--folder", "--build-id", "--abi", "--legacy-root"],
+                &[
+                    "--folder",
+                    "--build-id",
+                    "--abi",
+                    "--legacy-root",
+                    "--into-folder",
+                ],
                 &["--mirror"],
             )?;
             super::require(&flags.positionals, 2, &["<app-id>", "<os>"])?;
+            let os = host_os(flags.positionals[1])?;
+            let legacy_root = legacy_root(&flags)?;
+            let mirror = flags.has("--mirror");
+            let into_folder = match flags.flag("--into-folder") {
+                None => None,
+                Some(_) => Some(folder(&flags, "--into-folder")?),
+            };
+            if into_folder.is_some() {
+                if mirror {
+                    return Err(Error::Usage(
+                        "--into-folder writes one synced folder; it does not take --mirror".into(),
+                    ));
+                }
+                if let Some(root) = legacy_root.as_deref() {
+                    universal_root(root, os)?;
+                }
+            }
             Ok(GameFilesCommand::Publish {
                 app_id: app_id(flags.positionals[0])?,
-                os: host_os(flags.positionals[1])?,
+                os,
                 folder: folder(&flags, "--folder")?,
                 build_id: optional_label(&flags, "--build-id")?,
                 abi: optional_label(&flags, "--abi")?,
-                legacy_root: legacy_root(&flags)?,
-                mirror: flags.has("--mirror"),
+                legacy_root,
+                mirror,
+                into_folder,
             })
         }
         other => Err(Error::Usage(format!(
@@ -268,6 +294,22 @@ fn host_os(text: &str) -> Result<HostOs> {
             "<os> must be android, ios, linux, macos, windows or 3ds (got '{text}')"
         ))
     })
+}
+
+/// With `--into-folder` the whole `--legacy-root` folder is replaced on disk, so only the
+/// allowlisted `<app>-universal-game/<os>` is accepted, `<os>` being the command's: a shorter or
+/// mistyped root would delete whatever else the synced folder holds there.
+fn universal_root(root: &str, os: HostOs) -> Result<()> {
+    let app = root
+        .strip_suffix(os.token())
+        .and_then(|rest| rest.strip_suffix("-universal-game/"));
+    match app.map(|app| Layout::legacy_universal(app, os)) {
+        Some(Ok(_)) => Ok(()),
+        _ => Err(Error::Usage(format!(
+            "with --into-folder, --legacy-root must be <app>-universal-game/{} (got '{root}')",
+            os.token()
+        ))),
+    }
 }
 
 fn optional_label(flags: &super::Flags<'_>, name: &str) -> Result<Option<String>> {
@@ -624,6 +666,55 @@ fn is_reparse_point(_meta: &std::fs::Metadata) -> bool {
 }
 
 // ---------------------------------------------------------------------------------------
+// Publishing into a synced folder (#508)
+// ---------------------------------------------------------------------------------------
+
+/// Google Drive hands an app only the files that app made (`drive.file`), so what the desktop
+/// client uploads can never be downloaded. No service set up is fine: nothing is sent.
+fn refuse_drive_folder(store: &LocalStore) -> Result<()> {
+    let server = match store.load_config()? {
+        Some(config) => Some(config.server),
+        None => store.load_game_files_setup()?.map(|setup| setup.server),
+    };
+    if let Some(server) = server {
+        if service::Service::from_server(&server)? == service::Service::Gdrive {
+            return Err(Error::Usage(
+                "--into-folder cannot be used with Google Drive: Drive does not give the app files uploaded by its desktop client; publish without --into-folder"
+                    .into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse an `--into-folder` that is not a folder, or that is, holds or sits inside `--folder` or
+/// a protected folder. `inside`, the folder the publish writes in, is judged too: a link below
+/// `into` may lead elsewhere.
+fn refuse_into_overlaps(into: &Path, inside: &Path, folder: &Path, cx: &Context) -> Result<()> {
+    if !into.is_dir() {
+        return Err(Error::Usage(format!(
+            "--into-folder {} is not an existing folder; name the folder your sync client uploads",
+            into.display()
+        )));
+    }
+    let written = [resolve(into)?, resolve(inside)?];
+    let hits = |other: &Path| written.iter().any(|path| overlaps(path, other));
+    if hits(&resolve(folder)?) {
+        return Err(Error::DestinationConflict(
+            "--into-folder and --folder must be separate folders, neither inside the other".into(),
+        ));
+    }
+    for (what, path, _) in protected(cx.store, cx)? {
+        if hits(&resolve(&path)?) {
+            return Err(Error::DestinationConflict(format!(
+                "--into-folder overlaps {what}; use a folder of its own"
+            )));
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------
 // Running
 // ---------------------------------------------------------------------------------------
 
@@ -738,6 +829,19 @@ struct ManifestData {
     digest: String,
     build_id: Option<String>,
     nx_game_abi: Option<String>,
+}
+
+#[derive(Serialize)]
+struct IntoFolderData {
+    app_id: String,
+    os: String,
+    remote_root: String,
+    manifest_path: String,
+    /// The folder on disk that now holds the game.
+    folder: String,
+    files_total: u64,
+    bytes_total: u64,
+    warnings: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -1207,11 +1311,15 @@ pub(super) fn execute(
             abi,
             legacy_root,
             mirror,
+            into_folder,
         } => {
             let mode = match legacy_root.as_deref() {
                 Some(root) => manifest::Mode::Legacy { root },
                 None => manifest::Mode::Standard,
             };
+            if into_folder.is_some() {
+                refuse_drive_folder(cx.store)?;
+            }
             // Scan (and validate) the folder first, so a refused path fails before any upload,
             // and rebuild its own `manifest.json` the `manifest` command would write.
             let manifest = manifest::Manifest::scan_with(
@@ -1222,13 +1330,51 @@ pub(super) fn execute(
                 mode,
                 &HashMap::new(),
             )?;
-            manifest.write_to_with(folder, mode)?;
             let layout = match legacy_root.as_deref() {
                 Some(root) => Layout::Legacy {
                     root: root.to_string(),
                 },
                 None => Layout::Standard,
             };
+            if let Some(into) = into_folder {
+                // The prepared folder is only read: its manifest is written in the copy.
+                let inside = match legacy_root.as_deref() {
+                    Some(root) => into.join(Path::new(root).parent().unwrap_or(Path::new(""))),
+                    None => into.join("game-files").join(app_id),
+                };
+                refuse_into_overlaps(into, &inside, folder, cx)?;
+                let done = gamefiles::publish::publish_into_folder(
+                    folder,
+                    &manifest,
+                    &layout,
+                    *os,
+                    into,
+                    gamefiles::publish::FOLDER_TRIES,
+                    gamefiles::publish::FOLDER_WAIT,
+                )?;
+                let data = IntoFolderData {
+                    app_id: manifest.app_id,
+                    os: os.token().to_string(),
+                    remote_root: done.remote_root,
+                    manifest_path: done.manifest_path,
+                    folder: done.target.to_string_lossy().into_owned(),
+                    files_total: done.files_total,
+                    bytes_total: done.bytes_total,
+                    warnings: done.warnings,
+                };
+                let mut text = format!(
+                    "{}: put {} files ({}) into {}; the sync client uploads them from there.",
+                    data.app_id,
+                    data.files_total,
+                    bytes(data.bytes_total),
+                    data.folder,
+                );
+                for warning in &data.warnings {
+                    text.push_str(&format!("\nwarning: {warning}"));
+                }
+                return Ok(outcome("game-files-publish", &data, text, 0));
+            }
+            manifest.write_to_with(folder, mode)?;
             if *mirror {
                 let done = with_publish_mirrors(cx, |primary, secondary| {
                     gamefiles::publish::publish_mirrored(

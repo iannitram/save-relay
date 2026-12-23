@@ -3,16 +3,21 @@
 //! `manifest.json` last so a partial upload is never read as ready. The loop is
 //! provider-neutral: Dropbox (#349), Google Drive (#384) and Nextcloud (#385) bring their own
 //! upload behind `Remote::publish_file`, and nothing here names a service.
+//!
+//! `publish_into_folder` (#508) is the other way in: it lays the same files out in a folder a
+//! sync client already uploads (Dropbox, Nextcloud), with no request at all.
 
 use crate::error::{Error, Result};
 use crate::gamefiles::manifest::{self, Manifest, Mode};
+use crate::gamefiles::swap;
 use crate::gamefiles::{HostOs, Layout, Place};
 use crate::remote::{ensure_dir, Precondition, Remote, RemoteEntry};
 use crate::scan::HashingReader;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
-use std::path::Path;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// The resume record's name in the app's `<os>` folder. It is not a payload path (no manifest
 /// lists it) and is removed once the manifest is committed.
@@ -51,6 +56,18 @@ pub struct Published {
     pub bytes_uploaded: u64,
 }
 
+/// Where a publish writes under `layout`, and the rules its manifest passes.
+fn place_of(layout: &Layout, os: HostOs) -> Result<(Place, Mode<'_>)> {
+    layout.validate()?;
+    match layout {
+        Layout::Standard => Ok((Place::Os(os), Mode::Standard)),
+        Layout::Legacy { root } => Ok((Place::Legacy(root.clone()), Mode::Legacy { root })),
+        Layout::Flat | Layout::Inline { .. } => Err(Error::Usage(
+            "publish writes the standard or a legacy layout, not this one".into(),
+        )),
+    }
+}
+
 /// Publish the files under `folder` that `manifest` lists, in path order, then `manifest.json`
 /// last. `layout` is the host's choice: [`Layout::Standard`] for `game-files/<app-id>/<os>/`, or
 /// the allowlisted [`Layout::Legacy`] root. The layout and paths are validated before any
@@ -68,20 +85,7 @@ pub fn publish(
     progress: &mut dyn FnMut(&str),
 ) -> Result<Published> {
     // A Rust caller may pass an unvalidated `Layout`; validate it before any remote call.
-    layout.validate()?;
-    let place = match layout {
-        Layout::Standard => Place::Os(os),
-        Layout::Legacy { root } => Place::Legacy(root.clone()),
-        Layout::Flat | Layout::Inline { .. } => {
-            return Err(Error::Usage(
-                "publish writes the standard or a legacy layout, not this one".into(),
-            ));
-        }
-    };
-    let mode = match layout {
-        Layout::Legacy { root } => Mode::Legacy { root },
-        _ => Mode::Standard,
-    };
+    let (place, mode) = place_of(layout, os)?;
     // Use the same validator as the downloader, and bind the record to the exact JSON that
     // will be published, even when the supplied manifest was parsed from differently spaced JSON.
     let json = manifest.to_json()?;
@@ -238,6 +242,152 @@ pub fn publish(
     // a publish of another manifest deletes it before its first upload.
     let _ = remote.delete(&record_path);
     Ok(done)
+}
+
+/// How often a removal or rename in a synced folder is tried, and the wait between two tries:
+/// about five seconds for the sync client to let go.
+pub const FOLDER_TRIES: u32 = 50;
+/// See `FOLDER_TRIES`.
+pub const FOLDER_WAIT: Duration = Duration::from_millis(100);
+
+/// What one publish into a synced folder did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishedFolder {
+    /// The folder under the synced folder, as `Published::remote_root`.
+    pub remote_root: String,
+    /// The manifest, relative to the synced folder.
+    pub manifest_path: String,
+    /// The folder on disk that now holds the game.
+    pub target: PathBuf,
+    pub files_total: u64,
+    pub bytes_total: u64,
+    /// The old copy could not be removed; the new one is in place.
+    pub warnings: Vec<String>,
+}
+
+/// Put the files under `folder` that `manifest` lists into `into`, the app folder a sync client
+/// uploads, in the layout `publish` writes. The copy is built in `<os>.new` beside the target,
+/// each file checked against the manifest, `manifest.json` written last, and then swapped into
+/// place (`swap::swap_into_place`), replacing the whole `<os>` folder. Sync clutter is left out
+/// of the manifest. Every step can be killed and run again: the old copy stays whole, in the
+/// target or in `<os>.old`, until the new one is in place. A link at the target, `<os>.new` or
+/// `<os>.old` is refused. `tries` and `wait` bound each removal and rename.
+///
+/// The caller judges `into` (which service it belongs to, what it overlaps).
+#[allow(clippy::too_many_arguments)]
+pub fn publish_into_folder(
+    folder: &Path,
+    manifest: &Manifest,
+    layout: &Layout,
+    os: HostOs,
+    into: &Path,
+    tries: u32,
+    wait: Duration,
+) -> Result<PublishedFolder> {
+    let (place, mode) = place_of(layout, os)?;
+    let files = manifest
+        .files
+        .iter()
+        .filter(|entry| {
+            let name = entry.path.rsplit('/').next().unwrap_or(&entry.path);
+            !swap::is_sync_clutter(name, cfg!(windows))
+        })
+        .cloned()
+        .collect();
+    let manifest = Manifest::new_with(
+        &manifest.app_id,
+        manifest.build_id.as_deref(),
+        manifest.nx_game_abi.as_deref(),
+        files,
+        mode,
+    )?;
+    let root = place.root(&manifest.app_id);
+    let manifest_path = place
+        .manifest_path(&manifest.app_id)
+        .ok_or_else(|| Error::Usage("publish needs a remote manifest path".into()))?;
+    let target = under(into, &root);
+    let beside = |suffix: &str| {
+        let mut name = target.file_name().unwrap_or_default().to_os_string();
+        name.push(suffix);
+        target.with_file_name(name)
+    };
+    let (new, old) = (beside(".new"), beside(".old"));
+    for path in [&target, &new, &old] {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if manifest::is_link(&meta) || !meta.is_dir() => {
+                return Err(Error::DestinationConflict(format!(
+                    "{} is a link or a file, not a folder; remove it first",
+                    path.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(Error::Io(format!("{}: {error}", path.display()))),
+        }
+    }
+    // First, so that a copy that fails below leaves the live folder where the sync client and the
+    // downloader look for it.
+    swap::restore_parked(&target, &old, tries, wait)?;
+    swap::remove_tree_retrying(&new, tries, wait)?;
+
+    let mut payload = None;
+    for entry in &manifest.files {
+        let remote_path = place.file_path(&manifest.app_id, &entry.path);
+        let relative = remote_path
+            .strip_prefix(&format!("{root}/"))
+            .ok_or_else(|| Error::Usage("a payload path outside its layout".into()))?;
+        let copy = under(&new, relative);
+        payload.get_or_insert_with(|| {
+            under(
+                &new,
+                relative.strip_suffix(entry.path.as_str()).unwrap_or(""),
+            )
+        });
+        copy_checked(&folder.join(&entry.path), &copy, entry)?;
+    }
+    // Last, so a half-built copy never holds a manifest.
+    manifest.write_over(&new, payload.as_deref().unwrap_or(&new), mode)?;
+    let warnings = swap::swap_into_place(&new, &target, &old, tries, wait)?;
+    Ok(PublishedFolder {
+        remote_root: root,
+        manifest_path,
+        target,
+        files_total: manifest.files.len() as u64,
+        bytes_total: manifest.total_bytes,
+        warnings,
+    })
+}
+
+/// `base` with each segment of the `/`-separated `relative` appended.
+fn under(base: &Path, relative: &str) -> PathBuf {
+    let mut path = base.to_path_buf();
+    path.extend(relative.split('/').filter(|segment| !segment.is_empty()));
+    path
+}
+
+/// Copy one payload file (a clone where the file system can) and check the copy's size and
+/// SHA-256, so a source that changed since the scan never reaches the manifest.
+fn copy_checked(source: &Path, copy: &Path, entry: &manifest::Entry) -> Result<()> {
+    let failed = |e: std::io::Error| Error::Io(format!("{}: {e}", entry.path));
+    let meta = fs::symlink_metadata(source).map_err(failed)?;
+    if manifest::is_link(&meta) || !meta.is_file() {
+        return Err(Error::Io(format!("{}: not a regular file", entry.path)));
+    }
+    if let Some(parent) = copy.parent() {
+        fs::create_dir_all(parent).map_err(failed)?;
+    }
+    fs::copy(source, copy).map_err(failed)?;
+    // A read-only source gives a read-only copy, which a later publish could not remove
+    // everywhere.
+    manifest::set_writable(copy).map_err(failed)?;
+    let size = fs::metadata(copy).map_err(failed)?.len();
+    if size != entry.size || manifest::sha256_file(copy)? != entry.sha256 {
+        return Err(Error::Io(format!(
+            "{} changed during publish (size or sha256 mismatch)",
+            entry.path
+        )));
+    }
+    Ok(())
 }
 
 /// What a mirrored publish did: the primary's result and the second cloud's, each written the
