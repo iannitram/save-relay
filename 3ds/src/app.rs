@@ -2132,9 +2132,10 @@ impl App {
                 let _ = fs::create_dir_all(parent);
             }
             let tmp = path.with_extension("json.tmp");
-            if fs::write(&tmp, format!("{json}\n")).is_ok() {
-                let _ = fs::rename(&tmp, &path);
-            } else {
+            // Not a plain rename: the console's card may refuse one over the old file.
+            if fs::write(&tmp, format!("{json}\n")).is_err()
+                || crate::sync::rename_atomic(&tmp, &path).is_err()
+            {
                 let _ = fs::remove_file(&tmp);
             }
         }

@@ -77,8 +77,16 @@ pub fn acquire_with_wait(data_dir: &Path, game: &str, wait: Duration) -> Result<
     let file = open(&lock_path)?;
     let start = Instant::now();
     loop {
-        match file.try_lock() {
+        match try_exclusive(&file) {
             Ok(()) => return Ok(GameLock { file }),
+            // The 3DS console's standard library has no file locks. It runs one copy of the app,
+            // which syncs one game at a time, so there the lock is not needed.
+            Err(TryLockError::Error(error))
+                if error.kind() == std::io::ErrorKind::Unsupported
+                    && crate::local::card_rules_apply() =>
+            {
+                return Ok(GameLock { file })
+            }
             Err(TryLockError::WouldBlock) => {
                 let elapsed = start.elapsed();
                 if elapsed >= wait {
@@ -91,6 +99,16 @@ pub fn acquire_with_wait(data_dir: &Path, game: &str, wait: Duration) -> Result<
             Err(TryLockError::Error(error)) => return Err(cannot_lock(&lock_path, error)),
         }
     }
+}
+
+/// `File::try_lock`, answered on a host under [`crate::local::simulate_card_rules`] as the
+/// console's standard library answers it.
+fn try_exclusive(file: &File) -> std::result::Result<(), TryLockError> {
+    #[cfg(not(target_os = "horizon"))]
+    if crate::local::card_rules_apply() {
+        return Err(TryLockError::Error(std::io::ErrorKind::Unsupported.into()));
+    }
+    file.try_lock()
 }
 
 /// The lock a `wrap` holds on `<data>/locks/<game>.wrap` from before its pull until after its
@@ -201,6 +219,15 @@ mod tests {
         assert_eq!(error.class(), Class::Retryable);
         drop(guard);
         let _reacquired = acquire_with_wait(&dir, "demo", Duration::from_millis(10)).unwrap();
+    }
+
+    #[test]
+    fn a_sync_needs_no_file_lock_under_the_cards_rules() {
+        let dir = temp_data_dir("card");
+        let was = crate::local::simulate_card_rules(true);
+        let taken = acquire_with_wait(&dir, "demo", Duration::from_millis(10)).map(drop);
+        crate::local::simulate_card_rules(was);
+        taken.unwrap();
     }
 
     #[test]
