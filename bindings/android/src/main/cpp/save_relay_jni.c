@@ -1236,6 +1236,13 @@ JNIEXPORT jint JNICALL Java_org_saverelay_SaveRelay_nativeInterfaceVersion(
   return (jint)save_relay_interface_version();
 }
 
+JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeGameFilesList(
+    JNIEnv *env, jobject thiz) {
+  (void)env;
+  (void)thiz;
+  return wrap_rust_line(save_relay_game_files_list());
+}
+
 JNIEXPORT jint JNICALL Java_org_saverelay_SaveRelay_nativeGameFilesVersion(
     JNIEnv *env, jobject thiz) {
   (void)env;

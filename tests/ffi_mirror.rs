@@ -1,14 +1,19 @@
 //! The two-cloud calls of the C interface (X10): `save_relay_mirror_status`, `_sync` and `_off`,
-//! and the `mirror` object that `save_relay_push` and `_pull` carry once a second cloud is set up.
-//! The app brings its credential store and, here, one fake transport for both clouds. Invented
-//! account and saves only.
+//! `save_relay_game_files_list` over both clouds (#733), and the `mirror` object that
+//! `save_relay_push` and `_pull` carry once a second cloud is set up. The app brings its
+//! credential store and, here, one fake transport for both clouds. Invented account, app ids and
+//! saves only.
 #![cfg(feature = "ffi")]
 use save_relay::clients::ClientSet;
+use save_relay::creds::{CredentialStore, MemoryStore, Secret};
 use save_relay::fake::{FakeDrive, FakeDropbox, REFRESH_TOKEN};
 use save_relay::ffi::*;
+use save_relay::gamefiles::HostOs;
 use save_relay::http::{Request, Response, Transport};
 use save_relay::local::{Config, LocalStore, MirrorConfig};
 use save_relay::platform::{AppDirs, PathVars};
+use save_relay::remote::{ensure_dir, Precondition};
+use save_relay::service::{self, Service};
 use save_relay::{Error, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -29,12 +34,27 @@ struct Router {
     dbx: FakeDropbox,
     drv: Single<FakeDrive>,
     drv_down: AtomicBool,
+    dbx_down: AtomicBool,
+    /// Every Dropbox token refresh also rotates the refresh token.
+    dbx_rotates: AtomicBool,
 }
 impl Transport for Router {
     fn send(&self, request: &Request) -> Result<Response> {
         let dropbox = request.url.contains("dropbox");
         if !dropbox && self.drv_down.load(Ordering::SeqCst) {
             return Err(Error::Unreachable("drive is down".into()));
+        }
+        if dropbox && self.dbx_down.load(Ordering::SeqCst) {
+            return Err(Error::Unreachable("dropbox is down".into()));
+        }
+        if dropbox
+            && self.dbx_rotates.load(Ordering::SeqCst)
+            && request.url.ends_with("/oauth2/token")
+        {
+            let response = self.dbx.send(request)?;
+            let mut answer: Value = serde_json::from_slice(&response.body).unwrap();
+            answer["refresh_token"] = json!("rotated-token");
+            return Ok(Response::new(response.status, answer.to_string()));
         }
         if dropbox {
             self.dbx.send(request)
@@ -161,6 +181,8 @@ fn device(name: &str, mirror: bool) -> Device {
         dbx: FakeDropbox::new(),
         drv: Single(FakeDrive::new()),
         drv_down: AtomicBool::new(false),
+        dbx_down: AtomicBool::new(false),
+        dbx_rotates: AtomicBool::new(false),
     });
     let path = |sub: &str| CString::new(root.join(sub).to_str().unwrap()).unwrap();
     let (home, data, config) = (path("home"), path("data"), path("config"));
@@ -262,4 +284,135 @@ fn without_a_second_cloud_the_mirror_calls_say_so() {
     let status = envelope(save_relay_mirror_status());
     assert_eq!(status["ok"], false);
     assert_eq!(status["error"]["code"], "usage");
+}
+
+/// The folder name the library lists for the machine running this test.
+fn this_os() -> &'static str {
+    HostOs::current().unwrap().token()
+}
+
+impl Device {
+    /// Publish a manifest for `app` on the cloud `server` ("dropbox" or "gdrive").
+    fn publish(&self, server: &str, app: &str) {
+        let creds = MemoryStore::new();
+        creds
+            .set(
+                &service::token_account(Service::from_server(server).unwrap(), ACCOUNT).unwrap(),
+                &Secret::new(REFRESH_TOKEN),
+            )
+            .unwrap();
+        let config = Config {
+            format: 1,
+            server: server.into(),
+            user: ACCOUNT.into(),
+            root: "save-relay".into(),
+            device: "builder".into(),
+        };
+        let remote =
+            service::open(&config, &creds, self.router.clone(), save_relay::stamp::now).unwrap();
+        let dir = format!("game-files/{app}/{}", this_os());
+        ensure_dir(&*remote, &dir).unwrap();
+        remote
+            .put(&format!("{dir}/manifest.json"), b"{}", &Precondition::Any)
+            .unwrap();
+    }
+}
+
+fn game_list() -> Value {
+    envelope(save_relay_game_files_list())
+}
+
+#[test]
+fn the_game_list_is_the_union_of_both_clouds() {
+    let d = device("list", true);
+    let empty = game_list();
+    assert_eq!(empty["command"], "game-files-list", "{empty}");
+    assert_eq!(
+        empty["data"],
+        json!({"games": [], "unreachable": []}),
+        "{empty}"
+    );
+    d.publish("dropbox", "invented.one");
+    d.publish("dropbox", "invented.two");
+    d.publish("gdrive", "invented.two");
+    let listed = game_list();
+    assert_eq!(
+        listed["data"],
+        json!({
+            "games": [
+                {"app_id": "invented.one", "clouds": ["dropbox"]},
+                {"app_id": "invented.two", "clouds": ["dropbox", "gdrive"]},
+            ],
+            "unreachable": [],
+        }),
+        "{listed}"
+    );
+}
+
+#[test]
+fn a_cloud_that_is_down_is_named_and_both_down_is_offline() {
+    let d = device("list-down", true);
+    d.publish("dropbox", "invented.one");
+    d.router.drv_down.store(true, Ordering::SeqCst);
+    let listed = game_list();
+    assert_eq!(listed["data"]["unreachable"], json!(["gdrive"]), "{listed}");
+    assert_eq!(listed["data"]["games"][0]["app_id"], "invented.one");
+    d.router.dbx_down.store(true, Ordering::SeqCst);
+    let offline = game_list();
+    assert_eq!(offline["ok"], false, "{offline}");
+    assert_eq!(offline["error"]["code"], "server_unreachable", "{offline}");
+    assert_eq!(offline["error"]["class"], "retryable", "{offline}");
+}
+
+#[test]
+fn a_rejected_sign_in_is_not_reported_as_a_cloud_that_is_down() {
+    let d = device("list-revoked", true);
+    d.router.drv.0.revoke();
+    let out = game_list();
+    assert_eq!(out["ok"], false, "{out}");
+    assert_eq!(out["error"]["class"], "reauth_needed", "{out}");
+}
+
+#[test]
+fn the_game_list_still_answers_after_save_sync_is_turned_off() {
+    let d = device("list-off", true);
+    d.publish("dropbox", "invented.one");
+    d.publish("gdrive", "invented.two");
+    let off = envelope(save_relay_sync_off());
+    assert_eq!(off["ok"], true, "{off}");
+    assert!(!d
+        .secrets
+        .lock()
+        .unwrap()
+        .contains_key(&format!("dropbox:{ACCOUNT}")));
+    let listed = game_list();
+    assert_eq!(
+        listed["data"]["games"],
+        json!([
+            {"app_id": "invented.one", "clouds": ["dropbox"]},
+            {"app_id": "invented.two", "clouds": ["gdrive"]},
+        ]),
+        "{listed}"
+    );
+}
+
+#[test]
+fn without_a_setup_the_game_list_says_not_set_up() {
+    let d = device("list-none", false);
+    d.secrets.lock().unwrap().clear();
+    let out = game_list();
+    assert_eq!(out["error"]["code"], "not_set_up", "{out}");
+}
+
+#[test]
+fn a_token_rotated_while_listing_is_stored_in_the_account_it_came_from() {
+    let d = device("list-rotate", false);
+    assert_eq!(envelope(save_relay_sync_off())["ok"], true);
+    let account = service::game_files_account(Service::Dropbox, ACCOUNT).unwrap();
+    d.router.dbx_rotates.store(true, Ordering::SeqCst);
+    let listed = game_list();
+    assert_eq!(listed["ok"], true, "{listed}");
+    let secrets = d.secrets.lock().unwrap();
+    assert_eq!(secrets[&account], "rotated-token");
+    assert!(!secrets.contains_key(&format!("dropbox:{ACCOUNT}")));
 }

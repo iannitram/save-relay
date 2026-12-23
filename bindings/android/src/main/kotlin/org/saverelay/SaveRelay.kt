@@ -339,6 +339,13 @@ class SaveRelay(
     fun gameFilesVersion(): Int = nativeGameFilesVersion()
 
     /**
+     * What is published for this system, on the service and the second cloud: the
+     * `game-files-list` envelope (`data.games` with `app_id` and `clouds`, `data.unreachable`).
+     * Makes network requests, so call it off the main thread.
+     */
+    fun gameFilesList(): String = take(nativeGameFilesList())
+
+    /**
      * What a download would do, from file sizes only (nothing is written). Makes one network
      * request: call it off the main thread.
      */
@@ -962,6 +969,8 @@ class SaveRelay(
 
     private external fun nativeGameFilesVersion(): Int
 
+    private external fun nativeGameFilesList(): Long
+
     private external fun nativeDownloadGameFiles(manifestJson: ByteArray?, destDir: ByteArray?): Long
 
     private external fun nativeGameFilesStatus(manifestJson: ByteArray?, destDir: ByteArray?): Long
@@ -998,7 +1007,7 @@ class SaveRelay(
         const val INTERFACE_VERSION = 1
 
         /** The game-file interface version this wrapper was written against (`save_relay_game_files_version`). */
-        const val GAME_FILES_VERSION = 4
+        const val GAME_FILES_VERSION = 5
 
         /** The home-network hub interface version this wrapper was written against (`save_relay_hub_version`). */
         const val HUB_VERSION: Int = 1

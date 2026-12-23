@@ -293,7 +293,7 @@ public final class SaveRelay {
 
     /// The game-file interface version this wrapper was written against
     /// (`save_relay_game_files_version`).
-    public static let gameFilesVersion: Int32 = 4
+    public static let gameFilesVersion: Int32 = 5
     /// The `error.code` of a game-files answer when the service answers but this network blocks
     /// the host that serves the file bytes (class "fatal"; `error.message` ends with the host
     /// name). A device that is only offline gets "server_unreachable" (class "retryable").
@@ -714,6 +714,13 @@ public final class SaveRelay {
     /// `SaveRelay.gameFilesVersion`.
     public func nativeGameFilesVersion() -> Int32 {
         save_relay_game_files_version()
+    }
+
+    /// What is published for this system, on the service and the second cloud: the
+    /// `game-files-list` envelope (`data.games` with `app_id` and `clouds`, `data.unreachable`).
+    /// Makes network requests, so call it off the main thread.
+    public func gameFilesList() -> String {
+        takeString(save_relay_game_files_list())
     }
 
     /// What a download would do, from file sizes only (nothing is written). Makes one network

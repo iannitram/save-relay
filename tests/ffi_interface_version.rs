@@ -100,14 +100,14 @@ fn the_library_answers_the_version_before_init() {
     assert_eq!(expected, 1);
 }
 
-/// The game-files part of the interface is version 4 (#818) in the Rust constant, the header,
+/// The game-files part of the interface is version 5 (#733) in the Rust constant, the header,
 /// the Kotlin and Swift wrappers, and the library call. The whole-interface version is unchanged.
 #[cfg(feature = "ffi")]
 #[test]
-fn the_game_files_version_is_four_everywhere() {
+fn the_game_files_version_is_five_everywhere() {
     let version = number_after(&read("src/ffi.rs"), "GAME_FILES_ABI_VERSION: c_int");
-    assert_eq!(version, "4");
-    assert_eq!(save_relay::ffi::save_relay_game_files_version(), 4);
+    assert_eq!(version, "5");
+    assert_eq!(save_relay::ffi::save_relay_game_files_version(), 5);
     assert_eq!(
         number_after(
             &read("bindings/android/src/main/kotlin/org/saverelay/SaveRelay.kt"),
@@ -123,6 +123,6 @@ fn the_game_files_version_is_four_everywhere() {
         version
     );
     assert!(
-        read("include/save_relay.h").contains("The version of the game-files interface above: 4.")
+        read("include/save_relay.h").contains("The version of the game-files interface above: 5.")
     );
 }

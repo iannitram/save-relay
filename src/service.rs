@@ -138,9 +138,19 @@ pub fn storing_rotation<T>(
         return work();
     };
     let account = token_account(Service::from_server(&config.server)?, &config.user)?;
-    let result = tokens.storing_rotation_in(store, &account, work);
+    storing_rotation_to(tokens, &account, store, work)
+}
+
+/// `storing_rotation` with the credential account named.
+fn storing_rotation_to<T>(
+    tokens: &TokenSource,
+    account: &str,
+    store: &dyn CredentialStore,
+    work: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let result = tokens.storing_rotation_in(store, account, work);
     let stored = match tokens.rotated() {
-        Some(rotated) => store.set(&account, &rotated).map_err(|error| match error {
+        Some(rotated) => store.set(account, &rotated).map_err(|error| match error {
             Error::Credentials(why) => Error::TokenNotStored(why),
             other => Error::TokenNotStored(other.code().to_string()),
         }),
@@ -534,6 +544,143 @@ pub fn storing_game_rotation<T>(
     let value = result?;
     stored?;
     Ok(value)
+}
+
+/// One cloud of `with_game_files_remotes`: its backend and where its rotated token goes.
+struct GameFilesCloud {
+    service: Service,
+    opened: Opened,
+    account: Option<String>,
+}
+
+impl GameFilesCloud {
+    fn named(&self) -> (&'static str, &dyn Remote) {
+        (self.service.key(), &*self.opened.remote)
+    }
+
+    fn storing<T>(
+        &self,
+        store: &dyn CredentialStore,
+        work: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        match (self.opened.tokens.as_ref(), self.account.as_deref()) {
+            (Some(tokens), Some(account)) => storing_rotation_to(tokens, account, store, work),
+            _ => work(),
+        }
+    }
+}
+
+/// The primary cloud after "turn off save sync": the game-files record and its own account.
+fn open_from_setup(
+    setup: &crate::local::GameFilesSetup,
+    store: &dyn CredentialStore,
+    transport: Arc<dyn Transport>,
+    clock: Clock,
+    clients: &ClientSet,
+) -> Result<GameFilesCloud> {
+    let service = Service::from_server(&setup.server)?;
+    let account = game_files_account(service, &setup.user)?;
+    let secret = store.get(&account)?.ok_or(Error::NotSetUp)?;
+    if !service.uses_oauth() {
+        let url = webdav::files_url(&setup.server, &setup.user)?;
+        let remote = WebDav::new(&url, &setup.user, secret, transport);
+        return Ok(GameFilesCloud {
+            service,
+            opened: Opened {
+                remote: Box::new(remote),
+                tokens: None,
+            },
+            account: None,
+        });
+    }
+    let client = client_for(service, clients, setup.client_kind.as_deref())?;
+    let provider =
+        oauth::provider(service).ok_or_else(|| Error::Usage("no OAuth provider".into()))?;
+    let tokens = TokenSource::new(provider, client, secret, transport.clone(), clock);
+    let handle = tokens.clone();
+    Ok(GameFilesCloud {
+        service,
+        opened: Opened {
+            remote: backend(service, tokens, transport, clock)?,
+            tokens: Some(handle),
+        },
+        account: Some(account),
+    })
+}
+
+/// Run `work` with a `Remote` for each cloud that serves game files, the primary first, each
+/// named by its `Service::key`: what `open_game_files_source` opens, for work that has to list
+/// folders and tell the clouds apart. A side with no stored sign-in is skipped;
+/// `Error::NotSetUp` when neither exists. Rotated refresh tokens are stored as they are issued.
+pub fn with_game_files_remotes<T>(
+    store: &crate::local::LocalStore,
+    creds: &dyn CredentialStore,
+    transport: Arc<dyn Transport>,
+    clock: Clock,
+    clients: &ClientSet,
+    work: impl FnOnce(&[(&'static str, &dyn Remote)]) -> Result<T>,
+) -> Result<T> {
+    // `None` for a side with no stored sign-in, as `signed_in` does for a source.
+    fn present(cloud: Result<GameFilesCloud>) -> Result<Option<GameFilesCloud>> {
+        match cloud {
+            Ok(cloud) => Ok(Some(cloud)),
+            Err(Error::NotSetUp) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+    let synced = |config: &Config, opened: Result<Opened>| -> Result<GameFilesCloud> {
+        let service = Service::from_server(&config.server)?;
+        let account = if service.uses_oauth() {
+            Some(token_account(service, &config.user)?)
+        } else {
+            None
+        };
+        Ok(GameFilesCloud {
+            service,
+            opened: opened?,
+            account,
+        })
+    };
+
+    let config = store.load_config()?;
+    let primary = match &config {
+        Some(config) => {
+            let opened = open_with(config, creds, transport.clone(), clock, clients);
+            present(synced(config, opened))?
+        }
+        None => {
+            let setup = store.load_game_files_setup()?.ok_or(Error::NotSetUp)?;
+            present(open_from_setup(
+                &setup,
+                creds,
+                transport.clone(),
+                clock,
+                clients,
+            ))?
+        }
+    };
+    let secondary = match store.load_mirror()? {
+        Some(mirror) => {
+            let config = Config {
+                format: crate::local::FORMAT,
+                server: mirror.server,
+                user: mirror.user,
+                root: String::new(),
+                device: String::new(),
+            };
+            let opened = open_with(&config, creds, transport, clock, clients);
+            present(synced(&config, opened))?
+        }
+        None => None,
+    };
+
+    match (primary, secondary) {
+        (Some(one), Some(two)) => one.storing(creds, || {
+            two.storing(creds, || work(&[one.named(), two.named()]))
+        }),
+        (Some(one), None) | (None, Some(one)) => one.storing(creds, || work(&[one.named()])),
+        (None, None) => Err(Error::NotSetUp),
+    }
 }
 
 /// The `Remote` of an OAuth service over `tokens`.

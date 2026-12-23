@@ -350,7 +350,7 @@ char *save_relay_session_status(const char *manifest_json, const char *saves_dir
  * Game files (docs/assets.md, #305, #309, #310): resumable download of an app's files.
  *
  * VERSION. save_relay_game_files_version() returns the version of this part of the interface
- * (4). Within one version no signature, envelope command or error code listed here changes; a
+ * (5). Within one version no signature, envelope command or error code listed here changes; a
  * host built against this header may compare the number at start-up and refuse a library that
  * answers something else. Version 1 (1.0.0-rc.3) had the first seven functions below, read only
  * `game-files/<app_id>/`, and had no "storage_full". Version 2 adds, and changes no signature:
@@ -370,7 +370,8 @@ char *save_relay_session_status(const char *manifest_json, const char *saves_dir
  * an interrupted update, but without one it reads only file sizes. Version 4 (PM ruling
  * 2026-12-15) adds, and changes no signature: save_relay_game_files_installed_with_verify, the
  * same offline check with an explicit `verify` flag that also hashes every recorded file
- * against installed.json.
+ * against installed.json. Version 5 (#733) adds, and changes no signature:
+ * save_relay_game_files_list, the apps published for this system.
  *
  * SERVICE. The files come from whichever service this device is signed in to or set up for, in
  * its folder: Dropbox's App folder, the Nextcloud account's WebDAV files root, or My Drive under
@@ -517,8 +518,20 @@ char *save_relay_session_status(const char *manifest_json, const char *saves_dir
  * one chunk in memory (4 MiB by default), never a file.
  * ------------------------------------------------------------------------------------------- */
 
-/* The version of the game-files interface above: 4. Not an envelope; no allocation. */
+/* The version of the game-files interface above: 5. Not an envelope; no allocation. */
 int save_relay_game_files_version(void);
+
+/* What is published for this system (command "game-files-list"): data.games, each
+ * {"app_id", "clouds": ["dropbox" | "gdrive" | "nextcloud", ...]}, sorted by app_id, and
+ * data.unreachable, the clouds that did not answer. An app is listed when
+ * `game-files/<app_id>/<os>/manifest.json` exists, `<os>` as in LAYOUT, on the configured
+ * service or the second cloud; the flat layout of version 1 names no system and is not listed.
+ * Google Drive, with the drive.file scope, shows only what this OAuth client published. It works
+ * after "turn off save sync". Nothing is cached. When no cloud answers, the usual error
+ * ("server_unreachable" when offline); a rejected sign-in on either cloud is an error
+ * (class "reauth_needed"), not an unreachable cloud. Blocks for several requests, so not the UI
+ * thread. Since version 5. */
+char *save_relay_game_files_list(void);
 
 /* What a download would do, from file sizes only; changes nothing. data: remote_root (the
  * folder on the service that was read), files and bytes present, partial and missing, the files
