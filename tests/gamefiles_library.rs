@@ -1,9 +1,14 @@
 //! `gamefiles::library::published` (#733): the sorted union of what two clouds publish for one
 //! operating system. Invented app ids and bytes only.
 
+use save_relay::creds::Secret;
+use save_relay::error::Class;
 use save_relay::gamefiles::library::{published, Published, PublishedGame};
 use save_relay::gamefiles::HostOs;
+use save_relay::http::{Request, Response, Transport};
 use save_relay::remote::{ensure_dir, MemoryRemote, Precondition, Remote};
+use save_relay::webdav::WebDav;
+use std::sync::Arc;
 
 /// A cloud holding one file at each of `files`.
 fn cloud(files: &[&str]) -> MemoryRemote {
@@ -46,7 +51,7 @@ fn the_union_of_two_clouds_is_sorted_and_names_where_each_app_is() {
             game("zebra", &["one"]),
         ]
     );
-    assert!(found.unreachable.is_empty());
+    assert!(found.unreachable.is_empty() && found.reauth_needed.is_empty());
 }
 
 #[test]
@@ -89,4 +94,58 @@ fn every_cloud_down_is_the_offline_error() {
     one.set_reachable(false);
     two.set_reachable(false);
     assert_eq!(list(&one, &two).unwrap_err().code(), "server_unreachable");
+}
+
+/// A Nextcloud that answers every request with one status.
+struct Always(u16);
+impl Transport for Always {
+    fn send(&self, _: &Request) -> save_relay::Result<Response> {
+        Ok(Response::new(self.0, ""))
+    }
+}
+
+fn nextcloud(status: u16) -> WebDav {
+    WebDav::new(
+        "https://cloud.example/remote.php/dav/files/player",
+        "player",
+        Secret::new("invented"),
+        Arc::new(Always(status)),
+    )
+}
+
+#[test]
+fn a_busy_or_broken_nextcloud_counts_as_down_for_now() {
+    let healthy = cloud(&["game-files/second/android/manifest.json"]);
+    for status in [429, 500, 502, 503] {
+        let dav = nextcloud(status);
+        let both: [(&str, &dyn Remote); 2] = [("nextcloud", &dav), ("dropbox", &healthy)];
+        let found = published(&both, HostOs::Android).unwrap();
+        assert_eq!(found.games, [game("second", &["dropbox"])], "{status}");
+        assert_eq!(found.unreachable, ["nextcloud"], "{status}");
+        let alone = published(&both[..1], HostOs::Android).unwrap_err();
+        assert_eq!(alone.class(), Class::Retryable, "{status}");
+    }
+}
+
+#[test]
+fn a_rejected_sign_in_is_named_and_is_the_error_only_when_no_cloud_answers() {
+    let dav = nextcloud(401);
+    let other = cloud(&["game-files/second/android/manifest.json"]);
+    let both: [(&str, &dyn Remote); 2] = [("other", &other), ("nextcloud", &dav)];
+    let found = published(&both, HostOs::Android).unwrap();
+    assert_eq!(found.games, [game("second", &["other"])]);
+    assert_eq!(found.reauth_needed, ["nextcloud"]);
+    assert!(found.unreachable.is_empty());
+    other.set_reachable(false);
+    let none = published(&both, HostOs::Android).unwrap_err();
+    assert_eq!(none.code(), "auth_failed");
+}
+
+#[test]
+fn a_failure_that_is_neither_down_nor_a_sign_in_is_returned() {
+    let dav = nextcloud(400);
+    let healthy = cloud(&["game-files/second/android/manifest.json"]);
+    let both: [(&str, &dyn Remote); 2] = [("other", &healthy), ("nextcloud", &dav)];
+    let error = published(&both, HostOs::Android).unwrap_err();
+    assert_eq!(error.class(), Class::Fatal);
 }

@@ -37,6 +37,8 @@ struct Router {
     dbx_down: AtomicBool,
     /// Every Dropbox token refresh also rotates the refresh token.
     dbx_rotates: AtomicBool,
+    /// The same for Drive.
+    drv_rotates: AtomicBool,
 }
 impl Transport for Router {
     fn send(&self, request: &Request) -> Result<Response> {
@@ -47,20 +49,22 @@ impl Transport for Router {
         if dropbox && self.dbx_down.load(Ordering::SeqCst) {
             return Err(Error::Unreachable("dropbox is down".into()));
         }
-        if dropbox
-            && self.dbx_rotates.load(Ordering::SeqCst)
-            && request.url.ends_with("/oauth2/token")
-        {
-            let response = self.dbx.send(request)?;
+        let (rotates, fake): (_, &dyn Transport) = if dropbox {
+            (&self.dbx_rotates, &self.dbx)
+        } else {
+            (&self.drv_rotates, &self.drv.0)
+        };
+        let response = fake.send(request)?;
+        if rotates.load(Ordering::SeqCst) && request.url.ends_with("/token") {
             let mut answer: Value = serde_json::from_slice(&response.body).unwrap();
-            answer["refresh_token"] = json!("rotated-token");
+            answer["refresh_token"] = json!(if dropbox {
+                "rotated-dbx"
+            } else {
+                "rotated-drv"
+            });
             return Ok(Response::new(response.status, answer.to_string()));
         }
-        if dropbox {
-            self.dbx.send(request)
-        } else {
-            self.drv.0.send(request)
-        }
+        Ok(response)
     }
 }
 
@@ -183,6 +187,7 @@ fn device(name: &str, mirror: bool) -> Device {
         drv_down: AtomicBool::new(false),
         dbx_down: AtomicBool::new(false),
         dbx_rotates: AtomicBool::new(false),
+        drv_rotates: AtomicBool::new(false),
     });
     let path = |sub: &str| CString::new(root.join(sub).to_str().unwrap()).unwrap();
     let (home, data, config) = (path("home"), path("data"), path("config"));
@@ -329,7 +334,7 @@ fn the_game_list_is_the_union_of_both_clouds() {
     assert_eq!(empty["command"], "game-files-list", "{empty}");
     assert_eq!(
         empty["data"],
-        json!({"games": [], "unreachable": []}),
+        json!({"games": [], "unreachable": [], "reauth_needed": []}),
         "{empty}"
     );
     d.publish("dropbox", "invented.one");
@@ -344,6 +349,7 @@ fn the_game_list_is_the_union_of_both_clouds() {
                 {"app_id": "invented.two", "clouds": ["dropbox", "gdrive"]},
             ],
             "unreachable": [],
+            "reauth_needed": [],
         }),
         "{listed}"
     );
@@ -365,9 +371,21 @@ fn a_cloud_that_is_down_is_named_and_both_down_is_offline() {
 }
 
 #[test]
-fn a_rejected_sign_in_is_not_reported_as_a_cloud_that_is_down() {
+fn a_rejected_sign_in_is_named_and_the_other_cloud_still_answers() {
     let d = device("list-revoked", true);
+    d.publish("dropbox", "invented.one");
     d.router.drv.0.revoke();
+    let listed = game_list();
+    assert_eq!(
+        listed["data"],
+        json!({
+            "games": [{"app_id": "invented.one", "clouds": ["dropbox"]}],
+            "unreachable": [],
+            "reauth_needed": ["gdrive"],
+        }),
+        "{listed}"
+    );
+    d.router.dbx.revoke();
     let out = game_list();
     assert_eq!(out["ok"], false, "{out}");
     assert_eq!(out["error"]["class"], "reauth_needed", "{out}");
@@ -413,6 +431,18 @@ fn a_token_rotated_while_listing_is_stored_in_the_account_it_came_from() {
     let listed = game_list();
     assert_eq!(listed["ok"], true, "{listed}");
     let secrets = d.secrets.lock().unwrap();
-    assert_eq!(secrets[&account], "rotated-token");
+    assert_eq!(secrets[&account], "rotated-dbx");
     assert!(!secrets.contains_key(&format!("dropbox:{ACCOUNT}")));
+}
+
+#[test]
+fn tokens_rotated_while_listing_are_stored_for_both_synced_clouds() {
+    let d = device("list-rotate-both", true);
+    d.router.dbx_rotates.store(true, Ordering::SeqCst);
+    d.router.drv_rotates.store(true, Ordering::SeqCst);
+    let listed = game_list();
+    assert_eq!(listed["ok"], true, "{listed}");
+    let secrets = d.secrets.lock().unwrap();
+    assert_eq!(secrets[&format!("dropbox:{ACCOUNT}")], "rotated-dbx");
+    assert_eq!(secrets[&format!("gdrive:{ACCOUNT}")], "rotated-drv");
 }

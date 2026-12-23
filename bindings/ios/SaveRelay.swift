@@ -717,7 +717,8 @@ public final class SaveRelay {
     }
 
     /// What is published for this system, on the service and the second cloud: the
-    /// `game-files-list` envelope (`data.games` with `app_id` and `clouds`, `data.unreachable`).
+    /// `game-files-list` envelope (`data.games` with `app_id` and `clouds`, `data.unreachable`,
+    /// `data.reauth_needed`).
     /// Makes network requests, so call it off the main thread.
     public func gameFilesList() -> String {
         takeString(save_relay_game_files_list())
