@@ -220,7 +220,7 @@ Owner direction 2026-12-05: 3DS saves to and from different emulators, starting 
 | T4 | #396 | Azahar on Android (Galaxy Tab S12+) through save-relay built into the Azahar-Universal fork, on any of the three services (ADR 0006) | agent and the fork; after T1, T2, #375 | synthetic round trips on fakes of all three services; the fork builds against the Android asset |
 | T5 | #397 | Azahar on the desktop: Windows, macOS, Linux and SteamOS (after 1.0) | after 1.0 | - |
 | T6 | #341 | the New 3DS XL's Wi-Fi homebrew app straight to Dropbox (ADR 0005, PR #369); TLS proof first; no SD-card route | agent, then owner TLS proof | one title round-trips 3DS → Dropbox → Azahar on Android and back |
-| T7 | #398 | the console app on Nextcloud and Google Drive. The Google Drive half is in 1.0 since the owner ruling of 2026-12-09 (X19, #727); Nextcloud on the console stays after 1.0 | Drive: X19; Nextcloud: after 1.0 | - |
+| T7 | #398 | the console app on Nextcloud and Google Drive. The Google Drive half is in 1.0 since the owner ruling of 2026-12-09 (X19, #727); Nextcloud on the console stays after 1.0: built and host-tested (2026-12-23), with the TLS proof against the owner's server and a round trip on a console still owed | Drive: X19; Nextcloud: after 1.0 | - |
 | T8 | #319 | the paired bridge, only if the console TLS proof fails (design: `docs/3ds.md`, draft #330) | fallback | - |
 | T9 | #399 | owner gate G12 | owner device | see G12 |
 | T10 | #614 | build and test the `3ds/` crate on the host in CI (`threeds-host`: tests, clippy, fmt; Linux and macOS) | agent | done (#628, merged 2026-12-09 in train PR #643) |
