@@ -425,6 +425,24 @@ jobs:
             -I bindings/ios \
             -c bindings/ios/SaveRelay.swift \
             -o build/bindings/SaveRelay.o
+      - name: Compile the Swift lifecycle helper (iOS)
+        # With SaveRelay.swift, so the helper's `SaveRelay` conformance and UIKit source are built.
+        if: matrix.name == 'ios'
+        run: |
+          set -euo pipefail
+          sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
+          bash .github/scripts/run-logged.sh "swiftc (iOS lifecycle helper)" swiftc -target arm64-apple-ios15.0 -sdk "$sdk" -parse-as-library \
+            -I bindings/ios -whole-module-optimization \
+            -c bindings/ios/SaveRelay.swift bindings/ios/SaveRelayLifecycle.swift \
+            -o build/bindings/SaveRelayLifecycle.o
+      - name: Test the Swift lifecycle helper (macOS, fake task source and relay)
+        if: matrix.name == 'ios'
+        run: |
+          set -euo pipefail
+          bash .github/scripts/run-logged.sh "swiftc (lifecycle tests)" swiftc -parse-as-library \
+            bindings/ios/SaveRelayLifecycle.swift bindings/ios/tests/LifecycleTests.swift \
+            -o build/bindings/lifecycle-tests
+          bash .github/scripts/run-logged.sh "lifecycle tests" build/bindings/lifecycle-tests
       - name: Type-check the iOS device test app
         if: matrix.name == 'ios'
         run: |
