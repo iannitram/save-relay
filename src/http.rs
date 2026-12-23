@@ -6,13 +6,17 @@
 //!
 //! A `Transport` returns every HTTP answer, 4xx and 5xx included, as a `Response`; only a
 //! connection, DNS, TLS or timeout failure is an error (`Error::Unreachable`).
+//!
+//! `CallbackTransport` and `parse_wire` are for a Rust app that sends each request through its
+//! own callback (#495, no feature needed). Their names and behaviour follow ACNH-Universal
+//! (MIT, `crates/runtime/src/relay_android_parts.rs`); see `NOTICE`.
 
 use crate::error::{Error, Result};
 use std::fmt;
 use std::io::{Read, Write};
 #[cfg(feature = "http")]
 use std::time::Duration;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// One HTTP request. `Debug` prints `***` for the value of an `Authorization` header, so a
 /// token or password cannot leak through a log line. On purpose: the redaction must exist
@@ -260,6 +264,136 @@ pub fn too_large(error: Error, what: &str, limit: u64) -> Error {
         Error::TooLarge(format!("{what} is over the {limit}-byte limit"))
     } else {
         error
+    }
+}
+
+/// The error of a transport over an app's callback for a body past the request's bound;
+/// `is_over_limit` knows it.
+pub(crate) fn answer_too_large() -> Error {
+    Error::Unreachable("the answer is larger than allowed".into())
+}
+
+/// Join `headers` as `Name: value\n` lines, for a transport over an app's callback. They may
+/// carry `Authorization`: pre-sized so pushing never reallocates an unwiped prefix, and wiped on
+/// drop (K8). One byte is left spare, so the C interface can push a NUL without reallocating.
+pub(crate) fn format_header_lines(headers: &[(String, String)]) -> Zeroizing<String> {
+    let total: usize = headers
+        .iter()
+        .map(|(name, value)| name.len() + value.len() + 3)
+        .sum();
+    let mut lines = Zeroizing::new(String::with_capacity(total + 1));
+    for (name, value) in headers {
+        lines.push_str(name);
+        lines.push_str(": ");
+        lines.push_str(value);
+        lines.push('\n');
+    }
+    debug_assert_eq!(lines.len(), total);
+    lines
+}
+
+/// The status, header lines and body of a wire answer (`parse_wire`), borrowed from it.
+fn split_wire(wire: &[u8]) -> Result<(u16, &str, &[u8])> {
+    // Fixed reasons only: the bytes may hold tokens, so nothing of them is echoed.
+    let bad = |what: &str| Error::Unreachable(format!("the app's answer {what}"));
+    let [s0, s1, s2, s3, l0, l1, l2, l3, rest @ ..] = wire else {
+        return Err(bad("is too short"));
+    };
+    let status = u16::try_from(u32::from_be_bytes([*s0, *s1, *s2, *s3]))
+        .map_err(|_| bad("has no valid status"))?;
+    let length = usize::try_from(u32::from_be_bytes([*l0, *l1, *l2, *l3])).ok();
+    let (headers, body) = length
+        .and_then(|length| Some((rest.get(..length)?, rest.get(length..)?)))
+        .ok_or_else(|| bad("ends inside its headers"))?;
+    let headers =
+        std::str::from_utf8(headers).map_err(|_| bad("has headers that are not UTF-8"))?;
+    Ok((status, headers, body))
+}
+
+fn wire_response(status: u16, headers: &str, body: &[u8]) -> Response {
+    let mut response = Response::new(status, body.to_vec());
+    for line in headers.lines() {
+        if let Some((name, value)) = line.split_once(':') {
+            response = response.header(name.trim(), value.trim());
+        }
+    }
+    response
+}
+
+/// Read one answer in the wire layout of the Android wrapper's `SaveRelayResponse.toWire`: a
+/// big-endian u32 status, a big-endian u32 header length, that many bytes of UTF-8
+/// `Name: value\n` lines, then the body. Anything else is `Error::Unreachable`.
+pub fn parse_wire(wire: &[u8]) -> Result<Response> {
+    let (status, headers, body) = split_wire(wire)?;
+    Ok(wire_response(status, headers, body))
+}
+
+type HttpCallback = dyn Fn(&str, &str, &str, &[u8], usize) -> Option<Vec<u8>> + Send + Sync;
+
+/// A `Transport` over the app's own callback, for a Rust app that borrows its host's network
+/// (a Java `HttpURLConnection`, say).
+///
+/// The callback gets `(method, url, header_lines, body, max_response_bytes)`: `header_lines`
+/// are `Name: value\n` lines and `max_response_bytes` is 0 for no bound. It returns the answer
+/// in the `parse_wire` layout, or `None` when the connection, DNS, TLS or a timeout failed.
+/// Under a bound it reads at most one byte more than the bound and returns what it read: a
+/// longer body is refused here as too large, which `None` would turn into a network failure.
+/// As any `Transport`, it must not follow redirects.
+///
+/// Nothing is added to the request. `HttpURLConnection`'s `Content-Type:
+/// application/octet-stream` on a bare `POST` and `Accept-Encoding: identity` belong to the
+/// host, as in the Android wrapper's `HttpUrlConnectionHost.kt`.
+pub struct CallbackTransport {
+    callback: Box<HttpCallback>,
+}
+
+impl CallbackTransport {
+    pub fn new(
+        callback: impl Fn(&str, &str, &str, &[u8], usize) -> Option<Vec<u8>> + Send + Sync + 'static,
+    ) -> CallbackTransport {
+        CallbackTransport {
+            callback: Box::new(callback),
+        }
+    }
+}
+
+impl Transport for CallbackTransport {
+    fn send(&self, request: &Request) -> Result<Response> {
+        let bad = |what: &str| Error::Unreachable(format!("request {what} is not sendable"));
+        if request.method.contains('\0') {
+            return Err(bad("method"));
+        }
+        if request.url.contains('\0') {
+            return Err(bad("url"));
+        }
+        if request
+            .headers
+            .iter()
+            .any(|(name, value)| name.contains('\0') || value.contains('\0'))
+        {
+            return Err(bad("headers"));
+        }
+        let lines = format_header_lines(&request.headers);
+        let answer = (self.callback)(
+            &request.method,
+            &request.url,
+            &lines,
+            &request.body,
+            request.max_response_bytes.unwrap_or(0),
+        );
+        drop(lines);
+        // An OAuth answer carries tokens: the wire buffer is wiped when this returns (K8).
+        let wire = Zeroizing::new(
+            answer.ok_or_else(|| Error::Unreachable("the app gave no answer".into()))?,
+        );
+        let (status, headers, body) = split_wire(&wire)?;
+        if request
+            .max_response_bytes
+            .is_some_and(|max| body.len() > max)
+        {
+            return Err(answer_too_large());
+        }
+        Ok(wire_response(status, headers, body))
     }
 }
 

@@ -22,6 +22,12 @@ Used in bindings/android/src/main/kotlin/org/saverelay/LoopbackSignIn.kt: the
 loopback sign-in server, its foreground wait and retries, ported from
 android/java/io/github/acnhrecomp/DropboxAuth.java (#346).
 
+Used in src/http.rs: `CallbackTransport` and `parse_wire`, the names and behaviour of
+crates/runtime/src/relay_android_parts.rs and its tests in
+crates/runtime/tests/android_relay.rs at commit
+d088071a0c69674ad3d38ca55c1cb2a9a44c6b2e, written here from their description in
+issue #495; tests/http_callback.rs likewise (#495).
+
 Used in src/dropbox/upload.rs: the Dropbox upload session and content hash,
 ported from crates/core/src/relay/cloud_stream.rs at commit
 398266b50832eeed077a14756e1aa2743080a176.

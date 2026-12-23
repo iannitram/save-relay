@@ -22,7 +22,7 @@ use crate::creds::{CredentialStore, Secret};
 use crate::error::{Error, Result};
 use crate::game_files::{self, GameFilesManifest};
 use crate::gamefiles::{self, engine, GameSource, Progress, State};
-use crate::http::{Request, Response, Transport};
+use crate::http::{answer_too_large, format_header_lines, Request, Response, Transport};
 use crate::local::{Config, GameRecord, LocalStore, MirrorConfig};
 use crate::manifest::Manifest;
 use crate::oauth::{self, PlatformSignIn};
@@ -274,29 +274,11 @@ impl CredentialStore for HostCreds {
 
 struct HostTransport(Arc<Host>);
 
-/// An answer longer than the request's `max_response_bytes` (`gamefiles::over_bound` knows it).
-fn too_large() -> Error {
-    Error::Unreachable("the answer is larger than allowed".into())
-}
-
-/// Join `headers` as `Name: value\n` lines with a trailing NUL for `SaveRelayHttpRequest`.
-/// Pre-sized to the exact byte length so pushing never reallocates an unwiped copy of an
-/// `Authorization` header, and wrapped in `Zeroizing` so it is wiped on drop (K8).
-fn format_header_lines(headers: &[(String, String)]) -> Zeroizing<String> {
-    let total: usize = headers
-        .iter()
-        .map(|(name, value)| name.len() + value.len() + 3)
-        .sum::<usize>()
-        + 1;
-    let mut lines = Zeroizing::new(String::with_capacity(total));
-    for (name, value) in headers {
-        lines.push_str(name);
-        lines.push_str(": ");
-        lines.push_str(value);
-        lines.push('\n');
-    }
+/// `format_header_lines` with the trailing NUL `SaveRelayHttpRequest` needs, pushed into the
+/// byte it leaves spare (K8).
+fn c_header_lines(headers: &[(String, String)]) -> Zeroizing<String> {
+    let mut lines = format_header_lines(headers);
     lines.push('\0');
-    debug_assert_eq!(lines.len(), total);
     lines
 }
 
@@ -314,7 +296,7 @@ impl Transport for HostTransport {
         }
         // Headers may carry Authorization: pre-sized so pushing never reallocates an unwiped
         // prefix, NUL-terminated in place, and wiped once the callback returns (K8).
-        let lines = format_header_lines(&request.headers);
+        let lines = c_header_lines(&request.headers);
         let native = SaveRelayHttpRequest {
             method: method.as_ptr(),
             url: url.as_ptr(),
@@ -335,11 +317,11 @@ impl Transport for HostTransport {
         // callback returned: game files read it as `range_unsupported` (a whole file for a
         // range) or `manifest_invalid`, never as a dropped connection to retry.
         if sink.too_large {
-            return Err(too_large());
+            return Err(answer_too_large());
         }
         match (status, sink.response) {
             (0, Some(response)) => match request.max_response_bytes {
-                Some(max) if response.body.len() > max => Err(too_large()),
+                Some(max) if response.body.len() > max => Err(answer_too_large()),
                 _ => Ok(response),
             },
             (0, None) => Err(Error::Unreachable("the app gave no answer".into())),
@@ -3812,10 +3794,10 @@ mod range_sink_tests {
         }
     }
 
-    /// Verify `format_header_lines` allocates exact capacity upfront and appends a trailing NUL byte (#778).
+    /// Verify `c_header_lines` allocates exact capacity upfront and appends a trailing NUL byte (#778).
     #[test]
     fn host_transport_header_lines_are_pre_sized_and_nul_terminated() {
-        let empty = format_header_lines(&[]);
+        let empty = c_header_lines(&[]);
         assert_eq!(empty.as_str(), "\0");
         assert_eq!(empty.capacity(), empty.len());
 
@@ -3824,7 +3806,7 @@ mod range_sink_tests {
             ("Authorization".to_string(), token.clone()),
             ("Content-Type".to_string(), "application/json".to_string()),
         ];
-        let lines = format_header_lines(&headers);
+        let lines = c_header_lines(&headers);
         assert_eq!(
             lines.capacity(),
             lines.len(),
