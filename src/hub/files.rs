@@ -32,6 +32,7 @@ use super::stream::{Stream, TcpHubStream};
 use crate::creds::read_whole;
 use crate::error::{Error, Result};
 use crate::gamefiles::engine::external::External;
+use crate::gamefiles::engine::prepared::PreparedIndex;
 use crate::gamefiles::engine::{self, Options};
 use crate::gamefiles::fsx::{self, is_not_plain, Dir, FileId, Kind};
 use crate::gamefiles::manifest::{self, Entry, Manifest};
@@ -706,9 +707,11 @@ fn on_device(
     dest: &Path,
     state_dir: &Path,
 ) -> Result<BTreeSet<usize>> {
-    let mut have: BTreeSet<usize> = engine::matching_in_dest(manifest, dest, state_dir)?
-        .into_iter()
-        .collect();
+    // Only a hint (#531): `External::publish` hashes every file, whatever was said here.
+    let index = PreparedIndex::read(state_dir);
+    let (matched, _) =
+        engine::matching_in_dest_with_index(manifest, dest, state_dir, index.as_ref())?;
+    let mut have: BTreeSet<usize> = matched.into_iter().collect();
     for (i, entry) in manifest.files.iter().enumerate() {
         if have.contains(&i) {
             continue;
