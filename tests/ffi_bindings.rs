@@ -9,6 +9,12 @@
 //! the JNI shim's positional initializer, the Swift memberwise initializer, the fields each shim
 //! reads, and the Kotlin `SaveRelayHost` callbacks. (`tests/ffi_header.rs` ties the structs to
 //! `src/ffi.rs`.)
+//!
+//! The Java twin of the Kotlin wrapper (`bindings/android-java/`, #507) is held to the same header:
+//! its natives match the JNI shim by name, type and order, each export is reached from the public
+//! method, each public Kotlin method has a Java one that calls the same natives with the same
+//! arguments, its constants equal the header's, and each of those checks has a test that breaks the
+//! source and sees it named. The session calls (`SaveRelaySession.kt`) have no Java twin.
 
 use std::collections::BTreeMap;
 
@@ -968,4 +974,949 @@ fn android_hub_bindings_and_multicast_lock_seam_match_the_header_and_aar_script(
             "scripts/android-aar.sh lacks `{required}`"
         );
     }
+}
+
+// The Java twin (#507). The checks are functions over source text, so the same code judges the real
+// files and deliberately broken copies of them.
+
+const JAVA_SRC: &str = "bindings/android-java/src/main/java/org/saverelay";
+
+/// Phone save-sync session exports (#514): `SaveRelaySession.kt` wraps them for Android. The Java
+/// twin covers `SaveRelay.kt` only (#507), so a Java app has no session controller.
+const JAVA_SESSION_EXEMPTIONS: &[&str] = &[
+    "save_relay_session_after_game",
+    "save_relay_session_background",
+    "save_relay_session_before_game",
+    "save_relay_session_resume",
+    "save_relay_session_status",
+    "save_relay_session_sync_now",
+];
+
+#[derive(Debug, PartialEq)]
+struct Native {
+    is_static: bool,
+    ret: String,
+    params: Vec<String>,
+}
+
+#[derive(Clone)]
+struct JavaSources {
+    header_names: Vec<String>,
+    jni: String,
+    kotlin: String,
+    relay: String,
+    bridge: String,
+}
+
+fn java_file(name: &str) -> String {
+    without_comments(&read(&format!("{JAVA_SRC}/{name}.java")))
+}
+
+fn java_sources() -> JavaSources {
+    JavaSources {
+        header_names: header_functions(),
+        jni: without_comments(&read("bindings/android/src/main/cpp/save_relay_jni.c")),
+        kotlin: without_comments(&read(
+            "bindings/android/src/main/kotlin/org/saverelay/SaveRelay.kt",
+        )),
+        relay: java_file("SaveRelay"),
+        bridge: java_file("JniHostBridge"),
+    }
+}
+
+/// The same text with the inside of every string and char literal replaced by `_`, byte for byte,
+/// so brackets and words inside a literal are not read as code.
+fn blank_literals(text: &str) -> String {
+    let mut out = text.as_bytes().to_vec();
+    let mut quote = None;
+    let mut i = 0;
+    while i < out.len() {
+        match quote {
+            Some(q) if out[i] == q => quote = None,
+            Some(_) => {
+                if out[i] == b'\\' && i + 1 < out.len() {
+                    out[i] = b'_';
+                    i += 1;
+                }
+                out[i] = b'_';
+            }
+            None if out[i] == b'"' || out[i] == b'\'' => quote = Some(out[i]),
+            None => {}
+        }
+        i += 1;
+    }
+    String::from_utf8(out).expect("whole characters are replaced")
+}
+
+/// Index of the bracket that closes the one at `open` (in text with blanked literals).
+fn matching(text: &str, open: usize) -> usize {
+    let bytes = text.as_bytes();
+    let (start, end) = (bytes[open], if bytes[open] == b'(' { b')' } else { b'}' });
+    let mut depth = 0;
+    for (i, &b) in bytes.iter().enumerate().skip(open) {
+        if b == start {
+            depth += 1;
+        } else if b == end {
+            depth -= 1;
+            if depth == 0 {
+                return i;
+            }
+        }
+    }
+    panic!("unclosed bracket in {}", &text[open..]);
+}
+
+/// The top-level comma-separated parts of an argument or parameter list, empty ones dropped.
+fn top_level_parts(list: &str) -> Vec<String> {
+    let blank = blank_literals(list);
+    let mut parts = Vec::new();
+    let (mut depth, mut from) = (0, 0);
+    for (i, c) in blank.char_indices() {
+        match c {
+            '(' | '<' | '{' => depth += 1,
+            ')' | '>' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                parts.push(list[from..i].trim().to_string());
+                from = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(list[from..].trim().to_string());
+    parts.retain(|part| !part.is_empty());
+    parts
+}
+
+struct JavaMethod {
+    modifiers: String,
+    params: Vec<(String, String)>,
+    body: String,
+}
+
+/// Every declaration of `name` in comment-stripped Java: a name followed by a parameter list and
+/// either a body or (for a native) `;`, preceded by its modifiers and type.
+fn java_methods(source: &str, name: &str) -> Vec<JavaMethod> {
+    let blank = blank_literals(source);
+    let call = format!("{name}(");
+    let mut found = Vec::new();
+    let mut search = 0;
+    while let Some(rel) = blank[search..].find(&call) {
+        let pos = search + rel;
+        search = pos + call.len();
+        let from = blank[..pos].rfind([';', '{', '}']).map_or(0, |i| i + 1);
+        let modifiers = blank[from..pos].trim();
+        let modifiers = modifiers
+            .trim_start_matches("@Override")
+            .trim_start()
+            .to_string();
+        let declares = matches!(
+            modifiers.split_whitespace().next(),
+            Some("public" | "private" | "static")
+        ) && !modifiers.contains(['=', '(', '.'])
+            && blank[..pos].ends_with([' ', '\n']);
+        if !declares {
+            continue;
+        }
+        let open = pos + name.len();
+        let close = matching(&blank, open);
+        let params = top_level_parts(&source[open + 1..close])
+            .iter()
+            .map(|p| {
+                let mut words: Vec<&str> = p.split_whitespace().collect();
+                let param = words.pop().expect("a parameter name").to_string();
+                words.retain(|w| *w != "final");
+                (words.join(" "), param)
+            })
+            .collect();
+        let after = blank[close + 1..].trim_start();
+        let body = if after.starts_with(';') {
+            String::new()
+        } else {
+            let brace = close + 1 + blank[close + 1..].find('{').expect("a method body");
+            source[brace + 1..matching(&blank, brace)].to_string()
+        };
+        found.push(JavaMethod {
+            modifiers,
+            params,
+            body,
+        });
+    }
+    found
+}
+
+/// Every `native` declaration of the Java class. One in a form this does not read is a problem.
+fn java_natives(source: &str) -> (BTreeMap<String, Native>, Vec<String>) {
+    let blank = blank_literals(source);
+    let (mut natives, mut problems) = (BTreeMap::new(), Vec::new());
+    for statement in blank.split([';', '{', '}']) {
+        let words: Vec<&str> = statement.split_whitespace().collect();
+        if !words.contains(&"native") {
+            continue;
+        }
+        let parsed = statement.split_once('(').and_then(|(head, rest)| {
+            let params = rest.rsplit_once(')')?.0;
+            let head: Vec<&str> = head.split_whitespace().collect();
+            let (is_static, ret, name) = match head.as_slice() {
+                ["private", "native", ret, name] => (false, ret, name),
+                ["private", "static", "native", ret, name] => (true, ret, name),
+                _ => return None,
+            };
+            let params = top_level_parts(params)
+                .iter()
+                .map(|p| {
+                    p.rsplit_once(char::is_whitespace)
+                        .map(|(t, _)| t.trim().to_string())
+                })
+                .collect::<Option<Vec<_>>>()?;
+            Some((
+                name.to_string(),
+                Native {
+                    is_static,
+                    ret: ret.to_string(),
+                    params,
+                },
+            ))
+        });
+        match parsed {
+            Some((name, native)) => {
+                if natives.insert(name.clone(), native).is_some() {
+                    problems.push(format!("Java overloads the native {name}"));
+                }
+            }
+            None => problems.push(format!(
+                "unreadable native declaration: {}",
+                statement.trim()
+            )),
+        }
+    }
+    (natives, problems)
+}
+
+fn java_type(jni_type: &str) -> String {
+    match jni_type {
+        "jbyteArray" => "byte[]",
+        "jlong" => "long",
+        "jint" => "int",
+        "jboolean" => "boolean",
+        "jobject" => "JniHostBridge",
+        "void" => "void",
+        other => other,
+    }
+    .to_string()
+}
+
+/// The Java signature each JNI function of `prefix` implements.
+fn jni_signatures(jni: &str, prefix: &str) -> BTreeMap<String, Native> {
+    let mut found = BTreeMap::new();
+    for part in jni.split("JNIEXPORT").skip(1) {
+        let Some((head, rest)) = part.split_once('(') else {
+            continue;
+        };
+        let words: Vec<&str> = head.split_whitespace().collect();
+        let Some(name) = words.last().and_then(|w| w.strip_prefix(prefix)) else {
+            continue;
+        };
+        let params = top_level_parts(rest.split_once(')').unwrap().0);
+        let is_static = params[1].starts_with("jclass");
+        found.insert(
+            name.to_string(),
+            Native {
+                is_static,
+                ret: java_type(words[0]),
+                params: params[2..]
+                    .iter()
+                    .map(|p| java_type(p.split_whitespace().next().unwrap()))
+                    .collect(),
+            },
+        );
+    }
+    found
+}
+
+fn native_name(export: &str) -> String {
+    let wrapped = camel(export.strip_prefix("save_relay_").unwrap());
+    format!("native{}{}", wrapped[..1].to_uppercase(), &wrapped[1..])
+}
+
+struct KotlinMethod<'a> {
+    name: String,
+    /// The Java type a caller sees.
+    ret: String,
+    /// Java type and name, as in `JavaMethod`.
+    params: Vec<(String, String)>,
+    body: &'a str,
+}
+
+/// The Java type of a Kotlin one. A type this does not know stays as it is, so it matches only a
+/// Java type of the same name. Java has no nullable types: only a boxed primitive shows the `?`.
+fn java_type_of_kotlin(kotlin_type: &str) -> String {
+    match kotlin_type.trim() {
+        "" | "Unit" => "void",
+        "Int" => "int",
+        "Long" => "long",
+        "Boolean" => "boolean",
+        "Int?" => "Integer",
+        "Long?" => "Long",
+        "Boolean?" => "Boolean",
+        "ByteArray" | "ByteArray?" => "byte[]",
+        other => other.strip_suffix('?').unwrap_or(other),
+    }
+    .to_string()
+}
+
+/// The public methods of the Kotlin `SaveRelay` class and its companion: signature, and body
+/// text up to the next member.
+fn kotlin_public_methods(kotlin: &str) -> Vec<KotlinMethod<'_>> {
+    let class = kotlin.split("internal class JniHostBridge").next().unwrap();
+    class
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            let line = line.strip_prefix("override ").unwrap_or(line);
+            let (name, _) = line.strip_prefix("fun ")?.split_once('(')?;
+            Some(name.to_string())
+        })
+        .map(|name| {
+            let at = class.find(&format!("fun {name}(")).unwrap();
+            let open = at + 4 + name.len();
+            let close = matching(&blank_literals(class), open);
+            let params = top_level_parts(&class[open + 1..close])
+                .iter()
+                .map(|p| {
+                    let (param, rest) = p.split_once(':').unwrap();
+                    let kotlin_type = rest.split('=').next().unwrap();
+                    (java_type_of_kotlin(kotlin_type), param.trim().to_string())
+                })
+                .collect();
+            let after = &class[close + 1..];
+            let ret = after[..after.find(['=', '{']).unwrap()].trim();
+            KotlinMethod {
+                ret: java_type_of_kotlin(ret.strip_prefix(':').unwrap_or(ret)),
+                params,
+                body: kotlin_method_body(class, &name),
+                name,
+            }
+        })
+        .collect()
+}
+
+/// The arguments of each `native...(` call in a method body, written one way for both languages
+/// (the UTF-8 encoding and `new` dropped), so a swapped or missing argument shows.
+fn native_calls(body: &str) -> BTreeMap<String, Vec<String>> {
+    let blank = blank_literals(body);
+    let mut calls = BTreeMap::new();
+    for (pos, _) in blank.match_indices("native") {
+        if blank[..pos].chars().next_back().is_some_and(is_ident) {
+            continue;
+        }
+        let name: String = blank[pos..].chars().take_while(|&c| is_ident(c)).collect();
+        let open = pos + name.len();
+        if !blank[open..].starts_with('(') {
+            continue;
+        }
+        let args = top_level_parts(&body[open + 1..matching(&blank, open)])
+            .iter()
+            .map(|arg| {
+                let arg = arg
+                    .replace("if (accept) 1 else 0", "accept ? 1 : 0")
+                    .replace("new ", "")
+                    .replace("?.encodeToByteArray()", "")
+                    .replace(".encodeToByteArray()", "");
+                let arg: String = arg.split_whitespace().collect();
+                match arg.strip_prefix("utf8(").and_then(|a| a.strip_suffix(')')) {
+                    Some(inner) => inner.to_string(),
+                    None => arg,
+                }
+            })
+            .collect();
+        calls.insert(name, args);
+    }
+    calls
+}
+
+/// The arguments of the `host.name(...)` call in a host bridge, written one way for both languages
+/// (the UTF-8 decoding dropped).
+fn host_call(bridge: &str, name: &str) -> Option<Vec<String>> {
+    let blank = blank_literals(bridge);
+    let call = format!("host.{name}(");
+    let open = blank.find(&call)? + call.len() - 1;
+    let args = top_level_parts(&bridge[open + 1..matching(&blank, open)])
+        .iter()
+        .map(|arg| {
+            let arg: String = arg.split_whitespace().collect();
+            let arg = arg.strip_prefix("headers==null?null:").unwrap_or(&arg);
+            let arg = arg
+                .replace("?.decodeToString()", "")
+                .replace(".decodeToString()", "");
+            match arg.strip_prefix("text(").and_then(|a| a.strip_suffix(')')) {
+                Some(inner) => inner.to_string(),
+                None => arg,
+            }
+        })
+        .collect();
+    Some(args)
+}
+
+/// Whether a Java host bridge method's only `return` is its `host.name(...)` call, unaltered, so
+/// the host's answer (a store that refused, say) reaches the library.
+fn returns_host_call(body: &str, name: &str) -> bool {
+    let blank = blank_literals(body);
+    let call = format!("return host.{name}(");
+    blank.matches("return").count() == 1
+        && blank.find(&call).is_some_and(|pos| {
+            let close = matching(&blank, pos + call.len() - 1);
+            blank[close + 1..].trim_start().starts_with(';')
+        })
+}
+
+/// Each `trackedDownload("command"` of a method body.
+fn tracked_command(body: &str) -> Option<&str> {
+    body.split_once("trackedDownload(")
+        .map(|(_, rest)| rest.split('"').nth(1).unwrap())
+}
+
+/// Everything the Java wrapper gets wrong against the header, the JNI shim and the Kotlin wrapper.
+fn java_parity_problems(sources: &JavaSources) -> Vec<String> {
+    let JavaSources {
+        header_names,
+        jni,
+        kotlin,
+        relay,
+        bridge,
+    } = sources;
+    let (natives, mut problems) = java_natives(relay);
+    let shim = jni_signatures(jni, "Java_org_saverelay_SaveRelay_");
+    for (name, signature) in &shim {
+        match natives.get(name) {
+            None => problems.push(format!("Java lacks the native {name} of the JNI shim")),
+            Some(java) if java != signature => problems.push(format!(
+                "Java declares {name} as {java:?}, the JNI shim as {signature:?}"
+            )),
+            Some(_) => {}
+        }
+    }
+    for name in natives.keys().filter(|n| !shim.contains_key(*n)) {
+        problems.push(format!("Java declares {name}, which the JNI shim lacks"));
+    }
+
+    for export in header_names {
+        let wrapped = export.strip_prefix("save_relay_").unwrap();
+        if wrapped == "http_respond" {
+            continue;
+        }
+        if wrapped.starts_with("session_") {
+            if !JAVA_SESSION_EXEMPTIONS.contains(&export.as_str()) {
+                problems.push(format!("session export {export} has no Java exemption"));
+            }
+            continue;
+        }
+        let native = native_name(export);
+        if !natives.contains_key(&native) {
+            problems.push(format!("Java lacks {native} for {export}"));
+            continue;
+        }
+        let (method, visibility) = match wrapped {
+            "init" => ("SaveRelay".to_string(), "public"),
+            "free" => ("take".to_string(), "private"),
+            _ => (camel(wrapped), "public"),
+        };
+        let calls_it = java_methods(relay, &method)
+            .iter()
+            .filter(|m| m.modifiers.starts_with(visibility))
+            .any(|m| native_calls(&m.body).contains_key(&native));
+        if !calls_it {
+            problems.push(format!("Java {method} never calls {native} for {export}"));
+        }
+    }
+    for exempted in JAVA_SESSION_EXEMPTIONS {
+        if !header_names.iter().any(|n| n == exempted) {
+            problems.push(format!("stale Java exemption {exempted}"));
+        }
+    }
+
+    // What an app sees: every public Kotlin method, with the same parameter names and types, the
+    // same return type, native calls and arguments, and the same download command.
+    for kotlin_method in kotlin_public_methods(kotlin) {
+        let KotlinMethod {
+            name: method,
+            ret,
+            params,
+            body,
+        } = kotlin_method;
+        let java = java_methods(relay, &method);
+        let names: Vec<&str> = params.iter().map(|p| p.1.as_str()).collect();
+        let Some(java) = java.iter().find(|m| {
+            m.modifiers.starts_with("public")
+                && m.params
+                    .iter()
+                    .map(|p| p.1.as_str())
+                    .eq(names.iter().copied())
+        }) else {
+            problems.push(format!("Java lacks public {method}({})", names.join(", ")));
+            continue;
+        };
+        let java_ret = java.modifiers.split_whitespace().last().unwrap_or_default();
+        if java_ret != ret {
+            problems.push(format!("Java {method} returns {java_ret}, Kotlin {ret}"));
+        }
+        if java.params != params {
+            problems.push(format!(
+                "Java {method} takes {:?}, Kotlin {params:?}",
+                java.params
+            ));
+        }
+        let (kotlin_calls, java_calls) = (native_calls(body), native_calls(&java.body));
+        if kotlin_calls != java_calls {
+            problems.push(format!(
+                "Java {method} calls {java_calls:?}, Kotlin calls {kotlin_calls:?}"
+            ));
+        }
+        if tracked_command(body) != tracked_command(&java.body) {
+            problems.push(format!(
+                "Java {method} tracks {:?}, Kotlin {:?}",
+                tracked_command(&java.body),
+                tracked_command(body)
+            ));
+        }
+    }
+    let init_args = |source: &str| native_calls(source).remove("nativeInit");
+    let constructor = java_methods(relay, "SaveRelay")
+        .into_iter()
+        .map(|m| m.body)
+        .collect::<String>();
+    let kotlin_init = kotlin
+        .split("val initialized: String")
+        .nth(1)
+        .and_then(|rest| rest.split("val isReady").next())
+        .unwrap_or_default();
+    if init_args(&constructor) != init_args(kotlin_init) {
+        problems.push("the Java constructor passes nativeInit other arguments than Kotlin".into());
+    }
+
+    // The host callbacks the shim looks up by name and descriptor on the object of nativeInit.
+    let init = jni
+        .split("Java_org_saverelay_SaveRelay_nativeInit(")
+        .nth(1)
+        .and_then(|rest| rest.split("JNIEXPORT").next())
+        .unwrap_or_default();
+    let mut lookups = 0;
+    for part in init.split("GetMethodID(").skip(1) {
+        let literals: Vec<&str> = part.split('"').collect();
+        let (name, descriptor) = (literals[1], literals[3]);
+        lookups += 1;
+        let found = java_methods(bridge, name).iter().any(|m| {
+            let ret = m.modifiers.split_whitespace().last().unwrap_or_default();
+            let params: String = m.params.iter().map(|p| java_descriptor(&p.0)).collect();
+            format!("({params}){}", java_descriptor(ret)) == descriptor
+        });
+        if !found {
+            problems.push(format!("JniHostBridge.java has no {name}{descriptor}"));
+        }
+        let kotlin_bridge = kotlin
+            .split_once("internal class JniHostBridge")
+            .map_or("", |(_, rest)| rest);
+        let (java_args, kotlin_args) = (host_call(bridge, name), host_call(kotlin_bridge, name));
+        if java_args.is_none() || java_args != kotlin_args {
+            problems.push(format!(
+                "JniHostBridge.java calls host.{name} with {java_args:?}, Kotlin with {kotlin_args:?}"
+            ));
+        }
+        if !java_methods(bridge, name)
+            .iter()
+            .all(|m| returns_host_call(&m.body, name))
+        {
+            problems.push(format!(
+                "JniHostBridge.java does not return what host.{name} answers"
+            ));
+        }
+    }
+    if lookups != 4 {
+        problems.push(format!(
+            "expected 4 host lookups in nativeInit, found {lookups}"
+        ));
+    }
+    problems
+}
+
+fn java_descriptor(java_type: &str) -> String {
+    match java_type {
+        "byte[]" => "[B",
+        "long" => "J",
+        "int" => "I",
+        "boolean" => "Z",
+        "void" => "V",
+        other => other,
+    }
+    .to_string()
+}
+
+#[test]
+fn the_java_wrapper_matches_the_header_the_jni_shim_and_the_kotlin_wrapper() {
+    let sources = java_sources();
+    assert_eq!(java_natives(&sources.relay).0.len(), 51);
+    assert_eq!(
+        jni_signatures(&sources.jni, "Java_org_saverelay_SaveRelay_").len(),
+        51
+    );
+    let methods = kotlin_public_methods(&sources.kotlin);
+    assert!(methods.len() >= 50, "read only {} methods", methods.len());
+    assert_eq!(java_parity_problems(&sources), Vec::<String>::new());
+}
+
+fn replaced(text: &str, from: &str, to: &str) -> String {
+    assert!(text.contains(from), "nothing to break: `{from}`");
+    text.replacen(from, to, 1)
+}
+
+fn assert_caught(sources: &JavaSources, expected: &str) {
+    let problems = java_parity_problems(sources);
+    assert!(
+        problems.iter().any(|p| p.contains(expected)),
+        "`{expected}` not reported: {problems:#?}"
+    );
+}
+
+#[test]
+fn java_parity_catches_each_mismatch() {
+    let real = java_sources();
+    let relay = |from: &str, to: &str, expected: &str| {
+        let mut broken = real.clone();
+        broken.relay = without_comments(&replaced(&real.relay, from, to));
+        assert_caught(&broken, expected);
+    };
+    // A native missing, added, or declared in a way that would link and then misbehave.
+    relay(
+        "private native long nativeRemark(byte[] game);",
+        "",
+        "Java lacks the native nativeRemark",
+    );
+    relay(
+        "private native long nativeWhereOpen();",
+        "private native long nativeWhereOpen(); private native long nativeBogus();",
+        "Java declares nativeBogus",
+    );
+    relay(
+        "private native long nativeRemark(byte[] game);",
+        "private native long nativeRemark(String game);",
+        "Java declares nativeRemark as",
+    );
+    relay(
+        "private native long nativeRemark(byte[] game);",
+        "private native int nativeRemark(byte[] game);",
+        "Java declares nativeRemark as",
+    );
+    relay(
+        "private native long nativeHubPairFinish(int accept);",
+        "private native long nativeHubPairFinish(boolean accept);",
+        "Java declares nativeHubPairFinish as",
+    );
+    relay(
+        "private static native int nativeInterfaceVersion();",
+        "private native int nativeInterfaceVersion();",
+        "Java declares nativeInterfaceVersion as",
+    );
+    relay(
+        "private native long nativeWhereOpen();",
+        "public native long nativeWhereOpen();",
+        "unreadable native declaration",
+    );
+    // A public method missing, renamed, calling something else, or passing arguments wrongly.
+    relay(
+        "public String remark(String game)",
+        "public String remarked(String game)",
+        "Java remark never calls nativeRemark",
+    );
+    relay(
+        "take(nativeRemark(utf8(game)))",
+        "take(nativeWhereOpen())",
+        "Java remark never calls nativeRemark",
+    );
+    relay(
+        "take(nativeRemark(utf8(game)))",
+        "\"\" /* take(nativeRemark(utf8(game))) */",
+        "Java remark never calls nativeRemark",
+    );
+    relay(
+        "nativeStatus(utf8(manifestJson), utf8(savesDir))",
+        "nativeStatus(utf8(savesDir), utf8(manifestJson))",
+        "Java status calls",
+    );
+    relay(
+        "trackedDownload(\"hub-pull\"",
+        "trackedDownload(\"game-files-download\"",
+        "Java hubPull tracks",
+    );
+    relay(
+        "public String hubProgress()",
+        "String hubProgress()",
+        "Java lacks public hubProgress()",
+    );
+    relay(
+        "utf8(data),",
+        "utf8(config),",
+        "constructor passes nativeInit",
+    );
+    // A public type that differs, though the names and the native call agree.
+    relay(
+        "public int hubVersion()",
+        "public long hubVersion()",
+        "Java hubVersion returns long, Kotlin int",
+    );
+    relay(
+        "String resolve, int timeoutMs)",
+        "String resolve, long timeoutMs)",
+        "Java pushBounded takes",
+    );
+    // The host callbacks.
+    for (from, to, expected) in [
+        (
+            "credentialSet(byte[]",
+            "credentialPut(byte[]",
+            "no credentialSet",
+        ),
+        (
+            "byte[] account, byte[] secret",
+            "byte[] account, String secret",
+            "no credentialSet",
+        ),
+        ("long maxResponseBytes", "int maxResponseBytes", "no http"),
+        (
+            "text(account), text(secret)",
+            "text(secret), text(account)",
+            "calls host.credentialSet with",
+        ),
+        (
+            "return host.credentialSet(text(account), text(secret));",
+            "host.credentialSet(text(account), text(secret)); return true;",
+            "does not return what host.credentialSet answers",
+        ),
+        (
+            "return host.credentialDelete(text(account));",
+            "return host.credentialDelete(text(account)) || true;",
+            "does not return what host.credentialDelete answers",
+        ),
+    ] {
+        let mut broken = real.clone();
+        broken.bridge = replaced(&real.bridge, from, to);
+        assert_caught(&broken, expected);
+    }
+    // The other side moves: a new export, a new native, a new Kotlin method, a dead exemption.
+    let mut broken = real.clone();
+    broken.header_names.push("save_relay_bogus".into());
+    assert_caught(&broken, "Java lacks nativeBogus for save_relay_bogus");
+
+    let mut broken = real.clone();
+    broken.jni.push_str(
+        "\nJNIEXPORT jlong JNICALL\nJava_org_saverelay_SaveRelay_nativeBogus(JNIEnv *env, jobject thiz) {}\n",
+    );
+    assert_caught(&broken, "Java lacks the native nativeBogus");
+
+    let mut broken = real.clone();
+    broken.kotlin = replaced(
+        &real.kotlin,
+        "    fun whereOpen()",
+        "    fun bogus(): String = take(nativeWhereOpen())\n\n    fun whereOpen()",
+    );
+    assert_caught(&broken, "Java lacks public bogus()");
+
+    let mut broken = real.clone();
+    broken
+        .header_names
+        .retain(|n| n != "save_relay_session_resume");
+    assert_caught(&broken, "stale Java exemption save_relay_session_resume");
+
+    let mut broken = real.clone();
+    broken.header_names.push("save_relay_session_bogus".into());
+    assert_caught(&broken, "session export save_relay_session_bogus");
+}
+
+/// The Kotlin half of the same promise: a native of the JNI shim missing from the Kotlin wrapper
+/// makes the maps the Kotlin parity test compares differ.
+#[test]
+fn a_native_missing_from_the_kotlin_wrapper_is_caught() {
+    let jni = jni_natives_for(
+        &read("bindings/android/src/main/cpp/save_relay_jni.c"),
+        "Java_org_saverelay_SaveRelay_",
+    );
+    let kotlin = read("bindings/android/src/main/kotlin/org/saverelay/SaveRelay.kt");
+    let broken = replaced(
+        &kotlin,
+        "private external fun nativeRemark(",
+        "private fun gone(",
+    );
+    assert_ne!(jni, kotlin_externals(&broken));
+}
+
+/// The number that follows `marker`.
+fn number_after(text: &str, marker: &str) -> String {
+    let number: String = text
+        .split_once(marker)
+        .unwrap_or_else(|| panic!("no `{marker}`"))
+        .1
+        .trim_start_matches([' ', ':', '=', '*', '\n'])
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    assert!(!number.is_empty(), "no number after `{marker}`");
+    number
+}
+
+/// Each constant both wrappers publish, against the header.
+fn constant_problems(header: &str, kotlin: &str, java: &str) -> Vec<String> {
+    let numbers = [
+        (
+            "INTERFACE_VERSION",
+            number_after(header, "save sync and game files"),
+        ),
+        (
+            "GAME_FILES_VERSION",
+            number_after(header, "The version of the game-files interface above"),
+        ),
+        (
+            "HUB_VERSION",
+            number_after(header, "#define SAVE_RELAY_HUB_VERSION"),
+        ),
+        (
+            "FINAL_PUSH_TIMEOUT_MS",
+            number_after(kotlin, "const val FINAL_PUSH_TIMEOUT_MS"),
+        ),
+    ];
+    let mut problems = Vec::new();
+    for (name, value) in numbers {
+        let kotlin_has = [
+            format!("const val {name} = {value}\n"),
+            format!("const val {name}: Int = {value}\n"),
+        ];
+        if !kotlin_has.iter().any(|line| kotlin.contains(line.as_str())) {
+            problems.push(format!("Kotlin {name} is not {value}"));
+        }
+        if !java.contains(&format!("public static final int {name} = {value};")) {
+            problems.push(format!("Java {name} is not {value}"));
+        }
+    }
+    for (name, code) in [
+        ("ERROR_DOWNLOAD_HOST_BLOCKED", "download_host_blocked"),
+        ("ERROR_BUSY", "busy"),
+        ("ERROR_INCOMPATIBLE_GAME_FILES", "incompatible_game_files"),
+    ] {
+        let quoted = format!("\"{code}\"");
+        if !header.contains(&quoted) {
+            problems.push(format!("the header lacks {quoted}"));
+        }
+        if !kotlin.contains(&format!("const val {name} = {quoted}")) {
+            problems.push(format!("Kotlin {name} is not {quoted}"));
+        }
+        if !java.contains(&format!("public static final String {name} = {quoted};")) {
+            problems.push(format!("Java {name} is not {quoted}"));
+        }
+    }
+    problems
+}
+
+#[test]
+fn the_java_and_kotlin_constants_equal_the_header() {
+    let header = read("include/save_relay.h");
+    let kotlin = read("bindings/android/src/main/kotlin/org/saverelay/SaveRelay.kt");
+    let java = java_file("SaveRelay");
+    assert_eq!(
+        constant_problems(&header, &kotlin, &java),
+        Vec::<String>::new()
+    );
+    for (from, to, expected) in [
+        (
+            "GAME_FILES_VERSION = 6;",
+            "GAME_FILES_VERSION = 60;",
+            "Java GAME_FILES_VERSION",
+        ),
+        (
+            "\"download_host_blocked\"",
+            "\"download_blocked\"",
+            "Java ERROR_DOWNLOAD_HOST_BLOCKED",
+        ),
+    ] {
+        let broken = replaced(&java, from, to);
+        let problems = constant_problems(&header, &kotlin, &broken);
+        assert!(
+            problems.iter().any(|p| p.contains(expected)),
+            "{problems:?}"
+        );
+    }
+    let moved = replaced(
+        &header,
+        "game-files interface above: 6.",
+        "game-files interface above: 7.",
+    );
+    let problems = constant_problems(&moved, &kotlin, &java);
+    assert!(problems.contains(&"Java GAME_FILES_VERSION is not 7".to_string()));
+    assert!(problems.contains(&"Kotlin GAME_FILES_VERSION is not 7".to_string()));
+}
+
+/// What a source text check can hold the other Java files to: the host interface, the library
+/// name rules, no Android or Kotlin dependency, and nothing javac would need more than
+/// `android.jar` for.
+#[test]
+fn the_java_sources_load_like_kotlin_and_need_only_android_jar() {
+    let library = java_file("SaveRelayLibrary");
+    let relay = java_file("SaveRelay");
+    let aar_sh = read("scripts/android-aar.sh");
+    assert!(library.contains("public static final String DEFAULT_NAME = \"save_relay\";"));
+    assert!(aar_sh.contains("\nLIB=save_relay\n"));
+    assert!(
+        !relay.contains("loadLibrary"),
+        "only SaveRelayLibrary loads"
+    );
+    assert!(
+        !relay.contains("static {"),
+        "useLibrary must be able to run first"
+    );
+    for method in ["SaveRelay", "interfaceVersion"] {
+        assert!(
+            java_methods(&relay, method)
+                .iter()
+                .any(|m| m.body.contains("SaveRelayLibrary.ensureLoaded();")),
+            "{method} must load the library"
+        );
+    }
+
+    let mut files: Vec<String> = std::fs::read_dir(JAVA_SRC)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    files.sort();
+    for file in &files {
+        let name = file.strip_suffix(".java").expect("only Java sources");
+        let head = read(&format!("{JAVA_SRC}/{file}"));
+        let head = head.split("package org.saverelay;").next().unwrap();
+        for needle in ["MIT", "save-relay", "ACNH-Universal"] {
+            assert!(head.contains(needle), "{file}'s header lacks {needle}");
+        }
+        let code = blank_literals(&java_file(name));
+        // Lambdas and method references need build-tools' stubs on javac's classpath.
+        for banned in ["->", "::", "import android.", "kotlin."] {
+            assert!(!code.contains(banned), "{file} holds `{banned}`");
+        }
+        assert!(
+            aar_sh.contains(file.as_str()),
+            "scripts/android-aar.sh does not check for {file}"
+        );
+    }
+
+    let host = java_file("SaveRelayHost");
+    let http: Vec<&str> = bracketed(&host, "byte[] http(", '(', ')')
+        .split(',')
+        .map(|p| p.split_whitespace().last().unwrap())
+        .collect();
+    let fields: Vec<String> = header_struct_fields("SaveRelayHttpRequest")
+        .iter()
+        .filter(|f| *f != "body_len")
+        .map(|f| camel(f))
+        .collect();
+    assert_eq!(http, fields, "SaveRelayHost.http parameters");
+    let folders: Vec<String> = header_struct_fields("SaveRelayHost")
+        .into_iter()
+        .filter(|f| matches!(f.as_str(), "home" | "data" | "config" | "documents"))
+        .collect();
+    let constructor = java_methods(&relay, "SaveRelay");
+    let params: Vec<&String> = constructor[0].params.iter().map(|p| &p.1).collect();
+    assert_eq!(&params[..folders.len()], folders.iter().collect::<Vec<_>>());
 }

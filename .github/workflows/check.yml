@@ -259,7 +259,7 @@ jobs:
           key: bindings-${{ matrix.target }}
       - name: Check the wrappers against the header (every function, every struct field and layout)
         # Checks src/ffi.rs (including compiled repr(C) struct size, alignment and field offsets),
-        # include/save_relay.h, the JNI shim, SaveRelay.kt and SaveRelay.swift before the platform
+        # include/save_relay.h, the JNI shim, SaveRelay.kt, SaveRelay.java and SaveRelay.swift before the platform
         # compilers run, both without and with the `hub` feature (#532, #534, #535).
         run: |
           set -euo pipefail
@@ -308,6 +308,43 @@ jobs:
             bindings/android/src/main/kotlin/org/saverelay/*.kt \
             -classpath "$android_jar" \
             -d build/bindings/save-relay-android.jar
+      - name: Compile the Java wrapper with javac alone, then d8 (Android)
+        # #507: no Kotlin compiler, stdlib or build-tools stubs, as a Java-only app builds it.
+        if: matrix.name == 'android'
+        run: |
+          set -euo pipefail
+          android_jar="$ANDROID_HOME/platforms/android-35/android.jar"
+          build_tools="$(ls -d "$ANDROID_HOME"/build-tools/* 2>/dev/null | sort -V | tail -n 1 || true)"
+          [ -x "$build_tools/d8" ] || { echo "::error::no d8 under $ANDROID_HOME/build-tools"; exit 1; }
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          "$JAVA_HOME/bin/javac" -encoding UTF-8 -Xlint:all,-options -Werror -proc:none \
+            -source 8 -target 8 -bootclasspath "$android_jar" -d build/bindings/java-classes \
+            bindings/android-java/src/main/java/org/saverelay/*.java
+          if grep -rqa 'kotlin/' build/bindings/java-classes; then
+            echo "::error::the Java wrapper refers to Kotlin"; exit 1
+          fi
+          mkdir -p build/bindings/java-dex
+          "$build_tools/d8" --release --min-api 29 --lib "$android_jar" --output build/bindings/java-dex \
+            build/bindings/java-classes/org/saverelay/*.class
+          [ -s build/bindings/java-dex/classes.dex ] || { echo "::error::d8 wrote no classes.dex"; exit 1; }
+      - name: Run the Java wrapper test (JVM, with a host build of the library)
+        # Without the library: its name rules, wire layout, build ids and host bridge. With the
+        # JNI shim over a host build: every native binds and close() waits for a download.
+        if: matrix.name == 'android'
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          bash .github/scripts/run-logged.sh "cargo build (host library)" cargo build --locked --lib --no-default-features --features ffi,hub
+          mkdir -p build/bindings/java-test
+          gcc -shared -fPIC -I "$JAVA_HOME/include" -I "$JAVA_HOME/include/linux" -I include \
+            bindings/android/src/main/cpp/save_relay_jni.c "${CARGO_TARGET_DIR:-target}/debug/libsave_relay.a" \
+            -o build/bindings/java-test/libsave_relay.so -Wl,--no-undefined -lpthread -ldl -lm
+          "$JAVA_HOME/bin/javac" -encoding UTF-8 -Xlint:-options --release 8 -d build/bindings/java-test/classes \
+            bindings/android-java/src/main/java/org/saverelay/*.java \
+            bindings/android-java/src/test/java/org/saverelay/SaveRelayJavaTest.java
+          "$JAVA_HOME/bin/java" -cp build/bindings/java-test/classes org.saverelay.SaveRelayJavaTest
+          "$JAVA_HOME/bin/java" -Xcheck:jni -cp build/bindings/java-test/classes org.saverelay.SaveRelayJavaTest \
+            build/bindings/java-test/libsave_relay.so
       - name: Run the Kotlin library-name test (JVM)
         if: matrix.name == 'android'
         run: |
@@ -414,6 +451,10 @@ jobs:
           VERSION=0.0.0-ci OUT_DIR=build/aar \
             ANDROID_NDK_HOME="$ndk" ANDROID_JAR="$android_jar" KOTLINC="$kotlinc" \
             bash scripts/android-aar.sh build
+          ANDROID_NDK_HOME="$ndk" ANDROID_JAR="$android_jar" D8="$build_tools/d8" \
+            bash scripts/android-aar.sh check-java \
+            build/aar/save-relay-0.0.0-ci-aarch64-linux-android-java.aar \
+            build/aar/save-relay-0.0.0-ci-aarch64-linux-android.aar
           AAR="build/aar/save-relay-0.0.0-ci-aarch64-linux-android.aar" \
             ANDROID_JAR="$android_jar" BUILD_TOOLS="$build_tools" KOTLINC="$kotlinc" \
             OUT_DIR="build/example" \

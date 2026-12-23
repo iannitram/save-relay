@@ -22,6 +22,11 @@ Used in bindings/android/src/main/kotlin/org/saverelay/LoopbackSignIn.kt: the
 loopback sign-in server, its foreground wait and retries, ported from
 android/java/io/github/acnhrecomp/DropboxAuth.java (#346).
 
+Used in bindings/android-java/src/main/java/org/saverelay/SaveRelay.java,
+SaveRelayHost.java and SaveRelayResponse.java: the Java wrapper, adapted from
+android/java/org/saverelay/ at commit d088071a0c69674ad3d38ca55c1cb2a9a44c6b2e
+(#507).
+
 Used in bindings/ios/SaveRelayLifecycle.swift: the background task that ends once, and
 the background, terminate and Sync now routing, rewritten in Swift from
 crates/runtime/src/relay_ios.rs and crates/runtime/src/platform/unix_main.rs at commit

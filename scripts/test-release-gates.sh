@@ -200,6 +200,14 @@ make_dist() {
   cp "$repo/LICENSE" "$repo/NOTICE" "$stage/aar/"
   (cd "$stage/aar" && zip -q -r -X "$dist/save-relay-$v-aarch64-linux-android.aar" AndroidManifest.xml jni LICENSE NOTICE)
 
+  mkdir -p "$stage/java/jni/arm64-v8a" "$stage/java/sources/java/org/saverelay"
+  echo '<manifest/>' >"$stage/java/AndroidManifest.xml"
+  echo 'classes' >"$stage/java/classes.jar"
+  cp "$work/elf" "$stage/java/jni/arm64-v8a/libsave_relay.so"
+  echo 'package org.saverelay;' >"$stage/java/sources/java/org/saverelay/SaveRelay.java"
+  cp "$repo/LICENSE" "$repo/NOTICE" "$stage/java/"
+  (cd "$stage/java" && zip -q -r -X "$dist/save-relay-$v-aarch64-linux-android-java.aar" .)
+
   mkdir -p "$stage/decky/save-relay/bin"
   cp "$work/elf" "$stage/decky/save-relay/bin/save-relay"
   chmod +x "$stage/decky/save-relay/bin/save-relay"
@@ -297,6 +305,33 @@ expect 1 "save-relay-$v-aarch64-linux-android.aar has no NOTICE" "assets: an And
 dist="$work/dist-android-missing"; make_dist "$dist"; rm "$dist/save-relay-$v-aarch64-linux-android.aar"
 expect 1 "missing asset save-relay-$v-aarch64-linux-android.aar" "assets: a release without the Android .aar fails" assets "$dist"
 
+java_aar="save-relay-$v-aarch64-linux-android-java.aar"
+dist="$work/dist-java"; make_dist "$dist"
+expect 0 "$java_aar checked" "assets: the Java .aar passes (#507)" assets "$dist"
+rezip "$dist/$java_aar" rm LICENSE
+expect 1 "$java_aar has no LICENSE" "assets: a Java .aar without LICENSE fails" assets "$dist"
+
+dist="$work/dist-java-notice"; make_dist "$dist"
+rezip "$dist/$java_aar" rm NOTICE
+expect 1 "$java_aar has no NOTICE" "assets: a Java .aar without NOTICE fails" assets "$dist"
+
+dist="$work/dist-java-missing"; make_dist "$dist"; rm "$dist/$java_aar"
+expect 1 "missing asset $java_aar" "assets: a release without the Java .aar fails" assets "$dist"
+
+for part in classes.jar jni/arm64-v8a/libsave_relay.so sources/java/org/saverelay/SaveRelay.java; do
+  dist="$work/dist-java-${part##*/}"; make_dist "$dist"
+  rezip "$dist/$java_aar" rm "$part"
+  expect 1 "$java_aar lacks $part" "assets: a Java .aar without $part fails" assets "$dist"
+done
+
+dist="$work/dist-java-kotlin"; make_dist "$dist"
+rezip "$dist/$java_aar" sh -c "mkdir -p sources/kotlin && echo x > sources/kotlin/SaveRelay.kt"
+expect 1 "it is the Java .aar" "assets: a Java .aar with Kotlin sources fails" assets "$dist"
+
+dist="$work/dist-java-swapped"; make_dist "$dist"
+cp "$dist/$java_aar" "$dist/save-relay-$v-aarch64-linux-android.aar"
+expect 1 "it is the Kotlin .aar" "assets: the Java .aar uploaded as the Kotlin one fails" assets "$dist"
+
 dist="$work/dist-3ds-missing"; make_dist "$dist"; rm "$dist/save-relay-3ds-$v.zip"
 expect 1 "missing asset save-relay-3ds-$v.zip" "assets: a release without the 3DS zip fails" assets "$dist"
 
@@ -368,6 +403,7 @@ notes="$(bash "$here/release-notes.sh" v2.3.4)"
 for needle in "pin **\`v2.3.4\`**" 'save-relay-2.3.4-x86_64-pc-windows-msvc.exe' 'save-relay-2.3.4-aarch64-apple-darwin.zip' \
   'save-relay-2.3.4-x86_64-unknown-linux-musl' 'save-relay-decky-2.3.4.zip' 'Install Plugin from ZIP File' \
   'save-relay.exe version' './save-relay version' 'chmod +x save-relay' 'save-relay-2.3.4-aarch64-linux-android.aar' \
+  'save-relay-2.3.4-aarch64-linux-android-java.aar' \
   'save-relay-3ds-2.3.4.zip' 'Homebrew Launcher'; do
   expect 0 "$needle" "notes: hold $needle" printf '%s\n' "$notes"
 done
