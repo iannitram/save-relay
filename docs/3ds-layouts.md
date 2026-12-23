@@ -2,7 +2,7 @@
 
 save-relay's one contract for 3DS saves (#393). The console app (#341, `3ds/`), the Azahar-Universal fork (iannitram/Azahar-Universal #3, #16, #4, #6) and any later 3DS client read and write the same save set, so a save moves between any two of them through the service. The code is `src/threeds/layout.rs` (`threeds::layout`); its tests are `tests/threeds_layout.rs`, synthetic strings and invented title ids only.
 
-**Status (2026-12-05).** The Azahar side is built and unit-tested in the fork (PRs #22 and #23 there, open). The console app is not built yet. One fact is shown on a device: on one title, a Checkpoint backup of the console's save maps file for file onto Azahar's `data/00000001/` on the Galaxy Tab S12+, and Azahar needs its own `00000001.metadata` beside it (#341, device test). Everything else is marked below as **from source** (read in Azahar's or this repo's code, not run on a device) or **unverified**. The owner's gate is #399.
+**Status (2026-12-05).** The Azahar side is built and unit-tested in the fork (PRs #22 and #23 there, open). The console app is not built yet. One fact is shown on a device: on one title, a Checkpoint backup of the console's save maps file for file onto Azahar's `data/00000001/` on the Galaxy Tab S12+, and Azahar needs its own `00000001.metadata` beside it (#341, device test). Everything else is marked below as **from source** (read in a primary source, which is the emulator's, the packager's or this repo's own code, and not run on a device) or **unverified** (not read in a primary source, or worked out from one). **Verified** is kept for facts shown on a device, and **unknown** marks what could not be checked. The owner's gate is #399.
 
 **No game data, ever.** No game files, saves from real games, `boot9.bin`, `movable.sed`, `seeddb.bin`, `aes_keys.txt`, seeds or other keys or dumps go into this repo, a PR, CI, a release, a log or an issue. Tests use invented ids and synthetic bytes (#394).
 
@@ -82,32 +82,81 @@ Paths are relative to Azahar's user folder, the folder picked through the Storag
 
 ### Azahar on the desktop (#397, after 1.0)
 
-Same tree as Android under the user folder. Only the user folder differs.
+Same tree as Android under the user folder. Only the user folder differs. Read in the fork's `src/common/common_paths.h` and `src/common/file_util.cpp` (`SetUserPath`); upstream Azahar has the same folder names and function ([paths](https://github.com/azahar-emu/azahar/blob/47578f8e8a46557774abd4d3b50d8b60d27ba694/src/common/common_paths.h), [SetUserPath](https://github.com/azahar-emu/azahar/blob/47578f8e8a46557774abd4d3b50d8b60d27ba694/src/common/file_util.cpp)).
 
 | Platform | User folder | Verified |
 |---|---|---|
-| Windows | `%APPDATA%\Azahar\`, or `user\` beside the program in a portable install | unverified |
-| macOS | `~/Library/Application Support/Azahar/` | unverified |
-| Linux, native and AppImage | `~/.local/share/azahar-emu/` (`$XDG_DATA_HOME`) | unverified |
-| Linux, Flatpak | `~/.var/app/<Flatpak app id>/data/azahar-emu/` | unverified |
+| Windows | `user\` beside the program when that folder exists (portable), else `%APPDATA%\Azahar\` | from source |
+| macOS | `user/` in the current folder when it exists; else `~/.local/share/azahar-emu/` when it, the XDG config or the XDG cache folder already exists; else `~/Library/Application Support/Azahar/` | from source |
+| Linux, native and AppImage | `user/` in the current folder when it exists, else `$XDG_DATA_HOME/azahar-emu/` (`~/.local/share/azahar-emu/`) | from source |
+| Linux, Flatpak | `~/.var/app/org.azahar_emu.Azahar/data/azahar-emu/` | app id from source ([Flathub manifest](https://github.com/flathub/org.azahar_emu.Azahar/blob/adf96db47a0f256722ee4399eef7af8333681389/org.azahar_emu.Azahar.json)); the `~/.var/app` mapping is Flatpak's own, unverified |
+
+The desktop app can move `sdmc` elsewhere: `use_custom_storage` and `sdmc_directory` in `qt-config.ini`, section `Data%20Storage` (from source: [config.cpp](https://github.com/azahar-emu/azahar/blob/47578f8e8a46557774abd4d3b50d8b60d27ba694/src/citra_qt/configuration/config.cpp)). Read them before assuming `sdmc/` is under the user folder.
 
 ### Legacy Citra and Lime3DS (#395, after 1.0)
 
-The same `sdmc/...` tree under the user folder (Azahar comes from both); only the user folder differs, in the same parent folders as Azahar's.
+The same `sdmc/...` tree under the user folder (Azahar comes from both); only the user folder differs. Their desktop builds can move `sdmc` out of it, see "User folders" below.
 
 | Emulator | User folder | Save data and extdata | Verified |
 |---|---|---|---|
-| Citra | `citra-emu` (Linux), `Citra` (Windows, macOS) | as Azahar's | unverified |
-| Lime3DS | `lime3ds-emu` (Linux), `Lime3DS` (Windows, macOS) | as Azahar's | unverified |
+| Citra | `citra-emu` (Linux), `Citra` (Windows, macOS), in the same parent folders as Azahar's | as Azahar's | from source (Azahar's legacy names; [libretro/citra](https://github.com/libretro/citra/blob/ffd1281b76c0bc1ef3f71c711eed8f2a2b8d1ad3/src/common/common_paths.h)) |
+| Lime3DS | `lime3ds-emu` (Linux), `Lime3DS` (Windows, macOS), in the same parent folders as Azahar's | as Azahar's | from source ([Lime3DS paths](https://github.com/Lime3DS/lime3ds-archive/blob/c9dbb5bb40d90dfa6a2b085d152ae6ecf915b2f9/src/common/common_paths.h)) |
 
 ### Azahar's libretro core (#395, after 1.0)
 
 | What | Path | Verified |
 |---|---|---|
-| User folder | its own folder under RetroArch's saves folder, unless the core's "Azahar Default" option is chosen | unverified |
-| Save data and extdata | the `sdmc/...` tree inside it, as Azahar's | unverified |
+| User folder | `Azahar/` in RetroArch's saves folder (the system folder when RetroArch gives no saves folder), unless the core option "Save Data Location" is "Azahar Default", which leaves the standalone folders above | from source (`src/citra_libretro/core_settings.cpp`, `ParseStorageOptions`; [upstream](https://github.com/azahar-emu/azahar/blob/47578f8e8a46557774abd4d3b50d8b60d27ba694/src/citra_libretro/core_settings.cpp)) |
+| Save data and extdata | the `sdmc/...` tree inside it, as Azahar's | from source |
 
-Other forks (AzaharPlus, Mandarine, Borked3DS, Panda3DS, Folium) are #395's research.
+The older Citra core does the same with `Citra/`, unless its option "Savegame location" is "Citra Default" (from source: [libretro/citra](https://github.com/libretro/citra/blob/ffd1281b76c0bc1ef3f71c711eed8f2a2b8d1ad3/src/citra_libretro/citra_libretro.cpp)).
+
+## Forks
+
+Research for #395, checked on 2026-12-23. Nothing here was run: a row is from source at the named commit, or says what is unknown. Release dates are those of the tagged commit. "Citra tree" means `sdmc/Nintendo 3DS/<32 zeros>/<32 zeros>/title/.../data/00000001/` and `.../extdata/.../user/` as above. Each Citra fork with a "yes" builds these paths in its own `archive_source_sd_savedata.cpp` and `archive_extsavedata.cpp` (from source).
+
+| Fork | Platforms | Maintained; last release | Citra tree | How to detect it | Source | Mark |
+|---|---|---|---|---|---|---|
+| Azahar | Windows, macOS, Linux (Flathub, AppImage), Android; iOS unknown for the standalone app | yes (last commit 2026-12-21); 2127.1.1, 2026-12-13 | yes | a user folder below with `sdmc/`; Flatpak id `org.azahar_emu.Azahar`; Android ids `org.azahar_emu.azahar` and `io.github.lime3ds.android` (Google Play) | [paths](https://github.com/azahar-emu/azahar/blob/47578f8e8a46557774abd4d3b50d8b60d27ba694/src/common/common_paths.h), [Android build](https://github.com/azahar-emu/azahar/blob/47578f8e8a46557774abd4d3b50d8b60d27ba694/src/android/app/build.gradle.kts), [fork](https://github.com/iannitram/azahar-universal/blob/9d3bb72af42ed0b0f7b2be4425fb056addc904e1/src/common/common_paths.h) | from source |
+| AzaharPlus | Windows, macOS, Linux, Android; iOS unknown | yes (last commit 2026-12-04); AZAHAR_PLUS_2127_1_A, 2026-11-29 | yes | a user folder below; on Android one variant takes Azahar's Google Play id, so the id cannot tell them apart | [paths](https://github.com/AzaharPlus/AzaharPlus/blob/62dfaf010405446ed7b71a611646fcd3272d48f8/src/common/common_paths.h), [README](https://github.com/AzaharPlus/AzaharPlus/blob/62dfaf010405446ed7b71a611646fcd3272d48f8/README.md) | from source |
+| Citra | Windows, macOS, Linux, Android | no: `github.com/citra-emu/citra` answers 404; last release unknown | yes | a user folder below; Flatpak id `org.citra_emu.citra` | Azahar's [legacy names](https://github.com/azahar-emu/azahar/blob/47578f8e8a46557774abd4d3b50d8b60d27ba694/src/common/common_paths.h), [libretro mirror](https://github.com/libretro/citra/blob/ffd1281b76c0bc1ef3f71c711eed8f2a2b8d1ad3/src/common/common_paths.h), [EmuDeck](https://github.com/dragoonDorise/EmuDeck/blob/ad84bdb803a4b02a1804da86aebae2b28a22bca3/functions/EmuScripts/emuDeckAzahar.sh) | from source (Citra's own repository could not be read) |
+| Lime3DS | Windows, macOS, Linux, Android; iOS unknown | no, discontinued in favour of Azahar (archive's last commit 2025-04-22); 2119.1, 2024-11-09 | yes | a user folder below; Android id `io.github.lime3ds.android`, which Azahar's Google Play build also uses | [paths](https://github.com/Lime3DS/lime3ds-archive/blob/c9dbb5bb40d90dfa6a2b085d152ae6ecf915b2f9/src/common/common_paths.h), [README](https://github.com/Lime3DS/lime3ds-archive/blob/c9dbb5bb40d90dfa6a2b085d152ae6ecf915b2f9/README.md) | from source |
+| Mandarine | unknown | unknown: the `mandarine3ds` organisation on GitHub listed no emulator source | unknown | unknown | none readable | unverified |
+| Citra MMJ | Android | unknown (last commit 2025-11-14); 20251112, 2025-11-12 | yes | a `citra-emu/` folder on shared storage; which app made it is unknown | [CitraDirectory](https://github.com/weihuoya/citra/blob/302b0c3bc4312bc96489c11584a97664894b343f/src/android/app/src/main/java/org/citra/emu/utils/CitraDirectory.java) | from source; that this repository is MMJ's is unverified (it does not say so) |
+| Borked3DS | Windows, macOS, Linux, Android; iOS: a build job compiles it but uploads nothing and is not part of a release, so a usable iOS app is unknown | unclear: no commit since 2025-04-15; v2025.03.11, 2025-03-11 | yes | a user folder below; Android id `io.github.borked3ds.android` | [paths](https://github.com/Borked3DS/Borked3DS/blob/cb35de6947be7c514bc8d0b6388f78583e755097/src/common/common_paths.h), [build jobs](https://github.com/Borked3DS/Borked3DS/blob/cb35de6947be7c514bc8d0b6388f78583e755097/.github/workflows/build.yml) | from source |
+| Azahar libretro core | RetroArch on Windows, macOS, Linux, Android, iOS, tvOS (build jobs) | yes, part of Azahar; own release unknown | yes | `Azahar/sdmc/` in RetroArch's saves folder | [options](https://github.com/azahar-emu/azahar/blob/47578f8e8a46557774abd4d3b50d8b60d27ba694/src/citra_libretro/core_settings.cpp), [build jobs](https://github.com/azahar-emu/azahar/blob/47578f8e8a46557774abd4d3b50d8b60d27ba694/.github/workflows/libretro.yml) | from source |
+| Panda3DS | Windows, macOS, Linux, Android, iOS; also a libretro core | yes (last commit 2026-12-11); v0.9, 2024-12-25 | **no**, own layout below | per-game folders with `SaveData/` in its data folder; `config.toml` there, or in the current folder | [emulator.cpp](https://github.com/wheremyfoodat/Panda3DS/blob/0e9550ec072e9236edb883349f97b96d60a24822/src/emulator.cpp), [save data](https://github.com/wheremyfoodat/Panda3DS/blob/0e9550ec072e9236edb883349f97b96d60a24822/src/core/fs/archive_save_data.cpp), [README](https://github.com/wheremyfoodat/Panda3DS/blob/0e9550ec072e9236edb883349f97b96d60a24822/readme.md) | from source |
+| Folium (3DS core Cytrus) | iOS and iPadOS | yes (last commit 2026-12-19); no GitHub release | yes | a `Cytrus/` folder with `sdmc/` in the app's documents, shared with the Files app | [directories](https://github.com/folium-app/Folium/blob/ee49ecf9b489b1182ffce9e3dc941caf1451c558/Folium/Actors/DirectoryManager.swift), [Info.plist](https://github.com/folium-app/Folium/blob/ee49ecf9b489b1182ffce9e3dc941caf1451c558/Folium/Info.plist), [Cytrus paths](https://github.com/folium-app/Cytrus/blob/569537de159e75bfd006d3aaa7033d13bab6c646/System/include/common/common_paths.h) | from source |
+
+Panda3DS keeps one folder per game, named after the ROM file without its extension, not after the title id: save data in `<data folder>/<name>/SaveData/<path>` and SD extdata in `<data folder>/<name>/SDMC/<path>`, with no extdata id in the path (from source: [extdata](https://github.com/wheremyfoodat/Panda3DS/blob/0e9550ec072e9236edb883349f97b96d60a24822/src/core/fs/archive_ext_save_data.cpp)).
+
+### User folders
+
+Under the user folder of a Citra fork, the tree is Azahar's. "as Azahar" means the same parent folders and the same order of checks as the desktop table above.
+
+The desktop builds of AzaharPlus, Citra (libretro mirror), Lime3DS and Borked3DS have the same custom storage setting as Azahar's, so `sdmc` may be elsewhere and the one under the user folder old or empty. Read `use_custom_storage` and `sdmc_directory` in their `qt-config.ini` first (from source: [AzaharPlus](https://github.com/AzaharPlus/AzaharPlus/blob/62dfaf010405446ed7b71a611646fcd3272d48f8/src/citra_qt/configuration/config.cpp), [Citra](https://github.com/libretro/citra/blob/ffd1281b76c0bc1ef3f71c711eed8f2a2b8d1ad3/src/citra_qt/configuration/config.cpp), [Lime3DS](https://github.com/Lime3DS/lime3ds-archive/blob/c9dbb5bb40d90dfa6a2b085d152ae6ecf915b2f9/src/lime_qt/configuration/config.cpp), [Borked3DS](https://github.com/Borked3DS/Borked3DS/blob/cb35de6947be7c514bc8d0b6388f78583e755097/src/borked3ds_qt/configuration/config.cpp)).
+
+| Fork | Windows | macOS | Linux and SteamOS | Android | iOS | Mark |
+|---|---|---|---|---|---|---|
+| Azahar | `%APPDATA%\Azahar\` or portable `user\` | `~/Library/Application Support/Azahar/` or XDG, see above | `azahar-emu`; Flatpak, EmuDeck and RetroDECK below | the folder picked in the app | `Documents/Azahar/` in the code | from source |
+| AzaharPlus | `AzaharPlus`, as Azahar | `AzaharPlus`, as Azahar | `azaharplus-emu`; Flatpak unknown | the folder picked in the app | `Documents/AzaharPlus/` in the code | from source |
+| Citra | `Citra` | `Citra` | `citra-emu`; Flatpak `~/.var/app/org.citra_emu.citra/data/citra-emu/` | the folder picked in the app | `Documents/Citra/` in the libretro mirror | from source (not Citra's own repository) |
+| Lime3DS | `Lime3DS` | `Lime3DS` | `lime3ds-emu`; Flatpak unknown | the folder picked in the app | unknown | from source |
+| Mandarine | unknown | unknown | unknown | unknown | unknown | unverified |
+| Citra MMJ | none | none | none | `citra-emu/` on shared storage; on newer Android without legacy storage, in the app's own external files folder | none | from source |
+| Borked3DS | `Borked3DS` | `Borked3DS` | `borked3ds-emu`; Flatpak unknown | the folder picked in the app | `Documents/Borked3DS/` in the code | from source |
+| Azahar libretro core | RetroArch saves folder, `Azahar/` | same | same | same | same | from source |
+| Panda3DS | SDL's preference folder for `Alber`, or `Emulator Files` beside a portable build; the libretro core uses `Emulator Files/` in RetroArch's saves folder | same | same | `/data/data/com.panda3ds.pandroid/files/`, private to the app | unknown | from source; SDL's preference folder path itself is unverified |
+| Folium | none | none | none | none | `Documents/Cytrus/` of the app | from source |
+
+SteamOS setups (from source):
+
+- **EmuDeck** runs Azahar as an AppImage and points `nand` and `sdmc` at `~/Emulation/storage/azahar/` through `qt-config.ini` ([script](https://github.com/dragoonDorise/EmuDeck/blob/ad84bdb803a4b02a1804da86aebae2b28a22bca3/functions/EmuScripts/emuDeckAzahar.sh), [default storage path](https://github.com/dragoonDorise/EmuDeck/blob/ad84bdb803a4b02a1804da86aebae2b28a22bca3/settings.sh)). The storage path is a setting. Its script looks for an older Azahar Flatpak as `io.github.azahar.Azahar`, not the id Flathub uses now.
+- **RetroDECK** (Flatpak `net.retrodeck.retrodeck`) points Azahar's `nand` and `sdmc` at `<saves folder>/n3ds/azahar/`, by default `retrodeck/saves/n3ds/azahar/` in the home folder ([component](https://github.com/RetroDECK/components/blob/fcd0d72995d7aa2e741e2753ac6914025b2ff1ac/azahar/component_prepare.sh), [default paths](https://github.com/RetroDECK/RetroDECK/blob/5f258d86b57a71ae8a026c5c8c62fbb7e3b10328/config/retrodeck/retrodeck.json)). The saves folder can be moved.
+
+### Supported set
+
+1.0 supports Azahar on Android only, through Azahar-Universal (owner ruling 2026-12-05, recorded on #395). No layout entries or round-trip tests are added for other forks, and this table is for after 1.0. Prior art for the console side, Checkpoint, 3DSync and Citrahold-3DS: learn from it, do not copy it.
 
 ## What each side does
 
