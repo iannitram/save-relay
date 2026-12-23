@@ -2448,3 +2448,262 @@ fn a_link_in_a_saves_folder_stops_the_update_before_any_move() {
     assert!(!game.state.join("update.json").exists());
     assert!(safety_copies(&game.state).is_empty());
 }
+
+// #497: the optional read-only install.
+
+#[cfg(unix)]
+mod read_only {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn mode(path: &Path) -> u32 {
+        fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    fn set_mode(path: &Path, mode: u32) {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn locked(path: &Path) -> bool {
+        mode(path) & 0o222 == 0
+    }
+
+    /// Every entry below `dir` with its mode.
+    fn modes(dir: &Path) -> Vec<(PathBuf, u32)> {
+        let mut found = vec![(dir.to_path_buf(), mode(dir))];
+        for entry in fs::read_dir(dir).unwrap().flatten() {
+            if entry.file_type().unwrap().is_dir() {
+                found.extend(modes(&entry.path()));
+            } else {
+                found.push((entry.path(), mode(&entry.path())));
+            }
+        }
+        found.sort();
+        found
+    }
+
+    fn flag(options: &Options) -> Options {
+        Options {
+            read_only: true,
+            ..options.clone()
+        }
+    }
+
+    /// v1 installed locked, next to the player's files and a log.
+    fn locked_v1(name: &str) -> Game {
+        let game = installed_v1(name);
+        fs::create_dir_all(game.dest.join("logs")).unwrap();
+        fs::write(game.dest.join("logs/run.log"), b"log").unwrap();
+        game.run(&game.b.v1(), &flag(&game.options)).unwrap();
+        game
+    }
+
+    const V1: [&str; 4] = ["keep.bin", "change.bin", "dir/change2.bin", "drop.bin"];
+    const V2: [&str; 4] = ["keep.bin", "change.bin", "dir/change2.bin", "add/new.bin"];
+
+    fn assert_locked(game: &Game, files: &[&str], folders: &[&str]) {
+        for rel in files.iter().chain(folders) {
+            assert!(locked(&game.dest.join(rel)), "{rel} is writable");
+        }
+        for rel in [
+            "",
+            "user",
+            "user/save.dat",
+            "root",
+            "root/config.ini",
+            "root/user",
+            "root/user/profile.dat",
+            "saves",
+            "saves/slot1.sav",
+        ] {
+            assert!(!locked(&game.dest.join(rel)), "{rel:?} was locked");
+        }
+    }
+
+    #[test]
+    fn the_manifests_files_and_their_own_folders_are_locked_and_nothing_else() {
+        let game = locked_v1("lock-first");
+        assert_locked(&game, &V1, &["dir"]);
+        assert!(!locked(&game.dest.join("logs")));
+        assert!(!locked(&game.dest.join("logs/run.log")));
+    }
+
+    #[test]
+    fn a_first_install_with_the_flag_ends_locked() {
+        let root = folder("lock-fresh");
+        let (dest, state) = (root.join("game"), root.join("state"));
+        let options = Options {
+            read_only: true,
+            protected: vec![dest.join("data/saves")],
+            ..Options::default()
+        };
+        let source = MemorySource::new(APP, &[("data/a.bin", b"a"), ("lib/b.bin", b"b")]);
+        engine::run(
+            &*source,
+            APP,
+            &dest,
+            &state,
+            &options,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .unwrap();
+        for rel in ["data/a.bin", "lib/b.bin", "lib"] {
+            assert!(locked(&dest.join(rel)), "{rel}");
+        }
+        // The game has yet to make its saves folder there.
+        assert!(!locked(&dest.join("data")), "above a saves folder");
+    }
+
+    #[test]
+    fn without_the_flag_no_mode_changes() {
+        let game = installed_v1("lock-no-flag");
+        set_mode(&game.dest.join("change.bin"), 0o664);
+        set_mode(&game.dest.join("keep.bin"), 0o400);
+        let kept = mode(&game.dest.join("keep.bin"));
+        game.run(&game.b.v1(), &game.options).unwrap();
+        assert_eq!(mode(&game.dest.join("change.bin")), 0o664);
+        assert_eq!(mode(&game.dest.join("keep.bin")), kept);
+        assert!(!locked(&game.dest.join("dir")));
+        let record = fs::read_to_string(game.state.join("installed.json")).unwrap();
+        assert!(!record.contains("read_only"), "{record}");
+    }
+
+    #[test]
+    fn a_link_in_the_game_folder_is_not_followed() {
+        let game = installed_v1("lock-link");
+        let outside = game.dest.parent().unwrap().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("file"), b"not ours").unwrap();
+        std::os::unix::fs::symlink(outside.join("file"), game.dest.join("dir/link")).unwrap();
+        let before = modes(&outside);
+        game.run(&game.b.v1(), &flag(&game.options)).unwrap();
+        assert_eq!(modes(&outside), before);
+        assert!(locked(&game.dest.join("dir/change2.bin")));
+        assert!(!locked(&game.dest.join("dir")), "it holds a link");
+    }
+
+    #[test]
+    fn rerun_plan_and_status_over_a_locked_install_download_nothing() {
+        let game = locked_v1("lock-rerun");
+        let source = game.b.v1();
+        game.run(&source, &game.options).unwrap();
+        assert!(source.fetches().is_empty());
+        assert_locked(&game, &V1, &["dir"]);
+        let plan = engine::plan(&*source, APP, &game.dest, &game.state, &game.options).unwrap();
+        assert_eq!((plan.bytes_to_fetch, plan.conflict_count), (0, 0));
+        assert!(
+            engine::installed_verified(APP, &game.dest, &game.state)
+                .unwrap()
+                .verified
+        );
+    }
+
+    #[test]
+    fn an_update_over_a_locked_install_ends_locked_with_or_without_the_flag() {
+        for flagged in [true, false] {
+            let game = locked_v1(&format!("lock-update-{flagged}"));
+            let options = if flagged {
+                flag(&game.options)
+            } else {
+                game.options.clone()
+            };
+            game.run(&game.b.v2(), &options).unwrap();
+            game.assert_v2_and_clean();
+            assert_locked(&game, &V2, &["dir", "add"]);
+            // And again, into the folders that are locked now.
+            game.run(&game.b.v1(), &game.options).unwrap();
+            game.assert_v1();
+            assert_locked(&game, &V1, &["dir"]);
+        }
+    }
+
+    #[test]
+    fn a_file_that_went_missing_from_a_locked_folder_is_put_back_and_locked() {
+        let game = locked_v1("lock-missing");
+        set_mode(&game.dest.join("dir"), 0o755);
+        fs::remove_file(game.dest.join("dir/change2.bin")).unwrap();
+        set_mode(&game.dest.join("dir"), 0o555);
+        game.run(&game.b.v1(), &game.options).unwrap();
+        game.assert_v1();
+        assert_locked(&game, &V1, &["dir"]);
+    }
+
+    #[test]
+    fn a_crash_at_every_boundary_then_cleanup_then_a_rerun_ends_locked() {
+        let boundaries = [
+            Boundary::Staged,
+            Boundary::JournalWritten,
+            Boundary::MovedOut,
+            Boundary::MovedIn,
+            Boundary::Recorded,
+            Boundary::OldRemoved,
+        ];
+        let mut kills = 0;
+        for at in boundaries {
+            for n in 1.. {
+                let game = locked_v1(&format!("lock-kill-{at:?}-{n}"));
+                let result = game.run(&game.b.v2(), &crash_at(&game.options, at, n));
+                if result.is_ok() {
+                    break;
+                }
+                kills += 1;
+                engine::cleanup(&game.state).unwrap();
+                game.run(&game.b.v2(), &game.options).unwrap();
+                game.assert_v2_and_clean();
+                assert_locked(&game, &V2, &["dir", "add"]);
+            }
+        }
+        assert_eq!(kills, 10);
+    }
+
+    #[test]
+    fn an_undone_update_leaves_the_earlier_install_locked() {
+        let game = locked_v1("lock-undo");
+        assert!(game
+            .run(&game.b.v2(), &crash_at(&game.options, Boundary::MovedIn, 1))
+            .is_err());
+        fs::remove_file(game.state.join("parts").join(part_name("dir/change2.bin"))).unwrap();
+        engine::cleanup(&game.state).unwrap();
+        game.assert_v1();
+        assert_locked(&game, &V1, &["dir"]);
+    }
+
+    #[test]
+    fn a_missing_game_folder_is_not_a_failure_of_the_lock() {
+        let game = locked_v1("lock-gone");
+        assert!(game
+            .run(
+                &game.b.v2(),
+                &crash_at(&game.options, Boundary::MovedOut, 1)
+            )
+            .is_err());
+        fs::rename(&game.dest, game.dest.with_extension("away")).unwrap();
+        assert!(!engine::cleanup(&game.state).unwrap());
+        assert!(
+            !engine::installed(APP, &game.dest, &game.state)
+                .unwrap()
+                .ready
+        );
+        game.run(&game.b.v2(), &game.options).unwrap();
+        assert_eq!(game.read("add/new.bin"), Some(game.b.added.clone()));
+    }
+
+    #[test]
+    fn files_another_transport_fetched_are_locked_when_the_options_say_so() {
+        use save_relay::gamefiles::engine::external::External;
+        let root = folder("lock-external");
+        let (dest, state) = (root.join("game"), root.join("state"));
+        let json = manifest(APP, &[("lib/a.bin", b"abc")]);
+        let parsed = save_relay::gamefiles::manifest::parse(&json, APP).unwrap();
+        let options = Options {
+            read_only: true,
+            ..Options::default()
+        };
+        let external = External::begin(&parsed, &dest, &state, &options).unwrap();
+        let part = external.part(&parsed.files[0]).unwrap();
+        fs::write(part.path, b"abc").unwrap();
+        external.publish().unwrap();
+        assert!(locked(&dest.join("lib/a.bin")) && locked(&dest.join("lib")));
+    }
+}

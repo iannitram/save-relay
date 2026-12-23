@@ -187,6 +187,10 @@ pub(super) struct Record {
     dest: String,
     pub manifest_sha256: String,
     pub files: Vec<Owned>,
+    /// Set when the install is kept read-only (#497): the protected folders inside the game
+    /// folder, which stay writable. A recovery has no `Options`, so they are recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<Vec<String>>,
 }
 
 impl Record {
@@ -204,6 +208,7 @@ impl Record {
                     sig: Sig::of(e),
                 })
                 .collect(),
+            read_only: None,
         }
     }
 
@@ -445,6 +450,7 @@ fn read_placed(state: &Dir, app_id: &str, dest: &str) -> Result<Option<Record>> 
         dest: dest.to_string(),
         manifest_sha256: String::new(),
         files: files.into_values().collect(),
+        read_only: None,
     }))
 }
 
@@ -514,6 +520,7 @@ pub(super) fn earlier_install(
                 dest: dest_id.to_string(),
                 manifest_sha256: String::new(),
                 files: Vec::new(),
+                read_only: None,
             });
             if add_returned(
                 &mut record,
@@ -920,6 +927,8 @@ impl Swap<'_> {
                 }
             }
             for id in &to_remove {
+                // Windows deletes no read-only file.
+                unlock_path(&old, id);
                 old.remove(id).map_err(|e| io_in("cannot remove", id, e))?;
             }
             old.sync().map_err(|e| io_in("cannot sync", OLD, e))?;
@@ -952,6 +961,7 @@ impl Swap<'_> {
             let here = look(self.dest, old_path)?;
             return match (&here, &kept) {
                 (Look::File(_), Look::Missing) if here.is(want) => {
+                    unlock_path(self.dest, old_path);
                     let (parent, leaf) = parent_of(self.dest, old_path)?;
                     parent
                         .publish(leaf, old, &id)
@@ -959,6 +969,7 @@ impl Swap<'_> {
                     self.boundary(Boundary::MovedOut)
                 }
                 (Look::File(_), Look::File(_)) if here.is(want) && kept.is(want) => {
+                    unlock_path(self.dest, old_path);
                     let (parent, leaf) = parent_of(self.dest, old_path)?;
                     parent
                         .remove(leaf)
@@ -976,6 +987,7 @@ impl Swap<'_> {
         let moved_in = step.new.as_ref().is_some_and(|new| here.is(new));
         match (&here, &kept) {
             (Look::File(_), Look::Missing) if here.is(want) => {
+                unlock_path(self.dest, old_path);
                 let (parent, leaf) = parent_of(self.dest, old_path)?;
                 parent
                     .publish(leaf, old, &id)
@@ -984,6 +996,7 @@ impl Swap<'_> {
             }
             // The hard-link fallback was killed between link and unlink: drop the extra name.
             (Look::File(_), Look::File(_)) if here.is(want) && kept.is(want) => {
+                unlock_path(self.dest, old_path);
                 let (parent, leaf) = parent_of(self.dest, old_path)?;
                 parent
                     .remove(leaf)
@@ -1042,6 +1055,7 @@ impl Swap<'_> {
             }
             return match (&here, kept.is(new)) {
                 (Look::Missing, true) => {
+                    unlock_path(self.dest, &step.path);
                     let (parent, leaf) = parent_of(self.dest, &step.path)?;
                     match old.publish(&id, &parent, leaf) {
                         Ok(()) => self.boundary(Boundary::MovedIn),
@@ -1080,6 +1094,7 @@ impl Swap<'_> {
                 // shares an inode with the installed file.
                 self.parts.remove(&json_name(&step.path)).map_err(sync)?;
                 self.parts.sync().map_err(sync)?;
+                unlock_path(self.dest, &step.path);
                 let (parent, leaf) = parent_of(self.dest, &step.path)?;
                 match self.parts.publish(&part, &parent, leaf) {
                     Ok(()) => self.boundary(Boundary::MovedIn),
@@ -1137,6 +1152,7 @@ impl Swap<'_> {
                         ..
                     })
                 ) {
+                    unlock_path(self.dest, &dir_rel);
                     match parent.remove_dir(leaf) {
                         Ok(()) => parent
                             .sync()
@@ -1165,6 +1181,7 @@ impl Swap<'_> {
             let new = step.new.as_ref().ok_or_else(|| bad_journal(&step.path))?;
             if look(self.dest, &step.path)?.is(new) {
                 // The manifest's own bytes: the next run fetches them again.
+                unlock_path(self.dest, &step.path);
                 let (parent, leaf) = parent_of(self.dest, &step.path)?;
                 parent
                     .remove(leaf)
@@ -1196,12 +1213,15 @@ impl Swap<'_> {
                             ));
                         }
                     } else if here_old == Look::Missing && kept.is(want) {
+                        unlock_path(self.dest, old_path);
                         let (parent, leaf) = parent_of(self.dest, old_path)?;
                         old.publish(&id, &parent, leaf)
                             .map_err(|e| io_in("cannot move back", old_path, e))?;
                     } else if exact_leaf_present(self.dest, &step.path)?
                         && look(self.dest, &step.path)?.is(want)
                     {
+                        unlock_path(self.dest, &step.path);
+                        unlock_path(self.dest, old_path);
                         if kept == Look::Missing {
                             let (new_parent, new_leaf) = parent_of(self.dest, &step.path)?;
                             new_parent
@@ -1234,6 +1254,7 @@ impl Swap<'_> {
                 let kept = look_in(&old, &id)?;
                 match (&here, &kept) {
                     (Look::Missing, Look::File(_)) if kept.is(want) => {
+                        unlock_path(self.dest, old_path);
                         let (parent, leaf) = parent_of(self.dest, old_path)?;
                         old.publish(&id, &parent, leaf)
                             .map_err(|e| io_in("cannot move back", old_path, e))?;
@@ -1581,5 +1602,10 @@ fn finish_or_undo(state: &Dir, dest: &Dir, journal: &Journal, crash_at: &Hook) -
             swap.back(journal)
         }
     })?;
+    // Whichever set is there now is locked again if its record says so. Best effort: the next
+    // run locks what this could not.
+    if let Some(record) = read_record(state, &journal.app_id, &journal.to.dest) {
+        let _ = lock_install(dest, &record);
+    }
     Ok(Recovery::Done)
 }

@@ -328,6 +328,26 @@ mod imp {
             fs::renameat(&self.fd, from, &self.fd, to).map_err(io_err)
         }
 
+        /// Clear every write bit of the file or folder `name` (`locked`), or give its owner
+        /// write back (#497). A link is refused, never followed; a mode that already fits is
+        /// not written.
+        pub(crate) fn set_read_only(&self, name: &str, locked: bool) -> io::Result<()> {
+            check_name(name)?;
+            let fd = fs::openat(&self.fd, name, OFlags::RDONLY | FILE_FLAGS, Mode::empty())
+                .map_err(file_err)?;
+            let file = File::from(fd);
+            let md = file.metadata()?;
+            if !md.is_file() && !md.is_dir() {
+                return Err(not_plain("a file"));
+            }
+            let mode = md.mode() & 0o7777;
+            let want = if locked { mode & !0o222 } else { mode | 0o200 };
+            if want != mode {
+                file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(want))?;
+            }
+            Ok(())
+        }
+
         /// Move `from` (here) to `to` in `to_dir` without replacing anything: `AlreadyExists`
         /// when the name is taken, and then nothing has moved. Both folders are synced.
         pub(crate) fn publish(&self, from: &str, to_dir: &Dir, to: &str) -> io::Result<()> {
@@ -396,9 +416,11 @@ mod imp {
     use std::sync::Arc;
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::Storage::FileSystem::{
-        GetDiskFreeSpaceExW, GetFileInformationByHandle, MoveFileExW, BY_HANDLE_FILE_INFORMATION,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FileBasicInfo, GetDiskFreeSpaceExW, GetFileInformationByHandle, MoveFileExW,
+        SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_NORMAL,
+        FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES,
         MOVEFILE_WRITE_THROUGH,
     };
 
@@ -602,6 +624,54 @@ mod imp {
             std::fs::rename(self.path.join(from), self.path.join(to))
         }
 
+        /// Set or clear the read-only attribute of the file or folder `name` (#497) through a
+        /// handle that does not follow a reparse point; a link is refused.
+        pub(crate) fn set_read_only(&self, name: &str, locked: bool) -> io::Result<()> {
+            check_name(name)?;
+            let file = std::fs::OpenOptions::new()
+                .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(self.path.join(name))?;
+            let attributes = info(&file)?.dwFileAttributes;
+            if is_reparse(attributes) {
+                return Err(not_plain("a file"));
+            }
+            let mut want = if locked {
+                attributes | FILE_ATTRIBUTE_READONLY
+            } else {
+                attributes & !FILE_ATTRIBUTE_READONLY
+            };
+            if want == attributes {
+                return Ok(());
+            }
+            // Zero would mean "leave as it is"; zero times do mean that.
+            if want == 0 {
+                want = FILE_ATTRIBUTE_NORMAL;
+            }
+            let basic = FILE_BASIC_INFO {
+                CreationTime: 0,
+                LastAccessTime: 0,
+                LastWriteTime: 0,
+                ChangeTime: 0,
+                FileAttributes: want,
+            };
+            // SAFETY: a handle that stays open and a structure of the size given, both living
+            // through the call.
+            let set = unsafe {
+                SetFileInformationByHandle(
+                    file.as_raw_handle() as HANDLE,
+                    FileBasicInfo,
+                    std::ptr::from_ref(&basic).cast(),
+                    std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+                )
+            };
+            if set == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+
         pub(crate) fn publish(&self, from: &str, to_dir: &Dir, to: &str) -> io::Result<()> {
             use std::os::windows::ffi::OsStrExt;
             check_name(from)?;
@@ -718,6 +788,10 @@ mod imp {
         }
         pub(crate) fn publish(&self, _from: &str, _to_dir: &Dir, _to: &str) -> io::Result<()> {
             unsupported()
+        }
+        /// No game files are installed here, so there is nothing to lock.
+        pub(crate) fn set_read_only(&self, _name: &str, _locked: bool) -> io::Result<()> {
+            Ok(())
         }
     }
 
@@ -876,5 +950,39 @@ mod free_space_tests {
         assert!(is_full(&io::Error::from(io::ErrorKind::QuotaExceeded)));
         assert!(!is_full(&io::Error::from(io::ErrorKind::PermissionDenied)));
         assert!(!is_full(&not_plain("a file")));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod read_only_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_link_is_never_locked_and_its_target_keeps_its_mode() {
+        let root = Scratch(std::env::temp_dir().join(format!("sr-fsx-ro-{}", std::process::id())));
+        std::fs::create_dir_all(&root.0).unwrap();
+        let target = root.0.join("target");
+        std::fs::write(&target, b"x").unwrap();
+        std::os::unix::fs::symlink(&target, root.0.join("link")).unwrap();
+        let mode = || std::fs::metadata(&target).unwrap().permissions().mode();
+        let before = mode();
+        let dir = Dir::open(&std::fs::canonicalize(&root.0).unwrap()).unwrap();
+        for locked in [true, false] {
+            let error = dir.set_read_only("link", locked).unwrap_err();
+            assert!(is_not_plain(&error), "{error:?}");
+            assert_eq!(mode(), before);
+        }
+        dir.set_read_only("target", true).unwrap();
+        assert_eq!(mode() & 0o222, 0);
+        dir.set_read_only("target", false).unwrap();
+        assert_eq!(mode() & 0o222, 0o200);
     }
 }

@@ -2,13 +2,76 @@
 //! `lock_files`, `unlock_tree`, `remove_tree_writable`. Locking makes a regular file or
 //! folder read-only (Unix: every write bit cleared; Windows: the read-only attribute) and
 //! unlocking restores owner write. A link is refused everywhere: it is never locked and never
-//! followed, so it keeps pointing at whatever it pointed at. Nothing calls these yet (later
-//! steps: the `Options` switch, unlocking before an update replaces a file, and the no-follow
-//! handle versions).
+//! followed, so it keeps pointing at whatever it pointed at. These work by path and are for a
+//! caller that removes a tree it owns. The engine's read-only install (`Options::read_only`)
+//! does not use them: it decides what to lock with `lock_set` and locks through its no-follow
+//! handles (`fsx::Dir::set_read_only`).
 
+use super::manifest::fold_segment;
 use crate::error::{Error, Result};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+
+/// The player's own paths in a game folder: nothing in or above them is ever locked.
+const PLAYERS_OWN: [&str; 4] = ["user", "root/user", "root/config.ini", "logs"];
+
+/// The folders above `rel`, outermost first.
+pub(crate) fn above(rel: &str) -> impl Iterator<Item = &str> {
+    rel.match_indices('/').map(|(at, _)| &rel[..at])
+}
+
+/// What a read-only install locks: `(files, folders)`, the folders deepest first. `files` are
+/// the manifest's paths; `listings` holds the names found in each folder above one of them;
+/// `keep` are the protected folders inside the game folder. A file in the player's own paths or
+/// in a kept folder is left out. A folder is locked only when it is neither in nor above one of
+/// those and holds nothing but locked files and locked folders. The game folder itself never is.
+/// All paths are relative, with `/`.
+pub(crate) fn lock_set(
+    files: &[&str],
+    listings: &HashMap<String, Vec<String>>,
+    keep: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let fold = |path: &str| -> Vec<String> { path.split('/').map(fold_segment).collect() };
+    let kept: Vec<Vec<String>> = PLAYERS_OWN
+        .iter()
+        .copied()
+        .chain(keep.iter().map(String::as_str))
+        .map(fold)
+        .collect();
+    let inside = |key: &[String]| kept.iter().any(|k| key.starts_with(k));
+    let holds_kept = |key: &[String]| kept.iter().any(|k| k.starts_with(key));
+    let files: Vec<String> = files
+        .iter()
+        .filter(|f| !inside(&fold(f)))
+        .map(|f| f.to_string())
+        .collect();
+    let mut locked: HashSet<String> = files.iter().cloned().collect();
+    let mut candidates: Vec<&str> = files
+        .iter()
+        .flat_map(|f| above(f))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    candidates.sort_by_key(|f| std::cmp::Reverse(f.matches('/').count()));
+    let mut folders = Vec::new();
+    for folder in candidates {
+        let key = fold(folder);
+        if inside(&key) || holds_kept(&key) {
+            continue;
+        }
+        let only_locked = listings.get(folder).is_some_and(|names| {
+            names
+                .iter()
+                .all(|name| locked.contains(&format!("{folder}/{name}")))
+        });
+        if only_locked {
+            locked.insert(folder.to_string());
+            folders.push(folder.to_string());
+        }
+    }
+    (files, folders)
+}
 
 /// Make `path` read-only (`readonly = true`) or writable again (`readonly = false`). The path
 /// must already be a regular file or folder: the callers refuse links first.
@@ -118,5 +181,67 @@ pub fn remove_tree_writable(root: &Path) -> Result<()> {
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod lock_set_tests {
+    use super::*;
+
+    fn run(files: &[&str], listings: &[(&str, &[&str])], keep: &[&str]) -> (String, String) {
+        let listings = listings
+            .iter()
+            .map(|(f, names)| (f.to_string(), names.iter().map(|n| n.to_string()).collect()))
+            .collect();
+        let keep: Vec<String> = keep.iter().map(|k| k.to_string()).collect();
+        let (files, folders) = lock_set(files, &listings, &keep);
+        (files.join(" "), folders.join(" "))
+    }
+
+    #[test]
+    fn folders_of_manifest_files_only_are_locked_deepest_first() {
+        let (files, folders) = run(
+            &["a.bin", "d/e/f.bin", "d/g.bin", "h/i.bin"],
+            &[
+                ("d", &["e", "g.bin"]),
+                ("d/e", &["f.bin"]),
+                ("h", &["i.bin", "notes.txt"]),
+            ],
+            &[],
+        );
+        assert_eq!(files, "a.bin d/e/f.bin d/g.bin h/i.bin");
+        assert_eq!(folders, "d/e d");
+    }
+
+    #[test]
+    fn a_folder_over_an_unlocked_folder_stays_writable() {
+        let (_, folders) = run(
+            &["d/e/f.bin"],
+            &[("d", &["e"]), ("d/e", &["f.bin", "mine"])],
+            &[],
+        );
+        assert_eq!(folders, "");
+    }
+
+    #[test]
+    fn nothing_in_or_above_the_players_paths_is_locked() {
+        let (files, folders) = run(
+            &[
+                "root/data.bin",
+                "game/saves/slot",
+                "game/a.bin",
+                "Logs/x.log",
+            ],
+            &[
+                ("root", &["data.bin"]),
+                ("game", &["saves", "a.bin"]),
+                ("game/saves", &["slot"]),
+                ("Logs", &["x.log"]),
+            ],
+            &["game/Saves"],
+        );
+        // `root/` is above `root/config.ini`, `game/` above a kept folder.
+        assert_eq!(files, "root/data.bin game/a.bin");
+        assert_eq!(folders, "");
     }
 }

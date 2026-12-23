@@ -49,7 +49,7 @@ pub enum GameFilesCommand {
         expect_abi: Option<String>,
     },
     /// `game-files download <app-id> --dest <dir> --state <dir> [--chunk <bytes>]
-    /// [--retries <n>] [--legacy-root <root>]`
+    /// [--retries <n>] [--legacy-root <root>] [--read-only]`
     Download {
         app_id: String,
         dest: PathBuf,
@@ -59,6 +59,7 @@ pub enum GameFilesCommand {
         legacy_root: Option<String>,
         expect_build_ids: Vec<String>,
         expect_abi: Option<String>,
+        read_only: bool,
     },
     /// `game-files installed <app-id> --dest <dir> --state <dir> [--verify]`
     Installed {
@@ -161,7 +162,7 @@ pub(super) fn parse(args: &[&str]) -> Result<GameFilesCommand> {
                     "--expect-build-id",
                     "--expect-abi",
                 ],
-                &[],
+                &["--read-only"],
                 &["--expect-build-id"],
             )?;
             super::require(&flags.positionals, 1, &["<app-id>"])?;
@@ -196,6 +197,7 @@ pub(super) fn parse(args: &[&str]) -> Result<GameFilesCommand> {
                 legacy_root: legacy_root(&flags)?,
                 expect_build_ids: expect_build_ids(&flags)?,
                 expect_abi: expect_abi(&flags)?,
+                read_only: flags.has("--read-only"),
             })
         }
         "installed" => {
@@ -1008,6 +1010,7 @@ pub(super) fn execute(
             legacy_root,
             expect_build_ids,
             expect_abi,
+            read_only,
         } => {
             let protected = refuse_overlaps(Some(dest), state, cx.store, cx)?;
             refuse_foreign_state(state)?;
@@ -1023,6 +1026,7 @@ pub(super) fn execute(
                 expect_abi.clone(),
                 protected,
             );
+            run_options.read_only = *read_only;
             // The engine's callback must be `'static`, so a caller's writer cannot be reached from
             // it: with a writer the lines queue up and go out at the next progress line and when
             // the run ends; with none they go straight to the process's standard error.
