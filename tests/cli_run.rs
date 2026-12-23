@@ -1869,3 +1869,98 @@ fn a_question_written_during_the_sync_stays() {
     assert_eq!(code, 0, "{out}");
     assert_eq!(first.store.load_pending(GAME).unwrap(), Some(newer));
 }
+
+/// The entry of revision 1 ("chapter one"), the oldest in the history.
+fn first_entry(machine: &Machine) -> String {
+    let (_, history) = machine.json(&format!("history {GAME}"), T0 + 190);
+    let entries = history["data"]["entries"].as_array().unwrap();
+    entries.last().unwrap()["entry"].as_str().unwrap().into()
+}
+
+/// #894: a restore puts this machine and the server on the restored save, so the question that
+/// waited before it is settled: a late `answer` neither undoes the restore nor publishes over it.
+#[test]
+fn a_restore_leaves_no_question_for_a_late_answer() {
+    for (choice, answers) in [
+        (waiting_conflict(), ["keep-server", "keep-local"]),
+        (waiting_held(), ["play-anyway", "wait"]),
+    ] {
+        for answer in answers {
+            let (first, second) = two_changed_machines(&Arc::new(MemoryRemote::new()));
+            first.store.save_pending(&choice).unwrap();
+            let entry = first_entry(&first);
+            let (code, out) =
+                first.json(&format!("restore {} {entry}", first.game_flags()), T0 + 200);
+            assert_eq!(code, 0, "{out}");
+            let save = first.root.join("saves/slot1.sav");
+            assert_eq!(fs::read_to_string(&save).unwrap(), "chapter one");
+
+            // The other machine goes on from the restored save, and so does this one.
+            let flags = second.game_flags();
+            second.json(&format!("pull {flags} --resolve keep-server"), T0 + 300);
+            second.write_save("slot1.sav", "newer on the server");
+            let (code, out) = second.json(&format!("push {flags}"), T0 + 360);
+            assert_eq!(code, 0, "{out}");
+            first.write_save("slot1.sav", "newer here");
+            let before = server_state(&first, T0 + 400);
+
+            let (code, out) = first.json(&format!("answer {GAME} {answer}"), T0 + 420);
+            assert_eq!(server_state(&first, T0 + 430), before, "{answer}: {out}");
+            assert_eq!(
+                fs::read_to_string(&save).unwrap(),
+                "newer here",
+                "{answer}: {out}"
+            );
+            assert_eq!(code, 2, "{answer}: {out}");
+            assert_eq!(out["error"]["code"], "no_pending_choice", "{answer}");
+        }
+    }
+}
+
+/// #894: a restore that failed settled nothing.
+#[test]
+fn a_restore_that_fails_keeps_the_question() {
+    let remote = Arc::new(MemoryRemote::new());
+    let (first, _second) = two_changed_machines(&remote);
+    let entry = first_entry(&first);
+    let flags = first.game_flags();
+    let (code, out) = first.json(
+        &format!("restore {flags} 20260101T000000Z-nowhere"),
+        T0 + 200,
+    );
+    assert_eq!(out["error"]["code"], "no_such_entry", "{code} {out}");
+    remote.set_reachable(false);
+    let (code, out) = first.json(&format!("restore {flags} {entry}"), T0 + 210);
+    assert_eq!(code, 5, "{out}");
+    assert_eq!(
+        first.store.load_pending(GAME).unwrap(),
+        Some(waiting_conflict())
+    );
+}
+
+/// #894 while a `wrap` runs: as for a push, an answer a waiting `wrap` has not read yet stays for
+/// it, and so does a hold, because a restore leaves the other machine's mark. A conflict goes.
+#[test]
+fn a_restore_beside_a_wrap_never_takes_its_answer() {
+    let mut answered = waiting_conflict();
+    answered.answer = Some(Answer::KeepLocal);
+    for (choice, waits, stays) in [
+        (answered, true, true),
+        (waiting_held(), true, true),
+        (waiting_conflict(), true, false),
+        (waiting_conflict(), false, false),
+    ] {
+        let (first, _second) = two_changed_machines(&Arc::new(MemoryRemote::new()));
+        let entry = first_entry(&first);
+        let _running = save_relay::lock::wrap_running(&first.store.dirs().data, GAME).unwrap();
+        first.store.save_pending(&choice).unwrap();
+        first.store.set_waiting(GAME, waits).unwrap();
+        let (code, out) = first.json(&format!("restore {} {entry}", first.game_flags()), T0 + 200);
+        assert_eq!(code, 0, "{out}");
+        assert_eq!(
+            first.store.load_pending(GAME).unwrap(),
+            stays.then_some(choice.clone()),
+            "waits {waits}: {choice:?}"
+        );
+    }
+}

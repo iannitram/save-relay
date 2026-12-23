@@ -180,7 +180,7 @@ On each machine, with no password or token in any of them:
 | `<data>/save-relay/waiting/<game>` | a `wrap` is waiting for the answer to its pending choice; the next `wrap` or late `answer` lowers one left by a killed `wrap` |
 | `<data>/save-relay/drive-claim-evidence/<game>.json` | evidence for Drive claim recovery in `repair` |
 | `<data>/save-relay/locks/<game>.lock` | per-game OS file lock held across `pull`, `push`, `checkpoint`, `remark` and `restore` |
-| `<data>/save-relay/locks/<game>.wrap` | OS file lock `wrap` holds while it runs a game; a late `answer` needs it alone, and a `pull` or `push` that settled a pending choice tries to take it alone while it removes that choice (#894) |
+| `<data>/save-relay/locks/<game>.wrap` | OS file lock `wrap` holds while it runs a game; a late `answer` needs it alone, and a `pull`, `push` or `restore` that settled a pending choice tries to take it alone while it removes that choice (#894) |
 | `<data>/save-relay/safety/<game>/<stamp>-<n>/` | the safety copies a pull or restore keeps of the files it replaces (K6) |
 | `<data>/save-relay/push-waiting/<game>.json`, `mark-waiting/<game>.json` | a checkpoint's push or mark write that did not finish (#365, #490) |
 | `<data>/save-relay/game-files.json` | the game-files sign-in kept by `sync-off` (#493) |

@@ -1476,9 +1476,9 @@ fn sync_command(
     Ok(outcome(command, &data, text, code))
 }
 
-/// Remove the pending choice `asked`, read before the sync, when the sync settled it (#894): a
-/// late `answer` would apply it to saves it was never about. A `push` with nothing to do settles
-/// nothing: `plan::decide` answers that too while only the server's saves differ (#852).
+/// Remove the pending choice `asked`, read before a `pull`, `push` or `restore`, when that settled
+/// it (#894): a late `answer` would apply it to saves it was never about. A `push` with nothing to
+/// do settles nothing: `plan::decide` answers that too while only the server's saves differ (#852).
 fn clear_settled(
     store: &LocalStore,
     game: &str,
@@ -1498,7 +1498,7 @@ fn clear_settled(
     let idle = crate::lock::no_wrap(&store.dirs().data, game)?;
     if idle.is_none() && store.is_waiting(game)? {
         // A `wrap` waits on the choice. An answer it has not read yet is its to apply, and a
-        // push says nothing about another machine's mark.
+        // push or restore says nothing about another machine's mark.
         let hold_stands = asked.kind == pending::ChoiceKind::Held && command != "pull";
         if asked.answer.is_some() || hold_stands {
             return Ok(());
@@ -1764,7 +1764,9 @@ fn restore(arg: &GameArg, entry: &str, cx: &Context) -> Result<Outcome> {
     let config = load_config(cx)?;
     let game = load_game(arg, cx)?;
     let mirror_cfg = cx.store.load_mirror()?;
-    let data = match &mirror_cfg {
+    // As in `sync_command`: one that does not read is left alone.
+    let asked = cx.store.load_pending(&arg.id).ok().flatten();
+    let mut data = match &mirror_cfg {
         Some(mirror_cfg) => {
             let layout = Layout::new(&config.root)?;
             let scratch = mirror::scratch_dir(cx);
@@ -1797,6 +1799,16 @@ fn restore(arg: &GameArg, entry: &str, cx: &Context) -> Result<Outcome> {
             sync::restore(&s, &game, cx.store, entry)
         })?,
     };
+    if let Some(asked) = &asked {
+        // A restore publishes a new revision and leaves another machine's mark alone, as a push.
+        if let Err(error) = clear_settled(cx.store, &arg.id, asked, "restore", Action::Pushed) {
+            // The entry is already restored, so this is not the command's error.
+            data.message = format!(
+                "{} Could not clear the pending choice: {error}.",
+                data.message
+            );
+        }
+    }
     let mut text = data.message.clone();
     if let Some(backup) = &data.backup {
         text.push_str(&format!(

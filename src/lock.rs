@@ -3,8 +3,8 @@
 //! sync the same game at once while different games never wait on each other.
 //!
 //! `wrap` also holds a second file, `<data>/locks/<game>.wrap`, for as long as it runs
-//! (`wrap_running`), which a late `answer` takes alone (`no_wrap`), and so does a `pull` or `push`
-//! while it removes a pending choice it settled (#894).
+//! (`wrap_running`), which a late `answer` takes alone (`no_wrap`), and so does a `pull`, `push` or
+//! `restore` while it removes a pending choice it settled (#894).
 //!
 //! Uses `std::fs::File::try_lock` (stable since Rust 1.89): the OS drops the lock when the
 //! process exits or is killed, so a crash never leaves a game locked.
@@ -124,8 +124,8 @@ pub fn wrap_running(data_dir: &Path, game: &str) -> Result<GameLock> {
     Ok(GameLock { file })
 }
 
-/// The same file held alone, by a late `answer`, by a `pull` or `push` that removes the pending
-/// choice it settled, or by a `wrap` that lowers a dead waiting flag before it starts: `None`
+/// The same file held alone, by a late `answer`, by a `pull`, `push` or `restore` that removes the
+/// pending choice it settled, or by a `wrap` that lowers a dead waiting flag before it starts: `None`
 /// while a `wrap` runs the game (or another of these holds it). While the guard lives no `wrap`
 /// of the game gets past `wrap_running`.
 pub fn no_wrap(data_dir: &Path, game: &str) -> Result<Option<GameLock>> {
