@@ -528,10 +528,12 @@ int save_relay_game_files_version(void);
  * `game-files/<app_id>/<os>/manifest.json` exists, `<os>` as in LAYOUT, on the configured
  * service or the second cloud; the flat layout of version 1 names no system and is not listed.
  * Google Drive, with the drive.file scope, shows only what this OAuth client published. It works
- * after "turn off save sync". Nothing is cached. One cloud that answers is enough, as for a
- * download. When none does, the usual error: class "reauth_needed" when a cloud rejected the
- * sign-in, else class "retryable" ("server_unreachable" when offline). Blocks for several
- * requests, so not the UI thread. Since version 5. */
+ * after "turn off save sync". Nothing is cached. One cloud that answers is enough when the other
+ * did not answer or wants a new sign-in. When none answers, the usual error: class
+ * "reauth_needed" when a cloud rejected the sign-in, else class "retryable"
+ * ("server_unreachable" when offline). It is also an error, class "fatal", when a cloud gives an
+ * answer the library cannot use, even if the other cloud answered. Blocks for several requests,
+ * so not the UI thread. Since version 5. */
 char *save_relay_game_files_list(void);
 
 /* What a download would do, from file sizes only; changes nothing. data: remote_root (the

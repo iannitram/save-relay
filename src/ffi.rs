@@ -2675,8 +2675,9 @@ pub unsafe extern "C" fn save_relay_game_files_download(
 /// recorded, the second cloud: the envelope `game-files-list` whose `data` is `games` (each
 /// `app_id` with the `clouds` it is on, sorted by id), `unreachable` (the clouds that did not
 /// answer) and `reauth_needed` (the clouds that want a new sign-in). Lists folder names only,
-/// caches nothing and changes no game file. When no cloud answers it is the usual error envelope
-/// with a `class`. Blocks for several requests.
+/// caches nothing and changes no game file. It is the usual error envelope with a `class` when no
+/// cloud answers (`reauth_needed` or `retryable`), and also when a cloud gives an answer the
+/// library cannot use (`fatal`), even if the other cloud answered. Blocks for several requests.
 #[no_mangle]
 pub extern "C" fn save_relay_game_files_list() -> *mut c_char {
     guard("game-files-list", || {
