@@ -76,6 +76,8 @@ unset relay_password
 
 Direct terminal input is refused because it would echo the password. A launcher can instead supply the password on its standard input pipe. On Windows, use a launcher that sends the password via a pipe. The password is saved in the system credential store. Nextcloud stores save-relay's files in its `save-relay` folder.
 
+The New 3DS XL app can also sync saves through Nextcloud alone (after 1.0, built but not run on a console; [3DS notes](3ds.md#nextcloud-an-app-password-398-after-10)). It takes `https://` only.
+
 ### WebDAV transport security (K15)
 
 The WebDAV URL accepts both `https://` and plain `http://` (`src/webdav.rs`). Plain HTTP sends the app password (HTTP Basic authentication), save contents and game-file downloads without transport encryption. It is allowed, not blocked or upgraded to HTTPS. Setup's human-readable result warns for HTTP outside `localhost`, loopback IPs, RFC 1918 IPv4 private addresses and IPv6 unique-local addresses. This is a spelling/address check, not a test that the network is safe; a private address still carries unencrypted traffic. The warning is not a separate JSON field or an approval gate (`src/cli.rs`, `tests/webdav_http_warning.rs`). Prefer HTTPS.
