@@ -4,6 +4,7 @@ Newest first. One line per change of stage, release or decision that the next se
 
 ## Unreleased
 
+- 2026-12-23 `game-files publish --into-folder <synced app folder>` puts a prepared game into the folder a Dropbox or Nextcloud desktop client uploads: built in `<os>.new`, checked, flushed to disk, `manifest.json` last, then swapped into place. A run killed mid-swap keeps the old copy, also when the sync client makes `<os>` again in between. Refused for Google Drive (#508).
 - 2026-12-23 Docs: `docs/3ds-layouts.md` gains a research table of the 3DS emulator forks and their user folders, from their public sources; 1.0 still supports Azahar on Android only (#395).
 - 2026-12-23 Hub (after 1.0): pairing version 3, where the hub answers first, so a Back on the device after the owner accepted records nothing on either side. A device asks for it with routing operation 5 and connects again for version 2 only when the connection ends before the hub's first byte; version 2 bytes are unchanged. Adds `Stream::can_time_out` and `DevicePairing::finish_with_cancel` (#542); host-tested on Linux, not device-verified.
 - 2026-12-23 Hub (after 1.0): fleet reports. `save-relay hub report --app <id>` tells the paired hub a device's system, version, build, last sync and free space (routing operation 4, paired names only, sealed channel), `save-relay hub fleet --app <id>` lists them, and `hub::fleet::drift` names the device that made the latest save when it runs another version, or another build when both are known (#530); host-tested on Linux, not device-verified.
