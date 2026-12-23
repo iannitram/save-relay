@@ -293,7 +293,7 @@ jobs:
           KOTLIN_SHA256: 0352c0a45bd22f80f6b26e485cd04da8047baa5de54865281fb9f89a4a7bcf2a
         run: |
           set -euo pipefail
-          curl -fsSL -o "$RUNNER_TEMP/kotlin.zip" "https://github.com/JetBrains/kotlin/releases/download/v$KOTLIN_VERSION/kotlin-compiler-$KOTLIN_VERSION.zip"
+          curl -fsSL --retry 5 --retry-connrefused -o "$RUNNER_TEMP/kotlin.zip" "https://github.com/JetBrains/kotlin/releases/download/v$KOTLIN_VERSION/kotlin-compiler-$KOTLIN_VERSION.zip"
           echo "$KOTLIN_SHA256  $RUNNER_TEMP/kotlin.zip" | sha256sum -c -
           unzip -q "$RUNNER_TEMP/kotlin.zip" -d "$RUNNER_TEMP/kotlin"
           chmod +x "$RUNNER_TEMP/kotlin/kotlinc/bin/kotlinc"
@@ -819,7 +819,7 @@ jobs:
           esac
           dir="$RUNNER_TEMP/rclone"
           mkdir -p "$dir"
-          curl -fsSL -o "$dir/rclone.zip" "https://downloads.rclone.org/$version/rclone-$version-osx-$arch.zip"
+          curl -fsSL --retry 5 --retry-connrefused -o "$dir/rclone.zip" "https://downloads.rclone.org/$version/rclone-$version-osx-$arch.zip"
           echo "$sha256  $dir/rclone.zip" | shasum -a 256 -c -
           unzip -q "$dir/rclone.zip" -d "$dir"
           rclone_bin="$dir/rclone-$version-osx-$arch/rclone"
