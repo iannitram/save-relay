@@ -517,19 +517,7 @@ impl WebDav {
 impl crate::remote::Remote for WebDav {
     fn list(&self, dir: &str) -> Result<Vec<RemoteEntry>> {
         let response = self.send("PROPFIND", dir, &[("Depth", "1".into())], vec![], &[207])?;
-        // The href should be the path portion of the request URL (without the scheme and host)
-        let url = self.url(dir);
-        let href = if let Some(pos) = url.find("/remote.php/dav/files/") {
-            // Extract everything from /remote.php/dav/files/ onwards
-            &url[pos..]
-        } else {
-            // Fallback to just the path part
-            let path_start = url.rfind('/').map(|i| i + 1).unwrap_or(0);
-            &url[path_start..]
-        };
-
-        let entries = parse_propfind(&response.text(), href)?;
-        Ok(entries)
+        parse_propfind(&response.text(), upload::href_of(&self.url(dir)))
     }
 
     fn get(&self, path: &str) -> Result<(Vec<u8>, String)> {
