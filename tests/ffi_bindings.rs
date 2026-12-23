@@ -1357,6 +1357,18 @@ fn host_call(bridge: &str, name: &str) -> Option<Vec<String>> {
     Some(args)
 }
 
+/// Whether a Java host bridge method's only `return` is its `host.name(...)` call, unaltered, so
+/// the host's answer (a store that refused, say) reaches the library.
+fn returns_host_call(body: &str, name: &str) -> bool {
+    let blank = blank_literals(body);
+    let call = format!("return host.{name}(");
+    blank.matches("return").count() == 1
+        && blank.find(&call).is_some_and(|pos| {
+            let close = matching(&blank, pos + call.len() - 1);
+            blank[close + 1..].trim_start().starts_with(';')
+        })
+}
+
 /// Each `trackedDownload("command"` of a method body.
 fn tracked_command(body: &str) -> Option<&str> {
     body.split_once("trackedDownload(")
@@ -1507,6 +1519,14 @@ fn java_parity_problems(sources: &JavaSources) -> Vec<String> {
         if java_args.is_none() || java_args != kotlin_args {
             problems.push(format!(
                 "JniHostBridge.java calls host.{name} with {java_args:?}, Kotlin with {kotlin_args:?}"
+            ));
+        }
+        if !java_methods(bridge, name)
+            .iter()
+            .all(|m| returns_host_call(&m.body, name))
+        {
+            problems.push(format!(
+                "JniHostBridge.java does not return what host.{name} answers"
             ));
         }
     }
@@ -1664,6 +1684,16 @@ fn java_parity_catches_each_mismatch() {
             "text(account), text(secret)",
             "text(secret), text(account)",
             "calls host.credentialSet with",
+        ),
+        (
+            "return host.credentialSet(text(account), text(secret));",
+            "host.credentialSet(text(account), text(secret)); return true;",
+            "does not return what host.credentialSet answers",
+        ),
+        (
+            "return host.credentialDelete(text(account));",
+            "return host.credentialDelete(text(account)) || true;",
+            "does not return what host.credentialDelete answers",
         ),
     ] {
         let mut broken = real.clone();

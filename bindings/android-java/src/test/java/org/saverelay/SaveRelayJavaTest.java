@@ -131,11 +131,13 @@ public final class SaveRelayJavaTest {
         return text.getBytes(StandardCharsets.UTF_8);
     }
 
-    /** Records what reaches the app, and answers no network. */
+    /** Records what reaches the app; its http gives {@code answer}, null unless a test sets it. */
     private static class FakeHost implements SaveRelayHost {
         final Map<String, String> store = new HashMap<String, String>();
         final List<String> seen = new ArrayList<String>();
         boolean broken;
+        boolean refuses;
+        byte[] answer;
 
         @Override
         public byte[] credentialGet(String account) {
@@ -148,12 +150,18 @@ public final class SaveRelayJavaTest {
             if (broken) {
                 throw new IllegalStateException("store");
             }
+            if (refuses) {
+                return false;
+            }
             store.put(account, secret);
             return true;
         }
 
         @Override
         public boolean credentialDelete(String account) {
+            if (refuses) {
+                return false;
+            }
             store.remove(account);
             return true;
         }
@@ -164,7 +172,7 @@ public final class SaveRelayJavaTest {
                 throw new IllegalStateException("network");
             }
             seen.add(method + " " + url + " " + headers + " " + max);
-            return null;
+            return answer;
         }
     }
 
@@ -188,6 +196,18 @@ public final class SaveRelayJavaTest {
         equal(host.seen, Arrays.asList(
                 "GET https://example.test/ A: b\n 5", "GET https://example.test/ null 0"), "http");
         check(Arrays.equals(headers, new byte[headers.length]), "the headers are wiped");
+
+        // What the host answers is what the library hears: a refusal is not a success.
+        host.answer = new byte[] {0, -1, 7};
+        check(bridge.http(utf8("GET"), utf8("u"), null, new byte[0], 0) == host.answer,
+                "the http answer is passed on");
+        host.answer = null;
+        check(bridge.http(utf8("GET"), utf8("u"), null, new byte[0], 0) == null, "no answer");
+        host.store.put(account, stored);
+        host.refuses = true;
+        check(!bridge.credentialSet(utf8(account), utf8("new")), "a refused set is false");
+        check(!bridge.credentialDelete(utf8(account)), "a refused delete is false");
+        host.refuses = false;
 
         // Wiped also when the host throws; the exception goes on to the JNI shim.
         host.broken = true;
