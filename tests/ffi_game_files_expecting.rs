@@ -47,9 +47,9 @@ fn header_declares_expecting_functions_documents_version_and_errors_and_keeps_ve
 
     // Existing version constants and existing function signatures remain unchanged (ADR 0007).
     assert!(ffi.contains("pub const INTERFACE_VERSION: c_int = 1;"));
-    assert!(ffi.contains("pub const GAME_FILES_ABI_VERSION: c_int = 5;"));
+    assert!(ffi.contains("pub const GAME_FILES_ABI_VERSION: c_int = 6;"));
     assert!(header.contains("interface, save sync and game files: 1."));
-    assert!(header.contains("The version of the game-files interface above: 5."));
+    assert!(header.contains("The version of the game-files interface above: 6."));
 
     for untouched in [
         "char *save_relay_game_files_plan(const char *app_id, const char *dest_dir, const char *state_dir);",
@@ -117,7 +117,7 @@ fn jni_shim_and_kotlin_wrapper_expose_expecting_methods_and_error_constant() {
     let kotlin = read("bindings/android/src/main/kotlin/org/saverelay/SaveRelay.kt");
 
     assert!(kotlin.contains("const val INTERFACE_VERSION = 1"));
-    assert!(kotlin.contains("const val GAME_FILES_VERSION = 5"));
+    assert!(kotlin.contains("const val GAME_FILES_VERSION = 6"));
     assert!(
         kotlin.contains("ERROR_INCOMPATIBLE_GAME_FILES = \"incompatible_game_files\""),
         "SaveRelay.kt lacks ERROR_INCOMPATIBLE_GAME_FILES"
@@ -221,7 +221,7 @@ fn swift_wrapper_exposes_expecting_methods_and_error_constant() {
     let swift = read("bindings/ios/SaveRelay.swift");
 
     assert!(swift.contains("public static let expectedInterfaceVersion: Int32 = 1"));
-    assert!(swift.contains("public static let gameFilesVersion: Int32 = 5"));
+    assert!(swift.contains("public static let gameFilesVersion: Int32 = 6"));
     assert!(
         swift.contains("errorIncompatibleGameFiles = \"incompatible_game_files\""),
         "SaveRelay.swift lacks errorIncompatibleGameFiles"
@@ -614,7 +614,7 @@ mod behaviour {
     #[test]
     fn matching_build_id_and_abi_downloads_and_untouched_calls_still_work() {
         assert_eq!(save_relay_interface_version(), 1);
-        assert_eq!(save_relay_game_files_version(), 5);
+        assert_eq!(save_relay_game_files_version(), 6);
 
         let rig = setup_rig("ffi-exp-match");
         put_labeled_game(
