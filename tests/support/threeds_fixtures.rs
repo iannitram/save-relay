@@ -15,14 +15,16 @@
 //! (`scripts/no_game_data.rs`). Bytes are random and never start like a 3DS or Switch format.
 //! Nothing here is, or is read from, game data.
 //!
-//! [`azahar_pull`] and [`azahar_retry_pending`] are a small reference model of the emulator
-//! side's pull rules (`docs/3ds-layouts.md`, "Pull"), so the host tests can drive whole
-//! console-to-emulator trips. The fork's own code and tests are the authority for Azahar.
+//! [`azahar_pull`] and [`azahar_retry_pending`] call the library's desktop client
+//! (`threeds::desktop`), so the host tests drive whole console-to-emulator trips through it.
 #![allow(dead_code)]
 
+use save_relay::local::LocalStore;
+use save_relay::platform::AppDirs;
+use save_relay::threeds::desktop;
 use save_relay::threeds::layout::{
     self, from_emulator_path, from_set_path, Archive, ArchiveFile, ExtdataId, Refused, TitleId,
-    EXTDATA_USER, SAVE_ARCHIVE, SAVE_METADATA,
+    SAVE_METADATA,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -32,9 +34,8 @@ use std::path::{Path, PathBuf};
 pub const INVENTED_UNIQUE_FIRST: u32 = 0x00E0_0000;
 pub const INVENTED_UNIQUE_LAST: u32 = 0x00EF_FFFF;
 
-/// Where a pull that found no extdata folder keeps the extdata until the game makes one
-/// (Azahar-Universal #23), inside the title's `data/` folder.
-pub const PENDING_EXTDATA: &str = "00000001.save-relay-extdata-pending";
+#[allow(unused_imports)]
+pub use save_relay::threeds::desktop::PENDING_EXTDATA;
 
 /// Magic bytes the generator never starts a file with (at 0, 0x10 or 0x100).
 const MAGICS: [&[u8; 4]; 11] = [
@@ -391,110 +392,51 @@ pub fn synthetic_format_info(files: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
     out
 }
 
-/// The reference model of an emulator-side pull (`docs/3ds-layouts.md`, "Pull", Azahar):
-/// everything is checked before a byte is written. Refused: a path outside the contract,
-/// extdata without a save, an extdata id this device does not expect (naming both), no
-/// `00000001.metadata` ("start the game once"), an extdata folder without its `metadata`.
-/// Then `data/00000001/` and each present extdata folder's `user/` are replaced whole, the
-/// metadata is kept, and extdata with no folder waits in [`PENDING_EXTDATA`]. Returns the ids
-/// left waiting. A waiting copy for an id whose folder now exists is deleted, not kept.
+/// An emulator-side pull by the library (`threeds::desktop::apply`, the one implementation of
+/// `docs/3ds-layouts.md`, "Pull", Azahar) into the user folder `user`, with no Azahar running.
+/// Returns the extdata ids left waiting.
 pub fn azahar_pull(
     staging: &Path,
     user: &Path,
     title: TitleId,
     expected: &[ExtdataId],
 ) -> Result<Vec<ExtdataId>, Refused> {
-    let set = TitleSave::read_set(staging, title, "")?;
-    let ids = set.extdata_ids();
-    if !set.files.is_empty() && set.archive(Archive::SaveData).is_empty() {
-        return Err(Refused(
-            "a 3DS save set with extdata has no savedata/ file".into(),
-        ));
-    }
-    for id in &ids {
-        if !expected.contains(id) {
-            let wanted: Vec<String> = expected.iter().map(ToString::to_string).collect();
-            return Err(Refused(format!(
-                "the save set's extdata {id} is not this device's ({})",
-                wanted.join(", ")
-            )));
-        }
-    }
-    let data = title_data_dir(user, title);
-    if !data.join(SAVE_METADATA).is_file() {
-        return Err(Refused(format!(
-            "{title} has no {SAVE_METADATA} here: start the game once"
-        )));
-    }
-    for id in &ids {
-        let folder = extdata_dir(user, *id);
-        if folder.exists() && !folder.join("metadata").is_file() {
-            return Err(Refused(format!(
-                "extdata {id} has a folder without its metadata: start the game once"
-            )));
-        }
-    }
-    replace_dir(&data.join(SAVE_ARCHIVE), &set.archive(Archive::SaveData));
-    let mut pending = Vec::new();
-    for id in ids {
-        let files = set.archive(Archive::ExtData(id));
-        let folder = extdata_dir(user, id);
-        if folder.exists() {
-            replace_dir(&folder.join(EXTDATA_USER), &files);
-            // The folder is there now: an older waiting copy is stale and must not land later.
-            let _ = fs::remove_dir_all(data.join(PENDING_EXTDATA).join(id.to_string()));
-        } else {
-            replace_dir(&data.join(PENDING_EXTDATA).join(id.to_string()), &files);
-            pending.push(id);
-        }
-    }
-    // Nothing waits any more: drop the empty folder (fails harmlessly when something still does).
-    let _ = fs::remove_dir(data.join(PENDING_EXTDATA));
-    Ok(pending)
+    let state = scratch("journal");
+    desktop::apply(
+        staging,
+        &user.join("sdmc"),
+        title,
+        expected,
+        &state.join("journal.json"),
+        &store(&state),
+        &no_processes,
+    )
+    .map_err(|error| Refused(error.to_string()))
 }
 
-/// Moves each waiting extdata copy into its folder once the game has made the folder with its
-/// `metadata`. Returns the ids still waiting.
+/// `threeds::desktop::retry_pending`. Returns the ids still waiting.
 pub fn azahar_retry_pending(user: &Path, title: TitleId) -> Vec<ExtdataId> {
-    let root = title_data_dir(user, title).join(PENDING_EXTDATA);
-    let mut waiting = Vec::new();
-    let Ok(entries) = fs::read_dir(&root) else {
-        return waiting;
-    };
-    let mut keys: Vec<String> = entries
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    keys.sort();
-    for key in keys {
-        let id = ExtdataId::parse_key(&key).expect("pending folders are written by azahar_pull");
-        let folder = extdata_dir(user, id);
-        if folder.join("metadata").is_file() {
-            let files: BTreeMap<String, Vec<u8>> = walk(&root.join(&key))
-                .into_iter()
-                .map(|rel| {
-                    let bytes = fs::read(root.join(&key).join(&rel)).unwrap();
-                    (rel, bytes)
-                })
-                .collect();
-            replace_dir(&folder.join(EXTDATA_USER), &files);
-            fs::remove_dir_all(root.join(&key)).unwrap();
-        } else {
-            waiting.push(id);
-        }
-    }
-    if waiting.is_empty() {
-        let _ = fs::remove_dir(&root);
-    }
-    waiting
+    let state = scratch("journal");
+    desktop::retry_pending(
+        &user.join("sdmc"),
+        title,
+        &state.join("journal.json"),
+        &store(&state),
+        &no_processes,
+    )
+    .unwrap()
 }
 
-/// Replaces `dir`'s contents with `files`.
-fn replace_dir(dir: &Path, files: &BTreeMap<String, Vec<u8>>) {
-    let _ = fs::remove_dir_all(dir);
-    fs::create_dir_all(dir).unwrap();
-    for (rel, bytes) in files {
-        write(&dir.join(rel), bytes);
-    }
+fn store(root: &Path) -> LocalStore {
+    LocalStore::new(AppDirs {
+        config: root.join("config"),
+        data: root.join("data"),
+    })
+}
+
+/// A process check that finds nothing running.
+pub fn no_processes() -> save_relay::Result<Vec<String>> {
+    Ok(vec!["cargo".into()])
 }
 
 pub fn write(path: &Path, bytes: &[u8]) {
