@@ -431,6 +431,24 @@ jobs:
             -I bindings/ios \
             -c bindings/ios/SaveRelay.swift \
             -o build/bindings/SaveRelay.o
+      - name: Compile the Swift lifecycle helper (iOS)
+        # With SaveRelay.swift, so the helper's `SaveRelay` conformance and UIKit source are built.
+        if: matrix.name == 'ios'
+        run: |
+          set -euo pipefail
+          sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
+          bash .github/scripts/run-logged.sh "swiftc (iOS lifecycle helper)" swiftc -target arm64-apple-ios15.0 -sdk "$sdk" -parse-as-library \
+            -I bindings/ios -whole-module-optimization \
+            -c bindings/ios/SaveRelay.swift bindings/ios/SaveRelayLifecycle.swift \
+            -o build/bindings/SaveRelayLifecycle.o
+      - name: Test the Swift lifecycle helper (macOS, fake task source and relay)
+        if: matrix.name == 'ios'
+        run: |
+          set -euo pipefail
+          bash .github/scripts/run-logged.sh "swiftc (lifecycle tests)" swiftc -parse-as-library \
+            bindings/ios/SaveRelayLifecycle.swift bindings/ios/tests/LifecycleTests.swift \
+            -o build/bindings/lifecycle-tests
+          bash .github/scripts/run-logged.sh "lifecycle tests" build/bindings/lifecycle-tests
       - name: Type-check the iOS device test app
         if: matrix.name == 'ios'
         run: |
@@ -736,6 +754,9 @@ jobs:
       - name: Integration tests (Linux, Nextcloud)
         if: runner.os == 'Linux'
         run: bash .github/scripts/run-logged.sh "cargo test --locked --test cli_webdav" cargo test --locked --test cli_webdav -- --ignored --test-threads=1
+      - name: 3DS desktop sync against Nextcloud (Linux)
+        if: runner.os == 'Linux'
+        run: bash .github/scripts/run-logged.sh "cargo test --locked --test cli_threeds_sync" cargo test --locked --test cli_threeds_sync -- --ignored --test-threads=1
       - name: Game files against Nextcloud (Linux)
         # Linux only: rclone, the Windows and macOS server, ignores If-Match.
         if: runner.os == 'Linux'

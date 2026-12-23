@@ -14,6 +14,16 @@ Put that line in the game's Launch Options in Steam, or let `install-wrap` do it
 
 The executable must be named `save-relay` on Linux/macOS or `save-relay.exe` on Windows. Verify the downloaded release against `SHA256SUMS` before renaming it; put it in a stable directory on PATH. Steam records its full path, so leave it there after adding wraps. If you move it, remove and add the wraps again with the binary in its new location.
 
+## Azahar in Steam
+
+Desktop Azahar keeps one folder per title, so it has its own wrap, which takes the title ids of the games to sync (`save-relay 3ds list` shows them; `00040000e0000000` below stands for one, and more than one may be given):
+
+```text
+save-relay 3ds wrap 00040000e0000000 -- %command%
+```
+
+Set it as the launch option of the Steam entry that starts Azahar (with the full path of `save-relay` if Steam does not find it). It pulls each title, starts Azahar, and pushes each title after Azahar quits. It asks nothing: conflicts follow the 3DS rule (`docs/3ds.md`, "Desktop Azahar"). Azahar always starts; what could not be synced is a line on standard error. After Azahar quits, the push waits up to five seconds for its last process to go (an AppImage's mount helper outlives the emulator for a moment). The exit code is Azahar's. When Steam or Windows force-closes the launch, the sections on that below apply.
+
 ## install-wrap
 
 `install-wrap` adds the wrap to the Launch Options of the games you name by Steam app id, or of every installed game save-relay knows with `--all-known`. `--dry-run` shows what would change and writes nothing. `--remove` takes the wrap back out.
