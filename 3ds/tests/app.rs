@@ -2207,7 +2207,8 @@ fn a_console_moved_from_dropbox_to_google_drive_drops_its_last_synced_records() 
 
 /// #398: the console's card may refuse a rename over an existing file. The move still starts
 /// fresh and syncs, with the services file already there from the first sign-in, and the save
-/// times written before are replaced too.
+/// times written before are replaced too. The second push of the same title replaces the
+/// last-synced record the first one wrote: that file is the core's, not this crate's.
 #[test]
 fn a_move_to_another_service_works_on_a_card_that_refuses_a_rename_over_a_file() {
     let _card = CardRules::new();
@@ -2239,6 +2240,25 @@ fn a_move_to_another_service_works_on_a_card_that_refuses_a_rename_over_a_file()
     assert_eq!(app.selected_title().unwrap().status, TitleStatus::InSync);
     assert_eq!(app.notice(), Some("Pushed demo-quest."));
     assert_ne!(fs::read_to_string(&times).unwrap(), before);
+
+    assert_eq!(last_synced_records(&dir), 1);
+    let last_dir = dir.path().join("data").join("last");
+    let last = fs::read_dir(&last_dir).unwrap().next().unwrap().unwrap();
+    let first_record = fs::read_to_string(last.path()).unwrap();
+    backend.console.set_files(
+        ArchiveKind::SaveData { title_id: TITLE_B },
+        btree(&[("main", b"v2")]),
+    );
+    set_clock(T0 + 600);
+    press_checked(&mut app, PadButton::A, &mut backend, "second push to drive");
+    assert_eq!(app.notice(), Some("Pushed demo-quest."));
+    assert_eq!(app.selected_title().unwrap().status, TitleStatus::InSync);
+    assert_ne!(fs::read_to_string(last.path()).unwrap(), first_record);
+    let left: Vec<_> = fs::read_dir(&last_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(left, [last.file_name()], "no temporary file is left");
 }
 
 fn move_from_dropbox_to_google_drive(name: &str) -> Scratch {

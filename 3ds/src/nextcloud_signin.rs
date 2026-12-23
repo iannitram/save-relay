@@ -8,14 +8,15 @@
 //! half-written or cut-off file is never read back. The console's FAT32 SD card has no
 //! permission bits: anything that runs on the console can read the app password, and revoking it
 //! in Nextcloud is what makes it useless. Nothing here logs the address, user name or password,
-//! and no error repeats what was typed.
+//! and no error repeats what was typed or names the server.
 
 use crate::signin::TokenStore;
 use save_relay::creds::Secret;
-use save_relay::http::Transport;
+use save_relay::http::{Request, Response, Transport};
 use save_relay::webdav::{files_url, WebDav};
 use save_relay::{Error, Result};
 use std::fmt;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -32,7 +33,7 @@ const MAX_PASSWORD_BYTES: usize = 512;
 
 /// A checked Nextcloud server address, user name and app password.
 ///
-/// `Debug` redacts the password.
+/// `Debug` redacts the password, and the address and user name, which are the owner's own.
 pub struct NextcloudAccount {
     server: String,
     user: String,
@@ -42,8 +43,8 @@ pub struct NextcloudAccount {
 impl fmt::Debug for NextcloudAccount {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NextcloudAccount")
-            .field("server", &self.server)
-            .field("user", &self.user)
+            .field("server", &"***")
+            .field("user", &"***")
             .field("password", &"***")
             .finish()
     }
@@ -87,14 +88,53 @@ impl NextcloudAccount {
         &self.user
     }
 
-    /// The WebDAV client for this account over `transport`.
+    /// The WebDAV client for this account over `transport`. Its errors name no host.
+    // `WebDav` takes an `Arc`, and `dyn Transport` is not `Sync`, as in `save_relay::oauth`.
+    #[allow(clippy::arc_with_non_send_sync)]
     pub fn open(&self, transport: Arc<dyn Transport>) -> Result<WebDav> {
         Ok(WebDav::new(
             &files_url(&self.server, &self.user)?,
             &self.user,
             Secret::new(self.password.expose()),
-            transport,
+            Arc::new(HostlessErrors { inner: transport }),
         ))
+    }
+}
+
+/// The transport given, with the server's name taken out of its errors: a transport starts an
+/// `Unreachable` text with the host, which for Nextcloud is the owner's own server and may
+/// reach neither a log nor a screen.
+struct HostlessErrors {
+    inner: Arc<dyn Transport>,
+}
+
+impl HostlessErrors {
+    fn clean<T>(request: &Request, result: Result<T>) -> Result<T> {
+        result.map_err(|err| match err {
+            Error::Unreachable(text) => {
+                let host = request.url.split('/').nth(2).unwrap_or("");
+                let reason = text
+                    .strip_prefix(host)
+                    .and_then(|rest| rest.strip_prefix(": "))
+                    .unwrap_or(&text);
+                Error::Unreachable(format!("Nextcloud: {reason}"))
+            }
+            other => other,
+        })
+    }
+}
+
+impl Transport for HostlessErrors {
+    fn send(&self, request: &Request) -> Result<Response> {
+        Self::clean(request, self.inner.send(request))
+    }
+
+    fn send_streaming(&self, request: &Request, body: &mut dyn Read, len: u64) -> Result<Response> {
+        Self::clean(request, self.inner.send_streaming(request, body, len))
+    }
+
+    fn send_to(&self, request: &Request, sink: &mut dyn Write, max: u64) -> Result<Response> {
+        Self::clean(request, self.inner.send_to(request, sink, max))
     }
 }
 

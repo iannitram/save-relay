@@ -7,6 +7,7 @@ mod support;
 use log::{LevelFilter, Log, Metadata, Record};
 use save_relay::creds::Secret;
 use save_relay::http::{Request, Response, Transport};
+use save_relay::remote::{Precondition, Remote};
 use save_relay_3ds::app::{
     App, AppConfig, AppPaths, ConsoleBackend, ConsoleTitleEntry, NextcloudField, PadButton,
     Screens, StepControl, Tab, TitleStatus, BOTTOM_COLS, SCREEN_LINES, TOP_COLS,
@@ -20,7 +21,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once};
@@ -493,6 +494,12 @@ impl Handheld {
     }
 
     fn titles(&mut self) {
+        // An open sign-in screen keeps the tab, so the loop would never end.
+        assert!(
+            !self.app.is_nextcloud_signin_open(),
+            "{:?}",
+            self.app.notice()
+        );
         while self.app.tab() != Tab::Titles {
             self.press(PadButton::R);
         }
@@ -789,6 +796,203 @@ fn the_account_file_is_private_and_a_cut_off_one_is_not_read() {
     assert!(!path.exists());
 }
 
+/// The names in the folder of the account file at `path` that start with its name, copies
+/// beside it included.
+fn account_files(path: &Path) -> Vec<String> {
+    let name = path.file_name().unwrap().to_str().unwrap();
+    let mut found: Vec<String> = fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|found| found.trim_start_matches('.').starts_with(name))
+        .collect();
+    found.sort();
+    found
+}
+
+/// The copies a power loss can leave beside the account file on the card: `tmp` holds the new
+/// account, `old` the one that was set aside.
+fn beside(path: &Path, ending: &str) -> PathBuf {
+    let name = path.file_name().unwrap().to_str().unwrap();
+    path.with_file_name(format!(".{name}.{ending}"))
+}
+
+/// #398, #880: under the rules of the console's card an account is stored, replaced by another
+/// one, used for two pushes, and signed out with no copy of the app password left.
+#[test]
+fn the_account_file_is_stored_replaced_and_deleted_under_the_cards_rules() {
+    NOW.set(T0);
+    let _card = CardRules::new();
+    let dav = FakeDav::new();
+    let mut console = Handheld::new(&dav, "first-3ds", &[("main", b"one")]);
+    let path = console.paths().nextcloud_token;
+    let store = NextcloudStore::new(&path);
+    for password in ["earlier-one", "earlier-two"] {
+        store
+            .save(&NextcloudAccount::new(SERVER, USER, Secret::new(password)).unwrap())
+            .unwrap();
+        assert!(fs::read_to_string(&path).unwrap().contains(password));
+        assert_eq!(account_files(&path), ["nextcloud.token"]);
+    }
+    console.open_nextcloud_row();
+    console.press(PadButton::X);
+    assert_eq!(account_files(&path), Vec::<String>::new());
+
+    console.sign_in(PASSWORD);
+    assert!(console.app.is_nextcloud_signed_in());
+    console.titles();
+    for round in [b"two".as_slice(), b"three"] {
+        console.press(PadButton::A);
+        assert_eq!(console.app.notice(), Some("Pushed demo-quest."));
+        assert_eq!(console.status(), TitleStatus::InSync);
+        NOW.set(NOW.get() + 100);
+        console.play(round);
+    }
+
+    // Copies an interrupted replace left behind go with the file.
+    for ending in ["tmp", "old"] {
+        fs::copy(&path, beside(&path, ending)).unwrap();
+    }
+    console.open_nextcloud_row();
+    let screen = console.press(PadButton::X);
+    assert!(!console.app.is_nextcloud_signed_in());
+    assert!(screen.top.text().contains("Revoke the app password"));
+    assert_eq!(account_files(&path), Vec::<String>::new());
+}
+
+/// #398, #880: a power loss while the account file is replaced leaves no file under its name.
+/// The newest whole copy is put back, and a cut-off one is never taken for an account.
+#[test]
+fn an_account_file_cut_short_on_the_card_is_put_back() {
+    let _card = CardRules::new();
+    let dir = Scratch::new("cut-short");
+    let path = dir.0.join("nextcloud.token");
+    let store = NextcloudStore::new(&path);
+    // The new password reads like the file's last line, so a cut-off copy can end like a whole
+    // one, with a line too few.
+    let whole = |user: &str, password: &str| {
+        store
+            .save(&NextcloudAccount::new(SERVER, user, Secret::new(password)).unwrap())
+            .unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        text
+    };
+    let old = whole("old-user", "old-password");
+    let new = whole("new-user", "end");
+    let cut = new.strip_suffix("end\n").unwrap();
+    assert!(cut.ends_with("\nend\n"));
+
+    for (tmp, aside, user) in [
+        (None, Some(old.as_str()), Some("old-user")),
+        (Some(new.as_str()), Some(old.as_str()), Some("new-user")),
+        (Some(new.as_str()), None, Some("new-user")),
+        (Some(cut), Some(old.as_str()), Some("old-user")),
+        (Some(cut), None, None),
+    ] {
+        for (ending, text) in [("tmp", tmp), ("old", aside)] {
+            if let Some(text) = text {
+                fs::write(beside(&path, ending), text).unwrap();
+            }
+        }
+        assert!(store.has_any_copy());
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.as_ref().map(NextcloudAccount::user), user);
+        let left: &[&str] = if user.is_some() {
+            &["nextcloud.token"]
+        } else {
+            &[]
+        };
+        assert_eq!(account_files(&path), left);
+        store.remove().unwrap();
+        assert!(!store.has_any_copy());
+    }
+
+    // While the file is there it alone is read, whatever lies beside it.
+    fs::write(&path, &old).unwrap();
+    fs::write(beside(&path, "tmp"), &new).unwrap();
+    assert_eq!(store.load().unwrap().unwrap().user(), "old-user");
+}
+
+/// #398, #880: after a restart the app shows the account that was put back, and `X` deletes it,
+/// a file that cannot be read included, with every copy beside it.
+#[test]
+fn a_nextcloud_sign_in_cut_short_on_the_card_can_be_signed_out() {
+    let _card = CardRules::new();
+    let dav = FakeDav::new();
+    for (left_beside, signed_in) in [
+        (&["old"][..], true),
+        (&["old", "tmp"][..], true),
+        (&[][..], false),
+    ] {
+        let mut console = Handheld::new(&dav, "first-3ds", &[("main", b"one")]);
+        console.sign_in(PASSWORD);
+        let path = console.paths().nextcloud_token;
+        let whole = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        for ending in left_beside {
+            fs::write(beside(&path, ending), &whole).unwrap();
+        }
+        if left_beside.is_empty() {
+            fs::write(&path, &whole[..whole.len() - 2]).unwrap();
+            fs::write(beside(&path, "old"), &whole).unwrap();
+        }
+
+        console.app = App::new(console.paths(), config("first-3ds"), &mut console.backend);
+        assert_eq!(console.app.is_nextcloud_signed_in(), signed_in);
+        console.open_nextcloud_row();
+        console.press(PadButton::X);
+        assert!(!console.app.is_nextcloud_signed_in());
+        assert_eq!(account_files(&path), Vec::<String>::new());
+    }
+}
+
+/// Fails every request as the console's transport does: the host first, then the reason.
+struct NamesTheHost;
+
+impl Transport for NamesTheHost {
+    fn send(&self, request: &Request) -> save_relay::Result<Response> {
+        let host = request.url["https://".len()..].split('/').next().unwrap();
+        Err(save_relay::Error::Unreachable(format!(
+            "{host}: libcurl error 60: no match"
+        )))
+    }
+}
+
+/// #398: the server's name is the owner's own, so no error text and no debug text holds it. The
+/// reason stays, because the sign-in screen tells a refused certificate from being offline.
+#[test]
+fn an_error_never_names_the_nextcloud_host() {
+    let dir = Scratch::new("host");
+    let store = NextcloudStore::new(dir.0.join("nextcloud.token"));
+    for server in [SERVER, "https://cloud.example.test:8443/folder"] {
+        let account = NextcloudAccount::new(server, USER, Secret::new(PASSWORD)).unwrap();
+        let remote = account.open(Arc::new(NamesTheHost)).unwrap();
+        let mut sink = Vec::new();
+        let errors = [
+            sign_in(&account, Arc::new(NamesTheHost), &store).unwrap_err(),
+            remote.list("saves").unwrap_err(),
+            remote.get("saves/a").unwrap_err(),
+            remote.get_to("saves/a", &mut sink, 10).unwrap_err(),
+            remote
+                .put("saves/a", b"x", &Precondition::Absent)
+                .unwrap_err(),
+        ];
+        for err in errors {
+            assert!(save_relay_3ds::http::is_tls_refusal(&err), "{err:?}");
+            for text in [err.to_string(), format!("{err:?}")] {
+                assert!(!text.contains("example.test"), "{text}");
+                assert!(!text.contains(PASSWORD), "{text}");
+            }
+        }
+        let shown = format!("{account:?}");
+        assert!(
+            !shown.contains("example.test") && !shown.contains(USER),
+            "{shown}"
+        );
+    }
+    assert!(!store.has_any_copy());
+}
+
 #[test]
 fn nextcloud_is_never_signed_in_beside_another_cloud() {
     let dav = FakeDav::new();
@@ -897,7 +1101,7 @@ fn an_unreadable_file_beside_another_cloud_is_deleted_with_x() {
 /// older save on the new service that happens to carry a higher revision number is not taken
 /// for a newer one: the title is a conflict, settled as a first sync is (the service's copy is
 /// taken), and the console's save goes to the new service's history and is named on screen.
-fn switch_to_a_server_with_older_saves(card_from_before: bool) {
+fn switch_to_a_server_with_older_saves(card_from_before: bool) -> Handheld {
     const OTHER: &str = "https://other.example.test";
     NOW.set(T0);
     let old = FakeDav::new();
@@ -961,6 +1165,7 @@ fn switch_to_a_server_with_older_saves(card_from_before: bool) {
         .file_contents()
         .iter()
         .any(|(path, bytes)| path.contains("/history/") && bytes == b"NEWEST"));
+    console
 }
 
 #[test]
@@ -984,11 +1189,34 @@ impl Drop for CardRules {
 }
 
 /// The console's card may refuse a rename over an existing file: the services file from the
-/// first server is still replaced, and the move syncs.
+/// first server is still replaced, and the move syncs. So does the next sync of the same
+/// title, which replaces the last-synced record the move wrote (a file of the core's).
 #[test]
 fn another_nextcloud_server_starts_fresh_on_a_card_that_refuses_a_rename_over_a_file() {
     let _card = CardRules::new();
-    switch_to_a_server_with_older_saves(false);
+    let mut console = switch_to_a_server_with_older_saves(false);
+    let last = console
+        .paths()
+        .store_data
+        .join("last")
+        .join("3ds-00040000e0456700.json");
+    let after_the_move = fs::read_to_string(&last).unwrap();
+
+    NOW.set(T0 + 1_000_300);
+    console.play(b"PLAYED-ON");
+    console.press(PadButton::A);
+    assert_eq!(console.app.notice(), Some("Pushed demo-quest."));
+    assert_eq!(console.status(), TitleStatus::InSync);
+    assert_ne!(fs::read_to_string(&last).unwrap(), after_the_move);
+    let names: Vec<_> = fs::read_dir(last.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(
+        names,
+        [last.file_name().unwrap()],
+        "no temporary file is left"
+    );
 }
 
 #[test]
@@ -1082,6 +1310,9 @@ fn the_password_reaches_no_log_screen_debug_text_or_settings_file() {
     {
         assert!(!text.contains(PASSWORD), "{text}");
         assert!(!text.contains(encoded), "{text}");
+    }
+    for line in LOG_LINES.lock().unwrap().iter() {
+        assert!(!line.contains("example.test"), "{line}");
     }
     assert!(dav.requests().iter().all(|line| !line.contains(PASSWORD)));
 }

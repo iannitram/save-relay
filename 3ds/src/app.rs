@@ -1661,9 +1661,9 @@ impl App {
         }
     }
 
-    /// Whether `cloud`'s file is on the card and cannot be read. Only Nextcloud's is tracked: an
-    /// unreadable Dropbox or Google Drive file is replaced by signing in again, which Nextcloud
-    /// refuses beside another cloud.
+    /// Whether the screen says that `cloud`'s file is on the card and cannot be read. Only
+    /// Nextcloud's is tracked: signing in again would replace it, but is refused beside another
+    /// cloud. `X` deletes such a file for every cloud.
     fn is_file_unreadable(&self, cloud: ConsoleCloud) -> bool {
         cloud == ConsoleCloud::Nextcloud && self.nextcloud_file_unreadable
     }

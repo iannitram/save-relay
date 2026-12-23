@@ -795,6 +795,7 @@ fn nextcloud_sign_in_refuses_a_wrong_host_certificate_and_stores_nothing() {
     let refused = sign_in(&account(wrong_srv.url("")), transport.clone(), &store).unwrap_err();
     assert!(is_tls_refusal(&refused), "{refused:?}");
     assert!(!refused.to_string().contains("synthetic-app-password"));
+    assert!(!refused.to_string().contains("localhost"), "{refused}");
     assert!(store.load().unwrap().is_none());
 
     sign_in(&account(good_srv.url("")), transport, &store).unwrap();
