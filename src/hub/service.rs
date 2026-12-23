@@ -16,7 +16,7 @@
 //! Header layout on the wire:
 //!
 //! - 8-byte per-app route magic (`RouteWire`);
-//! - 1-byte operation (`Pair = 1`, `Files = 3`, `Report = 4`);
+//! - 1-byte operation (`Pair = 1`, `Files = 3`, `Report = 4`, `PairV3 = 5`);
 //! - 1-byte target platform (`Linux = 0`, `Windows = 1`, `Macos = 2`, `Ios = 3`, `Android = 4`);
 //! - 1-byte UTF-8 device name length (`1..=128`);
 //! - the UTF-8 device name (no control characters).
@@ -24,7 +24,8 @@
 //! Before reading the header, the server sets the socket's read and write timeouts to the request
 //! timeout (default [`REQUEST_TIMEOUT`], 10 seconds). The whole header has that long, as do the
 //! channel handshake and the pairing offer after it, so a silent or slow peer is dropped promptly.
-//! [`Operation::Pair`] is dispatched whether or not the device is paired; [`Operation::Files`]
+//! [`Operation::Pair`] and [`Operation::PairV3`] are dispatched whether or not the device is
+//! paired; [`Operation::Files`]
 //! and [`Operation::Report`] check that the claimed name is in `peers.json` with its key in the
 //! credential store and only then call their handler. The claimed name proves nothing: the long
 //! [`IO_TIMEOUT`](super::stream::IO_TIMEOUT) starts once the handshake has checked the device's
@@ -38,11 +39,11 @@ use super::files::refusal_reason;
 use super::fleet::{save_record, DeviceRecord, MAX_LINE_BYTES};
 use super::host::{RequestHook, RequestRecord};
 use super::net::is_home_network;
-use super::pair::{DeviceAttempt, PairWire};
+use super::pair::{BeginError, DeviceAttempt, PairWire, PAIR_VERSION_3};
 use super::peers::{find_peer, remember_hub, HubPeers, Peer};
 use super::session::{Clock, PairingSession, SystemClock};
 use super::stream::{Deadline, Stream, TcpHubStream};
-use crate::error::{Error, Result};
+use crate::error::{Error, PairFailure, Result};
 use crate::gamefiles::HostOs;
 use sha2_hub::{Digest, Sha256};
 use std::io::{self, Read, Write};
@@ -103,7 +104,8 @@ impl RouteWire {
 /// The operation requested in a hub routing header.
 ///
 /// Wire byte values match the original protocol (`Pair = 1`, `Files = 3`, `Report = 4`; `2` is
-/// its bundle operation, not used here); any other value is refused as an unknown operation.
+/// its bundle operation, not used here), and `PairV3 = 5` is save-relay's own; any other value
+/// is refused as an unknown operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Operation {
@@ -113,19 +115,22 @@ pub enum Operation {
     Files = 3,
     /// Tell the hub about this device (wire byte `4`, #530).
     Report = 4,
+    /// Pair with the hub answering first (wire byte `5`, #542).
+    PairV3 = 5,
 }
 
 impl Operation {
     /// Short stable name for logs and reports (`"pair"`, `"files"` or `"report"`).
     pub fn name(self) -> &'static str {
         match self {
-            Operation::Pair => "pair",
+            Operation::Pair | Operation::PairV3 => "pair",
             Operation::Files => "files",
             Operation::Report => "report",
         }
     }
 
-    /// The operation byte sent on the wire (`1` for `Pair`, `3` for `Files`, `4` for `Report`).
+    /// The operation byte sent on the wire (`1` for `Pair`, `3` for `Files`, `4` for `Report`,
+    /// `5` for `PairV3`).
     pub fn wire_byte(self) -> u8 {
         self as u8
     }
@@ -140,6 +145,14 @@ pub trait RequestHandler {
     ///
     /// Called whether or not `device` is already in `peers.json`, so an unpaired device can pair.
     fn pair(&mut self, stream: &mut dyn Stream, device: &str, target: HostOs) -> Result<()>;
+
+    /// Handle an [`Operation::PairV3`] request (#542), under the same conditions as
+    /// [`pair`](RequestHandler::pair). The default has no version 3, and the device then
+    /// connects again for version 2.
+    fn pair_v3(&mut self, stream: &mut dyn Stream, device: &str, target: HostOs) -> Result<()> {
+        let _ = (stream, device, target);
+        Err(hub_error("unsupported hub request"))
+    }
 
     /// Handle an [`Operation::Files`] request from paired `peer` for `target`.
     ///
@@ -255,8 +268,8 @@ pub fn write_route(
 
 /// Read and validate a routing header under `wire` from `stream`.
 ///
-/// Refuses a mismatched magic, any operation other than `Pair` (`1`), `Files` (`3`) or `Report`
-/// (`4`), an unknown
+/// Refuses a mismatched magic, any operation other than `Pair` (`1`), `Files` (`3`), `Report`
+/// (`4`) or `PairV3` (`5`), an unknown
 /// target byte, or an invalid device name (empty, longer than 128 bytes, invalid UTF-8, or
 /// containing control characters) with a plain `Error::Hub`.
 pub fn read_route(
@@ -275,6 +288,7 @@ pub fn read_route(
         1 => Operation::Pair,
         3 => Operation::Files,
         4 => Operation::Report,
+        5 => Operation::PairV3,
         _ => return Err(hub_error("unsupported hub request")),
     };
     let target = byte_to_target(prefix[9])?;
@@ -314,6 +328,7 @@ pub fn serve_request(
 ///
 /// - [`Operation::Pair`]: dispatched to [`RequestHandler::pair`] whether or not the device is
 ///   paired, keeping `request_timeout` on the stream until the handler adjusts it.
+/// - [`Operation::PairV3`]: the same, to [`RequestHandler::pair_v3`].
 /// - [`Operation::Files`] and [`Operation::Report`]: looks the exact claimed device name up in
 ///   `peers` (its name and its key); an unpaired name is refused with `Error::Hub` without
 ///   calling the handler. For a paired device, calls [`RequestHandler::files`] or
@@ -337,6 +352,9 @@ pub fn serve_request_reported(
         match op {
             Operation::Pair => {
                 handler.pair(stream, &device, target)?;
+            }
+            Operation::PairV3 => {
+                handler.pair_v3(stream, &device, target)?;
             }
             Operation::Files | Operation::Report => {
                 let Some(peer) = find_peer(peers.hub_dir, peers.store, peers.app, &device)? else {
@@ -395,6 +413,10 @@ impl Write for CountingStream<'_> {
 }
 
 impl Stream for CountingStream<'_> {
+    fn can_time_out(&self) -> bool {
+        self.inner.can_time_out()
+    }
+
     fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
         self.inner.set_read_timeout(timeout)
     }
@@ -636,7 +658,8 @@ pub fn pair_context(wire: &PairWire, device: &str, target: HostOs) -> Vec<u8> {
 }
 
 /// Run the hub's side of an already-routed [`Operation::Pair`] request from `device` for `target`,
-/// binding the pairing transcript to [`pair_context`].
+/// binding the pairing transcript to [`pair_context`]. It speaks the version of `wire`: for an
+/// [`Operation::PairV3`] request pass [`PairWire::v3`].
 ///
 /// When `pairing` is `None`, answers with the closed-window status and returns
 /// `Error::Pairing(PairFailure::Closed)` without recording anything.
@@ -677,9 +700,13 @@ impl<S: Stream, C: Clock> std::fmt::Debug for DevicePairing<S, C> {
 }
 
 impl DevicePairing<TcpHubStream, SystemClock> {
-    /// Connect to `addr` on the home network, write the [`Operation::Pair`] routing header for
-    /// `(device, target)` under `route_wire`, and run the pairing key exchange under `pair_wire`
-    /// bound to [`pair_context`].
+    /// Connect to `addr` on the home network, write the routing header for `(device, target)`
+    /// under `route_wire`, and run the pairing key exchange under `pair_wire` bound to
+    /// [`pair_context`].
+    ///
+    /// When `pair_wire` offers version 3, it asks for [`Operation::PairV3`] first. A connection
+    /// that ends before the hub sends any byte (a hub without version 3) is followed by one
+    /// more, for [`Operation::Pair`] and version 2. Nothing else falls back.
     pub fn connect(
         addr: SocketAddr,
         route_wire: &RouteWire,
@@ -687,6 +714,21 @@ impl DevicePairing<TcpHubStream, SystemClock> {
         device: &str,
         target: HostOs,
     ) -> Result<Self> {
+        if let Some(v3) = pair_wire.v3() {
+            let mut stream = connect(addr, route_wire, Operation::PairV3, device, target)?;
+            let context = pair_context(&v3, device, target);
+            match DeviceAttempt::try_begin(&mut stream, &v3, &context, SystemClock) {
+                Ok(attempt) => {
+                    return Ok(DevicePairing {
+                        stream,
+                        attempt,
+                        addr: Some(addr),
+                    });
+                }
+                Err(BeginError::NoHubByte) => {}
+                Err(BeginError::Failed(error)) => return Err(route_error(error)),
+            }
+        }
         let mut stream = connect(addr, route_wire, Operation::Pair, device, target)?;
         let context = pair_context(pair_wire, device, target);
         let attempt = DeviceAttempt::begin_with(&mut stream, pair_wire, &context, SystemClock)
@@ -702,6 +744,7 @@ impl DevicePairing<TcpHubStream, SystemClock> {
 impl<S: Stream> DevicePairing<S, SystemClock> {
     /// Write the [`Operation::Pair`] routing header for `(device, target)` under `route_wire` to
     /// `stream` and run the pairing key exchange under `pair_wire` bound to [`pair_context`].
+    /// One stream cannot be connected again, so this is always version 2.
     pub fn begin_in(
         mut stream: S,
         route_wire: &RouteWire,
@@ -733,7 +776,19 @@ impl<S: Stream, C: Clock> DevicePairing<S, C> {
     /// nothing to `peers.json`, the credential store, or `hub.json`, and returns an error. When
     /// both sides accept, records `hub_name` and its pairing key in `peers` and, if connected over
     /// TCP via [`DevicePairing::connect`], remembers `(hub_name, addr)` in `hub.json`.
-    pub fn finish(mut self, accepted: bool, hub_name: &str, peers: &HubPeers<'_>) -> Result<()> {
+    pub fn finish(self, accepted: bool, hub_name: &str, peers: &HubPeers<'_>) -> Result<()> {
+        self.finish_with_cancel(accepted, hub_name, peers, &|| false)
+    }
+
+    /// [`finish`](DevicePairing::finish) that `cancel` (Back) can end while it waits for the
+    /// hub. In version 3 a Back after the owner accepted records nothing on either side.
+    pub fn finish_with_cancel(
+        mut self,
+        accepted: bool,
+        hub_name: &str,
+        peers: &HubPeers<'_>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<()> {
         if accepted && !peer_record_name_ok(hub_name) {
             let _ = self
                 .attempt
@@ -743,14 +798,19 @@ impl<S: Stream, C: Clock> DevicePairing<S, C> {
             }
             return Err(hub_error("invalid hub name"));
         }
+        let version = self.attempt.version();
         let outcome = self
             .attempt
-            .finish(&mut self.stream, accepted, hub_name, peers, &|| false);
-        if !accepted && self.addr.is_some() {
+            .finish(&mut self.stream, accepted, hub_name, peers, cancel);
+        let left = !accepted || matches!(outcome, Err(Error::Pairing(PairFailure::Cancelled)));
+        if left && self.addr.is_some() {
             await_hub_refusal_ack(&mut self.stream);
         }
         let _peer = outcome.map_err(route_error)?;
         if let Some(addr) = self.addr {
+            if version == PAIR_VERSION_3 {
+                await_hub_close(&mut self.stream);
+            }
             remember_hub(peers.hub_dir, hub_name, &addr.to_string()).map_err(route_error)?;
         }
         Ok(())
@@ -761,7 +821,8 @@ impl<S: Stream, C: Clock> DevicePairing<S, C> {
 /// the hub's `PairingSession` slot is already released when `DevicePairing::finish` returns.
 fn await_hub_refusal_ack<S: Stream>(stream: &mut S) {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-    let mut sink = [0u8; 33];
+    // The refusal, and before it a version 3 hub-accept the device did not wait for.
+    let mut sink = [0u8; 66];
     let mut read_total = 0usize;
     while read_total < sink.len() {
         match stream.read(&mut sink[read_total..]) {
@@ -772,6 +833,20 @@ fn await_hub_refusal_ack<S: Stream>(stream: &mut S) {
         }
     }
 }
+
+/// In version 3 the hub records on reading the device's last message and only then closes the
+/// connection: wait for that, so a pull right after pairing finds the record. No new byte on the
+/// wire, and nothing changes on this device whatever happens here.
+fn await_hub_close<S: Stream>(stream: &mut S) {
+    let _ = stream.set_read_timeout(Some(HUB_CLOSE_WAIT));
+    let mut sink = [0u8; 1];
+    while matches!(stream.read(&mut sink), Err(error) if error.kind() == io::ErrorKind::Interrupted)
+    {
+    }
+}
+
+/// How long [`await_hub_close`] waits for a hub that keeps the connection open.
+const HUB_CLOSE_WAIT: Duration = Duration::from_secs(10);
 
 /// Connect to a hub at `addr`, run [`DevicePairing`], ask `confirm` with the six digits, and
 /// complete the exchange (#520).
@@ -878,6 +953,7 @@ mod tests {
             (Operation::Pair, 1u8, "pair"),
             (Operation::Files, 3, "files"),
             (Operation::Report, 4, "report"),
+            (Operation::PairV3, 5, "pair"),
         ];
         for (op, op_byte, op_name) in ops {
             assert_eq!(op.wire_byte(), op_byte);

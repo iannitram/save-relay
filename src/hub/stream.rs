@@ -33,6 +33,13 @@ pub trait Stream: Read + Write {
         Ok(())
     }
 
+    /// Whether [`set_read_timeout`](Stream::set_read_timeout) really limits a read. A protocol
+    /// that watches the other side while it waits for something else reads only when this is
+    /// true (pairing version 3, #542); a stream that wraps another one forwards it.
+    fn can_time_out(&self) -> bool {
+        false
+    }
+
     /// The current read timeout on this stream, when the stream reports it.
     fn read_timeout(&self) -> io::Result<Option<Duration>> {
         Ok(None)
@@ -165,6 +172,10 @@ impl Write for TcpHubStream {
 }
 
 impl Stream for TcpHubStream {
+    fn can_time_out(&self) -> bool {
+        true
+    }
+
     fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
         self.stream.set_read_timeout(timeout)
     }
@@ -256,6 +267,10 @@ impl Write for MemoryHubStream {
 }
 
 impl Stream for MemoryHubStream {
+    fn can_time_out(&self) -> bool {
+        true
+    }
+
     fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
         self.read_timeout = timeout;
         Ok(())

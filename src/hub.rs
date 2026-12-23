@@ -81,7 +81,7 @@ pub use host::{
 pub use net::{is_home_network, local_home_address, local_tailnet_address, pick_listen_addresses};
 pub use pair::{
     pair_device_in, pair_failure, pair_hub_in, DeviceAttempt, PairWire, PAIR_VERSION,
-    SAVE_RELAY_MAGIC,
+    PAIR_VERSION_3, SAVE_RELAY_MAGIC,
 };
 pub use peers::{
     find_paired, find_paired_with, find_peer, forget_peer, pairing_key, peers_path, read_hub,

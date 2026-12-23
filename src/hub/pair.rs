@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Adapted from iannitram/ACNH-Universal at 5d403cb8: crates/core/src/hub/pair.rs (the exchange,
-// ACNH #822; it replaced totk-universal's SPAKE2 pairing). See NOTICE. Changes here: the magic
+// ACNH #822; it replaced totk-universal's SPAKE2 pairing). See NOTICE. Version 3 (#542) is
+// save-relay's own order of the last two messages. Other changes here: the magic
 // and every label come from a per-app `PairWire` (an app passes its own, so ACNH-Universal keeps
 // its values and its devices still pair); a failure is a typed `Error::Pairing(PairFailure)`; peers go to the app's hub
 // folder and keys to the host's credential store (`hub::peers`); random bytes come from
@@ -12,7 +13,7 @@
 //! own app's values in the code; here each app passes its own, so an app that already shipped
 //! pairing keeps pairing with its devices, and a new one takes `PairWire::for_app`.
 //!
-//! The exchange, version 2, on one connection (the hub answers first):
+//! The exchange, on one connection (the hub answers first):
 //!
 //! 1. hub -> device: the magic and version, a status byte, and when the status is open the
 //!    commitment `SHA-256(label/commit || hub_key || hub_nonce)`.
@@ -20,6 +21,12 @@
 //! 3. hub -> device: `hub_key`, `hub_nonce` (the opening; the device checks the commitment).
 //! 4. Both derive the six digits from a hash of the whole transcript, and the session keys from
 //!    the X25519 secret and the transcript (HKDF-SHA256).
+//!
+//! Then two more messages, each a MAC under the session key or an all-zero refusal. Their order
+//! is what the two versions differ in; a wire speaks one version (`PairWire`, `PairWire::v3`).
+//!
+//! # Version 2: the device answers first
+//!
 //! 5. device -> hub: Accept (a MAC under the session key) or Reject.
 //! 6. hub -> device: after its own owner's Accept and the device's, a MAC'd answer; otherwise a
 //!    refusal. The hub records the device only then, and the device records the hub only after
@@ -36,8 +43,24 @@
 //! device's Back or the device's own expiry comes after its Accept, the hub may record a
 //! device that did not record the hub. That record is harmless: the device holds no key
 //! for the hub, so it cannot open a channel without pairing again, and `remove_peer`
-//! removes it today; `hub forget` is planned in #516. Sending the device's Accept
-//! last would close this, at the cost of a wire change; it is not this version.
+//! (`hub forget`, #516) removes it.
+//!
+//! # Version 3: the hub answers first (#542)
+//!
+//! 5. hub -> device: after its own owner's Accept, the MAC'd hub-accept; it records nothing yet.
+//!    Until then it watches the device too (on a stream that can time out), so a refusal or a
+//!    closed connection ends the attempt at once, and anything else sent early is refused.
+//! 6. device -> hub: after checking that answer, and only if the person still accepts, the
+//!    MAC'd device-accept. The device records once that is sent, the hub once it verifies it.
+//!
+//! So a Back after the owner accepted records nothing on either side. Two limits are left, both
+//! harmless and cleared by pairing again: if the connection dies while the last message is in
+//! flight, only the device holds a record; if the device cannot store its record after sending
+//! it, only the hub does.
+//!
+//! A version 3 device that reaches a hub without version 3 connects again and runs version 2
+//! (`DevicePairing::connect`). A man in the middle can force that too; it brings back only the
+//! version 2 limit, and both versions compare the six digits.
 //!
 //! The hub commits to its key before it sees the device's, so a man in the middle cannot try
 //! keys until the two screens' digits agree: one guess in a million per attempt, and every
@@ -55,8 +78,16 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
 
-/// The exchange this build speaks. A peer on another one gets `PairFailure::Update`.
+/// The version of the exchange a `PairWire` speaks unless it is the one `PairWire::v3` gives. A
+/// peer on another one gets `PairFailure::Update`.
 pub const PAIR_VERSION: u8 = 2;
+
+/// The version of the exchange where the hub answers first (#542).
+pub const PAIR_VERSION_3: u8 = 3;
+
+/// How long past its deadline a version 3 hub still waits for the device's last message, which
+/// the device may send right at its own deadline.
+const LAST_MESSAGE_GRACE: Duration = Duration::from_secs(5);
 
 /// What makes one app's pairing its own: the 7-byte magic that opens each side's first message,
 /// and the label every hash, key and MAC of the exchange is bound to (it is also the default
@@ -68,24 +99,47 @@ pub const PAIR_VERSION: u8 = 2;
 pub struct PairWire {
     magic: [u8; 7],
     label: String,
+    version: u8,
+    /// The label of the version 3 exchange offered beside this one.
+    v3_label: Option<String>,
 }
 
 /// The magic of `PairWire::for_app`.
 pub const SAVE_RELAY_MAGIC: [u8; 7] = *b"SRLYPAR";
 
 impl PairWire {
-    /// An app's own magic and label.
+    /// An app's own magic and label, speaking version 2 only.
     pub fn new(magic: [u8; 7], label: impl Into<String>) -> PairWire {
         PairWire {
             magic,
             label: label.into(),
+            version: PAIR_VERSION,
+            v3_label: None,
         }
     }
 
+    /// Offer version 3 beside this version 2 wire, under its own `label`.
+    pub fn with_v3(mut self, label: impl Into<String>) -> PairWire {
+        self.v3_label = Some(label.into());
+        self
+    }
+
+    /// The version 3 wire offered beside this one, if any: the same magic under the other label.
+    pub fn v3(&self) -> Option<PairWire> {
+        self.v3_label.as_ref().map(|label| PairWire {
+            magic: self.magic,
+            label: label.clone(),
+            version: PAIR_VERSION_3,
+            v3_label: None,
+        })
+    }
+
     /// save-relay's values for the app `app_id`: `SAVE_RELAY_MAGIC` and the label
-    /// `save-relay/<app-id>/hub/pair/v2`, so two apps never derive the same digits or keys.
+    /// `save-relay/<app-id>/hub/pair/v2`, with version 3 offered under
+    /// `save-relay/<app-id>/hub/pair/v3`, so two apps never derive the same digits or keys.
     pub fn for_app(app_id: &str) -> PairWire {
         PairWire::new(SAVE_RELAY_MAGIC, format!("save-relay/{app_id}/hub/pair/v2"))
+            .with_v3(format!("save-relay/{app_id}/hub/pair/v3"))
     }
 
     /// The magic that opens each side's first message.
@@ -263,10 +317,54 @@ impl Derived {
     }
 }
 
-fn read_version(t: &mut dyn Stream, wire: &PairWire) -> Result<()> {
+/// Why the hub's first message was not taken.
+#[derive(Debug)]
+pub(crate) enum BeginError {
+    /// The connection ended before any byte of the hub's: what a hub that does not know the
+    /// request does.
+    NoHubByte,
+    /// Anything else.
+    Failed(Error),
+}
+
+impl From<Error> for BeginError {
+    fn from(error: Error) -> BeginError {
+        BeginError::Failed(error)
+    }
+}
+
+impl From<io::Error> for BeginError {
+    fn from(error: io::Error) -> BeginError {
+        BeginError::Failed(error.into())
+    }
+}
+
+fn read_version(t: &mut dyn Stream, wire: &PairWire) -> std::result::Result<(), BeginError> {
     let mut version = [0; 8];
-    t.read_exact(&mut version).map_err(|_| closed_early())?;
-    check_version(&version, wire)
+    let mut filled = 0;
+    while filled < version.len() {
+        match t.read(&mut version[filled..]) {
+            Ok(0) if filled == 0 => return Err(BeginError::NoHubByte),
+            Ok(0) => return Err(closed_early().into()),
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error)
+                if filled == 0
+                    && matches!(
+                        error.kind(),
+                        io::ErrorKind::UnexpectedEof
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::BrokenPipe
+                    ) =>
+            {
+                return Err(BeginError::NoHubByte);
+            }
+            Err(_) => return Err(closed_early().into()),
+        }
+    }
+    check_version(&version, wire)?;
+    Ok(())
 }
 
 fn closed_early() -> Error {
@@ -274,7 +372,7 @@ fn closed_early() -> Error {
 }
 
 fn check_version(version: &[u8; 8], wire: &PairWire) -> Result<()> {
-    if version[..7] != wire.magic || version[7] != PAIR_VERSION {
+    if version[..7] != wire.magic || version[7] != wire.version {
         return Err(fail(PairFailure::Update));
     }
     Ok(())
@@ -282,7 +380,7 @@ fn check_version(version: &[u8; 8], wire: &PairWire) -> Result<()> {
 
 fn write_version(t: &mut dyn Stream, wire: &PairWire) -> Result<()> {
     t.write_all(&wire.magic)?;
-    t.write_all(&[PAIR_VERSION])?;
+    t.write_all(&[wire.version])?;
     Ok(())
 }
 
@@ -360,14 +458,27 @@ impl<C: Clock> DeviceAttempt<C> {
         context: &[u8],
         clock: C,
     ) -> Result<DeviceAttempt<C>> {
+        DeviceAttempt::try_begin(t, wire, context, clock).map_err(|error| match error {
+            BeginError::NoHubByte => closed_early(),
+            BeginError::Failed(error) => error,
+        })
+    }
+
+    /// `begin_with`, telling a connection that ended before the hub said anything apart.
+    pub(crate) fn try_begin(
+        t: &mut dyn Stream,
+        wire: &PairWire,
+        context: &[u8],
+        clock: C,
+    ) -> std::result::Result<DeviceAttempt<C>, BeginError> {
         read_version(t, wire)?;
         let mut status = [0; 1];
         t.read_exact(&mut status)?;
         match status[0] {
             OPEN => {}
-            BUSY_STATUS => return Err(fail(PairFailure::Busy)),
-            CLOSED_STATUS => return Err(fail(PairFailure::Closed)),
-            _ => return Err(fail(PairFailure::Update)),
+            BUSY_STATUS => return Err(fail(PairFailure::Busy).into()),
+            CLOSED_STATUS => return Err(fail(PairFailure::Closed).into()),
+            _ => return Err(fail(PairFailure::Update).into()),
         }
         let mut commit = [0; 32];
         t.read_exact(&mut commit)?;
@@ -403,7 +514,7 @@ impl<C: Clock> DeviceAttempt<C> {
             Err(error) => {
                 // Tell the hub at once, so it stops showing digits nobody will confirm.
                 refuse(t);
-                return Err(error);
+                return Err(error.into());
             }
         };
         let shown = clock.now();
@@ -414,15 +525,21 @@ impl<C: Clock> DeviceAttempt<C> {
         })
     }
 
+    /// The version of the exchange this attempt runs.
+    pub(crate) fn version(&self) -> u8 {
+        self.derived.wire.version
+    }
+
     /// The six digits to show ("Check that the hub shows ...").
     pub fn digits(&self) -> &str {
         &self.derived.digits
     }
 
-    /// Send the person's answer and, on Accept, wait for the hub's. The hub is recorded as
-    /// `hub_name` in `peers` only after its MAC'd answer checks out. `cancel` ends the wait
-    /// (Back) with nothing recorded; before the Accept it sends the refusal, after it nothing
-    /// (the hub reads nothing more, so it may still record this device; see the module doc).
+    /// Finish with the person's answer, in the order of the wire's version (see the module doc).
+    /// The hub is recorded as `hub_name` in `peers` only after its MAC'd answer checks out.
+    /// `cancel` ends the wait (Back) with nothing recorded. In version 2 it sends the refusal
+    /// before the Accept and nothing after it (the hub reads nothing more, so it may still
+    /// record this device); in version 3 it sends the refusal, and neither side records.
     pub fn finish(
         self,
         t: &mut dyn Stream,
@@ -439,6 +556,9 @@ impl<C: Clock> DeviceAttempt<C> {
         if self.clock.now() >= deadline {
             refuse(t);
             return Err(fail(PairFailure::TimedOut));
+        }
+        if self.derived.wire.version == PAIR_VERSION_3 {
+            return self.finish_v3(t, hub_name, peers, cancel);
         }
         // The hub may have refused already and closed; its answer still says so.
         let _ = t
@@ -458,6 +578,49 @@ impl<C: Clock> DeviceAttempt<C> {
         if !complete || !self.derived.accepted(b"hub-accept", &answer) {
             return Err(fail(PairFailure::Mismatch));
         }
+        remember(peers, hub_name, &self.derived.peer_key)
+    }
+
+    /// Version 3 after the person's Accept: check the hub's answer, send ours, then record.
+    fn finish_v3(
+        self,
+        t: &mut dyn Stream,
+        hub_name: &str,
+        peers: &HubPeers<'_>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Peer> {
+        let deadline = self.shown + PAIR_WAIT;
+        let clock = &self.clock;
+        let mut left = || {
+            if cancel() {
+                Some(fail(PairFailure::Cancelled))
+            } else if clock.now() >= deadline {
+                Some(fail(PairFailure::TimedOut))
+            } else {
+                None
+            }
+        };
+        let mut answer = [0; ANSWER_LEN];
+        let complete = match read_waiting(t, &mut answer, &mut left) {
+            Ok(complete) => complete,
+            Err(error) => {
+                refuse(t);
+                return Err(error);
+            }
+        };
+        if !complete || !self.derived.accepted(b"hub-accept", &answer) {
+            refuse(t);
+            return Err(fail(PairFailure::Mismatch));
+        }
+        // Once more: a blocking read, or a Back that came with the answer.
+        if let Some(error) = left() {
+            refuse(t);
+            return Err(error);
+        }
+        // Recorded only if it went out. Recording first and removing on failure could delete an
+        // older record of the same hub that still works.
+        t.write_all(&self.derived.accept(b"device-accept"))
+            .and_then(|()| t.flush())?;
         remember(peers, hub_name, &self.derived.peer_key)
     }
 }
@@ -589,6 +752,9 @@ fn hub_exchange<'a, C: Clock + 'a>(
             .map(|session| session.state(id))
             .unwrap_or((Some(false), Instant::now()))
     };
+    if wire.version == PAIR_VERSION_3 {
+        return hub_answers_first(t, &derived, &state, deadline, device, peers);
+    }
     // Wait for the device's answer and the owner's, in either order.
     let mut answer = [0; ANSWER_LEN];
     let read = read_waiting(t, &mut answer, &mut || {
@@ -632,6 +798,74 @@ fn hub_exchange<'a, C: Clock + 'a>(
         .map_err(|e| (false, e.into()))?;
     t.flush().map_err(|e| (false, e.into()))?;
     Ok(peer)
+}
+
+/// Version 3 after the digits show: wait for the owner while watching the device, send the
+/// hub-accept, and record only when the device's Accept comes back and verifies. Errors are
+/// `hub_exchange`'s.
+fn hub_answers_first(
+    t: &mut dyn Stream,
+    derived: &Derived,
+    state: &dyn Fn() -> (Option<bool>, Instant),
+    deadline: Instant,
+    device: &str,
+    peers: &HubPeers<'_>,
+) -> std::result::Result<Peer, (bool, Error)> {
+    let watch = t.can_time_out();
+    if watch {
+        t.set_read_timeout(Some(POLL))
+            .map_err(|e| (false, e.into()))?;
+    }
+    // The device has nothing to say before the hub-accept but a refusal.
+    let mut early = [0; ANSWER_LEN];
+    let mut filled = 0;
+    loop {
+        if watch {
+            match t.read(&mut early[filled..]) {
+                Ok(0) => return Err((false, fail(PairFailure::Mismatch))),
+                Ok(read) => filled += read,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(error) => return Err((false, error.into())),
+            }
+            if filled == ANSWER_LEN {
+                return Err((true, fail(PairFailure::Mismatch)));
+            }
+        }
+        let (decided, now) = state();
+        if now >= deadline {
+            return Err((true, fail(PairFailure::TimedOut)));
+        }
+        match decided {
+            // Part of a message is already here: it was sent too early.
+            Some(true) if filled == 0 => break,
+            Some(_) => return Err((true, fail(PairFailure::Mismatch))),
+            None if !watch => std::thread::sleep(POLL),
+            None => {}
+        }
+    }
+    t.write_all(&derived.accept(b"hub-accept"))
+        .and_then(|()| t.flush())
+        .map_err(|e| (false, e.into()))?;
+    let last = deadline + LAST_MESSAGE_GRACE;
+    let mut answer = [0; ANSWER_LEN];
+    let read = read_waiting(t, &mut answer, &mut || {
+        (state().1 >= last).then(|| fail(PairFailure::TimedOut))
+    });
+    match read {
+        Ok(true) if derived.accepted(b"device-accept", &answer) => {
+            remember(peers, device, &derived.peer_key).map_err(|error| (false, error))
+        }
+        Ok(true) => Err((true, fail(PairFailure::Mismatch))),
+        Ok(false) => Err((false, fail(PairFailure::Mismatch))),
+        Err(Error::Pairing(failure)) => Err((true, fail(failure))),
+        Err(error) => Err((false, error)),
+    }
 }
 
 #[cfg(test)]
@@ -752,6 +986,90 @@ mod tests {
             commitment(&wire(), &hub_key, &nonce),
             commitment(&app, &hub_key, &nonce)
         );
+    }
+
+    #[test]
+    fn a_version_2_answer_is_refused_in_version_3() {
+        let app = PairWire::for_app("example-game");
+        let v3 = app.v3().unwrap();
+        let shared = MontgomeryPoint(MontgomeryPoint::mul_base_clamped([9; 32]).to_bytes())
+            .mul_clamped([7; 32]);
+        let with = |wire: &PairWire| {
+            derive_pairing(
+                wire,
+                wire.context(),
+                &[0; 32],
+                (&[1; 32], &[2; 32]),
+                (&[3; 32], &[4; 32]),
+                &shared,
+            )
+            .unwrap()
+        };
+        let (old, new) = (with(&app), with(&v3));
+        assert_ne!(old.peer_key, new.peer_key);
+        for label in [&b"hub-accept"[..], b"device-accept"] {
+            assert!(new.accepted(label, &new.accept(label)));
+            assert!(!new.accepted(label, &old.accept(label)));
+        }
+    }
+
+    /// One read's outcome, then end of file.
+    struct FirstRead(Vec<io::Result<Vec<u8>>>);
+
+    impl io::Read for FirstRead {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.0.is_empty() {
+                return Ok(0);
+            }
+            let bytes = self.0.remove(0)?;
+            buf[..bytes.len()].copy_from_slice(&bytes);
+            Ok(bytes.len())
+        }
+    }
+
+    impl io::Write for FirstRead {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Stream for FirstRead {}
+
+    #[test]
+    fn only_a_connection_that_ends_before_any_hub_byte_allows_the_fallback() {
+        use io::ErrorKind as Kind;
+        let read = |script| read_version(&mut FirstRead(script), &wire());
+        assert!(matches!(read(vec![]), Err(BeginError::NoHubByte)));
+        for kind in [
+            Kind::UnexpectedEof,
+            Kind::ConnectionReset,
+            Kind::ConnectionAborted,
+            Kind::BrokenPipe,
+        ] {
+            assert!(
+                matches!(read(vec![Err(kind.into())]), Err(BeginError::NoHubByte)),
+                "{kind:?}"
+            );
+            assert!(
+                matches!(
+                    read(vec![Ok(b"T".to_vec()), Err(kind.into())]),
+                    Err(BeginError::Failed(_))
+                ),
+                "{kind:?} after a byte"
+            );
+        }
+        for script in [
+            vec![Err(Kind::TimedOut.into())],
+            vec![Err(Kind::WouldBlock.into())],
+            vec![Ok(b"T".to_vec())],
+            vec![Ok(b"TESTPAR\x03".to_vec())],
+        ] {
+            assert!(matches!(read(script), Err(BeginError::Failed(_))));
+        }
     }
 
     #[test]

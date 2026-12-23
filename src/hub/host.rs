@@ -408,6 +408,11 @@ impl Write for StoppableStream<'_> {
 }
 
 impl Stream for StoppableStream<'_> {
+    /// The wrapped stream's answer: reads here are sliced under its logical timeout.
+    fn can_time_out(&self) -> bool {
+        self.inner.can_time_out()
+    }
+
     /// Record the caller's logical read timeout while keeping the kernel read slice bounded by `STOP_POLL`.
     fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
         self.logical_read_timeout = timeout;
@@ -481,9 +486,15 @@ struct HostRequestHandler<'a> {
     files: Option<&'a FilesHandler>,
 }
 
-impl RequestHandler for HostRequestHandler<'_> {
-    /// Re-open an expired pairing window when pairing is enabled and run the SPAKE2 pairing handshake.
-    fn pair(&mut self, stream: &mut dyn Stream, device: &str, target: HostOs) -> Result<()> {
+impl HostRequestHandler<'_> {
+    /// [`RequestHandler::pair`] and [`RequestHandler::pair_v3`] under `wire`.
+    fn pair_under(
+        &self,
+        wire: &PairWire,
+        stream: &mut dyn Stream,
+        device: &str,
+        target: HostOs,
+    ) -> Result<()> {
         if !self.shared.stop.load(Ordering::Acquire) {
             if let Some(pairing) = self.pairing {
                 let mut session = pairing.lock().unwrap_or_else(|e| e.into_inner());
@@ -492,15 +503,25 @@ impl RequestHandler for HostRequestHandler<'_> {
                 }
             }
         }
-        let _peer = serve_pair(
-            stream,
-            self.pair_wire,
-            self.pairing,
-            device,
-            target,
-            self.peers,
-        )?;
+        let _peer = serve_pair(stream, wire, self.pairing, device, target, self.peers)?;
         Ok(())
+    }
+}
+
+impl RequestHandler for HostRequestHandler<'_> {
+    /// Re-open an expired pairing window when pairing is enabled and run the numeric-comparison
+    /// pairing exchange, version 2.
+    fn pair(&mut self, stream: &mut dyn Stream, device: &str, target: HostOs) -> Result<()> {
+        self.pair_under(self.pair_wire, stream, device, target)
+    }
+
+    /// The same under the wire's version 3 (#542). A wire that has none takes no such request,
+    /// and the device falls back to version 2.
+    fn pair_v3(&mut self, stream: &mut dyn Stream, device: &str, target: HostOs) -> Result<()> {
+        let Some(wire) = self.pair_wire.v3() else {
+            return Err(Error::Hub("unsupported hub request".into()));
+        };
+        self.pair_under(&wire, stream, device, target)
     }
 
     /// Verify that file serving is enabled for `target` and delegate the stream to `FilesHandler`.

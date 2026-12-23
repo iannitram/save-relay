@@ -312,7 +312,7 @@ fn unknown_operation_and_bad_magic_are_refused_without_calling_any_handler() {
     let w = wire();
 
     // Unknown operations, explicitly including 2 (Bundle).
-    for op_byte in [0u8, 2, 5, 255] {
+    for op_byte in [0u8, 2, 6, 255] {
         let (mut server, mut client) = MemoryHubStream::pair();
         let mut raw = Vec::new();
         raw.extend_from_slice(w.magic());
@@ -949,6 +949,18 @@ mod pair_client {
             Ok(())
         }
 
+        fn pair_v3(&mut self, stream: &mut dyn Stream, device: &str, target: HostOs) -> Result<()> {
+            serve_pair(
+                stream,
+                &self.pair_wire.v3().unwrap(),
+                self.session,
+                device,
+                target,
+                &self.peers,
+            )?;
+            Ok(())
+        }
+
         fn files(
             &mut self,
             _stream: &mut dyn Stream,
@@ -1464,7 +1476,7 @@ mod pair_client {
                         TcpHubStream::from_stream(client_raw.try_clone().unwrap()).unwrap();
                     let (op, orig_device, orig_target) =
                         read_route(&mut from_client, &route_wire).unwrap();
-                    assert_eq!(op, Operation::Pair);
+                    assert_eq!(op, Operation::PairV3);
                     assert_eq!(orig_device, client_device);
                     assert_eq!(orig_target, client_target);
 
@@ -1474,7 +1486,7 @@ mod pair_client {
                     write_route(
                         &mut to_hub,
                         &route_wire,
-                        Operation::Pair,
+                        op,
                         tampered_device,
                         tampered_target,
                     )

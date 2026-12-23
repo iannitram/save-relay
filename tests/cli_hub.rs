@@ -951,6 +951,23 @@ impl save_relay::hub::RequestHandler for CliTestPairHandler<'_> {
         Ok(())
     }
 
+    fn pair_v3(
+        &mut self,
+        stream: &mut dyn save_relay::hub::Stream,
+        device: &str,
+        target: save_relay::gamefiles::HostOs,
+    ) -> Result<()> {
+        save_relay::hub::serve_pair(
+            stream,
+            &self.pair_wire.v3().unwrap(),
+            Some(self.session),
+            device,
+            target,
+            &self.peers,
+        )?;
+        Ok(())
+    }
+
     fn files(
         &mut self,
         _stream: &mut dyn save_relay::hub::Stream,
