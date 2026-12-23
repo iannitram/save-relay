@@ -356,10 +356,10 @@ fn the_legacy_layout_is_written_and_installs() {
     assert_eq!(code, 0, "{envelope}");
     let target = env.synced.join(&root);
     assert_eq!(files(&target), ["data/a.bin", "manifest.json"]);
-    assert_eq!(
-        names(&env.synced.join("acnh-universal-game")),
-        [OS.to_string(), "other.txt".to_string()]
-    );
+    // `names` sorts, and "windows" sorts after "other.txt".
+    let mut expected = [OS.to_string(), "other.txt".to_string()];
+    expected.sort();
+    assert_eq!(names(&env.synced.join("acnh-universal-game")), expected);
     let dest = install(&env, Layout::Legacy { root });
     assert_eq!(fs::read(dest.join("data/a.bin")).unwrap(), b"legacy");
 }
