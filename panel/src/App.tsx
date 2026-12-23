@@ -59,6 +59,9 @@ export function App({ bridge, pictureUrl, token }: AppProps) {
   const [slot, setSlot] = useState<Slot | null>(null);
   const [answering, setAnswering] = useState(false);
   const answerInFlight = useRef(false);
+  // The game whose choice took an answer in the view now shown. A waiting launch reads that answer
+  // up to a second later, so another press here would replace it (#896).
+  const [answered, setAnswered] = useState<string | null>(null);
 
   // The last rows shown: a `status` that fails keeps that game's pending choice from them.
   const shown = useRef<GameRow[]>([]);
@@ -111,6 +114,7 @@ export function App({ bridge, pictureUrl, token }: AppProps) {
   const go = (next: Route) => {
     setError(null);
     setNotice(null);
+    setAnswered(null);
     setRoute(next);
   };
   const home = (initial?: string) => {
@@ -154,8 +158,9 @@ export function App({ bridge, pictureUrl, token }: AppProps) {
     case "choice": {
       const { choice } = route;
       const back = () => (route.from === "pending" ? go({ view: "pending" }) : home(`game:${choice.game}`));
+      const off = answering || answered === choice.game;
       const answer = (a: Answer) => {
-        if (answerInFlight.current) return;
+        if (answerInFlight.current || off) return;
         answerInFlight.current = true;
         setAnswering(true);
         setError(null);
@@ -164,6 +169,7 @@ export function App({ bridge, pictureUrl, token }: AppProps) {
           (r) => {
             setError(null);
             setNotice(r.message);
+            setAnswered(choice.game);
             void load();
           },
           (e) => setError(message(e)),
@@ -173,14 +179,14 @@ export function App({ bridge, pictureUrl, token }: AppProps) {
         });
       };
       return choice.kind === "conflict" ? (
-        <ConflictView choice={choice} error={error} notice={notice} busy={answering} onAnswer={answer} onBack={back} />
+        <ConflictView choice={choice} error={error} notice={notice} busy={off} onAnswer={answer} onBack={back} />
       ) : (
         <HeldView
           game={choice.game}
           held={choice.held ?? { device: "another machine", since: choice.time }}
           error={error}
           notice={notice}
-          busy={answering}
+          busy={off}
           onAnswer={answer}
           onBack={back}
         />

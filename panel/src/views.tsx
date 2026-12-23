@@ -338,7 +338,7 @@ export function ConflictView(props: {
   choice: PendingChoice;
   error: string | null;
   notice: string | null;
-  /** True while an answer is being sent: no other can be picked. */
+  /** True while an answer is being sent, and after one was accepted: no other can be picked. */
   busy?: boolean;
   onAnswer: (answer: Answer) => void;
   onBack: () => void;
@@ -378,7 +378,7 @@ export function HeldView(props: {
   held: Held;
   error: string | null;
   notice: string | null;
-  /** True while an answer is being sent: no other can be picked. */
+  /** True while an answer is being sent, and after one was accepted: no other can be picked. */
   busy?: boolean;
   onAnswer: (answer: Answer) => void;
   onBack: () => void;

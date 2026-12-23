@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 // #896: the controls of a choice and a picked sign-in service are off while their command runs, so a
-// second press sends nothing; a failed command makes them usable again.
+// second press sends nothing; a failed command makes them usable again. An accepted answer keeps the
+// controls of that choice off until the person leaves it: a waiting launch reads the answer up to a
+// second later, and another press would replace it.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it } from "vitest";
@@ -91,7 +93,36 @@ for (const { name, status, first, second } of [
     expect(host.querySelector(".banner-danger")).toBeNull();
     await reply(answered);
     expect(host.querySelector(".banner-success")?.textContent).toContain(answered.data.message);
+  });
+
+  it(`${name}: an accepted answer cannot be replaced until the choice is opened again`, async () => {
+    await act(async () => root.render(<App bridge={waiting("answer", status)} />));
+    await press("pending");
+    await press(`choice:${status.data.game}`);
+
+    await press(first);
+    await reply(answered);
+    expect(host.querySelector(".banner-success")?.textContent).toContain(answered.data.message);
+    await press(second, first);
+    expect(sent).toHaveLength(1);
+    expect(button(first).disabled).toBe(true);
+    expect(button(second).disabled).toBe(true);
+    expect(button("back").disabled).toBe(false);
+
+    // The choice can still be pending (a late answer that did not settle it): opened again, it works.
+    await press("back");
+    await press(`choice:${status.data.game}`);
     expect(button(first).disabled).toBe(false);
+    await press(second);
+    expect(sent).toHaveLength(2);
+
+    // Left and opened again before the reply: the reply counts for the choice now shown.
+    await press("back");
+    await press(`choice:${status.data.game}`);
+    await reply(answered);
+    await press(first);
+    expect(sent).toHaveLength(2);
+    expect(button(first).disabled).toBe(true);
   });
 }
 

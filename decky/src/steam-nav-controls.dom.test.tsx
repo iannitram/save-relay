@@ -7,6 +7,7 @@
 import { act, forwardRef, useEffect, useRef, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import answered from "../../panel/src/fixtures/answer.json";
 import where from "../../panel/src/fixtures/where.json";
 import status from "../../panel/src/fixtures/status-idle.json";
 import conflict from "../../panel/src/fixtures/status-pending.json";
@@ -518,6 +519,17 @@ describe("Steam navigation tree drives every panel control directly (#475, Desig
       expect(document.activeElement).toBe(sim.focused!.el);
       await steamPress(OK);
       expect(sent(), control).toHaveLength(2);
+
+      // An accepted answer keeps the control off, and one more A neither sends nor goes back.
+      if (command === "answer") {
+        await act(async () => reply(JSON.stringify(answered)));
+        await settle();
+        expect(container.querySelector(".banner-success")).not.toBeNull();
+        expect(steamFocusId()).toBe(control);
+        await steamPress(OK);
+        expect(sent(), control).toHaveLength(2);
+        expect(steamFocusId()).toBe(control);
+      }
 
       // Steam can leave a control that is off, and B still goes back.
       await steamPress(DIR_UP);

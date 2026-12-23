@@ -27,7 +27,7 @@ Use the controller: the D-pad moves between buttons, A presses the focused butto
 - **A game's history**: each save card, with its picture and place. "Current" marks the saves in use. **Restore** asks "Restore these saves?" first; changes on this machine that were not synced are kept as a backup.
 - **Two versions**: pick **Keep server** or **Keep local**.
 - **Open elsewhere**: **Wait** for the other machine, or **Play anyway**. Playing anyway can lose the other machine's newest saves.
-- **Pending choices**: every choice waiting for an answer.
+- **Pending choices**: every choice waiting for an answer. Once an answer is accepted, its buttons stay off until you go back and open the choice again.
 
 ## Add games
 
