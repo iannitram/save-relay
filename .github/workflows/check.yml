@@ -754,6 +754,9 @@ jobs:
       - name: Integration tests (Linux, Nextcloud)
         if: runner.os == 'Linux'
         run: bash .github/scripts/run-logged.sh "cargo test --locked --test cli_webdav" cargo test --locked --test cli_webdav -- --ignored --test-threads=1
+      - name: 3DS desktop sync against Nextcloud (Linux)
+        if: runner.os == 'Linux'
+        run: bash .github/scripts/run-logged.sh "cargo test --locked --test cli_threeds_sync" cargo test --locked --test cli_threeds_sync -- --ignored --test-threads=1
       - name: Game files against Nextcloud (Linux)
         # Linux only: rclone, the Windows and macOS server, ignores If-Match.
         if: runner.os == 'Linux'
