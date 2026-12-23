@@ -24,6 +24,7 @@
 
 use super::*;
 use std::sync::Mutex;
+use std::time::SystemTime;
 
 /// The service name this entry records in `session.json`; it never resumes another service's
 /// staging, because a normal `run` resets a session from another service.
@@ -178,18 +179,13 @@ impl External {
     /// Verify any needed entry not yet verified, then publish exactly as a `run`:
     /// a no-overwrite move per file (an unchanged file is adopted in place), `installed.json`,
     /// `session.json` `ready`, and, over an earlier install, the update journal and commit step.
+    ///
+    /// Under the same lock, a complete publication writes the prepared-file index (#531) for the
+    /// next pull's have-list, and a failed one removes it.
     pub fn publish(self) -> Result<Report> {
-        for entry in &self.manifest.files {
-            if self.satisfied(entry)? {
-                continue;
-            }
-            if self.part_present(&entry.path)? {
-                let already = self.verified.lock().unwrap().contains(&entry.path);
-                if !already {
-                    self.verify_entry(entry)?;
-                }
-            }
-        }
+        // Taken before the first hash: a file changed after this instant is not indexed.
+        let started = SystemTime::now();
+        let parts_checked = self.verify_present_parts();
         let External {
             manifest,
             app_id,
@@ -218,7 +214,20 @@ impl External {
             watch: HostWatch::default(),
             placed: None,
         };
-        let progress = run.go(manifest)?;
+        let outcome = parts_checked.and_then(|()| run.go(manifest.clone()));
+        match &outcome {
+            Ok(progress) if progress.state == State::Complete => prepared::write(
+                &run.dirs.state,
+                &run.dirs.dest,
+                &run.dirs.dest_id,
+                &manifest,
+                started,
+            ),
+            Ok(_) => {}
+            // An entry that is wrong would otherwise fail every later pull the same way.
+            Err(_) => prepared::remove(&run.dirs.state),
+        }
+        let progress = outcome?;
         let report = Report {
             progress,
             downloaded_files: run.downloaded_files,
@@ -227,6 +236,22 @@ impl External {
         };
         drop(_lock);
         Ok(report)
+    }
+
+    /// Verify the part of every entry the destination does not hold and that has one.
+    fn verify_present_parts(&self) -> Result<()> {
+        for entry in &self.manifest.files {
+            if self.satisfied(entry)? {
+                continue;
+            }
+            if self.part_present(&entry.path)? {
+                let already = self.verified.lock().unwrap().contains(&entry.path);
+                if !already {
+                    self.verify_entry(entry)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Whether the destination already holds `entry`'s bytes, so a `run` would adopt it.
