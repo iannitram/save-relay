@@ -494,7 +494,10 @@ fn mirrored_push_lands_the_same_save_on_fake_dropbox_and_fake_drive() {
         "{raw}"
     );
 
-    let pair = settings.primary.pair(&clouds.dropbox, &clouds.drive);
+    let pair = settings
+        .primary
+        .pair(&clouds.dropbox, &clouds.drive)
+        .unwrap();
     let save = TitleSave::generate_with(51, Extdata::Default);
     let first = console(&root, "first", &save);
     let lay = layout();
@@ -539,7 +542,9 @@ fn mirrored_push_lands_the_same_save_on_fake_dropbox_and_fake_drive() {
 fn secondary_down_on_push_succeeds_via_primary_leaves_pending_and_retry_catches_up() {
     let root = scratch("x22-sec-down");
     let clouds = fake_clouds();
-    let pair = ConsoleCloud::Dropbox.pair(&clouds.dropbox, &clouds.drive);
+    let pair = ConsoleCloud::Dropbox
+        .pair(&clouds.dropbox, &clouds.drive)
+        .unwrap();
     let save = TitleSave::generate_with(52, Extdata::Default);
     let first = console(&root, "first", &save);
     let lay = layout();
@@ -604,7 +609,9 @@ fn secondary_down_on_push_succeeds_via_primary_leaves_pending_and_retry_catches_
 fn one_unreadable_pending_title_is_named_and_the_other_is_fully_caught_up() {
     let root = scratch("x22-one-bad-pending");
     let clouds = fake_clouds();
-    let pair = ConsoleCloud::Dropbox.pair(&clouds.dropbox, &clouds.drive);
+    let pair = ConsoleCloud::Dropbox
+        .pair(&clouds.dropbox, &clouds.drive)
+        .unwrap();
     let save = TitleSave::generate_with(53, Extdata::Default);
     let mut first = console(&root, "first", &save);
     let lay = layout();
@@ -680,7 +687,9 @@ fn loser_backup_exists_on_both_clouds_after_a_both_changed_mirrored_push() {
     for (n, (t_first, t_second, winner)) in cases.into_iter().enumerate() {
         let root = scratch(&format!("x22-conflict-{n}"));
         let clouds = fake_clouds();
-        let pair = ConsoleCloud::Dropbox.pair(&clouds.dropbox, &clouds.drive);
+        let pair = ConsoleCloud::Dropbox
+            .pair(&clouds.dropbox, &clouds.drive)
+            .unwrap();
         let lay = layout();
         let save = TitleSave::generate_with(60 + n as u64, Extdata::Default);
         let mut first = console(&root, "first", &save);
@@ -833,7 +842,9 @@ fn a_failed_write_back_is_not_recorded(mirrored: bool, how: WriteBack) {
     let case = format!("mirrored={mirrored} {how:?}");
     let root = scratch(&format!("t12b-write-back-{mirrored}-{how:?}"));
     let clouds = fake_clouds();
-    let pair = ConsoleCloud::Dropbox.pair(&clouds.dropbox, &clouds.drive);
+    let pair = ConsoleCloud::Dropbox
+        .pair(&clouds.dropbox, &clouds.drive)
+        .unwrap();
     let lay = layout();
     let theirs = TitleSave::generate_with(70, Extdata::Default);
     let first = console(&root, "first", &theirs);
@@ -945,7 +956,9 @@ impl SaveArchive for PowerCut<'_> {
 fn a_power_cut_during_the_write_back_is_not_recorded(mirrored: bool) {
     let root = scratch(&format!("t12b-power-cut-{mirrored}"));
     let clouds = fake_clouds();
-    let pair = ConsoleCloud::Dropbox.pair(&clouds.dropbox, &clouds.drive);
+    let pair = ConsoleCloud::Dropbox
+        .pair(&clouds.dropbox, &clouds.drive)
+        .unwrap();
     let lay = layout();
     let theirs = TitleSave::generate_with(71, Extdata::Default);
     let first = console(&root, "first", &theirs);
@@ -1112,7 +1125,7 @@ fn a_sync_cut_short_after_its_upload_was_recorded_stays_recorded(
                 now: u64,
                 saved_at: u64| {
         let title = archives(c, save);
-        let pair = ConsoleCloud::Dropbox.pair(primary, secondary);
+        let pair = ConsoleCloud::Dropbox.pair(primary, secondary).unwrap();
         match (mirrored, pull) {
             (true, false) => push_title_mirrored(
                 &pair, &lay, c.name, now, &c.store, &title, &c.staging, saved_at,
@@ -1306,7 +1319,9 @@ fn sync_title(
     saved_at: u64,
 ) -> save_relay::Result<save_relay::api::SyncReport> {
     let lay = layout();
-    let pair = ConsoleCloud::Dropbox.pair(&clouds.dropbox, &clouds.drive);
+    let pair = ConsoleCloud::Dropbox
+        .pair(&clouds.dropbox, &clouds.drive)
+        .unwrap();
     match (mirrored, by_pull) {
         (true, false) => push_title_mirrored(
             &pair, &lay, c.name, now, &c.store, title, &c.staging, saved_at,

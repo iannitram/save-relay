@@ -278,17 +278,23 @@ impl TokenStore {
         if !is_valid_token_text(token) {
             return Err(Error::Credentials("the refresh token is invalid".into()));
         }
+        self.save_lines(TOKEN_FILE_HEADER, &[token])
+    }
 
+    /// The write behind [`Self::save`], shared with the Nextcloud account file
+    /// ([`crate::nextcloud_signin`]): `header`, then `values` one per line, then the footer. The
+    /// caller refuses control characters in `values`, so none can hold a line break.
+    pub(crate) fn save_lines(&self, header: &str, values: &[&str]) -> Result<()> {
         let parent = parent_dir(&self.path);
         create_private_dir(parent)?;
         let tmp = self.temp_path()?;
 
         let write_result = (|| -> std::io::Result<()> {
             let mut file = create_private_temp(&tmp)?;
-            file.write_all(TOKEN_FILE_HEADER.as_bytes())?;
-            file.write_all(b"\n")?;
-            file.write_all(token.as_bytes())?;
-            file.write_all(b"\n")?;
+            for line in std::iter::once(&header).chain(values) {
+                file.write_all(line.as_bytes())?;
+                file.write_all(b"\n")?;
+            }
             file.write_all(TOKEN_FILE_FOOTER.as_bytes())?;
             file.write_all(b"\n")?;
             file.flush()?;
@@ -324,16 +330,37 @@ impl TokenStore {
     /// was being replaced may have left a whole token beside it: the newest one is put back as
     /// the token file, and any other copy is deleted, so no sign-in stays on the card unseen.
     pub fn load(&self) -> Result<Option<Secret>> {
-        match read_token_file(&self.path)? {
-            Some(token) => Ok(Some(token)),
-            None => self.recover(),
+        self.load_lines(TOKEN_FILE_HEADER, |mut values| {
+            let token = values.pop()?;
+            (values.is_empty() && is_valid_token_text(token.expose())).then_some(token)
+        })
+    }
+
+    /// The read behind [`Self::load`], shared with the Nextcloud account file: `parse` gets the
+    /// lines [`Self::save_lines`] wrote between `header` and the footer, and answers `None` when
+    /// they are not a whole sign-in. It checks how many there are, so a file cut off after a
+    /// value that reads like the footer is not accepted. A copy beside the file is put back
+    /// only when `parse` accepts it.
+    pub(crate) fn load_lines<T>(
+        &self,
+        header: &str,
+        parse: impl Fn(Vec<Secret>) -> Option<T>,
+    ) -> Result<Option<T>> {
+        match read_token_file(&self.path, header, &parse)? {
+            Some(value) => Ok(Some(value)),
+            None => self.recover(header, &parse),
         }
     }
 
-    /// [`Self::load`] without a token file: put back a whole copy, or delete what is not one.
-    fn recover(&self) -> Result<Option<Secret>> {
+    /// [`Self::load_lines`] without a token file: put back a whole copy, or delete what is not
+    /// one.
+    fn recover<T>(
+        &self,
+        header: &str,
+        parse: &impl Fn(Vec<Secret>) -> Option<T>,
+    ) -> Result<Option<T>> {
         for copy in self.copies_beside() {
-            let Ok(Some(token)) = read_token_file(&copy) else {
+            let Ok(Some(value)) = read_token_file(&copy, header, parse) else {
                 continue;
             };
             if crate::sync::rename_atomic(&copy, &self.path).is_ok() {
@@ -345,7 +372,7 @@ impl TokenStore {
                 // Still a sign-in: the app shows it, so sign-out can delete the copy.
                 log::warn!("3ds token file cannot be put back");
             }
-            return Ok(Some(token));
+            return Ok(Some(value));
         }
         self.remove_beside()?;
         Ok(None)
@@ -401,9 +428,13 @@ fn remove_files(paths: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
-/// The token in the file at `path`, or `Ok(None)` when there is no such file. No error or log
-/// line holds any byte of the file.
-fn read_token_file(path: &Path) -> Result<Option<Secret>> {
+/// What `parse` makes of the lines between `header` and the footer in the file at `path`, or
+/// `Ok(None)` when there is no such file. No error or log line holds any byte of the file.
+fn read_token_file<T>(
+    path: &Path,
+    header: &str,
+    parse: &impl Fn(Vec<Secret>) -> Option<T>,
+) -> Result<Option<T>> {
     let mut file = match File::open(path) {
         Ok(file) => file,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
@@ -431,9 +462,14 @@ fn read_token_file(path: &Path) -> Result<Option<Secret>> {
         return Err(Error::Credentials("the token file cannot be read".into()));
     }
     let raw = Secret::new(raw);
-    let token = parse_token_file(raw.expose())?;
+    let Some(value) = parse_token_file(raw.expose(), header).and_then(parse) else {
+        log::warn!("3ds token file is incomplete or unreadable");
+        return Err(Error::Credentials(
+            "the token file is incomplete or unreadable".into(),
+        ));
+    };
     log::debug!("3ds token file loaded");
-    Ok(Some(Secret::new(token.to_owned())))
+    Ok(Some(value))
 }
 
 fn is_valid_token_text(token: &str) -> bool {
@@ -443,32 +479,16 @@ fn is_valid_token_text(token: &str) -> bool {
             .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
 }
 
-fn parse_token_file(text: &str) -> Result<&str> {
-    let invalid = || {
-        log::warn!("3ds token file is incomplete or unreadable");
-        Error::Credentials("the token file is incomplete or unreadable".into())
-    };
+/// The lines between `header` and the footer, or `None` when either is missing.
+fn parse_token_file(text: &str, header: &str) -> Option<Vec<Secret>> {
     if !text.ends_with('\n') {
-        return Err(invalid());
+        return None;
     }
     let mut lines = text.lines();
-    let Some(header) = lines.next() else {
-        return Err(invalid());
-    };
-    let Some(token) = lines.next() else {
-        return Err(invalid());
-    };
-    let Some(footer) = lines.next() else {
-        return Err(invalid());
-    };
-    if header != TOKEN_FILE_HEADER
-        || footer != TOKEN_FILE_FOOTER
-        || lines.next().is_some()
-        || !is_valid_token_text(token)
-    {
-        return Err(invalid());
+    if lines.next() != Some(header) || lines.next_back() != Some(TOKEN_FILE_FOOTER) {
+        return None;
     }
-    Ok(token)
+    Some(lines.map(|line| Secret::new(line.to_owned())).collect())
 }
 
 fn parent_dir(path: &Path) -> &Path {
