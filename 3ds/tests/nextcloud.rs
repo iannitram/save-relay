@@ -1,0 +1,852 @@
+//! Host tests for Nextcloud on the console (#398): the sign-in, the account file, and title push
+//! and pull through [`App`] against a small stateful WebDAV server in memory. Every title, user
+//! name and password here is invented.
+
+mod support;
+
+use log::{LevelFilter, Log, Metadata, Record};
+use save_relay::creds::Secret;
+use save_relay::http::{Request, Response, Transport};
+use save_relay_3ds::app::{
+    App, AppConfig, AppPaths, ConsoleBackend, ConsoleTitleEntry, NextcloudField, PadButton,
+    Screens, StepControl, Tab, TitleStatus, BOTTOM_COLS, SCREEN_LINES, TOP_COLS,
+};
+use save_relay_3ds::install::InstallTarget;
+use save_relay_3ds::nextcloud_signin::{sign_in, NextcloudAccount, NextcloudStore};
+use save_relay_3ds::sync::{
+    ArchiveKind, CloudsSettings, Console, ConsoleCloud, FileInfo, SaveArchive,
+};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Once};
+use support::MemArchive;
+
+const TITLE: u64 = 0x0004_0000_e045_6700;
+const SERVER: &str = "https://cloud.example.test";
+const USER: &str = "player";
+const PASSWORD: &str = "Synth-etic App9-pass";
+/// `Basic base64("player:Synth-etic App9-pass")`.
+const AUTH: &str = "Basic cGxheWVyOlN5bnRoLWV0aWMgQXBwOS1wYXNz";
+const T0: u64 = 1_793_476_260;
+
+thread_local! {
+    static NOW: Cell<u64> = const { Cell::new(T0) };
+}
+
+fn clock() -> u64 {
+    NOW.get()
+}
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "sr-3ds-nextcloud-{name}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Scratch(dir)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+static LOG_LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+struct Capture;
+
+impl Log for Capture {
+    fn enabled(&self, _: &Metadata<'_>) -> bool {
+        true
+    }
+    fn log(&self, record: &Record<'_>) {
+        LOG_LINES.lock().unwrap().push(record.args().to_string());
+    }
+    fn flush(&self) {}
+}
+
+fn capture_logs() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        log::set_logger(&Capture).unwrap();
+        log::set_max_level(LevelFilter::Trace);
+    });
+}
+
+/// The files and folders of one account, by path under the files root (`""` is the root).
+struct Dav {
+    /// The URL path the server is mounted under, `""` or `/folder`.
+    mount: &'static str,
+    files: BTreeMap<String, (Vec<u8>, String)>,
+    dirs: BTreeSet<String>,
+    writes: u64,
+    requests: Vec<String>,
+    /// Answer this many more requests, then fail as if Wi-Fi dropped.
+    budget: Option<usize>,
+}
+
+struct FakeDav(Mutex<Dav>);
+
+fn parent(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(parent, _)| parent)
+}
+
+fn decode(text: &str) -> String {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            out.push(u8::from_str_radix(&text[i + 1..i + 3], 16).unwrap());
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap()
+}
+
+impl FakeDav {
+    fn new() -> Arc<Self> {
+        Self::mounted("")
+    }
+
+    fn mounted(mount: &'static str) -> Arc<Self> {
+        Arc::new(FakeDav(Mutex::new(Dav {
+            mount,
+            files: BTreeMap::new(),
+            dirs: BTreeSet::from([String::new()]),
+            writes: 0,
+            requests: Vec::new(),
+            budget: None,
+        })))
+    }
+
+    fn requests(&self) -> Vec<String> {
+        self.0.lock().unwrap().requests.clone()
+    }
+
+    fn set_budget(&self, budget: Option<usize>) {
+        self.0.lock().unwrap().budget = budget;
+    }
+
+    fn file_contents(&self) -> Vec<(String, Vec<u8>)> {
+        let dav = self.0.lock().unwrap();
+        dav.files
+            .iter()
+            .map(|(path, (bytes, _))| (path.clone(), bytes.clone()))
+            .collect()
+    }
+}
+
+impl Dav {
+    fn root(&self) -> String {
+        format!("{}/remote.php/dav/files/{USER}/", self.mount)
+    }
+
+    fn path_of(&self, url: &str) -> String {
+        let prefix = format!("{SERVER}{}", self.root());
+        let rest = url
+            .strip_prefix(&prefix)
+            .expect("a URL under the files root");
+        decode(rest.trim_end_matches('/'))
+    }
+
+    fn item(&self, path: &str) -> String {
+        let is_dir = self.dirs.contains(path);
+        let slash = if is_dir && !path.is_empty() { "/" } else { "" };
+        let kind = if is_dir { "<d:collection/>" } else { "" };
+        let props = self
+            .files
+            .get(path)
+            .map_or_else(String::new, |(bytes, etag)| {
+                format!(
+                    "<d:getcontentlength>{}</d:getcontentlength><d:getetag>{etag}</d:getetag>",
+                    bytes.len()
+                )
+            });
+        format!(
+            "<d:response><d:href>{}{path}{slash}</d:href><d:propstat><d:prop>\
+             <d:resourcetype>{kind}</d:resourcetype>{props}</d:prop></d:propstat></d:response>",
+            self.root()
+        )
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        self.dirs.contains(path) || self.files.contains_key(path)
+    }
+
+    fn write(&mut self, path: String, bytes: Vec<u8>) -> String {
+        self.writes += 1;
+        let etag = format!("\"v{}\"", self.writes);
+        self.files.insert(path, (bytes, etag.clone()));
+        etag
+    }
+
+    /// `from` and everything under it, renamed to start with `to`.
+    fn under(&self, from: &str, to: &str) -> Vec<(String, String)> {
+        self.dirs
+            .iter()
+            .chain(self.files.keys())
+            .filter_map(|p| {
+                let rest = p.strip_prefix(from)?;
+                (rest.is_empty() || rest.starts_with('/'))
+                    .then(|| (p.clone(), format!("{to}{rest}")))
+            })
+            .collect()
+    }
+
+    fn handle(&mut self, request: &Request) -> Response {
+        if request.header_value("Authorization") != Some(AUTH) {
+            return Response::new(401, "");
+        }
+        let path = self.path_of(&request.url);
+        match request.method.as_str() {
+            "PROPFIND" => {
+                if !self.exists(&path) {
+                    return Response::new(404, "");
+                }
+                let mut body = self.item(&path);
+                if request.header_value("Depth") == Some("1") {
+                    for child in self.dirs.iter().chain(self.files.keys()) {
+                        if !child.is_empty() && parent(child) == path {
+                            body.push_str(&self.item(child));
+                        }
+                    }
+                }
+                Response::new(
+                    207,
+                    format!("<d:multistatus xmlns:d=\"DAV:\">{body}</d:multistatus>"),
+                )
+            }
+            "GET" => match self.files.get(&path) {
+                Some((bytes, etag)) => Response::new(200, bytes.clone()).header("ETag", etag),
+                None => Response::new(404, ""),
+            },
+            "PUT" => {
+                let current = self.files.get(&path).map(|(_, etag)| etag.clone());
+                let stale = request
+                    .header_value("If-Match")
+                    .is_some_and(|want| current.as_deref() != Some(want));
+                if stale || (request.header_value("If-None-Match").is_some() && current.is_some()) {
+                    return Response::new(412, "");
+                }
+                if !self.dirs.contains(parent(&path)) {
+                    return Response::new(404, "");
+                }
+                let etag = self.write(path, request.body.clone());
+                Response::new(201, "").header("ETag", &etag)
+            }
+            "MKCOL" => {
+                if self.exists(&path) {
+                    Response::new(405, "")
+                } else if !self.dirs.contains(parent(&path)) {
+                    Response::new(409, "")
+                } else {
+                    self.dirs.insert(path);
+                    Response::new(201, "")
+                }
+            }
+            "COPY" | "MOVE" => {
+                let to = self.path_of(request.header_value("Destination").unwrap());
+                if !self.exists(&path) {
+                    return Response::new(404, "");
+                }
+                if self.exists(&to) {
+                    return Response::new(412, "");
+                }
+                if !self.dirs.contains(parent(&to)) {
+                    return Response::new(409, "");
+                }
+                for (old, new) in self.under(&path, &to) {
+                    if self.dirs.contains(&old) {
+                        self.dirs.insert(new);
+                    } else {
+                        let bytes = self.files[&old].0.clone();
+                        self.write(new, bytes);
+                    }
+                    if request.method == "MOVE" {
+                        self.dirs.remove(&old);
+                        self.files.remove(&old);
+                    }
+                }
+                Response::new(201, "")
+            }
+            "DELETE" => {
+                if !self.exists(&path) {
+                    return Response::new(404, "");
+                }
+                for (old, _) in self.under(&path, "") {
+                    self.dirs.remove(&old);
+                    self.files.remove(&old);
+                }
+                Response::new(204, "")
+            }
+            _ => Response::new(405, ""),
+        }
+    }
+}
+
+impl Transport for FakeDav {
+    fn send(&self, request: &Request) -> save_relay::Result<Response> {
+        let mut dav = self.0.lock().unwrap();
+        dav.requests
+            .push(format!("{} {}", request.method, request.url));
+        if let Some(left) = &mut dav.budget {
+            if *left == 0 {
+                return Err(save_relay::Error::Unreachable("Wi-Fi dropped".into()));
+            }
+            *left -= 1;
+        }
+        Ok(dav.handle(request))
+    }
+}
+
+#[derive(Default)]
+struct MemConsole(RefCell<BTreeMap<String, Rc<MemArchive>>>);
+
+struct Handle(Rc<MemArchive>);
+
+impl SaveArchive for Handle {
+    fn list_files(&self) -> io::Result<Vec<FileInfo>> {
+        self.0.list_files()
+    }
+    fn read_file(&self, rel: &str) -> io::Result<Vec<u8>> {
+        self.0.read_file(rel)
+    }
+    fn write_file(&self, rel: &str, data: &[u8]) -> io::Result<()> {
+        self.0.write_file(rel, data)
+    }
+    fn delete_file(&self, rel: &str) -> io::Result<()> {
+        self.0.delete_file(rel)
+    }
+    fn commit(&self) -> io::Result<()> {
+        self.0.commit()
+    }
+}
+
+impl MemConsole {
+    fn archive(&self, kind: ArchiveKind) -> Rc<MemArchive> {
+        self.0
+            .borrow_mut()
+            .entry(format!("{kind:?}"))
+            .or_insert_with(|| Rc::new(MemArchive::new(BTreeMap::new())))
+            .clone()
+    }
+}
+
+impl Console for MemConsole {
+    fn open(&self, kind: ArchiveKind) -> io::Result<Box<dyn SaveArchive>> {
+        Ok(Box::new(Handle(self.archive(kind))))
+    }
+}
+
+struct Backend {
+    dav: Arc<FakeDav>,
+    console: MemConsole,
+}
+
+impl ConsoleBackend for Backend {
+    fn clock(&self) -> save_relay::stamp::Clock {
+        clock
+    }
+    fn sleep(&self, _secs: u64) {}
+    fn transport_for(&self, cloud: ConsoleCloud) -> save_relay::Result<Arc<dyn Transport>> {
+        assert_eq!(cloud, ConsoleCloud::Nextcloud);
+        Ok(self.dav.clone())
+    }
+    fn list_titles(&self) -> Vec<ConsoleTitleEntry> {
+        vec![ConsoleTitleEntry {
+            title_id: TITLE,
+            name: "demo-quest".into(),
+            extdata_ids: vec![],
+        }]
+    }
+    fn console(&self) -> &dyn Console {
+        &self.console
+    }
+    fn install_target(&mut self) -> save_relay::Result<&mut dyn InstallTarget> {
+        Err(save_relay::Error::Io("no install service".into()))
+    }
+}
+
+/// One console with its own SD card, signed out.
+struct Handheld {
+    dir: Scratch,
+    backend: Backend,
+    app: App,
+    /// Every screen drawn.
+    seen: Vec<String>,
+}
+
+fn config(device: &str) -> AppConfig {
+    AppConfig {
+        device: device.into(),
+        ..AppConfig::default()
+    }
+}
+
+fn bounds(screens: &Screens) {
+    for (screen, cols) in [(&screens.top, TOP_COLS), (&screens.bottom, BOTTOM_COLS)] {
+        assert!(screen.lines.len() <= SCREEN_LINES);
+        for line in &screen.lines {
+            assert!(line.chars().count() <= cols, "{line:?}");
+        }
+    }
+}
+
+impl Handheld {
+    fn new(dav: &Arc<FakeDav>, device: &str, save: &[(&str, &[u8])]) -> Self {
+        let dir = Scratch::new(device);
+        let mut backend = Backend {
+            dav: dav.clone(),
+            console: MemConsole::default(),
+        };
+        let archive = backend
+            .console
+            .archive(ArchiveKind::SaveData { title_id: TITLE });
+        for (path, data) in save {
+            archive.write_file(path, data).unwrap();
+        }
+        let app = App::new(AppPaths::under(&dir.0), config(device), &mut backend);
+        Handheld {
+            dir,
+            backend,
+            app,
+            seen: Vec::new(),
+        }
+    }
+
+    fn look(&mut self) -> Screens {
+        let screens = self.app.render();
+        bounds(&screens);
+        self.seen.push(screens.top.text());
+        self.seen.push(screens.bottom.text());
+        screens
+    }
+
+    fn press(&mut self, button: PadButton) -> Screens {
+        self.app.handle_button(button, &mut self.backend);
+        self.look()
+    }
+
+    /// From any tab to Settings, with the cursor on the Nextcloud row.
+    fn open_nextcloud_row(&mut self) {
+        while self.app.tab() != Tab::Settings {
+            self.press(PadButton::R);
+        }
+        self.press(PadButton::Down);
+        self.press(PadButton::Down);
+    }
+
+    fn sign_in(&mut self, password: &str) {
+        self.open_nextcloud_row();
+        self.press(PadButton::A);
+        assert!(self.app.is_nextcloud_signin_open());
+        for text in [SERVER, USER, password] {
+            self.app.set_nextcloud_field(text);
+            self.look();
+        }
+        self.press(PadButton::A);
+    }
+
+    fn titles(&mut self) {
+        while self.app.tab() != Tab::Titles {
+            self.press(PadButton::R);
+        }
+    }
+
+    fn save(&self) -> BTreeMap<String, Vec<u8>> {
+        self.backend
+            .console
+            .archive(ArchiveKind::SaveData { title_id: TITLE })
+            .files()
+    }
+
+    fn play(&self, data: &[u8]) {
+        self.backend
+            .console
+            .archive(ArchiveKind::SaveData { title_id: TITLE })
+            .write_file("main", data)
+            .unwrap();
+    }
+
+    fn status(&self) -> TitleStatus {
+        self.app.selected_title().unwrap().status.clone()
+    }
+
+    fn paths(&self) -> AppPaths {
+        AppPaths::under(&self.dir.0)
+    }
+}
+
+#[test]
+fn one_console_pushes_over_nextcloud_and_a_second_pulls() {
+    NOW.set(T0);
+    let dav = FakeDav::new();
+    let mut first = Handheld::new(&dav, "first-3ds", &[("main", b"slot-1"), ("sub/b", b"two")]);
+    first.sign_in(PASSWORD);
+    assert!(
+        first.app.is_nextcloud_signed_in(),
+        "{:?}",
+        first.app.notice()
+    );
+    assert_eq!(
+        first.app.clouds_settings(),
+        &CloudsSettings::single(ConsoleCloud::Nextcloud)
+    );
+    first.titles();
+    assert_eq!(first.status(), TitleStatus::NewerOnConsole);
+    first.press(PadButton::A);
+    assert_eq!(
+        first.status(),
+        TitleStatus::InSync,
+        "{:?}",
+        first.app.notice()
+    );
+
+    let mut second = Handheld::new(&dav, "second-3ds", &[]);
+    second.sign_in(PASSWORD);
+    second.titles();
+    assert_eq!(second.status(), TitleStatus::NewerOnService);
+    second.press(PadButton::Y);
+    assert_eq!(
+        second.status(),
+        TitleStatus::InSync,
+        "{:?}",
+        second.app.notice()
+    );
+    assert_eq!(second.save(), first.save());
+    assert!(second.look().top.text().contains("Nextcloud"));
+}
+
+#[test]
+fn on_a_conflict_the_newer_save_wins_and_the_loser_stays_in_history() {
+    NOW.set(T0);
+    let dav = FakeDav::new();
+    let mut first = Handheld::new(&dav, "first-3ds", &[("main", b"base")]);
+    first.sign_in(PASSWORD);
+    first.titles();
+    first.press(PadButton::A);
+    let mut second = Handheld::new(&dav, "second-3ds", &[]);
+    second.sign_in(PASSWORD);
+    second.titles();
+    second.press(PadButton::Y);
+
+    NOW.set(T0 + 100);
+    second.play(b"older play");
+    second.press(PadButton::Select);
+    NOW.set(T0 + 200);
+    first.play(b"newer play");
+    first.press(PadButton::A);
+
+    NOW.set(T0 + 300);
+    second.press(PadButton::Y);
+    assert_eq!(
+        second.save()["main"],
+        b"newer play",
+        "{:?}",
+        second.app.notice()
+    );
+    assert!(second.app.notice().unwrap().contains("restore it from"));
+    assert!(dav
+        .file_contents()
+        .iter()
+        .any(|(path, bytes)| path.contains("/history/") && bytes == b"older play"));
+}
+
+#[test]
+fn a_subfolder_install_syncs_too() {
+    NOW.set(T0);
+    let dav = FakeDav::mounted("/nextcloud");
+    let dir = Scratch::new("subfolder");
+    let store = NextcloudStore::new(dir.0.join("nextcloud.token"));
+    let account =
+        NextcloudAccount::new(&format!("{SERVER}/nextcloud/"), USER, Secret::new(PASSWORD))
+            .unwrap();
+    sign_in(&account, dav.clone(), &store).unwrap();
+
+    let mut first = Handheld::new(&dav, "first-3ds", &[("main", b"one")]);
+    fs::copy(dir.0.join("nextcloud.token"), first.paths().nextcloud_token).unwrap();
+    first.titles();
+    first.press(PadButton::Select);
+    for round in [b"two".as_slice(), b"three"] {
+        NOW.set(NOW.get() + 100);
+        first.press(PadButton::A);
+        assert_eq!(
+            first.status(),
+            TitleStatus::InSync,
+            "{:?}",
+            first.app.notice()
+        );
+        first.play(round);
+        first.press(PadButton::Select);
+    }
+}
+
+#[test]
+fn an_interrupted_pull_leaves_no_partial_save() {
+    NOW.set(T0);
+    let dav = FakeDav::new();
+    let mut first = Handheld::new(
+        &dav,
+        "first-3ds",
+        &[("main", b"new-a"), ("other", b"new-b")],
+    );
+    first.sign_in(PASSWORD);
+    first.titles();
+    first.press(PadButton::A);
+
+    let whole = first.save();
+    for answered in 0.. {
+        let mut second = Handheld::new(&dav, "second-3ds", &[]);
+        second.sign_in(PASSWORD);
+        second.titles();
+        dav.set_budget(Some(answered));
+        second.press(PadButton::Y);
+        dav.set_budget(None);
+        let got = second.save();
+        assert!(
+            got.is_empty() || got == whole,
+            "after {answered} answers: {got:?}"
+        );
+        assert!(!second
+            .paths()
+            .sync_staging
+            .join("00040000e0456700")
+            .exists());
+        if got == whole {
+            assert!(answered > 2);
+            break;
+        }
+        assert!(answered < 200, "the pull never finished");
+    }
+
+    // `B` part way through leaves the save alone as well.
+    let mut third = Handheld::new(&dav, "third-3ds", &[]);
+    third.sign_in(PASSWORD);
+    third.titles();
+    let mut frames = 0;
+    third
+        .app
+        .handle_button_with(PadButton::Y, &mut third.backend, &mut |screens| {
+            bounds(screens);
+            frames += 1;
+            if frames > 3 {
+                StepControl::Cancel
+            } else {
+                StepControl::Continue
+            }
+        });
+    assert!(third.save().is_empty());
+    assert!(third.app.notice().unwrap().contains("cancelled"));
+}
+
+#[test]
+fn a_refused_password_stores_nothing_and_keeps_the_address() {
+    let dav = FakeDav::new();
+    let mut console = Handheld::new(&dav, "first-3ds", &[("main", b"one")]);
+    console.sign_in("wrong-pass-word");
+    assert!(!console.app.is_nextcloud_signed_in());
+    assert!(console.app.is_nextcloud_signin_open());
+    assert!(!console.paths().nextcloud_token.exists());
+    assert!(!console.paths().clouds_json.exists());
+    assert!(console
+        .app
+        .notice()
+        .unwrap()
+        .contains("refused the user name or app password"));
+    let screen = console.look().top.text();
+    assert!(
+        screen.contains(SERVER) && screen.contains("(empty)"),
+        "{screen}"
+    );
+    assert_eq!(
+        console.app.nextcloud_field(),
+        Some(NextcloudField::Password)
+    );
+    assert_eq!(dav.requests().len(), 1);
+
+    console.app.set_nextcloud_field(PASSWORD);
+    console.press(PadButton::A);
+    assert!(console.app.is_nextcloud_signed_in());
+}
+
+#[test]
+fn addresses_that_are_not_plain_https_are_refused_before_any_request() {
+    let dav = FakeDav::new();
+    let mut console = Handheld::new(&dav, "first-3ds", &[]);
+    console.open_nextcloud_row();
+    console.press(PadButton::A);
+    for server in [
+        "http://cloud.example.test",
+        "http://192.168.1.10",
+        "http://127.0.0.1:8080",
+        "cloud.example.test",
+        "https://",
+        "https://:443",
+        "https://player:secret-in-url@cloud.example.test",
+        "https://cloud.example.test/?a=1",
+        "https://cloud.example.test/#top",
+        "https://cloud.example.test/a\r\nX: y",
+        "https://cloud.exa\0mple.test",
+        "https://cloud example.test",
+    ] {
+        console.press(PadButton::Up);
+        console.press(PadButton::Up);
+        for text in [server, USER, PASSWORD] {
+            console.app.set_nextcloud_field(text);
+        }
+        console.press(PadButton::A);
+        assert!(!console.app.is_nextcloud_signed_in(), "{server:?}");
+        let notice = console.app.notice().unwrap().to_string();
+        assert!(!notice.contains("secret-in-url"), "{notice}");
+        assert!(!notice.contains(PASSWORD), "{notice}");
+    }
+    assert!(dav.requests().is_empty(), "{:?}", dav.requests());
+    assert!(!console.paths().nextcloud_token.exists());
+
+    for user in ["", "a/b", "a:b", "..", "a\nb"] {
+        assert!(NextcloudAccount::new(SERVER, user, Secret::new(PASSWORD)).is_err());
+    }
+    for password in ["", "a\nb"] {
+        assert!(NextcloudAccount::new(SERVER, USER, Secret::new(password)).is_err());
+    }
+}
+
+#[test]
+fn the_account_file_is_private_and_a_cut_off_one_is_not_read() {
+    let dir = Scratch::new("file");
+    let path = dir.0.join("nextcloud.token");
+    let store = NextcloudStore::new(&path);
+    assert!(store.load().unwrap().is_none());
+    // A password that reads like the file's last line.
+    let account =
+        NextcloudAccount::new("HTTPS://cloud.example.test/", USER, Secret::new("end")).unwrap();
+    store.save(&account).unwrap();
+    let loaded = store.load().unwrap().unwrap();
+    assert_eq!((loaded.server(), loaded.user()), (SERVER, USER));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    let whole = fs::read_to_string(&path).unwrap();
+    for cut in 0..whole.len() {
+        fs::write(&path, &whole[..cut]).unwrap();
+        assert!(store.load().is_err(), "{:?}", &whole[..cut]);
+    }
+    fs::write(&path, whole.replace("https://", "http://")).unwrap();
+    assert!(store.load().is_err(), "a plain address edited in by hand");
+
+    store.remove().unwrap();
+    assert!(!path.exists());
+}
+
+#[test]
+fn nextcloud_is_never_signed_in_beside_another_cloud() {
+    let dav = FakeDav::new();
+    let mut console = Handheld::new(&dav, "first-3ds", &[("main", b"one")]);
+    console.sign_in(PASSWORD);
+    console.open_nextcloud_row();
+    console.press(PadButton::Up);
+    console.press(PadButton::A);
+    assert!(!console.app.is_drive_signin_open());
+    assert!(console.app.notice().unwrap().contains("syncs alone"));
+    console.press(PadButton::Up);
+    console.press(PadButton::A);
+    assert!(!console.app.is_dropbox_signin_open());
+
+    // A Dropbox token copied onto the card beside it: nothing syncs, and either can sign out.
+    let paths = console.paths();
+    save_relay_3ds::signin::TokenStore::new(&paths.dropbox_token)
+        .save(&Secret::new("synthetic-refresh-token"))
+        .unwrap();
+    let before = dav.requests().len();
+    console.titles();
+    console.press(PadButton::A);
+    assert_eq!(dav.requests().len(), before);
+    assert!(console.app.notice().unwrap().contains("syncs alone"));
+
+    console.open_nextcloud_row();
+    let screen = console.press(PadButton::X);
+    assert!(!console.app.is_nextcloud_signed_in());
+    assert!(!paths.nextcloud_token.exists());
+    assert!(screen.top.text().contains("Revoke the app password"));
+    assert_eq!(
+        console.app.clouds_settings(),
+        &CloudsSettings::single(ConsoleCloud::Dropbox)
+    );
+
+    // And the other way round: no Nextcloud sign-in while Dropbox is signed in.
+    console.press(PadButton::A);
+    assert!(!console.app.is_nextcloud_signin_open());
+}
+
+#[test]
+fn an_old_clouds_file_is_read_and_the_library_needs_another_cloud() {
+    let dav = FakeDav::new();
+    let dir = Scratch::new("old-clouds");
+    let paths = AppPaths::under(&dir.0);
+    fs::write(
+        &paths.clouds_json,
+        r#"{"format":1,"primary":"dropbox","dropbox":true,"gdrive":false}"#,
+    )
+    .unwrap();
+    assert!(!CloudsSettings::load(&paths.clouds_json).unwrap().nextcloud);
+
+    let mut console = Handheld::new(&dav, "first-3ds", &[]);
+    console.sign_in(PASSWORD);
+    let before = dav.requests().len();
+    console.press(PadButton::L);
+    assert_eq!(console.app.tab(), Tab::Library);
+    let screen = console.look().top.text();
+    assert!(
+        screen.contains("Game installs need Dropbox or Google Drive."),
+        "{screen}"
+    );
+    assert_eq!(dav.requests().len(), before);
+}
+
+#[test]
+fn the_password_reaches_no_log_screen_debug_text_or_settings_file() {
+    capture_logs();
+    NOW.set(T0);
+    let dav = FakeDav::new();
+    let mut console = Handheld::new(&dav, "first-3ds", &[("main", b"one")]);
+    console.sign_in(PASSWORD);
+    console.titles();
+    console.press(PadButton::A);
+    let account = NextcloudAccount::new(SERVER, USER, Secret::new(PASSWORD)).unwrap();
+    let encoded = &AUTH["Basic ".len()..];
+    let settings = fs::read_to_string(console.paths().clouds_json).unwrap();
+    for text in console
+        .seen
+        .iter()
+        .cloned()
+        .chain(LOG_LINES.lock().unwrap().iter().cloned())
+        .chain([format!("{account:?}"), settings])
+    {
+        assert!(!text.contains(PASSWORD), "{text}");
+        assert!(!text.contains(encoded), "{text}");
+    }
+    assert!(dav.requests().iter().all(|line| !line.contains(PASSWORD)));
+}

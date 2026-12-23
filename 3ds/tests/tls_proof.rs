@@ -3,8 +3,10 @@
 //! Python 3 `ssl` sockets on `localhost`, and exercises [`CurlTransport::with_ca_bundle`] and
 //! [`save_relay_3ds::tls_proof::run_proof`].
 
+use save_relay::creds::Secret;
 use save_relay::http::Request;
 use save_relay_3ds::http::{is_tls_refusal, CurlTransport, TlsProbe};
+use save_relay_3ds::nextcloud_signin::{sign_in, NextcloudAccount, NextcloudStore};
 use save_relay_3ds::tls_proof::{
     contains_secret_marker, run_proof, write_report_file, CheckOutcome, TlsProofReport,
     TlsProofTargets,
@@ -15,6 +17,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
@@ -772,4 +775,28 @@ fn tls_proof_accepting_wrong_host_or_expired_cert_flips_result_to_fail_and_redac
             "report leaked {secret:?}:\n{sanitized}"
         );
     }
+}
+
+/// #398: the Nextcloud sign-in over the console's real transport stores nothing when the
+/// certificate is for another host, and stores the account when it checks out.
+#[test]
+fn nextcloud_sign_in_refuses_a_wrong_host_certificate_and_stores_nothing() {
+    let dir = TempDir::new("nextcloud");
+    let pki = build_test_pki(dir.path());
+    let good_srv = LocalTlsServer::spawn(&pki.good_cert, &pki.good_key, "207 Multi-Status");
+    let wrong_srv = LocalTlsServer::spawn(&pki.wrong_cert, &pki.wrong_key, "207 Multi-Status");
+    let transport =
+        Arc::new(CurlTransport::with_ca_bundle("save-relay-3ds-test/0.1.0", &pki.ca_pem).unwrap());
+    let store = NextcloudStore::new(dir.path().join("nextcloud.token"));
+    let account = |url: String| {
+        NextcloudAccount::new(&url, "player", Secret::new("synthetic-app-password")).unwrap()
+    };
+
+    let refused = sign_in(&account(wrong_srv.url("")), transport.clone(), &store).unwrap_err();
+    assert!(is_tls_refusal(&refused), "{refused:?}");
+    assert!(!refused.to_string().contains("synthetic-app-password"));
+    assert!(store.load().unwrap().is_none());
+
+    sign_in(&account(good_srv.url("")), transport, &store).unwrap();
+    assert!(store.load().unwrap().is_some());
 }

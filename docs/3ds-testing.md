@@ -62,7 +62,7 @@ Three of the engine cases (the round trip, the two changed copies and the interr
 
 ### The console app's host tests
 
-`3ds/tests/sync_core.rs` (#677, one title's save set over `MemConsole`), `3ds/tests/sync_push.rs` (#671, #730, pushing and pulling one title through the engine and across both clouds over `MemArchive`, `FakeDropbox` and `FakeDrive`), `3ds/tests/pull_staging.rs` (#666, #620, #730, staged pull on one or two clouds with one commit per modified archive and full archive rollback on failure), `3ds/tests/install.rs` (#728, resumable piece download, SHA-256 verification and `InstallTarget` streaming), `3ds/tests/drive_signin.rs` (#727, Google Drive device-code sign-in), and `3ds/tests/app.rs` (#624, #731, the full console state machine and `50x30` / `40x30` screen renderer). Run by `cargo test --manifest-path 3ds/Cargo.toml` (step 4), in CI's `threeds-host` job.
+`3ds/tests/sync_core.rs` (#677, one title's save set over `MemConsole`), `3ds/tests/sync_push.rs` (#671, #730, pushing and pulling one title through the engine and across both clouds over `MemArchive`, `FakeDropbox` and `FakeDrive`), `3ds/tests/pull_staging.rs` (#666, #620, #730, staged pull on one or two clouds with one commit per modified archive and full archive rollback on failure), `3ds/tests/install.rs` (#728, resumable piece download, SHA-256 verification and `InstallTarget` streaming), `3ds/tests/drive_signin.rs` (#727, Google Drive device-code sign-in), `3ds/tests/nextcloud.rs` (#398, sign-in, push and pull through the app against a fake WebDAV server; the wrong-host certificate case is in `3ds/tests/tls_proof.rs`), and `3ds/tests/app.rs` (#624, #731, the full console state machine and `50x30` / `40x30` screen renderer). Run by `cargo test --manifest-path 3ds/Cargo.toml` (step 4), in CI's `threeds-host` job.
 
 | Case | Test | What it shows |
 |---|---|---|
@@ -116,6 +116,8 @@ First run the TLS proof app by the steps in [`docs/3ds.md` § TLS proof](3ds.md#
 1. Copy CI's `save-relay-3ds.3dsx` artifact to `sdmc:/3ds/save-relay-3ds/save-relay-3ds.3dsx` on the New 3DS XL and launch it from the Homebrew Launcher over Wi-Fi.
 2. Open **Settings** (`L` / `R`), select **Dropbox**, press `A`, open the link on a phone, press `Y` to enter the authorization code on the console keyboard (confirming characters are masked with `*`), and press `A` to finish. Check that `sdmc:/3ds/save-relay/dropbox.token` exists and Settings shows `Dropbox: Signed in`. On a failure, stop and record the error text (#319 is the fallback if TLS cannot connect).
 3. Select **Google Drive** in **Settings**, press `A`, open `https://www.google.com/device` on a phone, enter the shown short code, approve `drive.file` access, and press `A` on the console. Check that `sdmc:/3ds/save-relay/gdrive.token` and `sdmc:/3ds/save-relay/clouds.json` exist (with no tokens inside `clouds.json`) and Settings shows `Dropbox + Google Drive: in sync`.
+
+4. **Nextcloud (after 1.0, #398; not part of the 1.0 gate).** Sign out of the other two clouds, then on the **Nextcloud** row enter your server's `https://` address, user name and a new app password, and press `A`. A certificate refusal here is the TLS proof failing for your host: record it on #398 and stop. Then push one title, pull it on another device, and sign out; revoke the app password in Nextcloud.
 
 ### B. The device gate: save sync and game library install (#399, #624, #731; Azahar-Universal #9)
 

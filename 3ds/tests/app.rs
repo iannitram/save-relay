@@ -326,6 +326,7 @@ impl ConsoleBackend for FakeBackend {
         match cloud {
             ConsoleCloud::Dropbox => Ok(self.dropbox_transport.clone()),
             ConsoleCloud::GoogleDrive => Ok(self.drive_transport.clone()),
+            ConsoleCloud::Nextcloud => Err(save_relay::error::Error::NotSetUp),
         }
     }
 
@@ -1288,6 +1289,9 @@ fn app_two_clouds_drive_signin_mirror_status_library_source_choice_cancel_resume
     // 7. Sign out of Google Drive in Settings: deletes `gdrive.token`, updates `clouds.json` to Dropbox-only!
     press_checked(&mut app, PadButton::R, &mut backend, "back to settings");
     assert_eq!(app.tab(), Tab::Settings);
+    // Three rows (#398): from wherever the cursor was left, to the top and one down.
+    press_checked(&mut app, PadButton::Up, &mut backend, "up to the top");
+    press_checked(&mut app, PadButton::Up, &mut backend, "up to the top");
     press_checked(
         &mut app,
         PadButton::Down,

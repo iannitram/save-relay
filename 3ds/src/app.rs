@@ -6,8 +6,8 @@
 //! conflict notice, and cancel/resume path runs in host tests against fake backends.
 //!
 //! Security and data-safety invariants:
-//! - Refresh tokens, access tokens, PKCE verifiers, device codes, typed authorization codes
-//!   (masked with `*` on screen and wiped on submit or cancel), and raw save or game-file payload
+//! - Refresh tokens, access tokens, PKCE verifiers, device codes, the Nextcloud app password,
+//!   typed authorization codes and passwords (masked with `*` on screen and wiped on submit or cancel), and raw save or game-file payload
 //!   bytes never appear on screen, in logs, or in error messages.
 //! - Cancelling a pull (`StepControl::Cancel` / `PadButton::B`) aborts during staging or before
 //!   archive commit so `sync::pull_title` / `sync::pull_title_mirrored`'s all-or-nothing staged
@@ -20,6 +20,7 @@ use crate::drive_signin::{self, DriveSession, DRIVE_TOKEN_PATH};
 use crate::install::{
     self, install_with_chunk, InstallError, InstallTarget, Phase, Plan, Progress, DEFAULT_CHUNK,
 };
+use crate::nextcloud_signin::{self, NextcloudAccount, NextcloudStore, NEXTCLOUD_TOKEN_PATH};
 use crate::seen::SeenSaves;
 use crate::signin::{self, SignInSession, TokenStore, DEFAULT_TOKEN_PATH};
 use crate::skip;
@@ -30,6 +31,7 @@ use crate::sync::{
 };
 use save_relay::api::{Action, SyncReport};
 use save_relay::clients::{self, Client, GOOGLE_DEVICE};
+use save_relay::creds::Secret;
 use save_relay::dropbox::Dropbox;
 use save_relay::error::Error;
 use save_relay::gamefiles::mirror::MirrorSource;
@@ -47,6 +49,7 @@ use save_relay::stamp::{self, Clock};
 use save_relay::state::ServerState;
 use save_relay::threeds::layout::{ExtdataId, TitleId};
 use save_relay::transfer;
+use save_relay::webdav::WebDav;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -62,6 +65,13 @@ pub const TOP_COLS: usize = 50;
 pub const BOTTOM_COLS: usize = 40;
 /// Screen height in lines on both screens (`240 / 8 = 30`).
 pub const SCREEN_LINES: usize = 30;
+
+/// The clouds as the Settings tab lists them, top to bottom.
+const SETTINGS_ROWS: [ConsoleCloud; 3] = [
+    ConsoleCloud::Dropbox,
+    ConsoleCloud::GoogleDrive,
+    ConsoleCloud::Nextcloud,
+];
 
 const MIB: u64 = 1024 * 1024;
 const KIB: u64 = 1024;
@@ -336,6 +346,7 @@ pub fn describe_install_error(err: &InstallError) -> String {
 pub struct AppPaths {
     pub dropbox_token: PathBuf,
     pub drive_token: PathBuf,
+    pub nextcloud_token: PathBuf,
     pub clouds_json: PathBuf,
     pub store_config: PathBuf,
     pub store_data: PathBuf,
@@ -349,6 +360,7 @@ impl AppPaths {
         Self {
             dropbox_token: PathBuf::from(DEFAULT_TOKEN_PATH),
             drive_token: PathBuf::from(DRIVE_TOKEN_PATH),
+            nextcloud_token: PathBuf::from(NEXTCLOUD_TOKEN_PATH),
             clouds_json: PathBuf::from(SDMC_CLOUDS_PATH),
             store_config: PathBuf::from("sdmc:/3ds/save-relay/config"),
             store_data: PathBuf::from("sdmc:/3ds/save-relay/data"),
@@ -362,6 +374,7 @@ impl AppPaths {
         Self {
             dropbox_token: root.join("dropbox.token"),
             drive_token: root.join("gdrive.token"),
+            nextcloud_token: root.join("nextcloud.token"),
             clouds_json: root.join("clouds.json"),
             store_config: root.join("config"),
             store_data: root.join("data"),
@@ -467,6 +480,32 @@ impl Drop for ZeroizingCode {
     }
 }
 
+/// One field of the Nextcloud sign-in screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NextcloudField {
+    Server,
+    User,
+    Password,
+}
+
+impl NextcloudField {
+    /// The field above this one, or itself at the top.
+    fn up(self) -> Self {
+        match self {
+            NextcloudField::Server | NextcloudField::User => NextcloudField::Server,
+            NextcloudField::Password => NextcloudField::User,
+        }
+    }
+
+    /// The field below this one, or itself at the bottom.
+    fn down(self) -> Self {
+        match self {
+            NextcloudField::Server => NextcloudField::User,
+            NextcloudField::User | NextcloudField::Password => NextcloudField::Password,
+        }
+    }
+}
+
 /// Active modal/overlay view when a sign-in or sync/install progress screen is open.
 enum Modal {
     None,
@@ -476,6 +515,12 @@ enum Modal {
     },
     DriveSignIn {
         session: DriveSession,
+    },
+    NextcloudSignIn {
+        server: String,
+        user: String,
+        password: ZeroizingCode,
+        field: NextcloudField,
     },
     SyncProgress {
         title_name: String,
@@ -540,12 +585,14 @@ impl save_relay::creds::CredentialStore for TokenStoreCreds {
     }
 }
 
-/// Connected Dropbox and/or Google Drive clients paired with their `TokenSource` rotation guards.
+/// Connected clients: Dropbox and/or Google Drive with their `TokenSource` rotation guards, or
+/// Nextcloud alone.
 struct OpenClouds {
     dropbox: Option<Dropbox>,
     dropbox_tokens: Option<TokenSource>,
     drive: Option<Drive>,
     drive_tokens: Option<TokenSource>,
+    nextcloud: Option<WebDav>,
     creds: TokenStoreCreds,
 }
 
@@ -557,6 +604,7 @@ impl OpenClouds {
             dropbox_tokens: None,
             drive: None,
             drive_tokens: None,
+            nextcloud: None,
             creds: TokenStoreCreds {
                 dropbox: dropbox_store,
                 drive: drive_store,
@@ -564,9 +612,19 @@ impl OpenClouds {
         }
     }
 
-    /// True when at least one cloud client (Dropbox or Google Drive) is open.
+    /// True when at least one cloud client is open.
     fn any(&self) -> bool {
-        self.dropbox.is_some() || self.drive.is_some()
+        self.dropbox.is_some() || self.drive.is_some() || self.nextcloud.is_some()
+    }
+
+    /// The one open cloud, when Dropbox and Google Drive are not both open.
+    fn single(&self) -> Option<&dyn Remote> {
+        match (&self.dropbox, &self.drive, &self.nextcloud) {
+            (Some(dbx), None, _) => Some(dbx),
+            (None, Some(drv), _) => Some(drv),
+            (None, None, Some(dav)) => Some(dav),
+            _ => None,
+        }
     }
 
     /// Return both cloud clients when Dropbox and Google Drive are simultaneously signed in.
@@ -661,6 +719,7 @@ pub struct App {
     settings_row: usize,
     dropbox_signed_in: bool,
     drive_signed_in: bool,
+    nextcloud_signed_in: bool,
     clouds: CloudsSettings,
     notice: Option<String>,
     modal: Modal,
@@ -687,6 +746,7 @@ impl App {
             settings_row: 0,
             dropbox_signed_in: false,
             drive_signed_in: false,
+            nextcloud_signed_in: false,
             clouds: CloudsSettings::default(),
             notice: None,
             modal: Modal::None,
@@ -774,6 +834,24 @@ impl App {
         self.drive_signed_in
     }
 
+    /// True when a readable Nextcloud account file is present on the SD card.
+    pub fn is_nextcloud_signed_in(&self) -> bool {
+        self.nextcloud_signed_in
+    }
+
+    /// True while the Nextcloud sign-in screen is open.
+    pub fn is_nextcloud_signin_open(&self) -> bool {
+        matches!(self.modal, Modal::NextcloudSignIn { .. })
+    }
+
+    /// The field the Nextcloud sign-in screen is on, or `None` when that screen is closed.
+    pub fn nextcloud_field(&self) -> Option<NextcloudField> {
+        match &self.modal {
+            Modal::NextcloudSignIn { field, .. } => Some(*field),
+            _ => None,
+        }
+    }
+
     /// Current non-secret `clouds.json` settings (primary cloud and enabled cloud flags).
     pub fn clouds_settings(&self) -> &CloudsSettings {
         &self.clouds
@@ -814,11 +892,7 @@ impl App {
         if pending_count == 0 {
             Some("Dropbox + Google Drive: in sync".into())
         } else {
-            let behind = self
-                .clouds
-                .secondary()
-                .unwrap_or_else(|| self.clouds.primary.other());
-            Some(format!("{} behind ({pending_count})", behind.label()))
+            Some(format!("{} behind ({pending_count})", self.behind_label()))
         }
     }
 
@@ -830,6 +904,26 @@ impl App {
     /// Build a `TokenStore` pointing at `paths.drive_token`.
     fn drive_store(&self) -> TokenStore {
         TokenStore::new(&self.paths.drive_token)
+    }
+
+    /// The name of the cloud a mirror leaves behind: the secondary one.
+    fn behind_label(&self) -> &'static str {
+        self.clouds
+            .secondary()
+            .or_else(|| self.clouds.primary.other())
+            .unwrap_or(ConsoleCloud::GoogleDrive)
+            .label()
+    }
+
+    /// Build a `NextcloudStore` pointing at `paths.nextcloud_token`.
+    fn nextcloud_store(&self) -> NextcloudStore {
+        NextcloudStore::new(&self.paths.nextcloud_token)
+    }
+
+    /// Nextcloud and another cloud are both signed in (files copied onto the card): nothing
+    /// syncs until one is signed out.
+    fn mixed_clouds(&self) -> bool {
+        self.nextcloud_signed_in && (self.dropbox_signed_in || self.drive_signed_in)
     }
 
     /// Re-check `dropbox.token` and `gdrive.token`, reconcile `clouds.json` flags, and keep `install_source` valid.
@@ -851,11 +945,21 @@ impl App {
             }
         };
 
+        self.nextcloud_signed_in = match self.nextcloud_store().load() {
+            Ok(account) => account.is_some(),
+            Err(_) => {
+                self.notice =
+                    Some("Nextcloud file on SD card is unreadable. Sign in again.".into());
+                false
+            }
+        };
+
         let loaded = CloudsSettings::load(&self.paths.clouds_json).unwrap_or_default();
         self.clouds = reconcile_clouds_with_tokens(
             loaded.primary,
             self.dropbox_signed_in,
             self.drive_signed_in,
+            self.nextcloud_signed_in,
         );
 
         // Keep default source choice sensible when clouds change.
@@ -875,14 +979,30 @@ impl App {
             self.clouds.primary,
             self.dropbox_signed_in,
             self.drive_signed_in,
+            self.nextcloud_signed_in,
         );
         if let Err(err) = self.clouds.save(&self.paths.clouds_json) {
             self.notice = Some(safe_error_message(&err));
         }
     }
 
-    /// Open authenticated `Dropbox` and/or `Drive` clients for every currently signed-in cloud.
+    /// Open a client for every currently signed-in cloud.
     fn open_clouds(&self, backend: &dyn ConsoleBackend) -> save_relay::Result<OpenClouds> {
+        if self.mixed_clouds() {
+            return Err(Error::Usage(
+                "Nextcloud syncs alone: sign out of it or of the other clouds.".into(),
+            ));
+        }
+        let nextcloud = if self.nextcloud_signed_in {
+            match self.nextcloud_store().load()? {
+                Some(account) => {
+                    Some(account.open(backend.transport_for(ConsoleCloud::Nextcloud)?)?)
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
         let dropbox_store = self.dropbox_store();
         let drive_store = self.drive_store();
 
@@ -930,11 +1050,17 @@ impl App {
             dropbox_tokens,
             drive,
             drive_tokens,
+            nextcloud,
             creds: TokenStoreCreds {
                 dropbox: dropbox_store,
                 drive: drive_store,
             },
         })
+    }
+
+    /// True when any cloud is signed in.
+    fn any_signed_in(&self) -> bool {
+        self.dropbox_signed_in || self.drive_signed_in || self.nextcloud_signed_in
     }
 
     /// Re-scan titles from `backend` and update their sync comparison against the connected
@@ -943,7 +1069,7 @@ impl App {
         self.reload_auth_status();
         let ledger = self.load_title_ledger();
         let entries = backend.list_titles();
-        let any_signed_in = self.dropbox_signed_in || self.drive_signed_in;
+        let any_signed_in = self.any_signed_in();
         let open = if any_signed_in {
             match self.open_clouds(backend) {
                 Ok(c) => c,
@@ -1077,6 +1203,7 @@ impl App {
             .and_then(|t| t.free_bytes().map_err(|e| Error::Io(e.to_string())))
             .unwrap_or(0);
 
+        // Game installs come from Dropbox or Google Drive only.
         if !(self.dropbox_signed_in || self.drive_signed_in) {
             self.library.clear();
             self.selected_game = 0;
@@ -1103,9 +1230,10 @@ impl App {
         let mut remotes: Vec<&dyn Remote> = Vec::new();
         match (open.dropbox.as_ref(), open.drive.as_ref()) {
             (Some(dbx), Some(drv)) => {
-                let pair = self.clouds.primary.pair(dbx, drv);
-                remotes.push(pair.primary);
-                remotes.push(pair.secondary);
+                if let Some(pair) = self.clouds.primary.pair(dbx, drv) {
+                    remotes.push(pair.primary);
+                    remotes.push(pair.secondary);
+                }
             }
             (Some(dbx), None) => remotes.push(dbx),
             (None, Some(drv)) => remotes.push(drv),
@@ -1201,8 +1329,8 @@ impl App {
             (Some(dbx), Some(drv)) => {
                 let (primary, secondary): (&dyn GameSource, &dyn GameSource) =
                     match self.clouds.primary {
-                        ConsoleCloud::Dropbox => (dbx, drv),
                         ConsoleCloud::GoogleDrive => (drv, dbx),
+                        ConsoleCloud::Dropbox | ConsoleCloud::Nextcloud => (dbx, drv),
                     };
                 let mirror = MirrorSource::new(primary, secondary);
                 install::plan(&mirror, app_id, &ProbeTarget)
@@ -1238,6 +1366,25 @@ impl App {
             match button {
                 PadButton::A => self.finish_drive_signin(backend),
                 PadButton::B => self.cancel_signin(),
+                _ => {}
+            }
+            return;
+        }
+
+        if matches!(self.modal, Modal::NextcloudSignIn { .. }) {
+            match button {
+                PadButton::A => self.finish_nextcloud_signin(backend),
+                PadButton::B => self.cancel_signin(),
+                PadButton::X => self.set_nextcloud_field(""),
+                PadButton::Up | PadButton::Down => {
+                    if let Modal::NextcloudSignIn { field, .. } = &mut self.modal {
+                        *field = if button == PadButton::Up {
+                            field.up()
+                        } else {
+                            field.down()
+                        };
+                    }
+                }
                 _ => {}
             }
             return;
@@ -1312,40 +1459,34 @@ impl App {
 
     /// Dispatch cloud selection, sign-in (`A`), sign-out (`X`), primary swap (`Y`), and mirror catch-up (`SELECT`) in Settings.
     fn handle_settings_button(&mut self, button: PadButton, backend: &mut dyn ConsoleBackend) {
-        let selected_cloud = if self.settings_row == 0 {
-            ConsoleCloud::Dropbox
-        } else {
-            ConsoleCloud::GoogleDrive
-        };
+        let selected_cloud = self.settings_cloud();
         match button {
-            PadButton::Up => self.settings_row = 0,
-            PadButton::Down => self.settings_row = 1,
-            PadButton::A => match selected_cloud {
-                ConsoleCloud::Dropbox if !self.dropbox_signed_in => {
-                    self.start_dropbox_signin(backend);
-                }
-                ConsoleCloud::GoogleDrive if !self.drive_signed_in => {
-                    self.start_drive_signin(backend);
-                }
-                _ => {}
+            PadButton::Up => self.settings_row = self.settings_row.saturating_sub(1),
+            PadButton::Down => {
+                self.settings_row = (self.settings_row + 1).min(SETTINGS_ROWS.len() - 1);
+            }
+            PadButton::A if !self.is_signed_in(selected_cloud) => match selected_cloud {
+                ConsoleCloud::Dropbox => self.start_dropbox_signin(backend),
+                ConsoleCloud::GoogleDrive => self.start_drive_signin(backend),
+                ConsoleCloud::Nextcloud => self.start_nextcloud_signin(),
             },
             // Also when signed out with a file left that cannot be read, so none stays for good.
             PadButton::X => {
-                let store = match selected_cloud {
-                    ConsoleCloud::Dropbox => self.dropbox_store(),
-                    ConsoleCloud::GoogleDrive => self.drive_store(),
+                let present = match selected_cloud {
+                    ConsoleCloud::Dropbox => self.dropbox_store().has_any_copy(),
+                    ConsoleCloud::GoogleDrive => self.drive_store().has_any_copy(),
+                    ConsoleCloud::Nextcloud => self.nextcloud_store().has_any_copy(),
                 };
-                if store.has_any_copy() {
+                if present {
                     self.sign_out_cloud(selected_cloud);
                 }
             }
             PadButton::Y if self.dropbox_signed_in && self.drive_signed_in => {
-                self.clouds.primary = self.clouds.primary.other();
-                self.persist_clouds_settings();
-                self.notice = Some(format!(
-                    "Primary cloud set to {}.",
-                    self.clouds.primary.label()
-                ));
+                if let Some(other) = self.clouds.primary.other() {
+                    self.clouds.primary = other;
+                    self.persist_clouds_settings();
+                    self.notice = Some(format!("Primary cloud set to {}.", other.label()));
+                }
             }
             PadButton::Select if self.dropbox_signed_in && self.drive_signed_in => {
                 self.retry_mirror_catchup(backend);
@@ -1354,8 +1495,110 @@ impl App {
         }
     }
 
+    /// The cloud on the Settings cursor's row.
+    fn settings_cloud(&self) -> ConsoleCloud {
+        SETTINGS_ROWS[self.settings_row.min(SETTINGS_ROWS.len() - 1)]
+    }
+
+    /// Whether `cloud` is signed in.
+    fn is_signed_in(&self, cloud: ConsoleCloud) -> bool {
+        match cloud {
+            ConsoleCloud::Dropbox => self.dropbox_signed_in,
+            ConsoleCloud::GoogleDrive => self.drive_signed_in,
+            ConsoleCloud::Nextcloud => self.nextcloud_signed_in,
+        }
+    }
+
+    /// Say why `cloud` cannot be added now, when Nextcloud would end up beside another cloud.
+    fn refuse_beside_nextcloud(&mut self, cloud: ConsoleCloud) -> bool {
+        let notice = if cloud == ConsoleCloud::Nextcloud {
+            (self.dropbox_signed_in || self.drive_signed_in)
+                .then_some("Nextcloud syncs alone: sign out of the other clouds first.")
+        } else {
+            self.nextcloud_signed_in
+                .then_some("Nextcloud syncs alone: sign out of Nextcloud first.")
+        };
+        if let Some(notice) = notice {
+            self.notice = Some(notice.into());
+        }
+        notice.is_some()
+    }
+
+    /// Open the Nextcloud sign-in screen (server address, user name and app password).
+    pub fn start_nextcloud_signin(&mut self) {
+        if self.refuse_beside_nextcloud(ConsoleCloud::Nextcloud) {
+            return;
+        }
+        self.modal = Modal::NextcloudSignIn {
+            server: String::new(),
+            user: String::new(),
+            password: ZeroizingCode::default(),
+            field: NextcloudField::Server,
+        };
+        self.notice = Some("Make an app password in Nextcloud first.".into());
+    }
+
+    /// Replace the text of the Nextcloud field the cursor is on (from the console keyboard), and
+    /// move to the next one when it is not empty. The password is masked on screen.
+    pub fn set_nextcloud_field(&mut self, text: &str) {
+        if let Modal::NextcloudSignIn {
+            server,
+            user,
+            password,
+            field,
+        } = &mut self.modal
+        {
+            match field {
+                NextcloudField::Server => *server = text.trim().to_string(),
+                NextcloudField::User => *user = text.trim().to_string(),
+                NextcloudField::Password => password.set(text),
+            }
+            if !text.is_empty() {
+                *field = field.down();
+            }
+        }
+    }
+
+    /// Check the typed account against the server and, only when it answers, store it. The
+    /// password is wiped either way; on a failure the screen stays open with the address and
+    /// user name kept.
+    pub fn finish_nextcloud_signin(&mut self, backend: &mut dyn ConsoleBackend) {
+        let Modal::NextcloudSignIn {
+            server,
+            user,
+            password,
+            field,
+        } = &mut self.modal
+        else {
+            return;
+        };
+        let account = NextcloudAccount::new(server, user, Secret::new(password.as_str()));
+        password.clear();
+        *field = NextcloudField::Password;
+        let store = self.nextcloud_store();
+        let res = account.and_then(|account| {
+            let transport = backend.transport_for(ConsoleCloud::Nextcloud)?;
+            nextcloud_signin::sign_in(&account, transport, &store)
+        });
+        match res {
+            Ok(()) => {
+                self.modal = Modal::None;
+                self.nextcloud_signed_in = true;
+                self.persist_clouds_settings();
+                self.notice = Some("Signed in to Nextcloud.".into());
+                self.refresh_titles(backend);
+            }
+            Err(err) => {
+                self.notice = Some(nextcloud_signin_message(&err));
+            }
+        }
+    }
+
     /// Begin Dropbox PKCE no-browser sign-in (`signin::start_with_client`).
     pub fn start_dropbox_signin(&mut self, backend: &dyn ConsoleBackend) {
+        if self.refuse_beside_nextcloud(ConsoleCloud::Dropbox) {
+            return;
+        }
         match signin::start_with_client(self.config.dropbox_client, backend.now()) {
             Ok(session) => {
                 self.modal = Modal::DropboxSignIn {
@@ -1372,6 +1615,9 @@ impl App {
 
     /// Begin Google Drive device-code no-browser sign-in (`drive_signin::start`, #731).
     pub fn start_drive_signin(&mut self, backend: &dyn ConsoleBackend) {
+        if self.refuse_beside_nextcloud(ConsoleCloud::GoogleDrive) {
+            return;
+        }
         let transport = match backend.transport_for(ConsoleCloud::GoogleDrive) {
             Ok(t) => t,
             Err(err) => {
@@ -1525,15 +1771,17 @@ impl App {
 
     /// Sign out of `cloud`, removing its token file and updating `clouds.json`.
     pub fn sign_out_cloud(&mut self, cloud: ConsoleCloud) {
-        let store = match cloud {
-            ConsoleCloud::Dropbox => self.dropbox_store(),
-            ConsoleCloud::GoogleDrive => self.drive_store(),
+        let removed = match cloud {
+            ConsoleCloud::Dropbox => self.dropbox_store().remove(),
+            ConsoleCloud::GoogleDrive => self.drive_store().remove(),
+            ConsoleCloud::Nextcloud => self.nextcloud_store().remove(),
         };
-        match store.remove() {
+        match removed {
             Ok(()) => {
                 match cloud {
                     ConsoleCloud::Dropbox => self.dropbox_signed_in = false,
                     ConsoleCloud::GoogleDrive => self.drive_signed_in = false,
+                    ConsoleCloud::Nextcloud => self.nextcloud_signed_in = false,
                 }
                 self.persist_clouds_settings();
                 if self.dropbox_signed_in && !self.drive_signed_in {
@@ -1541,17 +1789,20 @@ impl App {
                 } else if self.drive_signed_in && !self.dropbox_signed_in {
                     self.install_source = InstallSourceChoice::GoogleDrive;
                 } else if !self.dropbox_signed_in && !self.drive_signed_in {
-                    for row in &mut self.titles {
-                        if !row.status.is_skipped() {
-                            row.status = TitleStatus::SignedOut;
+                    if !self.nextcloud_signed_in {
+                        for row in &mut self.titles {
+                            if !row.status.is_skipped() {
+                                row.status = TitleStatus::SignedOut;
+                            }
                         }
                     }
                     self.library.clear();
                 }
-                self.notice = Some(format!(
-                    "Signed out of {}; token file deleted.",
-                    cloud.label()
-                ));
+                self.notice = Some(if cloud == ConsoleCloud::Nextcloud {
+                    "Signed out; file deleted. Revoke the app password in Nextcloud.".into()
+                } else {
+                    format!("Signed out of {}; token file deleted.", cloud.label())
+                });
             }
             Err(err) => {
                 self.notice = Some(safe_error_message(&err));
@@ -1578,7 +1829,9 @@ impl App {
         let Ok(layout) = Layout::new(&self.config.layout_root) else {
             return;
         };
-        let pair = self.clouds.primary.pair(dbx, drv);
+        let Some(pair) = self.clouds.primary.pair(dbx, drv) else {
+            return;
+        };
         let scratch = self.paths.sync_staging.join("mirror-retry");
         match open.with_rotation(|| {
             retry_title_pending(
@@ -1606,11 +1859,7 @@ impl App {
                         retried.done.len()
                     ));
                 } else {
-                    let sec = self
-                        .clouds
-                        .secondary()
-                        .unwrap_or_else(|| self.clouds.primary.other());
-                    self.notice = Some(format!("{} behind ({remaining}).", sec.label()));
+                    self.notice = Some(format!("{} behind ({remaining}).", self.behind_label()));
                 }
             }
             Err(err) => {
@@ -1683,8 +1932,8 @@ impl App {
                     (Some(dbx), Some(drv)) => {
                         let (primary, secondary): (&dyn GameSource, &dyn GameSource) =
                             match self.clouds.primary {
-                                ConsoleCloud::Dropbox => (dbx, drv),
                                 ConsoleCloud::GoogleDrive => (drv, dbx),
+                                ConsoleCloud::Dropbox | ConsoleCloud::Nextcloud => (dbx, drv),
                             };
                         mirror_holder = MirrorSource::new(primary, secondary);
                         &mirror_holder
@@ -1785,7 +2034,7 @@ impl App {
         }
 
         self.reload_auth_status();
-        if !(self.dropbox_signed_in || self.drive_signed_in) {
+        if !self.any_signed_in() {
             self.notice = Some("Sign in under Settings first.".into());
             return;
         }
@@ -1865,8 +2114,10 @@ impl App {
             "Dropbox + Google Drive"
         } else if open.dropbox.is_some() {
             "Dropbox"
-        } else {
+        } else if open.drive.is_some() {
             "Google Drive"
+        } else {
+            "Nextcloud"
         };
         self.modal = Modal::SyncProgress {
             title_name: row.name.clone(),
@@ -1930,7 +2181,9 @@ impl App {
                         screens: &step_screens,
                         observer: &shared_obs,
                     };
-                    let pair = self.clouds.primary.pair(&c_dbx, &c_drv);
+                    let Some(pair) = self.clouds.primary.pair(&c_dbx, &c_drv) else {
+                        return Err(Error::NotSetUp);
+                    };
                     if kind == SyncKind::Push {
                         push_title_mirrored(
                             &pair,
@@ -1958,15 +2211,18 @@ impl App {
                         .map(|m| m.report)
                     }
                 }
-                (Some(dbx), None) => {
-                    let c_dbx = CancellableRemote {
-                        inner: dbx,
+                _ => {
+                    let Some(remote) = open.single() else {
+                        return Err(Error::NotSetUp);
+                    };
+                    let cancellable = CancellableRemote {
+                        inner: remote,
                         stop: &stop,
                         screens: &step_screens,
                         observer: &shared_obs,
                     };
                     let session = save_relay::sync::Session {
-                        remote: &c_dbx,
+                        remote: &cancellable,
                         layout,
                         device: self.config.device.clone(),
                         now,
@@ -1984,33 +2240,6 @@ impl App {
                         )
                     }
                 }
-                (None, Some(drv)) => {
-                    let c_drv = CancellableRemote {
-                        inner: drv,
-                        stop: &stop,
-                        screens: &step_screens,
-                        observer: &shared_obs,
-                    };
-                    let session = save_relay::sync::Session {
-                        remote: &c_drv,
-                        layout,
-                        device: self.config.device.clone(),
-                        now,
-                    };
-                    if kind == SyncKind::Push {
-                        push_title(&session, &self.store, &title_archives, &staging, saved_at)
-                    } else {
-                        pull_title(
-                            &session,
-                            &self.store,
-                            &title_archives,
-                            &staging,
-                            saved_at,
-                            false,
-                        )
-                    }
-                }
-                (None, None) => Err(Error::NotSetUp),
             });
 
         self.modal = Modal::None;
@@ -2155,6 +2384,20 @@ impl App {
             Modal::DriveSignIn { session } => {
                 self.render_drive_signin(&mut top, &mut bottom, session);
             }
+            Modal::NextcloudSignIn {
+                server,
+                user,
+                password,
+                field,
+            } => {
+                self.render_nextcloud_signin(
+                    &mut top,
+                    &mut bottom,
+                    [server.as_str(), user.as_str()],
+                    password.char_len(),
+                    *field,
+                );
+            }
             Modal::SyncProgress {
                 title_name,
                 kind,
@@ -2190,9 +2433,11 @@ impl App {
             Tab::Settings => " Titles Library [Settings]",
         };
         let conn = match (self.dropbox_signed_in, self.drive_signed_in) {
+            _ if self.mixed_clouds() => "Sign one out",
             (true, true) => "2 clouds",
             (true, false) => "Dropbox",
             (false, true) => "Drive",
+            (false, false) if self.nextcloud_signed_in => "Nextcloud",
             (false, false) => "Signed out",
         };
         top.push(&format!("save-relay {tabs} | {conn}"));
@@ -2275,7 +2520,9 @@ impl App {
         ));
         top.push(&"-".repeat(TOP_COLS));
 
-        if !(self.dropbox_signed_in || self.drive_signed_in) {
+        if !(self.dropbox_signed_in || self.drive_signed_in) && self.nextcloud_signed_in {
+            top.push("Game installs need Dropbox or Google Drive.");
+        } else if !(self.dropbox_signed_in || self.drive_signed_in) {
             top.push("Sign in under Settings to browse published games.");
         } else if self.library.is_empty() {
             top.push("No published 3DS games found on connected cloud.");
@@ -2366,35 +2613,25 @@ impl App {
         top.push("Cloud Settings (Wi-Fi only, no background sync)");
         top.push("");
 
-        let dbx_cursor = if self.settings_row == 0 { ">" } else { " " };
-        let drv_cursor = if self.settings_row == 1 { ">" } else { " " };
-        let dbx_primary = if self.dropbox_signed_in && self.clouds.primary == ConsoleCloud::Dropbox
-        {
-            " [primary]"
-        } else {
-            ""
-        };
-        let drv_primary =
-            if self.drive_signed_in && self.clouds.primary == ConsoleCloud::GoogleDrive {
-                " [primary]"
-            } else {
-                ""
-            };
-        let dbx_state = if self.dropbox_signed_in {
-            "Dropbox: Signed in"
-        } else {
-            "Dropbox: Signed out"
-        };
-        let drv_state = if self.drive_signed_in {
-            "Google Drive: Signed in"
-        } else {
-            "Google Drive: Signed out"
-        };
-        top.push(&format!("{dbx_cursor} {dbx_state}{dbx_primary}"));
-        top.push(&format!("{drv_cursor} {drv_state}{drv_primary}"));
+        for (row, cloud) in SETTINGS_ROWS.into_iter().enumerate() {
+            let cursor = if self.settings_row == row { ">" } else { " " };
+            let signed_in = self.is_signed_in(cloud);
+            let state = if signed_in { "Signed in" } else { "Signed out" };
+            let primary =
+                if signed_in && cloud != ConsoleCloud::Nextcloud && self.clouds.primary == cloud {
+                    " [primary]"
+                } else {
+                    ""
+                };
+            top.push(&format!("{cursor} {}: {state}{primary}", cloud.label()));
+        }
         top.push("");
 
-        if let Some(mirror_line) = self.mirror_status_line() {
+        if self.mixed_clouds() {
+            top.push_wrapped("Nextcloud syncs alone: sign out of it or of the other clouds.");
+        } else if self.nextcloud_signed_in {
+            top.push("Connected: Nextcloud (syncs alone)");
+        } else if let Some(mirror_line) = self.mirror_status_line() {
             top.push(&mirror_line);
         } else if self.dropbox_signed_in {
             top.push("Connected: Dropbox (sign in to Google Drive below)");
@@ -2407,16 +2644,8 @@ impl App {
         top.push("");
         top.push("Tokens live in separate SD files; never in clouds.json.");
 
-        let sel_signed_in = if self.settings_row == 0 {
-            self.dropbox_signed_in
-        } else {
-            self.drive_signed_in
-        };
-        let sel_label = if self.settings_row == 0 {
-            "Dropbox"
-        } else {
-            "Google Drive"
-        };
+        let sel_signed_in = self.is_signed_in(self.settings_cloud());
+        let sel_label = self.settings_cloud().label();
 
         bottom.push("Settings Actions");
         bottom.push(&"=".repeat(BOTTOM_COLS));
@@ -2486,6 +2715,48 @@ impl App {
         bottom.push("Google Drive Approval");
         bottom.push(&"=".repeat(BOTTOM_COLS));
         bottom.push("A : Approved on phone (finish)");
+        bottom.push("B : Cancel sign-in");
+        self.render_notice_box(top, bottom);
+    }
+
+    /// Render the Nextcloud sign-in screen: the address and user name as typed, the password as
+    /// `*`.
+    fn render_nextcloud_signin(
+        &self,
+        top: &mut Builder,
+        bottom: &mut Builder,
+        [server, user]: [&str; 2],
+        password_len: usize,
+        field: NextcloudField,
+    ) {
+        top.push("Nextcloud Sign-In (app password)");
+        top.push(&"=".repeat(TOP_COLS));
+        let mark = |this| if field == this { ">" } else { " " };
+        let shown = |text: &str| {
+            if text.is_empty() {
+                "(empty)".to_string()
+            } else {
+                text.to_string()
+            }
+        };
+        top.push(&format!("{} Server:", mark(NextcloudField::Server)));
+        top.push_wrapped(&shown(server));
+        top.push(&format!("{} User:", mark(NextcloudField::User)));
+        top.push_wrapped(&shown(user));
+        top.push(&format!("{} App password:", mark(NextcloudField::Password)));
+        top.push(&shown(&"*".repeat(password_len.min(32))));
+        top.push("");
+        top.push_wrapped(
+            "Kept on the SD card, where anything on this console can read it. Revoke it in \
+             Nextcloud to end access.",
+        );
+
+        bottom.push("Nextcloud Account");
+        bottom.push(&"=".repeat(BOTTOM_COLS));
+        bottom.push("Up/Dn : Choose field");
+        bottom.push("Y : Open keyboard for this field");
+        bottom.push("X : Clear this field");
+        bottom.push("A : Check and save");
         bottom.push("B : Cancel sign-in");
         self.render_notice_box(top, bottom);
     }
@@ -2571,21 +2842,28 @@ fn unreadable_token_notice(cloud: &str) -> String {
     )
 }
 
-/// Recompute `CloudsSettings` enabled flags and primary cloud from which SD token files actually exist.
+/// Recompute `CloudsSettings` enabled flags and primary cloud from which SD token files actually
+/// exist. Nextcloud is recorded only when it is the only one ([`App::mixed_clouds`]).
 fn reconcile_clouds_with_tokens(
     preferred_primary: ConsoleCloud,
     dropbox_on: bool,
     drive_on: bool,
+    nextcloud_on: bool,
 ) -> CloudsSettings {
     match (dropbox_on, drive_on) {
-        (true, true) => CloudsSettings::both(preferred_primary),
+        (true, true) if preferred_primary == ConsoleCloud::GoogleDrive => {
+            CloudsSettings::both(ConsoleCloud::GoogleDrive)
+        }
+        (true, true) => CloudsSettings::both(ConsoleCloud::Dropbox),
         (true, false) => CloudsSettings::single(ConsoleCloud::Dropbox),
         (false, true) => CloudsSettings::single(ConsoleCloud::GoogleDrive),
+        (false, false) if nextcloud_on => CloudsSettings::single(ConsoleCloud::Nextcloud),
         (false, false) => CloudsSettings {
             format: sync::CLOUDS_FORMAT,
             primary: ConsoleCloud::Dropbox,
             dropbox: false,
             gdrive: false,
+            nextcloud: false,
         },
     }
 }
@@ -2780,19 +3058,16 @@ fn read_clouds_server_view(
     layout: &Layout,
     game_id: &str,
 ) -> (ServerView, Option<String>) {
-    match (open.dropbox.as_ref(), open.drive.as_ref()) {
-        (Some(dbx), Some(drv)) => {
-            let pair = primary.pair(dbx, drv);
-            let first = read_server_view(pair.primary, layout, game_id);
-            if first.0 != ServerView::Unreachable {
-                first
-            } else {
-                read_server_view(pair.secondary, layout, game_id)
-            }
+    if let Some(pair) = open.both().and_then(|(dbx, drv)| primary.pair(dbx, drv)) {
+        let first = read_server_view(pair.primary, layout, game_id);
+        if first.0 != ServerView::Unreachable {
+            return first;
         }
-        (Some(dbx), None) => read_server_view(dbx, layout, game_id),
-        (None, Some(drv)) => read_server_view(drv, layout, game_id),
-        (None, None) => (ServerView::Unreachable, None),
+        return read_server_view(pair.secondary, layout, game_id);
+    }
+    match open.single() {
+        Some(remote) => read_server_view(remote, layout, game_id),
+        None => (ServerView::Unreachable, None),
     }
 }
 
@@ -2840,6 +3115,19 @@ fn is_cancelled_error<T>(res: &save_relay::Result<T>) -> bool {
     match res {
         Err(Error::Io(msg)) => msg.contains(CANCEL_SENTINEL),
         _ => false,
+    }
+}
+
+/// [`safe_error_message`] for the Nextcloud sign-in, where the address can be wrong too.
+fn nextcloud_signin_message(err: &Error) -> String {
+    match err {
+        Error::AuthFailed => "Nextcloud refused the user name or app password.".into(),
+        Error::NotFound(_) => "No files found there: check the address and user name.".into(),
+        Error::Server(_) => "That address did not answer as Nextcloud does.".into(),
+        Error::Unreachable(_) if crate::http::is_tls_refusal(err) => {
+            "Certificate refused: the server's identity cannot be verified.".into()
+        }
+        other => safe_error_message(other),
     }
 }
 

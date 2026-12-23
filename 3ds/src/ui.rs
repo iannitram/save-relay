@@ -6,8 +6,8 @@
 //! real 3DS console yet.
 
 use crate::app::{
-    App, AppConfig, AppPaths, ConsoleBackend, ConsoleTitleEntry, PadButton, ScreenText, Screens,
-    StepControl,
+    App, AppConfig, AppPaths, ConsoleBackend, ConsoleTitleEntry, NextcloudField, PadButton,
+    ScreenText, Screens, StepControl,
 };
 use crate::ctr_am::CtrTarget;
 use crate::ctr_fs::CtrConsole;
@@ -188,6 +188,26 @@ fn prompt_auth_code(apt: &Apt, gfx: &Gfx) -> Option<String> {
     }
 }
 
+/// Open the software keyboard for one field of the Nextcloud sign-in, masked for the password.
+fn prompt_nextcloud(apt: &Apt, gfx: &Gfx, field: NextcloudField) -> Option<String> {
+    let mut keyboard = SoftwareKeyboard::new(Kind::Normal, ButtonConfig::LeftRight);
+    keyboard.set_max_text_len(256);
+    // As in `prompt_auth_code`: set after the length.
+    keyboard.set_validation(ValidInput::NotEmptyNotBlank, Filters::empty());
+    keyboard.set_hint_text(Some(match field {
+        NextcloudField::Server => "https://cloud.example.org",
+        NextcloudField::User => "Nextcloud user name",
+        NextcloudField::Password => "App password",
+    }));
+    if field == NextcloudField::Password {
+        keyboard.set_password_mode(PasswordMode::HideDelay);
+    }
+    match keyboard.launch(apt, gfx) {
+        Ok((text, SwkbdButton::Right)) => Some(text),
+        _ => None,
+    }
+}
+
 /// Translate newly pressed `ctru` `KeyPad` bits into a single logical `PadButton` action.
 fn map_keys(down: KeyPad) -> Option<PadButton> {
     if down.intersects(KeyPad::UP) {
@@ -249,6 +269,16 @@ pub fn run() {
             if let Some(mut code) = prompt_auth_code(&apt, &gfx) {
                 app.set_auth_code(&code);
                 code.zeroize();
+            }
+            dirty = true;
+            gfx.wait_for_vblank();
+            continue;
+        }
+
+        if let Some(field) = app.nextcloud_field().filter(|_| down.contains(KeyPad::Y)) {
+            if let Some(mut text) = prompt_nextcloud(&apt, &gfx, field) {
+                app.set_nextcloud_field(&text);
+                text.zeroize();
             }
             dirty = true;
             gfx.wait_for_vblank();

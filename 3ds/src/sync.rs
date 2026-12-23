@@ -8,8 +8,8 @@
 //! archives through staging with full rollback on failure, [`pull_title_mirrored`],
 //! [`push_title_mirrored`] and [`retry_title_pending`], which mirror saves across Dropbox and
 //! Google Drive ([`save_relay::mirror::run`]), and [`CloudsSettings`] (`sdmc:/3ds/save-relay/clouds.json`),
-//! which records which of Dropbox and Google Drive are enabled and which is primary without ever
-//! holding a token.
+//! which records which clouds are enabled (Nextcloud only alone) and which is primary without
+//! ever holding a token or password.
 
 use save_relay::api::{Action, SyncReport};
 use save_relay::card;
@@ -57,29 +57,34 @@ const CONFLICT_LOSER_MARKER: &str = ".save-relay-conflict-loser";
 
 static CLOUDS_TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 
-/// Which of the two console clouds (Dropbox or Google Drive).
+/// One of the console's clouds. Dropbox and Google Drive can be mirrored; Nextcloud (#398)
+/// syncs alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ConsoleCloud {
     /// Dropbox App folder ([`crate::signin`]).
     Dropbox,
     /// Google Drive `drive.file` ([`crate::drive_signin`]).
     GoogleDrive,
+    /// Nextcloud over WebDAV ([`crate::nextcloud_signin`]).
+    Nextcloud,
 }
 
 impl ConsoleCloud {
-    /// The canonical JSON and CLI key: `"dropbox"` or `"gdrive"`.
+    /// The canonical JSON and CLI key: `"dropbox"`, `"gdrive"` or `"nextcloud"`.
     pub fn key(self) -> &'static str {
         match self {
             ConsoleCloud::Dropbox => "dropbox",
             ConsoleCloud::GoogleDrive => "gdrive",
+            ConsoleCloud::Nextcloud => "nextcloud",
         }
     }
 
-    /// Display label shown to a person: `"Dropbox"` or `"Google Drive"`.
+    /// Display label shown to a person: `"Dropbox"`, `"Google Drive"` or `"Nextcloud"`.
     pub fn label(self) -> &'static str {
         match self {
             ConsoleCloud::Dropbox => "Dropbox",
             ConsoleCloud::GoogleDrive => "Google Drive",
+            ConsoleCloud::Nextcloud => "Nextcloud",
         }
     }
 
@@ -88,36 +93,39 @@ impl ConsoleCloud {
         match self {
             ConsoleCloud::Dropbox => Service::Dropbox,
             ConsoleCloud::GoogleDrive => Service::Gdrive,
+            ConsoleCloud::Nextcloud => Service::Nextcloud,
         }
     }
 
-    /// Convert a [`Service`] into a [`ConsoleCloud`]; Nextcloud is not a 1.0 console cloud.
+    /// Convert a [`Service`] into a [`ConsoleCloud`].
     pub fn from_service(service: Service) -> save_relay::Result<Self> {
         match service {
             Service::Dropbox => Ok(ConsoleCloud::Dropbox),
             Service::Gdrive => Ok(ConsoleCloud::GoogleDrive),
-            Service::Nextcloud => Err(Error::Usage(
-                "3DS two-cloud sync supports Dropbox and Google Drive only".into(),
-            )),
+            Service::Nextcloud => Ok(ConsoleCloud::Nextcloud),
         }
     }
 
-    /// Parse `"dropbox"` or `"gdrive"` (also accepting `"google-drive"`).
+    /// Parse `"dropbox"`, `"gdrive"` (also accepting `"google-drive"`) or `"nextcloud"`.
     pub fn parse(text: &str) -> save_relay::Result<Self> {
         match text {
             "dropbox" => Ok(ConsoleCloud::Dropbox),
             "gdrive" | "google-drive" => Ok(ConsoleCloud::GoogleDrive),
+            "nextcloud" => Ok(ConsoleCloud::Nextcloud),
             other => Err(Error::StateInvalid(format!(
-                "clouds.json: unknown console cloud '{other}' (expected 'dropbox' or 'gdrive')"
+                "clouds.json: unknown console cloud '{other}' (expected 'dropbox', 'gdrive' or \
+                 'nextcloud')"
             ))),
         }
     }
 
-    /// The other console cloud.
-    pub fn other(self) -> Self {
+    /// The cloud this one is mirrored with: Dropbox and Google Drive pair with each other,
+    /// Nextcloud with none.
+    pub fn other(self) -> Option<Self> {
         match self {
-            ConsoleCloud::Dropbox => ConsoleCloud::GoogleDrive,
-            ConsoleCloud::GoogleDrive => ConsoleCloud::Dropbox,
+            ConsoleCloud::Dropbox => Some(ConsoleCloud::GoogleDrive),
+            ConsoleCloud::GoogleDrive => Some(ConsoleCloud::Dropbox),
+            ConsoleCloud::Nextcloud => None,
         }
     }
 
@@ -126,20 +134,23 @@ impl ConsoleCloud {
         match self {
             ConsoleCloud::Dropbox => crate::signin::DEFAULT_TOKEN_PATH,
             ConsoleCloud::GoogleDrive => crate::drive_signin::DRIVE_TOKEN_PATH,
+            ConsoleCloud::Nextcloud => crate::nextcloud_signin::NEXTCLOUD_TOKEN_PATH,
         }
     }
 
-    /// Arrange `dropbox` and `gdrive` into a [`Pair`] with `self` as `primary`.
-    pub fn pair<'a>(self, dropbox: &'a dyn Remote, gdrive: &'a dyn Remote) -> Pair<'a> {
+    /// Arrange `dropbox` and `gdrive` into a [`Pair`] with `self` as `primary`; `None` for
+    /// Nextcloud, which is never mirrored.
+    pub fn pair<'a>(self, dropbox: &'a dyn Remote, gdrive: &'a dyn Remote) -> Option<Pair<'a>> {
         match self {
-            ConsoleCloud::Dropbox => Pair {
+            ConsoleCloud::Dropbox => Some(Pair {
                 primary: dropbox,
                 secondary: gdrive,
-            },
-            ConsoleCloud::GoogleDrive => Pair {
+            }),
+            ConsoleCloud::GoogleDrive => Some(Pair {
                 primary: gdrive,
                 secondary: dropbox,
-            },
+            }),
+            ConsoleCloud::Nextcloud => None,
         }
     }
 }
@@ -161,10 +172,14 @@ fn default_clouds_format() -> u32 {
     CLOUDS_FORMAT
 }
 
-/// Non-secret two-cloud settings stored at [`SDMC_CLOUDS_PATH`] (`sdmc:/3ds/save-relay/clouds.json`).
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Non-secret cloud settings stored at [`SDMC_CLOUDS_PATH`] (`sdmc:/3ds/save-relay/clouds.json`).
 ///
-/// Records which of Dropbox and Google Drive are enabled on the console and which is primary.
-/// Refresh tokens never live in this file; any JSON carrying token or secret keys (or any unknown
+/// Records which clouds are enabled on the console and which is primary. Nextcloud is never
+/// enabled with another cloud. Refresh tokens and passwords never live in this file; any JSON carrying token or secret keys (or any unknown
 /// key) is refused with [`Error::StateInvalid`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloudsSettings {
@@ -173,6 +188,9 @@ pub struct CloudsSettings {
     pub primary: ConsoleCloud,
     pub dropbox: bool,
     pub gdrive: bool,
+    /// Left out of the file while off, so a build without Nextcloud still reads it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub nextcloud: bool,
 }
 
 impl Default for CloudsSettings {
@@ -182,6 +200,7 @@ impl Default for CloudsSettings {
             primary: ConsoleCloud::Dropbox,
             dropbox: true,
             gdrive: false,
+            nextcloud: false,
         }
     }
 }
@@ -194,6 +213,7 @@ impl CloudsSettings {
             primary,
             dropbox: primary == ConsoleCloud::Dropbox,
             gdrive: primary == ConsoleCloud::GoogleDrive,
+            nextcloud: primary == ConsoleCloud::Nextcloud,
         }
     }
 
@@ -204,6 +224,7 @@ impl CloudsSettings {
             primary,
             dropbox: true,
             gdrive: true,
+            nextcloud: false,
         }
     }
 
@@ -212,12 +233,15 @@ impl CloudsSettings {
         match cloud {
             ConsoleCloud::Dropbox => self.dropbox,
             ConsoleCloud::GoogleDrive => self.gdrive,
+            ConsoleCloud::Nextcloud => self.nextcloud,
         }
     }
 
     /// The secondary cloud when both Dropbox and Google Drive are enabled, else `None`.
     pub fn secondary(&self) -> Option<ConsoleCloud> {
-        (self.dropbox && self.gdrive).then(|| self.primary.other())
+        (self.dropbox && self.gdrive)
+            .then(|| self.primary.other())
+            .flatten()
     }
 
     /// Validate format and primary/enabled consistency.
@@ -228,7 +252,12 @@ impl CloudsSettings {
                 self.format
             )));
         }
-        if (self.dropbox || self.gdrive) && !self.is_enabled(self.primary) {
+        if self.nextcloud && (self.dropbox || self.gdrive) {
+            return Err(Error::StateInvalid(
+                "clouds.json: Nextcloud cannot be enabled with another cloud".into(),
+            ));
+        }
+        if (self.dropbox || self.gdrive || self.nextcloud) && !self.is_enabled(self.primary) {
             return Err(Error::StateInvalid(format!(
                 "clouds.json: primary cloud '{}' is not enabled",
                 self.primary.key()
@@ -361,7 +390,10 @@ fn reject_tokens_and_unknown_keys(value: &serde_json::Value) -> save_relay::Resu
         ));
     };
     for key in map.keys() {
-        if !matches!(key.as_str(), "format" | "primary" | "dropbox" | "gdrive") {
+        if !matches!(
+            key.as_str(),
+            "format" | "primary" | "dropbox" | "gdrive" | "nextcloud"
+        ) {
             return Err(Error::StateInvalid(format!(
                 "clouds.json: unexpected field '{key}'"
             )));
@@ -1984,9 +2016,41 @@ mod tests {
                 "expected StateInvalid for {forbidden}"
             );
         }
-        assert!(matches!(
-            ConsoleCloud::from_service(Service::Nextcloud),
-            Err(Error::Usage(_))
-        ));
+        assert_eq!(
+            ConsoleCloud::from_service(Service::Nextcloud).unwrap(),
+            ConsoleCloud::Nextcloud
+        );
+    }
+
+    #[test]
+    fn clouds_settings_take_nextcloud_alone_and_read_a_file_from_before_it() {
+        let old = CloudsSettings::from_json(
+            r#"{"format":1,"primary":"gdrive","dropbox":true,"gdrive":true}"#,
+        )
+        .unwrap();
+        assert!(!old.nextcloud);
+        assert!(!old.to_json().unwrap().contains("nextcloud"));
+
+        let alone = CloudsSettings::single(ConsoleCloud::Nextcloud);
+        assert_eq!(alone.secondary(), None);
+        assert_eq!(ConsoleCloud::Nextcloud.other(), None);
+        let text = alone.to_json().unwrap();
+        assert!(!text.contains("password"), "{text}");
+        assert_eq!(CloudsSettings::from_json(&text).unwrap(), alone);
+
+        for refused in [
+            r#"{"format":1,"primary":"dropbox","dropbox":true,"gdrive":false,"nextcloud":true}"#,
+            r#"{"format":1,"primary":"nextcloud","dropbox":false,"gdrive":true,"nextcloud":true}"#,
+            r#"{"format":1,"primary":"nextcloud","dropbox":false,"gdrive":false,"nextcloud":false,"x":1}"#,
+            r#"{"format":1,"primary":"dropbox","dropbox":false,"gdrive":false,"nextcloud":true}"#,
+        ] {
+            assert!(
+                matches!(
+                    CloudsSettings::from_json(refused),
+                    Err(Error::StateInvalid(_))
+                ),
+                "expected StateInvalid for {refused}"
+            );
+        }
     }
 }

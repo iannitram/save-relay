@@ -397,6 +397,13 @@ impl WebDav {
         result
     }
 
+    /// Check the address, user name and password before they are stored: `PROPFIND` with depth 0
+    /// on the files root itself, so nothing is listed.
+    pub fn check_root(&self) -> Result<()> {
+        self.send("PROPFIND", "", &[("Depth", "0".into())], vec![], &[207])?;
+        Ok(())
+    }
+
     fn url(&self, path: &str) -> String {
         let encoded = encode_path(path);
         format!("{}{}", self.files_url, encoded)

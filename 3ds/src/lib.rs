@@ -5,14 +5,16 @@
 //!   source picker, resumable piece progress/cancel, and two-cloud settings (#624, #731). Zero
 //!   `ctru` dependencies.
 //! - [`http::CurlTransport`]: save-relay's [`save_relay::http::Transport`] over libcurl and
-//!   mbedTLS, so the Dropbox and Google Drive backends run on the console unchanged. Certificate
-//!   and host-name checks are always on.
+//!   mbedTLS, so the Dropbox, Google Drive and Nextcloud backends run on the console unchanged.
+//!   Certificate and host-name checks are always on.
 //! - [`tls_proof`]: host-testable TLS handshake proof runner and token-free report formatter for
 //!   the console TLS proof app (`save-relay-tls-proof.3dsx`, #623).
 //! - [`signin`]: host-testable Dropbox OAuth (PKCE) sign-in with no browser on the console and
 //!   atomic SD-card refresh-token storage (#619).
 //! - [`drive_signin`]: host-testable Google Drive device-code sign-in with no browser on the
 //!   console, the refresh token alone in its own SD-card file beside the Dropbox one (X19).
+//! - [`nextcloud_signin`]: host-testable Nextcloud sign-in with an app password over `https://`
+//!   only, in its own SD-card file (#398, after 1.0).
 //! - [`install`]: the host-testable core of installing a published game from a cloud: plan (read
 //!   `install.json`, check the version and the SD card's room), resumable piece downloads with a
 //!   SHA-256 check each, and streaming them into the console's install service (X20, X21, #728).
@@ -34,6 +36,7 @@ pub mod app;
 pub mod drive_signin;
 pub mod http;
 pub mod install;
+pub mod nextcloud_signin;
 pub mod seen;
 pub mod signin;
 pub mod skip;
