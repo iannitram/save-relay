@@ -431,6 +431,13 @@ impl LocalStore {
         clear_folder_files(&self.dirs.data.join("pending"))
     }
 
+    /// Remove every `last/<game>.json`; none there is fine. The next sync of each game then
+    /// compares its saves with the service as a machine that never synced it. The 3DS console
+    /// calls it when it moves to another service, which starts fresh (#398).
+    pub fn clear_all_last(&self) -> Result<()> {
+        clear_folder_files(&self.dirs.data.join("last"))
+    }
+
     /// `None` when this machine never synced `game`.
     pub fn load_last(&self, game: &str) -> Result<Option<LastSynced>> {
         read_json(&self.dirs.data.join("last").join(format!("{game}.json")))

@@ -2192,3 +2192,71 @@ fn a_pull_keeps_the_console_save_when_the_cloud_that_is_behind_holds_an_older_on
     assert_eq!(console_main_save(&backend), b"console-r3");
     assert_eq!(app.selected_title().unwrap().status, TitleStatus::InSync);
 }
+
+/// How many titles the card holds a last-synced record for.
+fn last_synced_records(dir: &Scratch) -> usize {
+    fs::read_dir(dir.path().join("data").join("last")).map_or(0, |entries| entries.count())
+}
+
+/// #398: switching services starts fresh. The records a console kept of Dropbox's entries say
+/// nothing about Google Drive's, so they are dropped when it signs in to Google Drive alone.
+#[test]
+fn a_console_moved_from_dropbox_to_google_drive_drops_its_last_synced_records() {
+    let dir = Scratch::new("app-switch-dropbox-to-drive");
+    let (mut app, mut backend) = synced_title_b(&dir, Arc::new(FakeDropbox::new()));
+    assert_eq!(last_synced_records(&dir), 1);
+
+    press_checked(&mut app, PadButton::L, &mut backend, "settings");
+    press_checked(&mut app, PadButton::Up, &mut backend, "dropbox row");
+    press_checked(&mut app, PadButton::Up, &mut backend, "dropbox row");
+    press_checked(&mut app, PadButton::X, &mut backend, "sign out of dropbox");
+    assert!(!app.is_dropbox_signed_in());
+    app.refresh_titles(&mut backend);
+    assert_eq!(
+        last_synced_records(&dir),
+        1,
+        "signed out, the records wait for the same service"
+    );
+
+    press_checked(&mut app, PadButton::Down, &mut backend, "drive row");
+    press_checked(&mut app, PadButton::A, &mut backend, "start drive signin");
+    press_checked(&mut app, PadButton::A, &mut backend, "finish drive signin");
+    assert!(app.is_drive_signed_in(), "{:?}", app.notice());
+    assert_eq!(last_synced_records(&dir), 0);
+    press_checked(&mut app, PadButton::R, &mut backend, "titles");
+    assert_eq!(
+        app.selected_title().unwrap().status,
+        TitleStatus::NewerOnConsole
+    );
+}
+
+/// The mirror holds the same entries on both clouds, so signing out of one of two keeps the
+/// records, and so does a restart.
+#[test]
+fn signing_out_of_one_of_two_clouds_keeps_the_last_synced_records() {
+    let dir = Scratch::new("app-switch-one-of-two");
+    let fake_dbx = Arc::new(FakeDropbox::new());
+    let fake_drv = new_fake_drive();
+    let (mut app, mut backend) = console_synced_on_both_clouds(&dir, &fake_dbx, &fake_drv);
+    assert_eq!(last_synced_records(&dir), 1);
+
+    press_checked(&mut app, PadButton::L, &mut backend, "settings");
+    press_checked(&mut app, PadButton::Up, &mut backend, "dropbox row");
+    press_checked(&mut app, PadButton::Up, &mut backend, "dropbox row");
+    press_checked(&mut app, PadButton::X, &mut backend, "sign out of dropbox");
+    assert!(!app.is_dropbox_signed_in() && app.is_drive_signed_in());
+    let mut app = App::new(AppPaths::under(dir.path()), test_config(), &mut backend);
+    assert_eq!(last_synced_records(&dir), 1);
+    assert_eq!(app.selected_title().unwrap().status, TitleStatus::InSync);
+
+    // Dropbox alone afterwards is another service than the one the records are kept for now.
+    press_checked(&mut app, PadButton::L, &mut backend, "settings");
+    press_checked(&mut app, PadButton::Down, &mut backend, "drive row");
+    press_checked(&mut app, PadButton::X, &mut backend, "sign out of drive");
+    press_checked(&mut app, PadButton::Up, &mut backend, "dropbox row");
+    press_checked(&mut app, PadButton::A, &mut backend, "start dropbox");
+    app.set_auth_code(SIGN_IN_CODE);
+    press_checked(&mut app, PadButton::A, &mut backend, "finish dropbox");
+    assert!(app.is_dropbox_signed_in(), "{:?}", app.notice());
+    assert_eq!(last_synced_records(&dir), 0);
+}

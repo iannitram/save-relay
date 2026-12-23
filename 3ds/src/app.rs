@@ -73,6 +73,10 @@ const SETTINGS_ROWS: [ConsoleCloud; 3] = [
     ConsoleCloud::Nextcloud,
 ];
 
+/// File under the store's data folder that names the services this console's last-synced records
+/// came from ([`App::match_records_to_services`]).
+const RECORDS_SERVICES_FILE: &str = "3ds-records-services.json";
+
 const MIB: u64 = 1024 * 1024;
 const KIB: u64 = 1024;
 
@@ -704,6 +708,17 @@ impl InstallTarget for ProbeTarget {
     fn cancel(&mut self) {}
 }
 
+/// What [`App::match_records_to_services`] does with the last-synced records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecordsChoice {
+    /// They belong to the signed-in services, or nothing is signed in.
+    Keep,
+    /// They belong to one of the signed-in services: keep them and note the services now.
+    KeepAndNote,
+    /// They belong to another service or account: drop them.
+    StartFresh,
+}
+
 /// The console app's state machine.
 pub struct App {
     paths: AppPaths,
@@ -720,6 +735,13 @@ pub struct App {
     dropbox_signed_in: bool,
     drive_signed_in: bool,
     nextcloud_signed_in: bool,
+    /// The Nextcloud file is on the card and cannot be read: X on its row deletes it.
+    nextcloud_file_unreadable: bool,
+    /// `nextcloud:` and a hash of the signed-in server address and user name.
+    nextcloud_service: Option<String>,
+    /// The signed-in services are not the ones the last-synced records came from, and the
+    /// records are not dropped yet: nothing syncs until they are.
+    records_stale: bool,
     clouds: CloudsSettings,
     notice: Option<String>,
     modal: Modal,
@@ -747,6 +769,9 @@ impl App {
             dropbox_signed_in: false,
             drive_signed_in: false,
             nextcloud_signed_in: false,
+            nextcloud_file_unreadable: false,
+            nextcloud_service: None,
+            records_stale: false,
             clouds: CloudsSettings::default(),
             notice: None,
             modal: Modal::None,
@@ -945,14 +970,23 @@ impl App {
             }
         };
 
-        self.nextcloud_signed_in = match self.nextcloud_store().load() {
-            Ok(account) => account.is_some(),
-            Err(_) => {
-                self.notice =
-                    Some("Nextcloud file on SD card is unreadable. Sign in again.".into());
-                false
-            }
-        };
+        let was_unreadable = self.nextcloud_file_unreadable;
+        let account = self.nextcloud_store().load();
+        self.nextcloud_file_unreadable = account.is_err();
+        // Said once, when it is found: a later sync keeps its own result on screen.
+        if self.nextcloud_file_unreadable && !was_unreadable {
+            self.notice = Some(
+                "Nextcloud file on SD card is unreadable. Press X on Nextcloud in Settings to \
+                 delete it."
+                    .into(),
+            );
+        }
+        self.nextcloud_service = account.ok().flatten().map(|account| {
+            let text = format!("{}\n{}", account.server(), account.user());
+            format!("nextcloud:{}", hash_bytes(text.as_bytes()))
+        });
+        self.nextcloud_signed_in = self.nextcloud_service.is_some();
+        self.records_stale = self.records_choice() == RecordsChoice::StartFresh;
 
         let loaded = CloudsSettings::load(&self.paths.clouds_json).unwrap_or_default();
         self.clouds = reconcile_clouds_with_tokens(
@@ -973,6 +1007,112 @@ impl App {
         }
     }
 
+    /// Path to `<store_data>/3ds-records-services.json`.
+    fn records_services_path(&self) -> PathBuf {
+        self.paths.store_data.join(RECORDS_SERVICES_FILE)
+    }
+
+    /// The signed-in services, as [`RECORDS_SERVICES_FILE`] names them: `dropbox`, `gdrive`, or
+    /// `nextcloud:` and a hash of the server address and user name. Dropbox and Google Drive
+    /// carry no account: the console holds only their refresh tokens.
+    fn signed_in_services(&self) -> BTreeSet<String> {
+        let mut services = BTreeSet::new();
+        if self.dropbox_signed_in {
+            services.insert(ConsoleCloud::Dropbox.key().to_string());
+        }
+        if self.drive_signed_in {
+            services.insert(ConsoleCloud::GoogleDrive.key().to_string());
+        }
+        services.extend(self.nextcloud_service.clone());
+        services
+    }
+
+    /// Whether the last-synced records belong to the services signed in now. Reads one small
+    /// file and changes nothing.
+    fn records_choice(&self) -> RecordsChoice {
+        let now = self.signed_in_services();
+        if now.is_empty() || self.mixed_clouds() {
+            return RecordsChoice::Keep;
+        }
+        let known: Option<BTreeSet<String>> = match fs::read(self.records_services_path()) {
+            // A file that does not parse names no service.
+            Ok(bytes) => Some(serde_json::from_slice(&bytes).unwrap_or_default()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(_) => Some(BTreeSet::new()),
+        };
+        match known {
+            Some(known) if known == now => RecordsChoice::Keep,
+            Some(known) if known.is_disjoint(&now) => RecordsChoice::StartFresh,
+            Some(_) => RecordsChoice::KeepAndNote,
+            // Records from before this file was kept can only be from Dropbox or Google Drive.
+            None if self.nextcloud_signed_in => RecordsChoice::StartFresh,
+            None => RecordsChoice::KeepAndNote,
+        }
+    }
+
+    /// Switching services starts fresh: when none of the signed-in services is one the
+    /// last-synced records came from, drop the records (and what else was kept about the old
+    /// service's entries), so the first sync of each title compares the console's save with the
+    /// new service as a console that never synced it. Equal saves are adopted; different ones
+    /// are a conflict, settled as on any first sync: the service's copy is taken, and the
+    /// console's save goes to the service's history and is named on screen. With the records
+    /// left in place, an older save on the new service with a higher revision number would be
+    /// taken for a newer one and pulled over the console's save without a word or a copy there.
+    ///
+    /// A second cloud signed in beside the first, or one of two signed out, keeps the records:
+    /// the mirror holds the same entries on both. Call it only after
+    /// [`finish_interrupted_syncs`], which may put records back.
+    fn match_records_to_services(&mut self) {
+        let choice = self.records_choice();
+        if choice == RecordsChoice::Keep {
+            return;
+        }
+        let res = if choice == RecordsChoice::StartFresh {
+            self.drop_sync_records()
+        } else {
+            Ok(())
+        }
+        .and_then(|()| {
+            let path = self.records_services_path();
+            let json = serde_json::to_vec(&self.signed_in_services())
+                .map_err(|e| Error::Io(e.to_string()))?;
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            // The file goes last: a power loss before it leaves the old one, or none, and the
+            // records are dropped again at the next start.
+            let tmp = path.with_extension("json.tmp");
+            fs::write(&tmp, json)?;
+            fs::rename(&tmp, &path)?;
+            Ok(())
+        });
+        match res {
+            Ok(()) => {
+                self.records_stale = false;
+                if choice == RecordsChoice::StartFresh {
+                    log::info!("3ds sync records dropped: the service changed");
+                }
+            }
+            Err(err) => {
+                self.records_stale = choice == RecordsChoice::StartFresh;
+                self.notice = Some(safe_error_message(&err));
+            }
+        }
+    }
+
+    /// Remove what this console recorded about the old service's entries, for every title.
+    fn drop_sync_records(&self) -> save_relay::Result<()> {
+        self.store.clear_all_last()?;
+        self.store.clear_all_sessions()?;
+        self.store.clear_all_push_waiting()?;
+        self.store.clear_all_mark_waiting()?;
+        self.store.clear_all_pending()?;
+        for game_id in self.store.mirror_pending()? {
+            self.store.clear_mirror_pending(&game_id)?;
+        }
+        Ok(())
+    }
+
     /// Reconcile `clouds` with current sign-in flags and write `clouds.json` (surfacing any I/O error as a safe notice).
     fn persist_clouds_settings(&mut self) {
         self.clouds = reconcile_clouds_with_tokens(
@@ -991,6 +1131,11 @@ impl App {
         if self.mixed_clouds() {
             return Err(Error::Usage(
                 "Nextcloud syncs alone: sign out of it or of the other clouds.".into(),
+            ));
+        }
+        if self.records_stale {
+            return Err(Error::Io(
+                "the sync records of the service used before could not be cleared".into(),
             ));
         }
         let nextcloud = if self.nextcloud_signed_in {
@@ -1070,6 +1215,20 @@ impl App {
         let ledger = self.load_title_ledger();
         let entries = backend.list_titles();
         let any_signed_in = self.any_signed_in();
+
+        // A sync cut short by a power loss may have left records of a save the console never
+        // got: settle each against what the console holds now, before any title is compared.
+        let console_save = |game_id: &str| {
+            let title_id = TitleId::from_game_id(game_id).ok()?.value();
+            let entry = entries.iter().find(|entry| entry.title_id == title_id)?;
+            local_save_set(backend.console(), title_id, &entry.extdata_ids).ok()
+        };
+        match finish_interrupted_syncs(&self.store, &console_save) {
+            // Only then, so that no record of the service used before is put back afterwards.
+            Ok(_) => self.match_records_to_services(),
+            Err(err) => self.notice = Some(safe_error_message(&err)),
+        }
+
         let open = if any_signed_in {
             match self.open_clouds(backend) {
                 Ok(c) => c,
@@ -1087,17 +1246,6 @@ impl App {
         let seen_path = self.seen_saves_path();
         let mut seen = SeenSaves::load(&seen_path);
         let now = backend.now();
-
-        // A sync cut short by a power loss may have left records of a save the console never
-        // got: settle each against what the console holds now, before any title is compared.
-        let console_save = |game_id: &str| {
-            let title_id = TitleId::from_game_id(game_id).ok()?.value();
-            let entry = entries.iter().find(|entry| entry.title_id == title_id)?;
-            local_save_set(backend.console(), title_id, &entry.extdata_ids).ok()
-        };
-        if let Err(err) = finish_interrupted_syncs(&self.store, &console_save) {
-            self.notice = Some(safe_error_message(&err));
-        }
 
         let mut rows = Vec::with_capacity(entries.len());
         for entry in entries {
@@ -1509,6 +1657,13 @@ impl App {
         }
     }
 
+    /// Whether `cloud`'s file is on the card and cannot be read. Only Nextcloud's is tracked: an
+    /// unreadable Dropbox or Google Drive file is replaced by signing in again, which Nextcloud
+    /// refuses beside another cloud.
+    fn is_file_unreadable(&self, cloud: ConsoleCloud) -> bool {
+        cloud == ConsoleCloud::Nextcloud && self.nextcloud_file_unreadable
+    }
+
     /// Say why `cloud` cannot be added now, when Nextcloud would end up beside another cloud.
     fn refuse_beside_nextcloud(&mut self, cloud: ConsoleCloud) -> bool {
         let notice = if cloud == ConsoleCloud::Nextcloud {
@@ -1781,7 +1936,11 @@ impl App {
                 match cloud {
                     ConsoleCloud::Dropbox => self.dropbox_signed_in = false,
                     ConsoleCloud::GoogleDrive => self.drive_signed_in = false,
-                    ConsoleCloud::Nextcloud => self.nextcloud_signed_in = false,
+                    ConsoleCloud::Nextcloud => {
+                        self.nextcloud_signed_in = false;
+                        self.nextcloud_service = None;
+                        self.nextcloud_file_unreadable = false;
+                    }
                 }
                 self.persist_clouds_settings();
                 if self.dropbox_signed_in && !self.drive_signed_in {
@@ -1799,7 +1958,7 @@ impl App {
                     self.library.clear();
                 }
                 self.notice = Some(if cloud == ConsoleCloud::Nextcloud {
-                    "Signed out; file deleted. Revoke the app password in Nextcloud.".into()
+                    "Nextcloud file deleted. Revoke the app password in Nextcloud.".into()
                 } else {
                     format!("Signed out of {}; token file deleted.", cloud.label())
                 });
@@ -2616,7 +2775,13 @@ impl App {
         for (row, cloud) in SETTINGS_ROWS.into_iter().enumerate() {
             let cursor = if self.settings_row == row { ">" } else { " " };
             let signed_in = self.is_signed_in(cloud);
-            let state = if signed_in { "Signed in" } else { "Signed out" };
+            let state = if signed_in {
+                "Signed in"
+            } else if self.is_file_unreadable(cloud) {
+                "File unreadable"
+            } else {
+                "Signed out"
+            };
             let primary =
                 if signed_in && cloud != ConsoleCloud::Nextcloud && self.clouds.primary == cloud {
                     " [primary]"
@@ -2654,6 +2819,9 @@ impl App {
             bottom.push(&format!("X     : Sign out of {sel_label}"));
         } else {
             bottom.push(&format!("A     : Sign in to {sel_label}"));
+            if self.is_file_unreadable(self.settings_cloud()) {
+                bottom.push(&format!("X     : Delete {sel_label} file"));
+            }
         }
         if self.dropbox_signed_in && self.drive_signed_in {
             bottom.push("Y     : Switch primary cloud");

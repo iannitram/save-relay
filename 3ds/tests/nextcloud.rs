@@ -88,6 +88,8 @@ fn capture_logs() {
 
 /// The files and folders of one account, by path under the files root (`""` is the root).
 struct Dav {
+    /// The server's address, without a trailing `/`.
+    server: &'static str,
     /// The URL path the server is mounted under, `""` or `/folder`.
     mount: &'static str,
     files: BTreeMap<String, (Vec<u8>, String)>,
@@ -126,7 +128,17 @@ impl FakeDav {
     }
 
     fn mounted(mount: &'static str) -> Arc<Self> {
+        Self::serving(SERVER, mount)
+    }
+
+    /// Another server, at its own address.
+    fn at(server: &'static str) -> Arc<Self> {
+        Self::serving(server, "")
+    }
+
+    fn serving(server: &'static str, mount: &'static str) -> Arc<Self> {
         Arc::new(FakeDav(Mutex::new(Dav {
+            server,
             mount,
             files: BTreeMap::new(),
             dirs: BTreeSet::from([String::new()]),
@@ -159,7 +171,7 @@ impl Dav {
     }
 
     fn path_of(&self, url: &str) -> String {
-        let prefix = format!("{SERVER}{}", self.root());
+        let prefix = format!("{}{}", self.server, self.root());
         let rest = url
             .strip_prefix(&prefix)
             .expect("a URL under the files root");
@@ -355,6 +367,15 @@ impl Console for MemConsole {
     }
 }
 
+/// A cloud with no server in these tests: every request fails as if Wi-Fi were off.
+struct OutOfReach;
+
+impl Transport for OutOfReach {
+    fn send(&self, _: &Request) -> save_relay::Result<Response> {
+        Err(save_relay::Error::Unreachable("no such server".into()))
+    }
+}
+
 struct Backend {
     dav: Arc<FakeDav>,
     console: MemConsole,
@@ -366,7 +387,10 @@ impl ConsoleBackend for Backend {
     }
     fn sleep(&self, _secs: u64) {}
     fn transport_for(&self, cloud: ConsoleCloud) -> save_relay::Result<Arc<dyn Transport>> {
-        assert_eq!(cloud, ConsoleCloud::Nextcloud);
+        // Only Nextcloud has a server here: the other clouds are out of reach.
+        if cloud != ConsoleCloud::Nextcloud {
+            return Ok(Arc::new(OutOfReach));
+        }
         Ok(self.dav.clone())
     }
     fn list_titles(&self) -> Vec<ConsoleTitleEntry> {
@@ -454,10 +478,14 @@ impl Handheld {
     }
 
     fn sign_in(&mut self, password: &str) {
+        self.sign_in_at(SERVER, password);
+    }
+
+    fn sign_in_at(&mut self, server: &str, password: &str) {
         self.open_nextcloud_row();
         self.press(PadButton::A);
         assert!(self.app.is_nextcloud_signin_open());
-        for text in [SERVER, USER, password] {
+        for text in [server, USER, password] {
             self.app.set_nextcloud_field(text);
             self.look();
         }
@@ -802,19 +830,203 @@ fn nextcloud_is_never_signed_in_beside_another_cloud() {
 }
 
 #[test]
+fn an_unreadable_file_beside_another_cloud_is_deleted_with_x() {
+    let dav = FakeDav::new();
+    let mut console = Handheld::new(&dav, "first-3ds", &[("main", b"one")]);
+    let paths = console.paths();
+    // The address was edited to http:// on the card: the file still holds the app password.
+    NextcloudStore::new(&paths.nextcloud_token)
+        .save(&NextcloudAccount::new(SERVER, USER, Secret::new(PASSWORD)).unwrap())
+        .unwrap();
+    let text = fs::read_to_string(&paths.nextcloud_token).unwrap();
+    assert!(text.contains(PASSWORD));
+    fs::write(&paths.nextcloud_token, text.replace("https://", "http://")).unwrap();
+    save_relay_3ds::signin::TokenStore::new(&paths.dropbox_token)
+        .save(&Secret::new("synthetic-refresh-token"))
+        .unwrap();
+
+    // Started with that card.
+    console.app = App::new(paths.clone(), config("first-3ds"), &mut console.backend);
+    assert!(!console.app.is_nextcloud_signed_in());
+    let said = console.app.notice().unwrap().to_string();
+    assert!(said.contains("unreadable"), "{said}");
+    assert!(said.contains("Press X on Nextcloud in Settings"), "{said}");
+    console.open_nextcloud_row();
+    let screen = console.look();
+    assert!(
+        screen.top.text().contains("Nextcloud: File unreadable"),
+        "{}",
+        screen.top.text()
+    );
+    assert!(screen
+        .bottom
+        .text()
+        .contains("X     : Delete Nextcloud file"));
+
+    // Signing in over it is refused beside Dropbox, and that notice is not replaced by the
+    // unreadable-file one the next time the files are looked at.
+    console.press(PadButton::A);
+    assert!(!console.app.is_nextcloud_signin_open());
+    assert!(paths.nextcloud_token.exists());
+    console.press(PadButton::Up);
+    console.press(PadButton::Down);
+    console.app.refresh_titles(&mut console.backend);
+    assert!(
+        !console.app.notice().unwrap().contains("unreadable"),
+        "{:?}",
+        console.app.notice()
+    );
+
+    let screen = console.press(PadButton::X);
+    assert!(!paths.nextcloud_token.exists());
+    assert!(paths.dropbox_token.exists());
+    assert!(screen.top.text().contains("Revoke the app password"));
+    assert!(screen.top.text().contains("Nextcloud: Signed out"));
+    assert!(!screen.bottom.text().contains("Delete"));
+    assert_eq!(
+        console.app.clouds_settings(),
+        &CloudsSettings::single(ConsoleCloud::Dropbox)
+    );
+    for text in &console.seen {
+        assert!(!text.contains(PASSWORD));
+    }
+    assert!(dav.requests().is_empty());
+}
+
+/// A console that synced with one service and then signs in to another starts fresh there. An
+/// older save on the new service that happens to carry a higher revision number is not taken
+/// for a newer one: the title is a conflict, settled as a first sync is (the service's copy is
+/// taken), and the console's save goes to the new service's history and is named on screen.
+fn switch_to_a_server_with_older_saves(card_from_before: bool) {
+    const OTHER: &str = "https://other.example.test";
+    NOW.set(T0);
+    let old = FakeDav::new();
+    let new = FakeDav::at(OTHER);
+
+    // Another console left three old revisions on the new server.
+    let mut other = Handheld::new(&new, "other-3ds", &[("main", b"OLD-1")]);
+    other.sign_in_at(OTHER, PASSWORD);
+    other.titles();
+    other.press(PadButton::A);
+    for round in [b"OLD-2", b"OLD-3"] {
+        other.play(round);
+        other.press(PadButton::A);
+    }
+    assert_eq!(other.status(), TitleStatus::InSync);
+
+    // This console's one revision on the old server is newer.
+    NOW.set(T0 + 1_000_000);
+    let mut console = Handheld::new(&old, "first-3ds", &[("main", b"base")]);
+    console.sign_in(PASSWORD);
+    console.titles();
+    NOW.set(T0 + 1_000_100);
+    console.play(b"NEWEST");
+    console.press(PadButton::A);
+    assert_eq!(console.status(), TitleStatus::InSync);
+    let last = console
+        .paths()
+        .store_data
+        .join("last")
+        .join("3ds-00040000e0456700.json");
+    assert!(last.exists());
+
+    console.open_nextcloud_row();
+    console.press(PadButton::X);
+    assert!(
+        last.exists(),
+        "signing out alone keeps the records for signing in again"
+    );
+    if card_from_before {
+        // A card whose records were written before the console noted their service.
+        fs::remove_file(console.paths().store_data.join("3ds-records-services.json")).unwrap();
+    }
+    console.backend.dav = new.clone();
+    NOW.set(T0 + 1_000_200);
+    console.sign_in_at(OTHER, PASSWORD);
+    assert!(console.app.is_nextcloud_signed_in());
+    assert!(!last.exists(), "the old service's record is dropped");
+    console.titles();
+    assert_eq!(console.status(), TitleStatus::BothChanged);
+
+    console.press(PadButton::Y);
+    let said = console.app.notice().unwrap().to_string();
+    assert!(
+        said.starts_with("Both sides changed: kept the other copy, restore it from "),
+        "{said}"
+    );
+    assert!(said.ends_with("-first-3ds"), "{said}");
+    assert_eq!(console.save()["main"], b"OLD-3");
+    assert_eq!(console.status(), TitleStatus::InSync);
+    assert!(new
+        .file_contents()
+        .iter()
+        .any(|(path, bytes)| path.contains("/history/") && bytes == b"NEWEST"));
+}
+
+#[test]
+fn another_nextcloud_server_starts_fresh_and_the_consoles_save_is_kept() {
+    switch_to_a_server_with_older_saves(false);
+}
+
+#[test]
+fn records_from_before_the_services_were_noted_are_not_used_for_nextcloud() {
+    switch_to_a_server_with_older_saves(true);
+}
+
+#[test]
+fn signing_in_again_to_the_same_account_keeps_the_records() {
+    NOW.set(T0);
+    let dav = FakeDav::new();
+    let mut first = Handheld::new(&dav, "first-3ds", &[("main", b"base")]);
+    first.sign_in(PASSWORD);
+    first.titles();
+    first.press(PadButton::A);
+    let mut second = Handheld::new(&dav, "second-3ds", &[]);
+    second.sign_in(PASSWORD);
+    second.titles();
+    second.press(PadButton::Y);
+
+    second.open_nextcloud_row();
+    second.press(PadButton::X);
+    assert!(!second.app.is_nextcloud_signed_in());
+    NOW.set(T0 + 100);
+    first.play(b"played on");
+    first.press(PadButton::A);
+
+    // Restarted, as after the console was switched off.
+    second.app = App::new(second.paths(), config("second-3ds"), &mut second.backend);
+    second.sign_in(PASSWORD);
+    second.titles();
+    assert_eq!(second.status(), TitleStatus::NewerOnService);
+    second.press(PadButton::Y);
+    assert_eq!(second.app.notice(), Some("Pulled demo-quest."));
+    assert_eq!(second.save()["main"], b"played on");
+}
+
+#[test]
 fn an_old_clouds_file_is_read_and_the_library_needs_another_cloud() {
     let dav = FakeDav::new();
-    let dir = Scratch::new("old-clouds");
-    let paths = AppPaths::under(&dir.0);
-    fs::write(
-        &paths.clouds_json,
-        r#"{"format":1,"primary":"dropbox","dropbox":true,"gdrive":false}"#,
-    )
-    .unwrap();
-    assert!(!CloudsSettings::load(&paths.clouds_json).unwrap().nextcloud);
-
     let mut console = Handheld::new(&dav, "first-3ds", &[]);
+    // The card of an older build, signed out: its clouds.json knows no Nextcloud.
+    let paths = console.paths();
+    let old = r#"{"format":1,"primary":"dropbox","dropbox":true,"gdrive":false}"#;
+    fs::write(&paths.clouds_json, old).unwrap();
+    console.app = App::new(paths.clone(), config("first-3ds"), &mut console.backend);
+    assert!(!console.app.clouds_settings().nextcloud);
+    assert!(!console.app.is_dropbox_signed_in());
+    assert_eq!(fs::read_to_string(&paths.clouds_json).unwrap(), old);
+
     console.sign_in(PASSWORD);
+    assert!(console.app.is_nextcloud_signed_in());
+    assert_eq!(
+        console.app.clouds_settings(),
+        &CloudsSettings::single(ConsoleCloud::Nextcloud)
+    );
+    assert_eq!(
+        CloudsSettings::load(&paths.clouds_json).unwrap(),
+        CloudsSettings::single(ConsoleCloud::Nextcloud)
+    );
+
     let before = dav.requests().len();
     console.press(PadButton::L);
     assert_eq!(console.app.tab(), Tab::Library);
