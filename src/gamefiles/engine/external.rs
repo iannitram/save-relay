@@ -894,18 +894,27 @@ impl External {
 mod tests {
     use super::*;
 
+    /// Removes the test's folder, also when the test fails.
+    struct TempRoot(std::path::PathBuf);
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     /// The route a file on another volume takes; a test cannot count on a second volume.
     #[test]
     fn a_copy_into_a_part_keeps_the_original() {
         let root = std::env::temp_dir().join(format!("save-relay-copy-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let root = std::fs::canonicalize(root).unwrap();
+        // Dropped after `folder`: Windows does not remove a folder that is still open.
+        let _cleanup = TempRoot(root.clone());
         std::fs::write(root.join("from"), b"synthetic").unwrap();
         let folder = Dir::open(&root).unwrap();
         copy_into_part(&folder.open_read("from").unwrap(), &folder, "to").unwrap();
         assert_eq!(std::fs::read(root.join("to")).unwrap(), b"synthetic");
         assert_eq!(std::fs::read(root.join("from")).unwrap(), b"synthetic");
-        drop(folder);
-        std::fs::remove_dir_all(root).unwrap();
     }
 }
