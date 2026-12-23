@@ -1,12 +1,12 @@
 # Android integration notes
 
-Android apps call save-relay through `org.saverelay.SaveRelay`, `org.saverelay.SaveRelaySession`, and `org.saverelay.SaveRelayHost` (`bindings/android/src/main/kotlin/org/saverelay/`) over the JNI file `bindings/android/src/main/cpp/save_relay_jni.c` and the C interface (`--no-default-features --features ffi,hub`). Take them from a release's `.aar` (below), or build them from source: link `libsave_relay.a` and compile the JNI file.
+Android apps call save-relay through `org.saverelay.SaveRelay`, `org.saverelay.SaveRelaySession`, and `org.saverelay.SaveRelayHost` (`bindings/android/src/main/kotlin/org/saverelay/`) over the JNI file `bindings/android/src/main/cpp/save_relay_jni.c` and the C interface (`--no-default-features --features ffi,hub`). Take them from a release's `.aar` (below), or, for an app without Kotlin, the Java classes of its `-java.aar` (`org.saverelay.SaveRelay` and `SaveRelayHost` in Java, see "The Java artifact" below), or build them from source: link `libsave_relay.a` and compile the JNI file.
 
 ## The release asset
 
 **Minimum API level: 29 (Android 10).** It is the floor of the phone ports that use save-relay (ACNH-Universal and Azahar both have `minSdk 29`); the `.aar`'s manifest declares it and the library is linked for `aarch64-linux-android29`. 64-bit ARM only (`arm64-v8a`): no 32-bit ARM or x86 slice, so no emulator image other than an arm64 one.
 
-Each release tag carries `save-relay-<version>-aarch64-linux-android.aar` (#375), built and checked by `scripts/android-aar.sh` in the release workflow. Check it against the release's `SHA256SUMS` (`sha256sum -c --ignore-missing SHA256SUMS`) before you use it. Inside:
+Each release tag carries `save-relay-<version>-aarch64-linux-android.aar` (#375), built and checked by `scripts/android-aar.sh` in the release workflow, and, from the release that adds #507, its Java twin `save-relay-<version>-aarch64-linux-android-java.aar` (see "The Java artifact" below). Check each against the release's `SHA256SUMS` (`sha256sum -c --ignore-missing SHA256SUMS`) before you use it. Inside the Kotlin `.aar`:
 
 | Entry | What |
 |---|---|
@@ -29,6 +29,73 @@ dependencies {
 Restrict the app's ABIs to `arm64-v8a` (`ndk { abiFilters += "arm64-v8a" }`), or the other ABIs install without the library and `SaveRelay` fails to load. Without Gradle's `.aar` support, unzip it: put `classes.jar` on the compile classpath and `libsave_relay.so` in the APK's `lib/arm64-v8a/`. An app that calls the C interface from its own native code builds from source instead: the `.so` keeps the `save_relay_*` symbols to itself.
 
 This note records host-integration guidance for Android 10 through Android 17 (including Android 15, API 35, and the Galaxy Tab S12+ target), including lessons from the linked ACNH-Universal work. There is no recorded Android device run in this repo; builds and automated tests do not establish device verification.
+
+## The Java artifact (an app without Kotlin)
+
+An app that has no Kotlin compiler, stdlib or build step for it takes the Java twin instead of the Kotlin `.aar`: `save-relay-<version>-aarch64-linux-android-java.aar` (#507). It is a second release asset next to the Kotlin one, not an addition to it. **Use one of the two `.aar` files, never both:** each carries its own `libsave_relay.so` under the same name, so an app that ships both loads two copies of the native library, with two hosts (credentials, locks and download state), which the rule in "Embed in your own `.so`" forbids.
+
+Pick the Java artifact when the app is written in Java, or its build compiles with `javac` and `d8` alone. Pick the Kotlin `.aar` when the app already uses Kotlin: it adds the ready pieces listed below, which the Java artifact does not carry.
+
+| Entry | What |
+|---|---|
+| `AndroidManifest.xml` | package `org.saverelay`, `minSdkVersion` 29, `INTERNET` and `CHANGE_WIFI_MULTICAST_STATE`, the same as the Kotlin `.aar` |
+| `classes.jar` | the Java 8 classes: `SaveRelay`, `SaveRelayHost`, `SaveRelayResponse`, `SaveRelayLibrary`, `HubMulticastLock`, `MulticastLockProvider`, and the package-private `JniHostBridge` |
+| `jni/arm64-v8a/libsave_relay.so` | the same library as the Kotlin `.aar`, byte for byte (the one `System.loadLibrary("save_relay")` loads) |
+| `R.txt`, `LICENSE`, `NOTICE` | empty, and save-relay's licence and the projects it uses |
+| `sources/java/org/saverelay/*.java`, `sources/cpp/save_relay_jni.c`, `sources/include/save_relay.h` | what the binary parts are built from; no Kotlin sources |
+
+What it does **not** carry, so the app writes or omits these itself: `HttpUrlConnectionHost`, `FileCredentialStore`, `LoopbackSignIn`, `SaveRelaySession`, the game-file download shells and worker (`GameFilesWorker`, `GameFilesDownloadJob`, `GameFilesDownloadService`), and a ready multicast-lock provider. The app supplies its own `SaveRelayHost` (below), and the browser sign-in (`signInStart` / `signInFinish`) runs as described in "Browser OAuth" below, with the same rules.
+
+Add it with Gradle the same way as the Kotlin one, without the Kotlin stdlib line, and keep the ABI filter:
+
+```kotlin
+dependencies {
+    implementation(files("libs/save-relay-1.0.0-aarch64-linux-android-java.aar"))
+}
+android {
+    defaultConfig { ndk { abiFilters += "arm64-v8a" } }
+}
+```
+
+**The app supplies its own `SaveRelayHost`.** It is an interface with four methods, and the library calls them while a call runs, on the thread that made it or a worker thread: `byte[] credentialGet(String account)` (the stored secret, or `null`), `boolean credentialSet(String account, String secret)`, `boolean credentialDelete(String account)`, and `byte[] http(String method, String url, String headers, byte[] body, long maxResponseBytes)`, whose result is the answer's wire bytes (`SaveRelayResponse(status, headers, body).toWire()`). Follow the HTTP rules of "`SaveRelayHost.http` with `HttpURLConnection`" above (no redirects, no transparent gzip, no logged secrets, `Throwable` caught and sanitised), and keep the credentials in a file excluded from cloud backup, as in "Credentials: `FileCredentialStore`". The Java artifact has no reference host, so there is no equivalent of `HttpUrlConnectionHost` to copy from: write one, or take the Kotlin file as the model.
+
+```java
+SaveRelayLibrary.useLibrary("save_relay");        // optional: the default name
+SaveRelay relay = new SaveRelay(
+        getFilesDir().getPath(),
+        getFilesDir() + "/relay-data",
+        getFilesDir() + "/relay-config",
+        null,                                      // documents: null when not used
+        myHost);                                   // your SaveRelayHost
+// Call every method off the main thread, as the Kotlin wrapper requires.
+String status = relay.status(manifestJson, savesDir);
+relay.close();
+```
+
+Java has no default arguments: pass `null` where the Kotlin wrapper has a default, and use the `hubDiscover` and `hubPull` overloads that take a `MulticastLockProvider` to hold a Wi-Fi multicast lock while the hub is browsed. The calls without that argument hold none. A remembered `hub.json` address or an explicit `ip:port` still connects, but on Wi-Fi the device may drop the multicast replies, so mDNS discovery can find fewer hubs. A lock provider with `WifiManager` (the permission is in the `.aar` manifest):
+
+```java
+MulticastLockProvider wifi = () -> {
+    WifiManager.MulticastLock lock = wifiManager.createMulticastLock("save-relay");
+    lock.setReferenceCounted(false);
+    lock.acquire();
+    return lock::release;
+};
+String hubs = relay.hubDiscover(appId, 3000, wifi);
+```
+
+A `SecurityException` from `acquire()` or a missing `WifiManager` is caught by the library, and the call goes on without the lock, as the Kotlin extension does.
+
+**R8 and ProGuard.** The JNI shim finds `JniHostBridge`'s methods by name and signature, and the native methods by name. The `.aar` ships no consumer rules, so the app keeps them:
+
+```
+-keep class org.saverelay.JniHostBridge { *; }
+-keepclasseswithmembernames class org.saverelay.SaveRelay {
+    native <methods>;
+}
+```
+
+**What the Java artifact is checked for.** Its CI job (`check.yml`, the `bindings` job) compiles the Java sources with `javac` alone against `android.jar`, with `-source 8 -target 8` and no Kotlin class on the path, then runs `d8 --min-api 29` over them; it then runs the Java test (`bindings/android-java/src/test/java/org/saverelay/SaveRelayJavaTest.java`) on the JVM against a host build of the library. The release gate `scripts/android-aar.sh check-java` checks the asset's entries, its `.so`'s exports and a caller compiled with `javac` alone. `tests/ffi_bindings.rs` fails when the Java wrapper and `include/save_relay.h` disagree on a native, a constant or a version. None of this runs the library on an Android device: there is no recorded device run of the Java artifact, and the host JVM test does not establish one.
 
 ## Embed in your own `.so`
 
