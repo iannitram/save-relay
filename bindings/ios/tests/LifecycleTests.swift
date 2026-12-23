@@ -478,6 +478,78 @@ func aPullFromACompletionRunsAtOnce() {
     wait("the task ends") { tasks.ends == [1] }
 }
 
+func aPullFromASyncNowCompletionRunsAfterAQueuedQuitPush() {
+    for anyway in [false, true] {
+        let relay = FakeRelay(), tasks = FakeTasks()
+        relay.gate = DispatchSemaphore(value: 0)
+        let helper = lifecycle(relay, tasks)
+        _ = helper.pull()
+        let done = DispatchSemaphore(value: 0)
+        check(
+            helper.syncNow(completion: { _ in
+                _ = anyway ? helper.pullAnyway() : helper.pull()
+                done.signal()
+            }), "syncNow is accepted")
+        wait("the checkpoint starts") { relay.calls.last == "checkpoint" }
+        var quitAnswers = 0
+        check(helper.quit(completion: { _ in quitAnswers += 1 }), "quit is accepted")
+        relay.gate!.signal()
+        relay.gate!.signal()
+        check(done.wait(timeout: .now() + 10) == .success, "the pull never returned")
+        // The worker block the push was queued as must not send it again.
+        drainWorker(helper)
+        check(
+            relay.calls == [
+                "pull", "checkpoint", "checkpoint returned", "push", "push returned",
+                anyway ? "pullAnyway" : "pull",
+            ], "calls: \(relay.calls)")
+        check(quitAnswers == 1, "quit answered \(quitAnswers) times")
+        check(helper.hasPulled, "the new game's gate is shut")
+        wait("both tasks end") { tasks.ends.sorted() == [1, 2] }
+        // The next quit is a push of its own.
+        relay.gate = nil
+        check(helper.quit(), "the next quit is accepted")
+        drainWorker(helper)
+        check(relay.calls.suffix(2) == ["push", "push returned"], "calls: \(relay.calls)")
+    }
+}
+
+func theLastOfTwoOverlappingPullsDecides() {
+    let held = #"{"ok":true,"command":"pull","data":{"action":"held"}}"#
+    for lastIsInStep in [false, true] {
+        let relay = FakeRelay(), tasks = FakeTasks()
+        let helper = lifecycle(relay, tasks)
+        let hold = DispatchSemaphore(value: 0)
+        relay.duringPull = {
+            // pullAnyway is the first, in step; pull is the second.
+            if relay.calls.count == 1 {
+                check(hold.wait(timeout: .now() + 10) == .success, "the first pull was not released")
+            } else {
+                check(!helper.hasPulled, "the gate is open while the second pull runs")
+            }
+        }
+        relay.pullEnvelope = lastIsInStep ? pulledEnvelope : held
+        let first = onAnotherThread {
+            _ = helper.pullAnyway()
+            check(!helper.hasPulled || lastIsInStep, "the first pull opened the gate")
+        }
+        wait("the first pull starts") { relay.calls == ["pullAnyway"] }
+        let second = onAnotherThread { _ = helper.pull() }
+        // Time for the second pull to be called and queue behind the first.
+        check(second.wait(timeout: .now() + 0.3) == .timedOut, "the second pull did not wait")
+        hold.signal()
+        check(first.wait(timeout: .now() + 10) == .success, "the first pull never returned")
+        check(second.wait(timeout: .now() + 10) == .success, "the second pull never returned")
+        check(helper.hasPulled == lastIsInStep, "the gate does not follow the last pull")
+        helper.didEnterBackground()
+        check(helper.syncNow() == lastIsInStep, "syncNow does not follow the last pull")
+        drainWorker(helper)
+        check(
+            relay.calls.contains("checkpoint") == lastIsInStep,
+            "calls after the last pull: \(relay.calls)")
+    }
+}
+
 func aPullOnOneHelperFromAnothersCompletionGoesToItsOwnWorker() {
     let relayA = FakeRelay(), relayB = FakeRelay(), tasks = FakeTasks()
     let a = lifecycle(relayA, tasks), b = lifecycle(relayB, tasks)
@@ -540,6 +612,8 @@ struct LifecycleTests {
         theGateIsShutWhileAPullRuns()
         theNextPullWaitsForAQueuedQuitPush()
         aPullFromACompletionRunsAtOnce()
+        aPullFromASyncNowCompletionRunsAfterAQueuedQuitPush()
+        theLastOfTwoOverlappingPullsDecides()
         aPullOnOneHelperFromAnothersCompletionGoesToItsOwnWorker()
         aSyncNowDroppedByANewPullAnswersNilAndSendsNothing()
         print("lifecycle tests passed")

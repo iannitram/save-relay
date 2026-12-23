@@ -101,9 +101,10 @@ extension SaveRelay: SaveRelayLifecycleRelay {}
 /// through it before each Play (`pull`, `pullAnyway`) and call `quit` when the game is quit in
 /// the app.
 ///
-/// Every call but the final push runs on one serial worker, in the order it was made. So a pull
-/// for the next Play waits for a quit push still queued: run the other way round, the push would
-/// take the open-elsewhere mark and the play session away from the game the pull just started.
+/// Every call but the final push runs on one serial worker, in the order it was made; only a pull
+/// made from a completion runs at once, after a quit push still queued. So a pull for the next
+/// Play always runs after the last game's quit push: run the other way round, the push would take
+/// the open-elsewhere mark and the play session away from the game the pull just started.
 ///
 /// It sends only while a game is running: from a pull that left the saves in step with the server
 /// until `quit`, `willTerminate` or the next pull. Outside that it calls nothing, so a quit game's
@@ -120,7 +121,17 @@ public final class SaveRelayLifecycle {
     private let workerKey = DispatchSpecificKey<Bool>()
     private let lock = NSLock()
     private var pulled = false
+    /// Pulls called and not yet answered. The gate stays shut until the last of them.
+    private var pullsPending = 0
     private var syncing = false
+    /// The quit push still queued on the worker. At most one: `quit` queues one only with the gate
+    /// open, and every pull that can open it runs after the push queued before it.
+    private var queuedQuit: QueuedQuit?
+
+    private final class QueuedQuit {
+        let push: () -> Void
+        init(push: @escaping () -> Void) { self.push = push }
+    }
 
     /// `game` is the `id` in `manifestJson`.
     public init(
@@ -139,7 +150,8 @@ public final class SaveRelayLifecycle {
     }
 
     /// Whether a game is running on saves a pull left in step, so backgrounding, ending and
-    /// `syncNow` send saves. `false` again after `quit`, `willTerminate` and while a pull runs.
+    /// `syncNow` send saves. `false` again after `quit` and `willTerminate`, and from the call of
+    /// a pull until it has answered. When pulls overlap, the last one to run decides.
     public var hasPulled: Bool {
         lock.lock()
         defer { lock.unlock() }
@@ -149,9 +161,10 @@ public final class SaveRelayLifecycle {
     /// `SaveRelay.pull`. Returns its envelope. It runs on the worker, after anything already
     /// queued there (a quit push, a checkpoint), and holds the calling thread until it has
     /// answered: call it off the main thread. It may be called from a `quit` or `syncNow`
-    /// completion.
+    /// completion: it then runs at once, and a quit push still queued is sent just before it, its
+    /// completion included.
     public func pull(resolve: String? = nil) -> String {
-        closeGate()
+        beginPull()
         return onWorker {
             self.note(
                 self.relay.pull(
@@ -161,7 +174,7 @@ public final class SaveRelayLifecycle {
 
     /// `SaveRelay.pullAnyway` (Play anyway). Ordered and called as `pull` is.
     public func pullAnyway(resolve: String? = nil) -> String {
-        closeGate()
+        beginPull()
         return onWorker {
             self.note(
                 self.relay.pullAnyway(
@@ -210,12 +223,14 @@ public final class SaveRelayLifecycle {
         pulled = false
         if was {
             let task = BackgroundTask(source: tasks, name: "save-relay quit push")
-            worker.async {
+            let queued = QueuedQuit {
                 let envelope = self.relay.push(
                     manifestJson: self.manifestJson, savesDir: self.savesDir, resolve: nil)
                 task.end()
                 completion?(envelope)
             }
+            queuedQuit = queued
+            worker.async { self.runQueuedQuit(only: queued) }
         }
         lock.unlock()
         return was
@@ -262,14 +277,38 @@ public final class SaveRelayLifecycle {
         return true
     }
 
-    /// Run `body` on the worker and wait for it; at once when already there (a completion).
+    /// Run a pull on the worker and wait for it. Already there (a completion) it cannot wait its
+    /// turn, so it runs at once, and a quit push queued before it is brought forward.
     private func onWorker(_ body: () -> String) -> String {
-        if DispatchQueue.getSpecific(key: workerKey) == true { return body() }
+        if DispatchQueue.getSpecific(key: workerKey) == true {
+            runQueuedQuit()
+            return body()
+        }
         return worker.sync(execute: body)
     }
 
+    /// On the worker: send the quit push still queued, once. `only` is the one a worker block was
+    /// queued for: a pull from a completion may have sent it already.
+    private func runQueuedQuit(only expected: QueuedQuit? = nil) {
+        lock.lock()
+        guard let quit = queuedQuit, expected == nil || expected === quit else {
+            lock.unlock()
+            return
+        }
+        queuedQuit = nil
+        lock.unlock()
+        quit.push()
+    }
+
+    /// A pull was called: stop sending until it, and every other pull called by then, answered.
+    private func beginPull() {
+        lock.lock()
+        pulled = false
+        pullsPending += 1
+        lock.unlock()
+    }
+
     /// Stop sending. Returns whether sending was on.
-    @discardableResult
     private func closeGate() -> Bool {
         lock.lock()
         defer { lock.unlock() }
@@ -278,13 +317,14 @@ public final class SaveRelayLifecycle {
         return was
     }
 
-    /// Open the gate when a pull's envelope says the saves are in step.
+    /// A pull answered: open the gate when its envelope says the saves are in step and no other
+    /// pull is still to answer.
     private func note(_ envelope: String) -> String {
-        if Self.inStep(envelope) {
-            lock.lock()
-            pulled = true
-            lock.unlock()
-        }
+        let inStep = Self.inStep(envelope)
+        lock.lock()
+        pullsPending -= 1
+        pulled = inStep && pullsPending == 0
+        lock.unlock()
         return envelope
     }
 
