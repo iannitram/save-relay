@@ -506,6 +506,38 @@ pub struct HubForgetData {
     pub forgotten: String,
 }
 
+/// One device's fleet record, for `hub report` and `hub fleet` (#530).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubDeviceRecord {
+    /// The device's paired name.
+    pub device: String,
+    /// Its OS token (`HostOs::token`).
+    pub os: String,
+    /// The version of the save-relay that reported.
+    pub version: String,
+    pub build_id: Option<String>,
+    /// When it last synced the app's saves (RFC 3339).
+    pub last_sync: Option<String>,
+    /// Free space on the device in bytes.
+    pub free_bytes: Option<u64>,
+}
+
+/// `data` of `hub report` (#530): what was sent, and to which hub.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubReportData {
+    pub app_id: String,
+    pub hub: String,
+    pub address: String,
+    #[serde(flatten)]
+    pub record: HubDeviceRecord,
+}
+
+/// `data` of `hub fleet` (#530): the last report of each device, on the hub.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubFleetData {
+    pub devices: Vec<HubDeviceRecord>,
+}
+
 /// `data` of `hub pair`'s interactive challenge line (#520): the six comparison digits to check on
 /// the hub screen before answering `y` or `n`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -121,7 +121,7 @@ fn hub_guide_states_verification_status_and_keeps_acnh_to_credit_only() {
     }
 }
 
-/// Verify `docs/hub.md` documents all 8 hub subcommands and flags, plus every subcommand present in `src/cli/hub.rs`.
+/// Verify `docs/hub.md` documents all 10 hub subcommands and flags, plus every subcommand present in `src/cli/hub.rs`.
 #[test]
 fn hub_guide_documents_every_hub_subcommand_and_flag() {
     let hub_doc = read("docs/hub.md");
@@ -135,7 +135,7 @@ fn hub_guide_documents_every_hub_subcommand_and_flag() {
 
     let mut required_subs = source_subs;
     for sub in [
-        "publish", "serve", "find", "pair", "paired", "pull", "peers", "forget",
+        "publish", "serve", "find", "pair", "paired", "pull", "peers", "forget", "report", "fleet",
     ] {
         required_subs.insert(sub.to_string());
     }
