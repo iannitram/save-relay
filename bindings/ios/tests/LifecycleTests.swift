@@ -58,9 +58,26 @@ final class FakeRelay: SaveRelayLifecycleRelay {
     private var log: [String] = []
     var pullEnvelope = pulledEnvelope
     var pushEnvelope = #"{"ok":true,"command":"push","data":{"state":"done"}}"#
-    /// When set, `checkpoint` waits here (10 s at most).
+    /// When set, `checkpoint` and `push` wait here (10 s at most).
     var gate: DispatchSemaphore?
     var releasedInTime = true
+    /// When set, every send records whether exactly one task was open as it started.
+    var tasks: FakeTasks?
+    private var openLog: [Bool] = []
+
+    /// One entry for each `checkpoint`, `push` and `pushBounded`, in call order.
+    var taskOpenAtEachSend: [Bool] {
+        lock.lock()
+        defer { lock.unlock() }
+        return openLog
+    }
+    private func noteTask() {
+        guard let tasks = tasks else { return }
+        let open = tasks.begun - tasks.ends.count == 1
+        lock.lock()
+        openLog.append(open)
+        lock.unlock()
+    }
 
     var calls: [String] {
         lock.lock()
@@ -72,16 +89,22 @@ final class FakeRelay: SaveRelayLifecycleRelay {
         log.append(call)
         lock.unlock()
     }
+    /// Runs inside `pull` and `pullAnyway`.
+    var duringPull: (() -> Void)?
+
     func pull(manifestJson: String?, savesDir: String?, resolve: String?) -> String {
         record("pull")
+        duringPull?()
         return pullEnvelope
     }
     func pullAnyway(manifestJson: String?, savesDir: String?, resolve: String?) -> String {
         record("pullAnyway")
+        duringPull?()
         return pulledEnvelope
     }
     func checkpoint(manifestJson: String?, savesDir: String?, resolve: String?) -> String {
         record("checkpoint")
+        noteTask()
         if let gate = gate, gate.wait(timeout: .now() + 10) == .timedOut { releasedInTime = false }
         record("checkpoint returned")
         return #"{"ok":true,"command":"push","data":{"action":"pushed"}}"#
@@ -90,7 +113,15 @@ final class FakeRelay: SaveRelayLifecycleRelay {
         manifestJson: String?, savesDir: String?, resolve: String?, timeoutMs: UInt32
     ) -> String {
         record("pushBounded \(timeoutMs)")
+        noteTask()
         return pushEnvelope
+    }
+    func push(manifestJson: String?, savesDir: String?, resolve: String?) -> String {
+        record("push")
+        noteTask()
+        if let gate = gate, gate.wait(timeout: .now() + 10) == .timedOut { releasedInTime = false }
+        record("push returned")
+        return #"{"ok":true,"command":"push","data":{"action":"pushed"}}"#
     }
     func remark(game: String?) -> String {
         record("remark \(game ?? "nil")")
@@ -99,8 +130,24 @@ final class FakeRelay: SaveRelayLifecycleRelay {
 }
 
 func lifecycle(_ relay: FakeRelay, _ tasks: FakeTasks) -> SaveRelayLifecycle {
-    SaveRelayLifecycle(
+    relay.tasks = tasks
+    return SaveRelayLifecycle(
         relay: relay, tasks: tasks, game: "test-game", manifestJson: "{}", savesDir: "saves")
+}
+
+/// The send named `call` has started and is held at the relay's gate. Run the main queue, where
+/// an end made on the worker would land, and check that the task begun for it is still open.
+func checkTaskStaysOpen(during call: String, _ relay: FakeRelay, _ tasks: FakeTasks, ended: [Int]) {
+    wait("\(call) starts") { relay.calls.last == call }
+    drainMain()
+    check(relay.calls.last == call, "\(call) is still running")
+    check(tasks.ends == ended, "the task was ended while \(call) runs: \(tasks.ends)")
+    check(relay.taskOpenAtEachSend.last == true, "no task was open when \(call) started")
+}
+
+/// Wait until everything queued on the helper's worker so far has run.
+func drainWorker(_ helper: SaveRelayLifecycle) {
+    helper.worker.sync {}
 }
 
 /// Wait, running the main queue, until `done` holds.
@@ -163,12 +210,17 @@ func nothingIsSentBeforeTheFirstPull() {
         relay.pullEnvelope = envelope
         let helper = lifecycle(relay, tasks)
         helper.didEnterBackground()
+        helper.willEnterForeground()
+        check(!helper.quit(), "quit before a pull sends nothing")
         helper.willTerminate()
         check(!helper.syncNow(), "syncNow before a pull is refused")
         check(helper.pull() == envelope, "pull returns the envelope")
         helper.didEnterBackground()
+        helper.willEnterForeground()
+        check(!helper.quit(), "quit after an unsuccessful pull sends nothing")
         helper.willTerminate()
         check(!helper.syncNow(), "syncNow after an unsuccessful pull is refused")
+        drainWorker(helper)
         check(relay.calls == ["pull"], "sent without a successful pull: \(relay.calls)")
         check(tasks.begun == 0, "no background task without a successful pull")
     }
@@ -189,11 +241,12 @@ func backgroundReturnsBeforeTheWorkerFinishes() {
     _ = helper.pull()
     helper.didEnterBackground()
     check(tasks.begun == 1, "the task begins before the call returns")
-    check(tasks.ends.isEmpty, "the task is still open while the checkpoint runs")
     check(!relay.calls.contains("checkpoint returned"), "the call waited for the checkpoint")
+    checkTaskStaysOpen(during: "checkpoint", relay, tasks, ended: [])
     relay.gate!.signal()
     wait("the task ends after the checkpoint") { tasks.ends == [1] }
     check(relay.releasedInTime, "the checkpoint ran on the caller's thread")
+    check(relay.taskOpenAtEachSend == [true], "tasks at each send: \(relay.taskOpenAtEachSend)")
 }
 
 func terminateEndsTheTaskOnEveryAnswer() {
@@ -212,6 +265,7 @@ func terminateEndsTheTaskOnEveryAnswer() {
         // No main queue turn: on the main thread the task is ended before the call returns.
         check(tasks.ends == [1], "terminate left the task open on \(answer)")
         check(relay.calls == ["pull", "pushBounded 3000"], "calls: \(relay.calls)")
+        check(relay.taskOpenAtEachSend == [true], "the task was not open during the final push")
     }
 }
 
@@ -222,7 +276,8 @@ func aSecondSyncNowIsRefusedWhileOneRuns() {
     _ = helper.pull()
     var answers = 0
     let lock = NSLock()
-    let count: (String) -> Void = { _ in
+    let count: (String?) -> Void = { envelope in
+        check(envelope != nil, "syncNow answered without an envelope")
         lock.lock()
         answers += 1
         lock.unlock()
@@ -234,19 +289,130 @@ func aSecondSyncNowIsRefusedWhileOneRuns() {
     }
     check(helper.syncNow(completion: count), "the first syncNow is accepted")
     check(!helper.syncNow(completion: count), "a second syncNow is refused while one runs")
+    checkTaskStaysOpen(during: "checkpoint", relay, tasks, ended: [])
     relay.gate!.signal()
     wait("the first syncNow finishes") { answered() == 1 && tasks.ends == [1] }
-    relay.gate!.signal()
     check(helper.syncNow(completion: count), "syncNow is accepted again afterwards")
+    checkTaskStaysOpen(during: "checkpoint", relay, tasks, ended: [1])
+    relay.gate!.signal()
     wait("the next syncNow finishes") { answered() == 2 && tasks.ends == [1, 2] }
     check(tasks.begun == 2, "a refused syncNow begins no task")
+    check(relay.taskOpenAtEachSend == [true, true], "tasks: \(relay.taskOpenAtEachSend)")
 }
 
-func foregroundRetriesTheMark() {
+func foregroundRetriesTheMarkOnlyWhileAGameRuns() {
     let relay = FakeRelay(), tasks = FakeTasks()
     let helper = lifecycle(relay, tasks)
     helper.willEnterForeground()
-    wait("remark runs") { relay.calls == ["remark test-game"] }
+    drainWorker(helper)
+    check(relay.calls.isEmpty, "remark before a pull: \(relay.calls)")
+    _ = helper.pull()
+    helper.willEnterForeground()
+    wait("remark runs") { relay.calls == ["pull", "remark test-game"] }
+    check(tasks.begun == 0, "remark needs no background task")
+}
+
+func quitPushesInsideATaskAndStopsSending() {
+    let relay = FakeRelay(), tasks = FakeTasks()
+    relay.gate = DispatchSemaphore(value: 0)
+    let helper = lifecycle(relay, tasks)
+    _ = helper.pull()
+    var answer: String?
+    check(helper.quit(completion: { answer = $0 }), "quit after a pull is accepted")
+    check(!helper.hasPulled, "the gate is open after quit")
+    check(!relay.calls.contains("push returned"), "quit waited for the push")
+    checkTaskStaysOpen(during: "push", relay, tasks, ended: [])
+    // The game is quit: none of these may send, or the mark would be written back.
+    helper.didEnterBackground()
+    helper.willEnterForeground()
+    helper.willTerminate()
+    check(!helper.syncNow(), "syncNow after quit is refused")
+    check(!helper.quit(), "a second quit sends nothing")
+    relay.gate!.signal()
+    wait("the task ends after the push") { tasks.ends == [1] }
+    drainWorker(helper)
+    check(answer?.contains("pushed") == true, "quit hands the push envelope back")
+    check(relay.calls == ["pull", "push", "push returned"], "sent after quit: \(relay.calls)")
+    check(tasks.begun == 1, "a task was begun after quit")
+    check(relay.releasedInTime, "the push ran on the caller's thread")
+}
+
+func quitIsOrderedAfterAQueuedCheckpoint() {
+    let relay = FakeRelay(), tasks = FakeTasks()
+    relay.gate = DispatchSemaphore(value: 0)
+    let helper = lifecycle(relay, tasks)
+    _ = helper.pull()
+    helper.didEnterBackground()
+    wait("the checkpoint starts") { relay.calls.last == "checkpoint" }
+    check(helper.quit(), "quit is accepted while a checkpoint runs")
+    relay.gate!.signal()
+    relay.gate!.signal()
+    wait("both tasks end") { tasks.ends.sorted() == [1, 2] }
+    check(
+        relay.calls == ["pull", "checkpoint", "checkpoint returned", "push", "push returned"],
+        "calls: \(relay.calls)")
+    check(relay.taskOpenAtEachSend.count == 2, "sends: \(relay.taskOpenAtEachSend)")
+}
+
+func aCheckpointQueuedBeforeTerminateIsNotSentAfterIt() {
+    let relay = FakeRelay(), tasks = FakeTasks()
+    let helper = lifecycle(relay, tasks)
+    _ = helper.pull()
+    // Hold the worker, so the checkpoint and the Sync now are still queued when the app ends.
+    let hold = DispatchSemaphore(value: 0)
+    helper.worker.async { hold.wait() }
+    helper.didEnterBackground()
+    var syncAnswers: [String?] = []
+    check(helper.syncNow(completion: { syncAnswers.append($0) }), "syncNow is accepted")
+    helper.willTerminate()
+    hold.signal()
+    drainWorker(helper)
+    wait("every task ends") { tasks.ends.sorted() == [1, 2, 3] }
+    check(relay.calls == ["pull", "pushBounded 3000"], "sent after terminate: \(relay.calls)")
+    check(syncAnswers.count == 1 && syncAnswers[0] == nil, "the dropped Sync now answers nil")
+    _ = helper.pull()
+    check(helper.syncNow(), "the dropped Sync now left syncing set")
+    drainWorker(helper)
+}
+
+func aLaterPullThatIsNotInStepClosesTheGate() {
+    let envelopes = [
+        #"{"ok":true,"command":"pull","data":{"action":"held"}}"#,
+        #"{"ok":true,"command":"pull","data":{"action":"conflict"}}"#,
+        #"{"ok":true,"command":"pull","data":{"action":"offline"}}"#,
+        #"{"ok":false,"command":"pull","error":{"code":"io","message":"m"}}"#,
+    ]
+    for envelope in envelopes {
+        let relay = FakeRelay(), tasks = FakeTasks()
+        let helper = lifecycle(relay, tasks)
+        _ = helper.pull()
+        check(helper.hasPulled, "the first pull opens the gate")
+        relay.pullEnvelope = envelope
+        _ = helper.pull()
+        check(!helper.hasPulled, "the gate stayed open after \(envelope)")
+        helper.didEnterBackground()
+        helper.willEnterForeground()
+        check(!helper.quit(), "quit sent after \(envelope)")
+        helper.willTerminate()
+        check(!helper.syncNow(), "syncNow accepted after \(envelope)")
+        drainWorker(helper)
+        check(relay.calls == ["pull", "pull"], "sent after \(envelope): \(relay.calls)")
+        check(tasks.begun == 0, "a task was begun after \(envelope)")
+        relay.pullEnvelope = pulledEnvelope
+        _ = helper.pull()
+        helper.willTerminate()
+        check(relay.calls.last == "pushBounded 3000", "a new pull in step opens the gate again")
+    }
+}
+
+func theGateIsShutWhileAPullRuns() {
+    let relay = FakeRelay(), tasks = FakeTasks()
+    let helper = lifecycle(relay, tasks)
+    _ = helper.pull()
+    relay.duringPull = { check(!helper.hasPulled, "the gate is open while a new pull runs") }
+    _ = helper.pull()
+    _ = helper.pullAnyway()
+    check(helper.hasPulled, "the pulls in step opened the gate again")
 }
 
 @main
@@ -260,7 +426,12 @@ struct LifecycleTests {
         backgroundReturnsBeforeTheWorkerFinishes()
         terminateEndsTheTaskOnEveryAnswer()
         aSecondSyncNowIsRefusedWhileOneRuns()
-        foregroundRetriesTheMark()
+        foregroundRetriesTheMarkOnlyWhileAGameRuns()
+        quitPushesInsideATaskAndStopsSending()
+        quitIsOrderedAfterAQueuedCheckpoint()
+        aCheckpointQueuedBeforeTerminateIsNotSentAfterIt()
+        aLaterPullThatIsNotInStepClosesTheGate()
+        theGateIsShutWhileAPullRuns()
         print("lifecycle tests passed")
     }
 }

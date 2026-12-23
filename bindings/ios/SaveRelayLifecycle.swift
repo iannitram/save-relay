@@ -83,6 +83,7 @@ public protocol SaveRelayLifecycleRelay: AnyObject {
     func pull(manifestJson: String?, savesDir: String?, resolve: String?) -> String
     func pullAnyway(manifestJson: String?, savesDir: String?, resolve: String?) -> String
     func checkpoint(manifestJson: String?, savesDir: String?, resolve: String?) -> String
+    func push(manifestJson: String?, savesDir: String?, resolve: String?) -> String
     func pushBounded(
         manifestJson: String?,
         savesDir: String?,
@@ -96,18 +97,21 @@ public protocol SaveRelayLifecycleRelay: AnyObject {
 extension SaveRelay: SaveRelayLifecycleRelay {}
 #endif
 
-/// The lifecycle of one game's save sync. Keep one for as long as the game is running and forward
-/// the app's lifecycle notifications to it.
+/// The lifecycle of one game's save sync. Forward the app's lifecycle notifications to it, pull
+/// through it before each Play (`pull`, `pullAnyway`) and call `quit` when the game is quit in
+/// the app.
 ///
-/// Pull through this object (`pull`, `pullAnyway`): nothing is sent until one of them has left
-/// the saves in step with the server.
+/// It sends only while a game is running: from a pull that left the saves in step with the server
+/// until `quit`, `willTerminate` or the next pull. Outside that it calls nothing, so a quit game's
+/// open-elsewhere mark is not written back by a later checkpoint.
 public final class SaveRelayLifecycle {
     private let relay: SaveRelayLifecycleRelay
     private let tasks: BackgroundTaskSource
     private let game: String
     private let manifestJson: String
     private let savesDir: String
-    private let worker = DispatchQueue(label: "save-relay.lifecycle")
+    /// Serial: the sends run here one after another. Not private, so the tests can wait for it.
+    let worker = DispatchQueue(label: "save-relay.lifecycle")
     private let lock = NSLock()
     private var pulled = false
     private var syncing = false
@@ -127,7 +131,8 @@ public final class SaveRelayLifecycle {
         self.savesDir = savesDir
     }
 
-    /// Whether a pull has succeeded, so backgrounding, ending and `syncNow` send saves.
+    /// Whether a game is running on saves a pull left in step, so backgrounding, ending and
+    /// `syncNow` send saves. `false` again after `quit`, `willTerminate` and while a pull runs.
     public var hasPulled: Bool {
         lock.lock()
         defer { lock.unlock() }
@@ -136,12 +141,15 @@ public final class SaveRelayLifecycle {
 
     /// `SaveRelay.pull`, on the caller's thread (not the main one). Returns its envelope.
     public func pull(resolve: String? = nil) -> String {
-        note(relay.pull(manifestJson: manifestJson, savesDir: savesDir, resolve: resolve))
+        closeGate()
+        return note(relay.pull(manifestJson: manifestJson, savesDir: savesDir, resolve: resolve))
     }
 
     /// `SaveRelay.pullAnyway` (Play anyway), on the caller's thread (not the main one).
     public func pullAnyway(resolve: String? = nil) -> String {
-        note(relay.pullAnyway(manifestJson: manifestJson, savesDir: savesDir, resolve: resolve))
+        closeGate()
+        return note(
+            relay.pullAnyway(manifestJson: manifestJson, savesDir: savesDir, resolve: resolve))
     }
 
     /// From `didEnterBackgroundNotification`: checkpoint on the worker inside a background task.
@@ -150,22 +158,47 @@ public final class SaveRelayLifecycle {
         guard hasPulled else { return }
         let task = BackgroundTask(source: tasks, name: "save-relay checkpoint")
         worker.async {
-            _ = self.relay.checkpoint(
-                manifestJson: self.manifestJson, savesDir: self.savesDir, resolve: nil)
+            // Asked again here: a quit or a terminate since then has sent the saves itself, and
+            // a checkpoint after it would write the mark back.
+            if self.hasPulled {
+                _ = self.relay.checkpoint(
+                    manifestJson: self.manifestJson, savesDir: self.savesDir, resolve: nil)
+            }
             task.end()
         }
     }
 
     /// From `willEnterForegroundNotification`: on the worker, retry the open-elsewhere mark a
-    /// checkpoint could not write back. Returns at once.
+    /// checkpoint could not write back. Returns at once. Does nothing when no game is running:
+    /// the mark says the game is open on this device.
     public func willEnterForeground() {
-        worker.async { _ = self.relay.remark(game: self.game) }
+        guard hasPulled else { return }
+        worker.async {
+            if self.hasPulled { _ = self.relay.remark(game: self.game) }
+        }
+    }
+
+    /// The game was quit in the app and the app goes on: `push` on the worker inside a background
+    /// task, after anything already queued there. From this call on nothing more is sent until the
+    /// next successful pull. `false` when nothing is sent (no game was running); otherwise
+    /// `completion` gets the envelope on the worker queue.
+    @discardableResult
+    public func quit(completion: ((String) -> Void)? = nil) -> Bool {
+        guard closeGate() else { return false }
+        let task = BackgroundTask(source: tasks, name: "save-relay quit push")
+        worker.async {
+            let envelope = self.relay.push(
+                manifestJson: self.manifestJson, savesDir: self.savesDir, resolve: nil)
+            task.end()
+            completion?(envelope)
+        }
+        return true
     }
 
     /// From `applicationWillTerminate`: the final push, on the calling thread, which it holds for
-    /// at most about 3 s. It does not queue behind the worker.
+    /// at most about 3 s. It does not queue behind the worker, and nothing is sent after it.
     public func willTerminate() {
-        guard hasPulled else { return }
+        guard closeGate() else { return }
         let task = BackgroundTask(source: tasks, name: "save-relay final push")
         // done, late, taken and an error envelope all end the task: nothing is left to wait for.
         _ = relay.pushBounded(
@@ -174,10 +207,11 @@ public final class SaveRelayLifecycle {
     }
 
     /// Sync now: a checkpoint on the worker inside a background task, one at a time. `false` when
-    /// it is refused (one is already running, or nothing has been pulled yet); otherwise
-    /// `completion` gets the envelope on the worker queue.
+    /// it is refused (one is already running, or no game is running); otherwise `completion` gets
+    /// the envelope on the worker queue, or `nil` when a `quit` or `willTerminate` came first and
+    /// sent the saves in its place.
     @discardableResult
-    public func syncNow(completion: ((String) -> Void)? = nil) -> Bool {
+    public func syncNow(completion: ((String?) -> Void)? = nil) -> Bool {
         lock.lock()
         let accepted = pulled && !syncing
         if accepted { syncing = true }
@@ -185,8 +219,11 @@ public final class SaveRelayLifecycle {
         guard accepted else { return false }
         let task = BackgroundTask(source: tasks, name: "save-relay sync now")
         worker.async {
-            let envelope = self.relay.checkpoint(
-                manifestJson: self.manifestJson, savesDir: self.savesDir, resolve: nil)
+            // nil when the game was quit, or the app is ending, since the call was accepted.
+            let envelope: String? = self.hasPulled
+                ? self.relay.checkpoint(
+                    manifestJson: self.manifestJson, savesDir: self.savesDir, resolve: nil)
+                : nil
             self.lock.lock()
             self.syncing = false
             self.lock.unlock()
@@ -194,6 +231,16 @@ public final class SaveRelayLifecycle {
             completion?(envelope)
         }
         return true
+    }
+
+    /// Stop sending. Returns whether sending was on.
+    @discardableResult
+    private func closeGate() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let was = pulled
+        pulled = false
+        return was
     }
 
     /// Open the gate when a pull's envelope says the saves are in step.

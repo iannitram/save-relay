@@ -117,7 +117,7 @@ Follow the phone lifecycle (`SPEC.md` Q11 as amended by owner ruling 2026-12-05,
 | Before Play | `pull(manifestJson:savesDir:resolve:)` | Run on a background queue before starting the game. `conflict`: ask the player, then call `pull` again with `"keep-server"` or `"keep-local"`. `held`: show `data.held` and offer Wait (poll `status` until `held` is `null`) or Play anyway (`pullAnyway`). After an in-step result, attempts to write this device's open-elsewhere mark; inspect `data.message` for bookkeeping failures. |
 | App moves to background while game keeps running | `checkpoint(manifestJson:savesDir:resolve:)` | Uploads saves without clearing this device's open-elsewhere mark or play session (`#364`). Another device still sees the game as open here. |
 | App terminates (`applicationWillTerminate`) | `pushBounded(manifestJson:savesDir:resolve:timeoutMs:)` | Runs `push` on a worker thread and waits up to `timeoutMs` (default `3000`, must be `> 0`) so termination does not hang (`#365`). Returns `data.state`: `"done"` (with the `push` report), `"late"` (still running while the process lives, `push_waiting` stays raised), or `"taken"` (another final push is already running). |
-| Explicit in-app quit | `push(manifestJson:savesDir:resolve:)` | Clears this device's open-elsewhere mark and play session on success. |
+| Explicit in-app quit | `push(manifestJson:savesDir:resolve:)` | Clears this device's open-elsewhere mark and play session on success. Do not `checkpoint` afterwards until the next Play's pull: a checkpoint writes the mark back. With the lifecycle helper, call its `quit()` instead ([Background tasks](#background-tasks)). |
 | Next launch after an interrupted push | `status(manifestJson:savesDir:)` / `pull(...)` | `push`, `checkpoint`, and `pushBounded` attempt to raise a durable `push-waiting/<game>.json` marker before sending and clear it once saves are in step. `status` reports `data.push_waiting`. The next `pull` uses normal sync rules: local-only changes upload, divergent changes conflict, and another device's mark can return `held`. The marker does not override those rules. |
 
 - **Slots:** There is no slot parameter in the Swift wrapper. Put `<game id>-slot-<n>` (`n` from 1 to 10; 64 characters max including `-slot-<n>`) in `manifestJson`'s `id`, pass that slot's folder as `savesDir`, and pass the same suffixed id to `history(game:)` (`#313`).
@@ -135,13 +135,16 @@ let lifecycle = SaveRelayLifecycle(
 
 | App moment | Helper call | What it does |
 |---|---|---|
-| Before Play | `pull(resolve:)`, `pullAnyway(resolve:)` | The wrapper's calls, on your background queue. Nothing below is sent until one has answered `ok` with `noop`, `adopted`, `pulled` or `pushed`. |
+| Before each Play | `pull(resolve:)`, `pullAnyway(resolve:)` | The wrapper's calls, on your background queue. The helper calls nothing below until one has answered `ok` with `noop`, `adopted`, `pulled` or `pushed`. A new pull stops the sending again until it has answered so (`held`, `conflict`, `offline` and errors do not). |
 | `didEnterBackgroundNotification` | `didEnterBackground()` | Returns at once; `checkpoint` runs on the helper's serial worker inside a background task. |
 | `willEnterForegroundNotification` | `willEnterForeground()` | Returns at once; `remark` on the worker. |
-| `applicationWillTerminate` | `willTerminate()` | `pushBounded(timeoutMs: 3000)` on the calling thread, inside a background task that ends on any answer. |
-| A "Sync now" button | `syncNow(completion:)` | `checkpoint` on the worker inside a background task, one at a time; `false` when refused. `completion` runs on the worker queue. |
+| Explicit in-app quit | `quit(completion:)` | Returns at once; `push` on the worker inside a background task, after anything already queued there. Nothing more is sent until the next successful pull. `false` when no game was running. `completion` runs on the worker queue. |
+| `applicationWillTerminate` | `willTerminate()` | `pushBounded(timeoutMs: 3000)` on the calling thread, inside a background task that ends on any answer. Nothing is sent after it. |
+| A "Sync now" button | `syncNow(completion:)` | `checkpoint` on the worker inside a background task, one at a time; `false` when refused. `completion` runs on the worker queue, with `nil` when a quit or the app's end came first. |
 
-Each task is ended exactly once, by the work or by the expiration handler. Expiry ends the task only: it does not stop a call that is running. The helper does not look at the envelopes of `checkpoint`, `remark` or `pushBounded`; a push that did not finish stays marked in `status` (`data.push_waiting`). `syncNow` alone hands its envelope back. iOS does not promise to call `applicationWillTerminate`, for example when it kills a suspended app.
+The helper sends only while a game is running: from a pull that left the saves in step until `quit()`, `willTerminate()` or the next pull. **Quit through the helper, not with `relay.push` directly.** `push` clears this device's open-elsewhere mark; if the helper still took the game for running, its next checkpoint would write the mark back and other devices would be told the game is open here. After `quit()` (or before any successful pull) backgrounding, the foreground mark retry, `willTerminate()` and `syncNow` call nothing.
+
+Each task is ended exactly once, by the work or by the expiration handler. Expiry ends the task only: it does not stop a call that is running. The helper does not look at the envelopes of `checkpoint`, `remark` or `pushBounded`; a push that did not finish stays marked in `status` (`data.push_waiting`). `quit` and `syncNow` hand their envelopes back. iOS does not promise to call `applicationWillTerminate`, for example when it kills a suspended app.
 
 ## Game-file downloads and background limits
 
