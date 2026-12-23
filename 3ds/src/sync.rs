@@ -1454,15 +1454,20 @@ fn sync_file(file: &File) -> io::Result<()> {
 /// Writes `record` at `path` through a sibling temporary file, so a power loss never leaves half
 /// a record under the real name.
 fn write_unfinished(path: &Path, record: &Unfinished) -> save_relay::Result<()> {
-    let io = |e: io::Error| Error::Io(e.to_string());
     let json = serde_json::to_vec(record).map_err(|e| Error::StateInvalid(e.to_string()))?;
+    replace_flushed(path, &json).map_err(|e| Error::Io(e.to_string()))
+}
+
+/// Puts `bytes` at `path` through a sibling temporary file (`.json.tmp`), flushed to the card
+/// before the rename. A failure leaves the old file and no temporary one.
+pub(crate) fn replace_flushed(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(io)?;
+        fs::create_dir_all(parent)?;
     }
     let tmp = path.with_extension("json.tmp");
     let written = (|| {
         let mut file = File::create(&tmp)?;
-        file.write_all(&json)?;
+        file.write_all(bytes)?;
         sync_file(&file)?;
         drop(file);
         rename_atomic(&tmp, path)
@@ -1470,7 +1475,7 @@ fn write_unfinished(path: &Path, record: &Unfinished) -> save_relay::Result<()> 
     if written.is_err() {
         let _ = fs::remove_file(&tmp);
     }
-    written.map_err(io)
+    written
 }
 
 fn read_optional_bytes(path: &Path) -> save_relay::Result<Option<Vec<u8>>> {

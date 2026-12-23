@@ -7,6 +7,8 @@ mod support;
 use log::{LevelFilter, Log, Metadata, Record};
 use save_relay::creds::Secret;
 use save_relay::http::{Request, Response, Transport};
+use save_relay::local::LocalStore;
+use save_relay::platform::AppDirs;
 use save_relay::remote::{Precondition, Remote};
 use save_relay_3ds::app::{
     App, AppConfig, AppPaths, ConsoleBackend, ConsoleTitleEntry, NextcloudField, PadButton,
@@ -1252,6 +1254,158 @@ fn signing_in_again_to_the_same_account_keeps_the_records() {
     second.press(PadButton::Y);
     assert_eq!(second.app.notice(), Some("Pulled demo-quest."));
     assert_eq!(second.save()["main"], b"played on");
+}
+
+/// A console in step with [`FakeDav::new`], then played on: its newer save is not pushed.
+fn console_with_unpushed_play() -> (Arc<FakeDav>, Handheld) {
+    NOW.set(T0);
+    let dav = FakeDav::new();
+    let mut console = Handheld::new(&dav, "first-3ds", &[("main", b"base")]);
+    console.sign_in(PASSWORD);
+    console.titles();
+    console.press(PadButton::A);
+    assert_eq!(console.status(), TitleStatus::InSync);
+    NOW.set(T0 + 100);
+    console.play(b"played on");
+    (dav, console)
+}
+
+/// Push and pull are both refused with a notice holding `why`, before any request, and neither
+/// side changes.
+fn nothing_syncs(console: &mut Handheld, dav: &FakeDav, why: &str) {
+    let (save, service) = (console.save(), dav.file_contents());
+    let asked = dav.requests().len();
+    for button in [PadButton::A, PadButton::Y] {
+        console.press(button);
+        let notice = console.app.notice().unwrap_or_default();
+        assert!(notice.contains(why), "{button:?}: {notice}");
+        assert_eq!(console.save(), save, "{button:?}");
+        assert_eq!(dav.file_contents(), service, "{button:?}");
+    }
+    assert_eq!(dav.requests().len(), asked);
+}
+
+const RECORDS_SERVICES: &str = "3ds-records-services.json";
+
+/// A services file the card will not read says nothing about whose the records are: they stay,
+/// nothing syncs, and once it can be read the unpushed save is still the newer one.
+#[test]
+fn a_services_file_that_cannot_be_read_drops_nothing_and_stops_syncing() {
+    let (dav, mut console) = console_with_unpushed_play();
+    let store = console.paths().store_data;
+    let services = store.join(RECORDS_SERVICES);
+    let last = store.join("last").join("3ds-00040000e0456700.json");
+    let (noted, record) = (fs::read(&services).unwrap(), fs::read(&last).unwrap());
+    // Reading a folder as a file fails everywhere, and not with "not found".
+    fs::remove_file(&services).unwrap();
+    fs::create_dir(&services).unwrap();
+
+    console.app = App::new(console.paths(), config("first-3ds"), &mut console.backend);
+    nothing_syncs(
+        &mut console,
+        &dav,
+        "Cannot read data/3ds-records-services.json",
+    );
+    assert_eq!(fs::read(&last).unwrap(), record);
+
+    fs::remove_dir(&services).unwrap();
+    fs::write(&services, noted).unwrap();
+    console.app.refresh_titles(&mut console.backend);
+    assert_eq!(console.status(), TitleStatus::NewerOnConsole);
+    console.press(PadButton::A);
+    assert_eq!(console.app.notice(), Some("Pushed demo-quest."));
+    assert_eq!(console.save()["main"], b"played on");
+}
+
+/// A damaged services file (cut off, or empty) names no service. It is replaced and the console
+/// starts fresh: the unpushed save is a first-sync conflict, and is kept in the history.
+#[test]
+fn a_damaged_services_file_is_replaced_and_the_consoles_save_is_kept() {
+    for damaged in [&b""[..], b"[\"nextcloud:0123"] {
+        let (dav, mut console) = console_with_unpushed_play();
+        let services = console.paths().store_data.join(RECORDS_SERVICES);
+        let noted = fs::read(&services).unwrap();
+        fs::write(&services, damaged).unwrap();
+
+        console.app = App::new(console.paths(), config("first-3ds"), &mut console.backend);
+        assert_eq!(fs::read(&services).unwrap(), noted);
+        assert_eq!(console.status(), TitleStatus::BothChanged);
+        console.press(PadButton::A);
+        assert_eq!(console.status(), TitleStatus::InSync);
+        assert!(
+            dav.file_contents()
+                .iter()
+                .any(|(path, bytes)| path.contains("/history/") && bytes == b"played on"),
+            "{:?}",
+            console.app.notice()
+        );
+    }
+}
+
+/// While the old service's records cannot all be dropped, nothing syncs with the new one; once
+/// they can, the move goes on.
+#[test]
+fn nothing_syncs_until_the_old_services_records_are_dropped() {
+    const OTHER: &str = "https://other.example.test";
+    let (_, mut console) = console_with_unpushed_play();
+    console.open_nextcloud_row();
+    console.press(PadButton::X);
+    // A folder where the mirror's list belongs can be neither read nor replaced.
+    let blocked = console.paths().store_data.join("mirror-pending.json");
+    fs::create_dir(&blocked).unwrap();
+
+    let new = FakeDav::at(OTHER);
+    console.backend.dav = new.clone();
+    console.sign_in_at(OTHER, PASSWORD);
+    assert!(console.app.is_nextcloud_signed_in());
+    console.titles();
+    nothing_syncs(&mut console, &new, "SD card or save archive error");
+    // Nor after a restart.
+    console.app = App::new(console.paths(), config("first-3ds"), &mut console.backend);
+    nothing_syncs(&mut console, &new, "SD card or save archive error");
+
+    fs::remove_dir(&blocked).unwrap();
+    console.app.refresh_titles(&mut console.backend);
+    console.press(PadButton::A);
+    assert_eq!(console.app.notice(), Some("Pushed demo-quest."));
+    assert_eq!(console.status(), TitleStatus::InSync);
+}
+
+/// Everything kept about the old service's entries goes with the switch, not only `last`.
+#[test]
+fn a_switch_drops_every_kind_of_record_of_the_old_service() {
+    const OTHER: &str = "https://other.example.test";
+    // Not a title of this console, so that only the switch can touch its records.
+    const GAME: &str = "another-game";
+    let (_, mut console) = console_with_unpushed_play();
+    let data = console.paths().store_data;
+    let store = LocalStore::new(AppDirs {
+        config: console.paths().store_config,
+        data: data.clone(),
+    });
+    let folders = ["last", "session", "push-waiting", "mark-waiting", "pending"];
+    for folder in folders {
+        fs::create_dir_all(data.join(folder)).unwrap();
+        fs::write(data.join(folder).join(format!("{GAME}.json")), "{}").unwrap();
+    }
+    store.mark_mirror_pending(GAME).unwrap();
+    let left = || -> Vec<&str> {
+        folders
+            .into_iter()
+            .filter(|folder| data.join(folder).join(format!("{GAME}.json")).exists())
+            .collect()
+    };
+
+    console.open_nextcloud_row();
+    console.press(PadButton::X);
+    assert_eq!(left(), folders, "signing out alone keeps them");
+    assert_eq!(store.mirror_pending().unwrap(), [GAME]);
+
+    console.backend.dav = FakeDav::at(OTHER);
+    console.sign_in_at(OTHER, PASSWORD);
+    assert!(console.app.is_nextcloud_signed_in());
+    assert!(left().is_empty(), "{:?}", left());
+    assert!(store.mirror_pending().unwrap().is_empty());
 }
 
 #[test]

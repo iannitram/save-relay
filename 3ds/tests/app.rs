@@ -2261,6 +2261,39 @@ fn a_move_to_another_service_works_on_a_card_that_refuses_a_rename_over_a_file()
     assert_eq!(left, [last.file_name()], "no temporary file is left");
 }
 
+/// #398: a damaged services file does not say that the records are Dropbox's, so they are not
+/// trusted as those of a card from before the file are. The console starts fresh, and its
+/// unpushed save, now a first-sync conflict, is kept in the history.
+#[test]
+fn a_damaged_services_file_on_a_dropbox_console_starts_fresh_and_keeps_the_save() {
+    let dir = Scratch::new("app-damaged-services");
+    let fake = Arc::new(FakeDropbox::new());
+    let (_, mut backend) = synced_title_b(&dir, fake.clone());
+    let services = dir.path().join("data").join("3ds-records-services.json");
+    let noted = fs::read(&services).unwrap();
+    fs::write(&services, b"[\"dropb").unwrap();
+    backend.console.set_files(
+        ArchiveKind::SaveData { title_id: TITLE_B },
+        btree(&[("main", b"unpushed")]),
+    );
+    set_clock(T0 + 500);
+
+    let mut app = App::new(AppPaths::under(dir.path()), test_config(), &mut backend);
+    assert_eq!(fs::read(&services).unwrap(), noted);
+    assert_eq!(last_synced_records(&dir), 0);
+    assert_eq!(
+        app.selected_title().unwrap().status,
+        TitleStatus::BothChanged
+    );
+    press_checked(&mut app, PadButton::A, &mut backend, "push");
+    assert_eq!(app.selected_title().unwrap().status, TitleStatus::InSync);
+    assert!(
+        history_mains(&fake).contains(&b"unpushed".to_vec()),
+        "{:?}",
+        app.notice()
+    );
+}
+
 fn move_from_dropbox_to_google_drive(name: &str) -> Scratch {
     let dir = Scratch::new(name);
     let (mut app, mut backend) = synced_title_b(&dir, Arc::new(FakeDropbox::new()));

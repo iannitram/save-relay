@@ -717,6 +717,24 @@ enum RecordsChoice {
     KeepAndNote,
     /// They belong to another service or account: drop them.
     StartFresh,
+    /// [`RECORDS_SERVICES_FILE`] is there and the card would not read it, so nobody knows whose
+    /// they are: drop nothing, and sync nothing until it can be read.
+    Unknown,
+}
+
+impl RecordsChoice {
+    /// Why nothing may sync while this choice is not settled.
+    fn refusal(self) -> Option<Error> {
+        match self {
+            Self::Keep | Self::KeepAndNote => None,
+            Self::StartFresh => Some(Error::Io(
+                "the sync records of the service used before could not be cleared".into(),
+            )),
+            Self::Unknown => Some(Error::Usage(format!(
+                "Cannot read data/{RECORDS_SERVICES_FILE} on the SD card. Nothing was synced."
+            ))),
+        }
+    }
 }
 
 /// The console app's state machine.
@@ -739,9 +757,9 @@ pub struct App {
     nextcloud_file_unreadable: bool,
     /// `nextcloud:` and a hash of the signed-in server address and user name.
     nextcloud_service: Option<String>,
-    /// The signed-in services are not the ones the last-synced records came from, and the
-    /// records are not dropped yet: nothing syncs until they are.
-    records_stale: bool,
+    /// Whose the last-synced records are. While they are another service's and not dropped yet,
+    /// or it is not known, nothing syncs ([`RecordsChoice::refusal`]).
+    records: RecordsChoice,
     clouds: CloudsSettings,
     notice: Option<String>,
     modal: Modal,
@@ -771,7 +789,7 @@ impl App {
             nextcloud_signed_in: false,
             nextcloud_file_unreadable: false,
             nextcloud_service: None,
-            records_stale: false,
+            records: RecordsChoice::Keep,
             clouds: CloudsSettings::default(),
             notice: None,
             modal: Modal::None,
@@ -986,7 +1004,7 @@ impl App {
             format!("nextcloud:{}", hash_bytes(text.as_bytes()))
         });
         self.nextcloud_signed_in = self.nextcloud_service.is_some();
-        self.records_stale = self.records_choice() == RecordsChoice::StartFresh;
+        self.records = self.records_choice();
 
         let loaded = CloudsSettings::load(&self.paths.clouds_json).unwrap_or_default();
         self.clouds = reconcile_clouds_with_tokens(
@@ -1035,10 +1053,12 @@ impl App {
             return RecordsChoice::Keep;
         }
         let known: Option<BTreeSet<String>> = match fs::read(self.records_services_path()) {
-            // A file that does not parse names no service.
+            // A damaged file names no service, and would stay damaged: starting fresh writes a
+            // new one, and costs no save (a different one goes to the service's history).
             Ok(bytes) => Some(serde_json::from_slice(&bytes).unwrap_or_default()),
             Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-            Err(_) => Some(BTreeSet::new()),
+            // A read the card refused may work the next time.
+            Err(_) => return RecordsChoice::Unknown,
         };
         match known {
             Some(known) if known == now => RecordsChoice::Keep,
@@ -1064,7 +1084,8 @@ impl App {
     /// [`finish_interrupted_syncs`], which may put records back.
     fn match_records_to_services(&mut self) {
         let choice = self.records_choice();
-        if choice == RecordsChoice::Keep {
+        self.records = choice;
+        if matches!(choice, RecordsChoice::Keep | RecordsChoice::Unknown) {
             return;
         }
         let res = if choice == RecordsChoice::StartFresh {
@@ -1073,32 +1094,22 @@ impl App {
             Ok(())
         }
         .and_then(|()| {
-            let path = self.records_services_path();
             let json = serde_json::to_vec(&self.signed_in_services())
                 .map_err(|e| Error::Io(e.to_string()))?;
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
-            }
             // The file goes last: a power loss before it leaves the old one, or none, and the
             // records are dropped again at the next start. Not a plain rename: the console's
             // card may refuse one over the old file.
-            let tmp = path.with_extension("json.tmp");
-            fs::write(&tmp, json)?;
-            if let Err(err) = crate::sync::rename_atomic(&tmp, &path) {
-                let _ = fs::remove_file(&tmp);
-                return Err(err.into());
-            }
+            crate::sync::replace_flushed(&self.records_services_path(), &json)?;
             Ok(())
         });
         match res {
             Ok(()) => {
-                self.records_stale = false;
+                self.records = RecordsChoice::Keep;
                 if choice == RecordsChoice::StartFresh {
                     log::info!("3ds sync records dropped: the service changed");
                 }
             }
             Err(err) => {
-                self.records_stale = choice == RecordsChoice::StartFresh;
                 self.notice = Some(safe_error_message(&err));
             }
         }
@@ -1137,10 +1148,8 @@ impl App {
                 "Nextcloud syncs alone: sign out of it or of the other clouds.".into(),
             ));
         }
-        if self.records_stale {
-            return Err(Error::Io(
-                "the sync records of the service used before could not be cleared".into(),
-            ));
+        if let Some(refusal) = self.records.refusal() {
+            return Err(refusal);
         }
         let nextcloud = if self.nextcloud_signed_in {
             match self.nextcloud_store().load()? {
