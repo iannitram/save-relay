@@ -95,7 +95,7 @@ The desktop app can move `sdmc` elsewhere: `use_custom_storage` and `sdmc_direct
 
 ### Legacy Citra and Lime3DS (#395, after 1.0)
 
-The same `sdmc/...` tree under the user folder (Azahar comes from both); only the user folder differs.
+The same `sdmc/...` tree under the user folder (Azahar comes from both); only the user folder differs. Their desktop builds can move `sdmc` out of it, see "User folders" below.
 
 | Emulator | User folder | Save data and extdata | Verified |
 |---|---|---|---|
@@ -109,7 +109,7 @@ The same `sdmc/...` tree under the user folder (Azahar comes from both); only th
 | User folder | `Azahar/` in RetroArch's saves folder (the system folder when RetroArch gives no saves folder), unless the core option "Save Data Location" is "Azahar Default", which leaves the standalone folders above | from source (`src/citra_libretro/core_settings.cpp`, `ParseStorageOptions`; [upstream](https://github.com/azahar-emu/azahar/blob/47578f8e8a46557774abd4d3b50d8b60d27ba694/src/citra_libretro/core_settings.cpp)) |
 | Save data and extdata | the `sdmc/...` tree inside it, as Azahar's | from source |
 
-The older Citra core does the same with `Citra/` (from source: [libretro/citra](https://github.com/libretro/citra/blob/ffd1281b76c0bc1ef3f71c711eed8f2a2b8d1ad3/src/citra_libretro/core_settings.cpp)).
+The older Citra core does the same with `Citra/`, unless its option "Savegame location" is "Citra Default" (from source: [libretro/citra](https://github.com/libretro/citra/blob/ffd1281b76c0bc1ef3f71c711eed8f2a2b8d1ad3/src/citra_libretro/citra_libretro.cpp)).
 
 ## Forks
 
@@ -123,7 +123,7 @@ Research for #395, checked on 2026-12-23. Nothing here was run: a row is from so
 | Lime3DS | Windows, macOS, Linux, Android; iOS unknown | no, discontinued in favour of Azahar (archive's last commit 2025-04-22); 2119.1, 2024-11-09 | yes | a user folder below; Android id `io.github.lime3ds.android`, which Azahar's Google Play build also uses | [paths](https://github.com/Lime3DS/lime3ds-archive/blob/c9dbb5bb40d90dfa6a2b085d152ae6ecf915b2f9/src/common/common_paths.h), [README](https://github.com/Lime3DS/lime3ds-archive/blob/c9dbb5bb40d90dfa6a2b085d152ae6ecf915b2f9/README.md) | from source |
 | Mandarine | unknown | unknown: the `mandarine3ds` organisation on GitHub listed no emulator source | unknown | unknown | none readable | unverified |
 | Citra MMJ | Android | unknown (last commit 2025-11-14); 20251112, 2025-11-12 | yes | a `citra-emu/` folder on shared storage; which app made it is unknown | [CitraDirectory](https://github.com/weihuoya/citra/blob/302b0c3bc4312bc96489c11584a97664894b343f/src/android/app/src/main/java/org/citra/emu/utils/CitraDirectory.java) | from source; that this repository is MMJ's is unverified (it does not say so) |
-| Borked3DS | Windows, macOS, Linux, Android; iOS unknown (paths in the code, no build job) | unclear: no commit since 2025-04-15; v2025.03.11, 2025-03-11 | yes | a user folder below; Android id `io.github.borked3ds.android` | [paths](https://github.com/Borked3DS/Borked3DS/blob/cb35de6947be7c514bc8d0b6388f78583e755097/src/common/common_paths.h), [build jobs](https://github.com/Borked3DS/Borked3DS/blob/cb35de6947be7c514bc8d0b6388f78583e755097/.github/workflows/build.yml) | from source |
+| Borked3DS | Windows, macOS, Linux, Android; iOS: a build job compiles it but uploads nothing and is not part of a release, so a usable iOS app is unknown | unclear: no commit since 2025-04-15; v2025.03.11, 2025-03-11 | yes | a user folder below; Android id `io.github.borked3ds.android` | [paths](https://github.com/Borked3DS/Borked3DS/blob/cb35de6947be7c514bc8d0b6388f78583e755097/src/common/common_paths.h), [build jobs](https://github.com/Borked3DS/Borked3DS/blob/cb35de6947be7c514bc8d0b6388f78583e755097/.github/workflows/build.yml) | from source |
 | Azahar libretro core | RetroArch on Windows, macOS, Linux, Android, iOS, tvOS (build jobs) | yes, part of Azahar; own release unknown | yes | `Azahar/sdmc/` in RetroArch's saves folder | [options](https://github.com/azahar-emu/azahar/blob/47578f8e8a46557774abd4d3b50d8b60d27ba694/src/citra_libretro/core_settings.cpp), [build jobs](https://github.com/azahar-emu/azahar/blob/47578f8e8a46557774abd4d3b50d8b60d27ba694/.github/workflows/libretro.yml) | from source |
 | Panda3DS | Windows, macOS, Linux, Android, iOS; also a libretro core | yes (last commit 2026-12-11); v0.9, 2024-12-25 | **no**, own layout below | per-game folders with `SaveData/` in its data folder; `config.toml` there, or in the current folder | [emulator.cpp](https://github.com/wheremyfoodat/Panda3DS/blob/0e9550ec072e9236edb883349f97b96d60a24822/src/emulator.cpp), [save data](https://github.com/wheremyfoodat/Panda3DS/blob/0e9550ec072e9236edb883349f97b96d60a24822/src/core/fs/archive_save_data.cpp), [README](https://github.com/wheremyfoodat/Panda3DS/blob/0e9550ec072e9236edb883349f97b96d60a24822/readme.md) | from source |
 | Folium (3DS core Cytrus) | iOS and iPadOS | yes (last commit 2026-12-19); no GitHub release | yes | a `Cytrus/` folder with `sdmc/` in the app's documents, shared with the Files app | [directories](https://github.com/folium-app/Folium/blob/ee49ecf9b489b1182ffce9e3dc941caf1451c558/Folium/Actors/DirectoryManager.swift), [Info.plist](https://github.com/folium-app/Folium/blob/ee49ecf9b489b1182ffce9e3dc941caf1451c558/Folium/Info.plist), [Cytrus paths](https://github.com/folium-app/Cytrus/blob/569537de159e75bfd006d3aaa7033d13bab6c646/System/include/common/common_paths.h) | from source |
@@ -133,6 +133,8 @@ Panda3DS keeps one folder per game, named after the ROM file without its extensi
 ### User folders
 
 Under the user folder of a Citra fork, the tree is Azahar's. "as Azahar" means the same parent folders and the same order of checks as the desktop table above.
+
+The desktop builds of AzaharPlus, Citra (libretro mirror), Lime3DS and Borked3DS have the same custom storage setting as Azahar's, so `sdmc` may be elsewhere and the one under the user folder old or empty. Read `use_custom_storage` and `sdmc_directory` in their `qt-config.ini` first (from source: [AzaharPlus](https://github.com/AzaharPlus/AzaharPlus/blob/62dfaf010405446ed7b71a611646fcd3272d48f8/src/citra_qt/configuration/config.cpp), [Citra](https://github.com/libretro/citra/blob/ffd1281b76c0bc1ef3f71c711eed8f2a2b8d1ad3/src/citra_qt/configuration/config.cpp), [Lime3DS](https://github.com/Lime3DS/lime3ds-archive/blob/c9dbb5bb40d90dfa6a2b085d152ae6ecf915b2f9/src/lime_qt/configuration/config.cpp), [Borked3DS](https://github.com/Borked3DS/Borked3DS/blob/cb35de6947be7c514bc8d0b6388f78583e755097/src/borked3ds_qt/configuration/config.cpp)).
 
 | Fork | Windows | macOS | Linux and SteamOS | Android | iOS | Mark |
 |---|---|---|---|---|---|---|
