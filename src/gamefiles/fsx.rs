@@ -1010,6 +1010,7 @@ mod read_only_tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot open a folder by handle (O_PATH)")]
     fn a_file_and_a_folder_are_locked_and_unlocked_by_name() {
         let root = Scratch::new("plain");
         std::fs::write(root.0.join("file"), b"x").unwrap();
@@ -1030,6 +1031,7 @@ mod read_only_tests {
 
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot open a folder by handle (O_PATH)")]
     fn a_link_is_never_locked_and_its_target_keeps_its_mode() {
         use std::os::unix::fs::PermissionsExt;
         let root = Scratch::new("link");
@@ -1077,6 +1079,7 @@ mod read_only_tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot open a folder by handle (O_PATH)")]
     fn a_name_that_is_not_text_makes_the_listing_incomplete() {
         use std::os::unix::ffi::OsStrExt;
         let root = Scratch::new("names");
