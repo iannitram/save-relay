@@ -15,6 +15,7 @@
 //! installed.json     what a complete run installed (`update`)
 //! placed.jsonl       what a first install has put in place so far (`update`)
 //! update.json, old/  an update being committed (`update`)
+//! safety/<stamp>/    a verified copy of the protected folders from before an update (#496)
 //! kept/<n>/          the journal and `old/` of an update whose game folder is gone (`update`)
 //! ```
 //!
@@ -40,6 +41,7 @@
 
 use super::fsx::{self, is_not_plain, Dir, Kind, Meta, SMALL_MAX};
 use super::manifest::{self, Entry, Manifest};
+use super::readonly;
 use super::{
     GameSource, HostOs, Layout, Place, Plan, Progress, RangeAnswer, Report, State, DEFAULT_CHUNK,
     INLINE_STATE_DIR, MANIFEST_MAX_BYTES, MAX_CHUNK,
@@ -47,7 +49,7 @@ use super::{
 use crate::error::{Class, Error, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{File, TryLockError};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -136,6 +138,10 @@ pub struct Options {
     /// `None`, or an empty string, skips the check; when one is given and the manifest has no
     /// label, the manifest is refused.
     pub expect_abi: Option<String>,
+    /// Lock the install once it is ready (#497): the manifest's files, and the folders that
+    /// hold nothing else, lose their write bits. `false`, the default, locks nothing new; an
+    /// install locked by an earlier run stays locked.
+    pub read_only: bool,
     /// Test hook: when it returns true at a `Boundary`, the run stops there with an error and
     /// cleans nothing up, as a killed process would.
     pub crash_at: Option<Arc<dyn Fn(Boundary) -> bool + Send + Sync>>,
@@ -167,6 +173,7 @@ impl Default for Options {
             protected: Vec::new(),
             expect_build_ids: Vec::new(),
             expect_abi: None,
+            read_only: false,
             crash_at: None,
         }
     }
@@ -195,6 +202,8 @@ struct Dirs {
     dest: Dir,
     state: Dir,
     parts: Dir,
+    /// The canonical state folder.
+    state_path: PathBuf,
     /// The canonical destination, recorded in the session.
     dest_id: String,
 }
@@ -334,6 +343,7 @@ pub(crate) fn is_state_name(name: &str) -> bool {
             | update::JOURNAL
             | "update.json.tmp"
             | update::OLD
+            | update::SAFETY
     ) || update::aside_number(name).is_some()
 }
 
@@ -461,6 +471,7 @@ fn prepare(dest: &Path, state: &Path, layout: &Layout, protected: &[PathBuf]) ->
         dest: dest_dir,
         state: state_dir,
         parts,
+        state_path: state_c,
         dest_id: dest_c.to_string_lossy().into_owned(),
     })
 }
@@ -1727,6 +1738,10 @@ impl Run<'_> {
 
     /// Make `entry` present and verified. `false` when stopped on request.
     fn install(&mut self, entry: &Entry) -> Result<bool> {
+        // A file that went missing from a locked folder has to be put back into it.
+        if matches!(probe(&self.dirs.dest, &entry.path), Ok(Found::Missing)) {
+            unlock_path(&self.dirs.dest, &entry.path);
+        }
         let (parent, leaf) = parent_of(&self.dirs.dest, &entry.path)?;
         self.progress.current = Some(entry.path.clone());
         let read = |e| io_in("cannot read", &entry.path, e);
@@ -2146,11 +2161,10 @@ impl Run<'_> {
             }
         }
         self.boundary(Boundary::BeforeReady)?;
-        write_json(
-            &self.dirs.state,
-            update::RECORD,
-            &Record::of(self.app_id, &self.dirs.dest_id, &manifest),
-        )?;
+        let earlier = update::read_record(&self.dirs.state, self.app_id, &self.dirs.dest_id);
+        let mut record = Record::of(self.app_id, &self.dirs.dest_id, &manifest);
+        record.read_only = lock_mark(self.options, earlier.as_ref(), &self.dirs.dest_id);
+        write_json(&self.dirs.state, update::RECORD, &record)?;
         self.placed = None;
         update::forget_placed(&self.dirs.state)?;
         write_json(
@@ -2161,7 +2175,19 @@ impl Run<'_> {
                 ..session
             },
         )?;
+        self.lock(&record)?;
         Ok(self.completed())
+    }
+
+    /// Lock the ready install when `record` says so. A failure is the run's only when the host
+    /// asked this run for the lock: an earlier run's mark never fails a later one.
+    fn lock(&self, record: &Record) -> Result<()> {
+        let locked = lock_install(&self.dirs.dest, record);
+        if self.options.read_only {
+            locked
+        } else {
+            Ok(())
+        }
     }
 
     fn stopped(&mut self) -> Progress {
@@ -2247,20 +2273,34 @@ impl Run<'_> {
         }
         steps.extend(retired);
         self.boundary(Boundary::Staged)?;
+        // Before anything is written or moved, so a failed copy stops the update here.
+        let safety = if steps.is_empty() {
+            None
+        } else {
+            update::Safety::take(
+                &self.dirs.state_path,
+                Path::new(&self.dirs.dest_id),
+                &self.options.protected,
+            )?
+        };
         // The game folder came back with other files than the record names. Recovery takes a
         // record of the journal's own manifest for a finished commit, so it goes first.
         if update::read_record(&self.dirs.state, self.app_id, &self.dirs.dest_id)
             .is_some_and(|r| r.manifest_sha256 == manifest.digest)
         {
-            write_json(&self.dirs.state, update::RECORD, earlier)?;
-            self.boundary(Boundary::Reopened)?;
+            write_json(&self.dirs.state, update::RECORD, earlier)
+                .and_then(|_| self.boundary(Boundary::Reopened))
+                .map_err(|e| update::name_copy(safety.as_ref(), e))?;
         }
+        let mut to = Record::of(self.app_id, &self.dirs.dest_id, manifest);
+        to.read_only = lock_mark(self.options, Some(earlier), &self.dirs.dest_id);
         let journal = update::Journal {
             version: 1,
             app_id: self.app_id.to_string(),
             from: earlier.manifest_sha256.clone(),
-            to: Record::of(self.app_id, &self.dirs.dest_id, manifest),
+            to,
             steps,
+            safety,
         };
         update::Swap {
             dest: &self.dirs.dest,
@@ -2270,6 +2310,11 @@ impl Run<'_> {
             case_insensitive,
         }
         .commit(&journal)?;
+        // The install is complete and recorded whatever the count says: lock it first.
+        let counted = update::recount(&self.dirs.dest, &journal);
+        let locked = self.lock(&journal.to);
+        counted?;
+        locked?;
         Ok(self.completed())
     }
 
@@ -2413,6 +2458,107 @@ impl Run<'_> {
         )
         .is_err())
     }
+}
+
+/// Lock the install `record` describes (#497): the manifest's files, then the folders that
+/// hold nothing else (`readonly::lock_set`). Only plain files and folders that are there are
+/// touched, through no-follow handles. A folder in or above a protected folder gets its
+/// owner's write back first, if an earlier run locked it before that folder was protected.
+/// Every entry is tried; the first failure is returned.
+/// A record that does not ask for it, or `keep` of none, locks nothing.
+fn lock_install(dest: &Dir, record: &Record) -> Result<()> {
+    let Some(keep) = &record.read_only else {
+        return Ok(());
+    };
+    let files: Vec<&str> = record.files.iter().map(|f| f.path.as_str()).collect();
+    let mut listings = HashMap::new();
+    for folder in files.iter().flat_map(|f| readonly::above(f)) {
+        if listings.contains_key(folder) {
+            continue;
+        }
+        let Some((parent, leaf)) = existing_parent(dest, folder) else {
+            continue;
+        };
+        // A folder with a name that is not text holds something that is not the manifest's:
+        // without a listing it is never locked.
+        if let Ok(Some(names)) = parent.sub(leaf, false).and_then(|dir| dir.names_if_text()) {
+            listings.insert(folder.to_string(), names);
+        }
+    }
+    let mut failed = Ok(());
+    // A folder an earlier run locked before a protected folder was named in or below it.
+    for rel in readonly::open_set(&files, keep) {
+        let Some((parent, leaf)) = existing_parent(dest, &rel) else {
+            continue;
+        };
+        if !matches!(parent.stat(leaf), Ok(Some(meta)) if meta.kind == Kind::Dir) {
+            continue;
+        }
+        if let Err(e) = parent.set_read_only(leaf, false) {
+            failed = failed.and(Err(io_in("cannot unlock", &rel, e)));
+        }
+    }
+    let (files, folders) = readonly::lock_set(&files, &listings, keep);
+    for (rel, kind) in files
+        .iter()
+        .map(|f| (f, Kind::File))
+        .chain(folders.iter().map(|f| (f, Kind::Dir)))
+    {
+        let Some((parent, leaf)) = existing_parent(dest, rel) else {
+            continue;
+        };
+        if !matches!(parent.stat(leaf), Ok(Some(meta)) if meta.kind == kind) {
+            continue;
+        }
+        if let Err(e) = parent.set_read_only(leaf, true) {
+            failed = failed.and(Err(io_in("cannot lock", rel, e)));
+        }
+    }
+    failed
+}
+
+/// Give the owner write back on `rel` and on every folder above it in `dest`, before the engine
+/// moves or removes something there. Best effort: what cannot be unlocked fails at the move
+/// with its own error. What is writable already, or not there, is not touched.
+fn unlock_path(dest: &Dir, rel: &str) {
+    let (folders, leaf) = segments(rel);
+    let Ok(mut current) = dest.try_clone() else {
+        return;
+    };
+    for folder in folders {
+        let _ = current.set_read_only(folder, false);
+        match current.sub(folder, false) {
+            Ok(next) => current = next,
+            Err(_) => return,
+        }
+    }
+    let _ = current.set_read_only(leaf, false);
+}
+
+/// What a record says about locking: `None` not to, else the protected folders inside the game
+/// folder, which stay writable. Set by the run's option or by an earlier record, so an install
+/// once locked stays locked.
+fn lock_mark(options: &Options, earlier: Option<&Record>, dest_id: &str) -> Option<Vec<String>> {
+    let earlier = earlier.and_then(|r| r.read_only.as_ref());
+    if !options.read_only && earlier.is_none() {
+        return None;
+    }
+    let mut keep: BTreeSet<String> = earlier.into_iter().flatten().cloned().collect();
+    let dest = Path::new(dest_id);
+    for saves in &options.protected {
+        let saves = fsx::resolve_lenient(saves).unwrap_or_else(|_| saves.clone());
+        if within(&saves, dest) {
+            let rel: Vec<_> = saves
+                .components()
+                .skip(dest.components().count())
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect();
+            if !rel.is_empty() {
+                keep.insert(rel.join("/"));
+            }
+        }
+    }
+    Some(keep.into_iter().collect())
 }
 
 /// What `stage` did with one file.

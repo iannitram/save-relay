@@ -1970,3 +1970,21 @@ fn download_falls_back_to_the_second_cloud_when_the_primary_is_down() {
     assert_eq!(fs::read(game.join("data/big.bin")).unwrap(), big);
     assert_eq!(fs::read(game.join("small.bin")).unwrap(), small);
 }
+
+/// #497: `--read-only` locks the installed files; a later download without it keeps them so.
+#[test]
+fn download_read_only_locks_the_installed_files() {
+    let _turn = serial();
+    let m = Machine::signed_in(&[("data/a.bin", b"payload")]);
+    // Unix: no write bit at all. Windows: the read-only attribute.
+    let locked = |rel: &str| fs::metadata(m.dir(rel)).unwrap().permissions().readonly();
+    let (code, e) = m.json(&m.with("download", "--read-only"));
+    assert_eq!(code, 0, "{e}");
+    assert!(locked("game/data/a.bin") && locked("game/data"));
+    assert!(!locked("game"));
+    let (code, e) = m.json(&m.with("download", ""));
+    assert_eq!(code, 0, "{e}");
+    assert!(locked("game/data/a.bin") && locked("game/data"));
+    // So the machine's folder can be removed when tests do not run as root.
+    save_relay::gamefiles::readonly::unlock_tree(&m.dir("game")).unwrap();
+}

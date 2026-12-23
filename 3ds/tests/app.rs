@@ -1894,6 +1894,171 @@ fn console_synced_on_both_clouds(
     (app, backend)
 }
 
+/// Host tests meet the rules of the console's card until this is dropped.
+struct CardRules(bool);
+
+impl CardRules {
+    fn new() -> Self {
+        Self(save_relay_3ds::sync::simulate_card_rules(true))
+    }
+}
+
+impl Drop for CardRules {
+    fn drop(&mut self) {
+        save_relay_3ds::sync::simulate_card_rules(self.0);
+    }
+}
+
+/// Every file below `dir` that a finished write or a sign-out should not leave.
+fn leftovers(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(leftovers(&path));
+        } else if path.extension().is_some_and(|e| e == "tmp" || e == "old") {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// #880: on the console's rules (no file modes, locks or times, no rename over a file) a
+/// sign-in is stored, a title is pushed twice and a newer save pulled twice, each a success,
+/// and sign-out leaves no copy of the sign-in.
+#[test]
+fn sign_in_push_pull_and_sign_out_work_under_the_cards_rules() {
+    let dir = Scratch::new("app-card-rules");
+    let fake = Arc::new(FakeDropbox::new());
+    let _card = CardRules::new();
+    let (mut app, mut backend) = synced_title_b(&dir, fake.clone());
+
+    backend.console.set_files(
+        ArchiveKind::SaveData { title_id: TITLE_B },
+        btree(&[("main", b"v2")]),
+    );
+    set_clock(T0 + 100);
+    press_checked(&mut app, PadButton::A, &mut backend, "push v2");
+    assert_eq!(app.notice(), Some("Pushed demo-quest."));
+    let times = dir.path().join("data").join("3ds-title-times.json");
+    let pushed = fs::read_to_string(&times).unwrap();
+
+    for (at, bytes) in [(T0 + 500, b"tablet 1"), (T0 + 900, b"tablet 2")] {
+        // The other device is not a console.
+        save_relay_3ds::sync::simulate_card_rules(false);
+        push_from_other_device(
+            &fake,
+            dir.path(),
+            "tablet",
+            TITLE_B,
+            "demo-quest",
+            btree(&[("main", bytes)]),
+            None,
+            at,
+            at + 1,
+        );
+        save_relay_3ds::sync::simulate_card_rules(true);
+        set_clock(at + 100);
+        press_checked(&mut app, PadButton::Y, &mut backend, "pull");
+        assert_eq!(title_b_main(&backend), bytes.to_vec(), "{:?}", app.notice());
+        assert_eq!(app.selected_title().unwrap().status, TitleStatus::InSync);
+    }
+    assert_ne!(fs::read_to_string(&times).unwrap(), pushed);
+    assert_eq!(leftovers(&dir.path().join("data")), Vec::<PathBuf>::new());
+
+    let token = AppPaths::under(dir.path()).dropbox_token;
+    fs::write(
+        token.with_file_name(format!(
+            ".{}.old",
+            token.file_name().unwrap().to_string_lossy()
+        )),
+        "an old sign-in",
+    )
+    .unwrap();
+    press_checked(&mut app, PadButton::L, &mut backend, "settings");
+    press_checked(&mut app, PadButton::X, &mut backend, "sign out");
+    assert!(!app.is_dropbox_signed_in(), "{:?}", app.notice());
+    assert!(!token.exists());
+    assert_eq!(leftovers(token.parent().unwrap()), Vec::<PathBuf>::new());
+}
+
+/// #880: a power loss while a token is replaced leaves no token file, with the sign-in in the
+/// copies beside it. The next start shows it signed in, and sign-out leaves no copy. A token
+/// file that cannot be read shows signed out, and `X` deletes it.
+#[test]
+fn a_sign_in_cut_short_on_the_card_can_be_signed_out() {
+    let _card = CardRules::new();
+    for (name, left_beside, signed_in) in [
+        ("old", &["old"][..], true),
+        ("both", &["old", "tmp"][..], true),
+        ("unreadable", &[][..], false),
+    ] {
+        let dir = Scratch::new(&format!("app-cut-short-{name}"));
+        let fake = Arc::new(FakeDropbox::new());
+        let (_, mut backend) = synced_title_b(&dir, fake);
+        let paths = AppPaths::under(dir.path());
+        let token = paths.dropbox_token.clone();
+        let whole = fs::read(&token).unwrap();
+        fs::remove_file(&token).unwrap();
+        for ending in left_beside {
+            let file_name = token.file_name().unwrap().to_string_lossy();
+            let copy = token.with_file_name(format!(".{file_name}.{ending}"));
+            fs::write(copy, &whole).unwrap();
+        }
+        if left_beside.is_empty() {
+            fs::write(&token, &whole[..whole.len() - 2]).unwrap();
+        }
+
+        let mut app = App::new(paths, test_config(), &mut backend);
+        assert_eq!(app.is_dropbox_signed_in(), signed_in, "{name}");
+        press_checked(&mut app, PadButton::L, &mut backend, "settings");
+        press_checked(&mut app, PadButton::X, &mut backend, "sign out");
+        assert!(!app.is_dropbox_signed_in(), "{name}: {:?}", app.notice());
+        assert!(!token.exists(), "{name}");
+        assert_eq!(
+            leftovers(token.parent().unwrap()),
+            Vec::<PathBuf>::new(),
+            "{name}"
+        );
+    }
+}
+
+/// A plain `fs::rename` passes every host test and has no answer to a card that refuses one, so
+/// each file this crate replaces goes through `sync::rename_atomic`. `install.rs` moves a
+/// verified piece to a name of its own and is not such a file.
+#[test]
+fn no_state_file_is_replaced_with_a_plain_rename() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut pending = vec![src.clone()];
+    let mut seen = 0;
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            if path.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            seen += 1;
+            let text = fs::read_to_string(&path).unwrap();
+            let plain = text
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//") && l.contains("fs::rename("))
+                .count();
+            let allowed = usize::from(path == src.join("install.rs"));
+            assert_eq!(
+                plain,
+                allowed,
+                "{}: use sync::rename_atomic",
+                path.display()
+            );
+        }
+    }
+    assert!(seen > 5, "the crate's sources were not found");
+}
+
 /// The console's save of `the-game` holds `bytes` now.
 fn console_save(backend: &mut FakeBackend, bytes: &[u8]) {
     backend.console.set_files(

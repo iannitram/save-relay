@@ -35,6 +35,7 @@ use crate::session::{
 };
 use crate::stamp;
 use crate::sync::{Game, Resolve};
+use crate::threeds::tie;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
@@ -928,6 +929,27 @@ pub unsafe extern "C" fn save_relay_restore(
         // `restore <game> <entry> ...`.
         args.insert(2, entry.to_string());
         run_json("restore", args, None)
+    })
+}
+
+/// Which copy a `conflict` report resolves to, by the one rule of `threeds::tie` (newest wins,
+/// the service's copy on a first sync and on a tie): the envelope `resolve-conflict` whose `data`
+/// is `"keep-server"`, `"keep-local"` or `null` (ask the player). `report_json` is the `data` of
+/// a `pull`, `push` or `checkpoint` report; its other fields are ignored. Pure: no network, no
+/// files and no lock, so it works before `save_relay_init`.
+///
+/// # Safety
+/// `report_json` is null (refused) or a NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn save_relay_resolve_conflict(report_json: *const c_char) -> *mut c_char {
+    guard("resolve-conflict", || {
+        let report: api::SyncData = serde_json::from_str(text(report_json, "report_json")?)
+            .map_err(|_| Error::Usage("report_json is not a sync report".into()))?;
+        let resolve = tie::resolve_conflict(&report).map(|resolve| match resolve {
+            Resolve::KeepServer => "keep-server",
+            Resolve::KeepLocal => "keep-local",
+        });
+        Ok(api::success("resolve-conflict", &resolve))
     })
 }
 
@@ -2349,7 +2371,9 @@ pub const INTERFACE_VERSION: c_int = 1;
 /// `installed`, which may finish an interrupted update but otherwise reads only file sizes. 4
 /// (#818, PM ruling 2026-12-15) adds `save_relay_game_files_installed_with_verify`, the same
 /// check with an explicit `verify` flag that also hashes every recorded file against the record.
-pub const GAME_FILES_ABI_VERSION: c_int = 4;
+/// 5 (#733) adds `save_relay_game_files_list`, the apps published for this system, so a host
+/// knows whether it can show a library.
+pub const GAME_FILES_ABI_VERSION: c_int = 5;
 
 /// The version of the home-network hub part of the C interface (`save_relay_hub_version`):
 /// `1` when built with the `hub` feature, `0` when built without it (#532).
@@ -2626,6 +2650,33 @@ pub unsafe extern "C" fn save_relay_game_files_download(
             text(state_dir, "state_dir")?,
         );
         download_game_files(app_id, dest, state, None, Vec::new(), None)
+    })
+}
+
+/// The apps published for this system (`HostOs`) on the configured service and, when one is
+/// recorded, the second cloud: the envelope `game-files-list` whose `data` is `games` (each
+/// `app_id` with the `clouds` it is on, sorted by id), `unreachable` (the clouds that did not
+/// answer) and `reauth_needed` (the clouds that want a new sign-in). Lists folder names only,
+/// caches nothing and changes no game file. It is the usual error envelope with a `class` when no
+/// cloud answers (`reauth_needed` or `retryable`), and also when a cloud gives an answer the
+/// library cannot use (`fatal`), even if the other cloud answered. Blocks for several requests.
+#[no_mangle]
+pub extern "C" fn save_relay_game_files_list() -> *mut c_char {
+    guard("game-files-list", || {
+        let host = host()?;
+        let os = gamefiles::HostOs::current()
+            .ok_or_else(|| Error::Usage("this system has no game-files folder name".into()))?;
+        let store = LocalStore::new(AppDirs::from_vars(&host.vars));
+        let creds = HostCreds(host.clone());
+        let found = service::with_game_files_remotes(
+            &store,
+            &creds,
+            transport_for(&host),
+            stamp::now,
+            &host.clients,
+            |clouds| gamefiles::library::published(clouds, os),
+        )?;
+        Ok(api::success("game-files-list", &found))
     })
 }
 
@@ -2951,7 +3002,7 @@ pub extern "C" fn save_relay_interface_version() -> c_int {
     INTERFACE_VERSION
 }
 
-/// The version of the game-files functions (`GAME_FILES_ABI_VERSION`, 4 today): a host built
+/// The version of the game-files functions (`GAME_FILES_ABI_VERSION`, 5 today): a host built
 /// against one header can check at start-up that the library it loaded speaks the same one.
 #[no_mangle]
 pub extern "C" fn save_relay_game_files_version() -> c_int {

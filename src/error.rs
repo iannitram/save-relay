@@ -233,7 +233,7 @@ impl Error {
     }
 
     /// How a caller should treat this failure. A dropped connection, a busy service
-    /// (`dropbox 429` or 5xx) and a held destination are `Retryable`; any other service
+    /// (429 or 5xx) and a held destination are `Retryable`; any other service
     /// answer (a 4xx the service will repeat) is `Fatal`.
     pub fn class(&self) -> Class {
         match self {
@@ -279,9 +279,24 @@ pub fn http_status(message: &str) -> Option<u16> {
         })
 }
 
-/// `Server("dropbox 503")`-style messages: true for 429 and 5xx right after a known prefix.
+/// The status at the very end of a `"<METHOD> <path>: <status>"` message, the shape `WebDav`
+/// reports an unexpected status in. Nothing follows the status, so digits in the path never count.
+fn webdav_status(message: &str) -> Option<u16> {
+    const METHODS: [&str; 7] = ["PROPFIND", "GET", "PUT", "MKCOL", "COPY", "MOVE", "DELETE"];
+    let (method, _) = message.split_once(' ')?;
+    let (_, status) = message.rsplit_once(": ")?;
+    (METHODS.contains(&method) && status.len() == 3 && status.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| status.parse().ok())
+        .flatten()
+}
+
+/// `Server("dropbox 503")`- and `Server("PROPFIND <path>: 503")`-style messages: true for 429
+/// and 5xx, except a full WebDAV account, which stays full until space is freed.
 fn retryable_status(message: &str) -> bool {
-    http_status(message).is_some_and(|status| status == 429 || (500..=599).contains(&status))
+    !webdav_full(message)
+        && http_status(message)
+            .or_else(|| webdav_status(message))
+            .is_some_and(|status| status == 429 || (500..=599).contains(&status))
 }
 
 /// A WebDAV write the server refused with 507 Insufficient Storage: the account's quota (or
@@ -411,6 +426,9 @@ mod class_tests {
             "webdav 502",
             "token endpoint: 503",
             "answer 500 to a byte range",
+            "PROPFIND game-files: 429",
+            "PROPFIND game-files: 503",
+            "GET save-relay/a: 404/state.json: 502",
         ] {
             assert_eq!(
                 Error::Server(message.into()).class(),
@@ -441,6 +459,10 @@ mod class_tests {
             "webdav 404 for game-files/x/files/500.bin",
             "dropbox 409: path/500",
             "GET game-files/x/503.bin: 404",
+            "PROPFIND game-files/a: 503/android: 200",
+            "PROPFIND game-files: 5030",
+            "PUT f: no ETag after PROPFIND",
+            "OTHER game-files: 503",
             "dropbox 5000",
             "link redirect refused",
         ] {

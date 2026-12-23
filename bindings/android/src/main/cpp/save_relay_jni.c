@@ -799,6 +799,18 @@ JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativePullAnyway(
   return result;
 }
 
+JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeResolveConflict(
+    JNIEnv *env, jobject thiz, jbyteArray report_json) {
+  (void)thiz;
+  Utf8Arg args[1] = {enter_utf8(env, report_json)};
+  jlong result = 0;
+  if (args_ok("resolve-conflict", args, 1, &result)) {
+    result = wrap_rust_line(save_relay_resolve_conflict(args[0].text));
+  }
+  leave_utf8(&args[0]);
+  return result;
+}
+
 JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeHistory(
     JNIEnv *env, jobject thiz, jbyteArray game) {
   (void)thiz;
@@ -1222,6 +1234,13 @@ JNIEXPORT jint JNICALL Java_org_saverelay_SaveRelay_nativeInterfaceVersion(
   (void)env;
   (void)clazz;
   return (jint)save_relay_interface_version();
+}
+
+JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeGameFilesList(
+    JNIEnv *env, jobject thiz) {
+  (void)env;
+  (void)thiz;
+  return wrap_rust_line(save_relay_game_files_list());
 }
 
 JNIEXPORT jint JNICALL Java_org_saverelay_SaveRelay_nativeGameFilesVersion(

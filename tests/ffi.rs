@@ -3,6 +3,7 @@
 //! app's credential callback.
 #![cfg(feature = "ffi")]
 
+use save_relay::api::{Action, Side, SyncData, SyncReport};
 use save_relay::clients::ClientSet;
 use save_relay::fake::{FakeDropbox, REFRESH_TOKEN, SIGN_IN_CODE};
 use save_relay::ffi::*;
@@ -1921,4 +1922,95 @@ fn sync_off_keeps_game_file_installs_and_sign_out_ends_both() {
     let after = plan();
     assert_eq!(after["ok"], false, "{after}");
     assert_eq!(after["error"]["code"], "not_set_up", "{after}");
+}
+
+/// One side of a report, as the engine writes it.
+fn side(revision: Option<u64>, time: &str) -> Side {
+    Side {
+        revision,
+        device: "invented".into(),
+        time: time.into(),
+    }
+}
+
+/// The `data` of a `pull` report as the library prints it, extra fields and all.
+fn report(action: Action, local: Option<Side>, server: Option<Side>) -> String {
+    serde_json::to_string(&SyncReport {
+        sync: SyncData {
+            game: "3ds-00040000e00abc00".into(),
+            action,
+            revision: None,
+            server,
+            local,
+            backup: None,
+            counts: Default::default(),
+            message: "Both changed.".into(),
+        },
+        held: None,
+        server_card: None,
+        local_card: None,
+        safety_copy: None,
+    })
+    .unwrap()
+}
+
+fn resolve_conflict(report: &str) -> Value {
+    envelope(unsafe { save_relay_resolve_conflict(c(report).as_ptr()) })
+}
+
+#[test]
+fn a_conflict_report_resolves_by_the_shared_rule() {
+    const OLD: &str = "2026-01-01T10:00:00Z";
+    const NEW: &str = "2026-01-02T10:00:00Z";
+    let both = |local: Option<u64>, local_time: &str, server_time: &str| {
+        report(
+            Action::Conflict,
+            Some(side(local, local_time)),
+            Some(side(Some(7), server_time)),
+        )
+    };
+    let cases = [
+        ("local newer", both(Some(6), NEW, OLD), "keep-local"),
+        ("local older", both(Some(6), OLD, NEW), "keep-server"),
+        ("tie", both(Some(6), OLD, OLD), "keep-server"),
+        ("first sync", both(None, NEW, OLD), "keep-server"),
+    ];
+    for (name, input, expected) in cases {
+        let out = resolve_conflict(&input);
+        assert_eq!(out["ok"], true, "{name}: {out}");
+        assert_eq!(out["command"], "resolve-conflict", "{name}: {out}");
+        assert_eq!(out["data"], expected, "{name}: {out}");
+    }
+
+    let local = || Some(side(Some(6), NEW));
+    let server = || Some(side(Some(7), OLD));
+    let ask = [
+        ("not a conflict", report(Action::Pulled, local(), server())),
+        ("no local side", report(Action::Conflict, None, server())),
+        ("no server side", report(Action::Conflict, local(), None)),
+        ("local time", both(Some(6), "yesterday", OLD)),
+        ("server time", both(Some(6), NEW, "")),
+    ];
+    for (name, input) in ask {
+        let out = resolve_conflict(&input);
+        assert_eq!(out["ok"], true, "{name}: {out}");
+        assert_eq!(out.get("data"), Some(&Value::Null), "{name}: {out}");
+    }
+}
+
+#[test]
+fn resolve_conflict_refuses_a_null_pointer_and_bad_json() {
+    let invalid = CString::new(vec![0xff, 0xfe]).unwrap();
+    let results = [
+        envelope(unsafe { save_relay_resolve_conflict(std::ptr::null()) }),
+        envelope(unsafe { save_relay_resolve_conflict(invalid.as_ptr()) }),
+        resolve_conflict("{"),
+        resolve_conflict("null"),
+        resolve_conflict(r#"{"action":"conflict"}"#),
+    ];
+    for out in &results {
+        assert_eq!(out["ok"], false, "{out}");
+        assert_eq!(out["command"], "resolve-conflict", "{out}");
+        assert_eq!(out["error"]["code"], "usage", "{out}");
+    }
 }

@@ -370,16 +370,19 @@ fn reject_tokens_and_unknown_keys(value: &serde_json::Value) -> save_relay::Resu
     Ok(())
 }
 
+/// For host tests: make this thread meet the rules of the console's card, in this crate and in
+/// the core (`save_relay::local::card_rules_apply`). The answer is the earlier setting.
+#[cfg(not(target_os = "horizon"))]
+#[doc(hidden)]
+pub fn simulate_card_rules(on: bool) -> bool {
+    save_relay::local::simulate_card_rules(on)
+}
+
+/// Move a finished temporary file onto `target`. Every state file this crate replaces goes
+/// through here, so the console's card gets the same answer as the core's local records:
+/// `save_relay::local::rename_replacing`.
 pub(crate) fn rename_atomic(tmp: &Path, target: &Path) -> io::Result<()> {
-    match fs::rename(tmp, target) {
-        Ok(()) => Ok(()),
-        #[cfg(target_os = "horizon")]
-        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-            fs::remove_file(target)?;
-            fs::rename(tmp, target)
-        }
-        Err(err) => Err(err),
-    }
+    save_relay::local::rename_replacing(tmp, target)
 }
 
 /// Which of a title's archives to open.

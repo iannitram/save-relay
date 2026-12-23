@@ -19,6 +19,9 @@
 //!
 //! Every write goes to a temp file of its own in the same folder first and is renamed over the
 //! file, so a crash never leaves half a record and two writes of one file never share a temp file.
+//!
+//! The 3DS console's SD card (FAT32 through devkitPro/libctru) is different, and
+//! [`card_rules_apply`] there: see [`rename_replacing`] and `write_bytes_on_the_card`.
 
 use crate::error::{Error, Result};
 use crate::manifest::Manifest;
@@ -826,8 +829,145 @@ static FALLBACK_TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 /// it is now; after [`ATTRIBUTE_RACE_RETRIES`] retries the attributes are skipped so a save that
 /// keeps losing that race still lands. Any other attribute error, such as a genuinely unreadable
 /// attribute on an unchanged original, is returned at once and never weakened.
+///
+/// On the 3DS console's card `craft_atomic` is not used ([`write_bytes_on_the_card`]).
 fn write_bytes(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    if card_rules_apply() {
+        return write_bytes_on_the_card(path, bytes);
+    }
     write_bytes_with(path, bytes, craft_atomic::atomic_write)
+}
+
+#[cfg(not(target_os = "horizon"))]
+thread_local! {
+    static CARD_RULES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// For host tests of the 3DS console app: make this thread meet the rules of the console's card
+/// ([`card_rules_apply`]), and answer the earlier setting. While it is on, a rename onto a name
+/// that exists is refused, and a file lock or a file time is answered as unsupported, as the
+/// console's standard library answers them. Nothing outside tests turns it on.
+#[cfg(not(target_os = "horizon"))]
+#[doc(hidden)]
+pub fn simulate_card_rules(on: bool) -> bool {
+    CARD_RULES.with(|cell| cell.replace(on))
+}
+
+/// Whether the rules of the 3DS console's card apply: always on the console, and on a host only
+/// while a test asks for them. The card has no file modes (`chmod` and `fchmod` fail), a folder
+/// cannot be opened to flush it, and it may refuse a rename onto a name that exists. The
+/// console's standard library has no file locks and no file times either.
+#[doc(hidden)]
+pub fn card_rules_apply() -> bool {
+    #[cfg(target_os = "horizon")]
+    {
+        true
+    }
+    #[cfg(not(target_os = "horizon"))]
+    {
+        CARD_RULES.with(std::cell::Cell::get)
+    }
+}
+
+/// The name the old file waits under while [`rename_replacing`] puts the new one in place on the
+/// console's card: `.<name>.old` beside it. A power loss can leave it behind, so whoever deletes
+/// a secret file deletes this name too.
+#[doc(hidden)]
+pub fn aside_path(target: &std::path::Path) -> Option<PathBuf> {
+    let mut name = std::ffi::OsString::from(".");
+    name.push(target.file_name()?);
+    name.push(".old");
+    Some(target.with_file_name(name))
+}
+
+/// Move the finished file at `temp` onto `target`. Off the console this is a plain rename, and
+/// the file at `target` is never moved or removed first.
+///
+/// Under the rules of the console's card the old file is moved to [`aside_path`] first, so the
+/// rename never meets a name that exists: libctru answers that refusal itself by deleting the
+/// old file and renaming again, and loses it when the second rename fails. The old file is
+/// removed once the new one is in place (with any left by an earlier power loss), or put back
+/// when the rename fails. Between the two renames `target` is absent, and `temp` and the file
+/// set aside hold the new and the old content.
+#[doc(hidden)]
+pub fn rename_replacing(temp: &std::path::Path, target: &std::path::Path) -> std::io::Result<()> {
+    if !card_rules_apply() {
+        return fs::rename(temp, target);
+    }
+    replace_on_the_card(temp, target, rename_on_the_card)
+}
+
+/// One rename on the card. On a host under [`simulate_card_rules`] a name that exists is
+/// refused, with no error kind a caller could count on: the console's is not known.
+fn rename_on_the_card(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(not(target_os = "horizon"))]
+    if card_rules_apply() && fs::symlink_metadata(to).is_ok() {
+        return Err(std::io::Error::other(
+            "rename over an existing file refused",
+        ));
+    }
+    fs::rename(from, to)
+}
+
+/// [`rename_replacing`] on the card, with the rename given so a test can make one fail.
+fn replace_on_the_card(
+    temp: &std::path::Path,
+    target: &std::path::Path,
+    mut rename: impl FnMut(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let is_file = |path: &std::path::Path| fs::symlink_metadata(path).is_ok_and(|m| m.is_file());
+    // With nothing to put in place the old file is not touched.
+    if !is_file(temp) {
+        return Err(std::io::ErrorKind::NotFound.into());
+    }
+    let aside = aside_path(target);
+    let moved = match &aside {
+        Some(aside) if is_file(target) => {
+            let _ = fs::remove_file(aside);
+            rename(target, aside)?;
+            true
+        }
+        _ => false,
+    };
+    let renamed = rename(temp, target);
+    if let Some(aside) = &aside {
+        if renamed.is_ok() {
+            let _ = fs::remove_file(aside);
+        } else if moved {
+            let _ = rename(aside, target);
+        }
+    }
+    renamed
+}
+
+/// [`write_bytes`] on the 3DS console's card: a temp file in the same folder, flushed where the
+/// system can, then [`rename_replacing`]. `craft_atomic` is not used there: it copies the
+/// replaced file's mode and flushes the folder, neither of which the card can do, and would
+/// report a write as failed with the file already in place. The console runs one copy of the
+/// app, so the temp file has one name, and one left by a power loss is written over.
+fn write_bytes_on_the_card(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let mut temp_name = std::ffi::OsString::from(".");
+    temp_name.push(path.file_name().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "local file has no name")
+    })?);
+    temp_name.push(".tmp");
+    let temp = path.with_file_name(temp_name);
+    let result = (|| {
+        let mut file = fs::File::create(&temp)?;
+        file.write_all(bytes)?;
+        match file.sync_all() {
+            Err(error) if error.kind() != std::io::ErrorKind::Unsupported => return Err(error),
+            _ => {}
+        }
+        drop(file);
+        rename_replacing(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
 }
 
 fn write_bytes_with(
@@ -1017,5 +1157,129 @@ mod tests {
         assert_eq!(attempts, 1);
         assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
         assert!(!path.exists());
+    }
+
+    /// Turns the console card's rules on for this thread until dropped.
+    struct CardRules(bool);
+
+    impl CardRules {
+        fn new() -> Self {
+            Self(simulate_card_rules(true))
+        }
+    }
+
+    impl Drop for CardRules {
+        fn drop(&mut self) {
+            simulate_card_rules(self.0);
+        }
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_record_is_replaced_where_the_card_refuses_a_rename_over_a_file() {
+        let dir = TempDir::new();
+        let path = dir.0.join("record.json");
+        let _card = CardRules::new();
+        for text in [b"first".as_slice(), b"second", b"third"] {
+            write_bytes(&path, text).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), text);
+        }
+        assert_eq!(names(&dir.0), ["record.json"]);
+    }
+
+    /// What a power loss can leave behind neither stops the next write nor stays.
+    #[test]
+    fn a_write_on_the_card_clears_what_an_earlier_one_left() {
+        let dir = TempDir::new();
+        let path = dir.0.join("record.json");
+        let aside = dir.0.join(".record.json.old");
+        let _card = CardRules::new();
+        for present in [true, false] {
+            if present {
+                fs::write(&path, b"first").unwrap();
+            } else {
+                fs::remove_file(&path).unwrap();
+            }
+            fs::write(&aside, b"stale").unwrap();
+            fs::write(dir.0.join(".record.json.tmp"), b"half").unwrap();
+            write_bytes(&path, b"second").unwrap();
+            assert_eq!(fs::read(&path).unwrap(), b"second");
+            assert_eq!(
+                names(&dir.0),
+                ["record.json"],
+                "old file present: {present}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refused_second_rename_puts_the_old_file_back_on_the_card() {
+        let dir = TempDir::new();
+        let path = dir.0.join("state.json");
+        let temp = dir.0.join("state.json.tmp");
+        fs::write(&path, b"old").unwrap();
+        fs::write(&temp, b"new").unwrap();
+        let mut renames = 0;
+        replace_on_the_card(&temp, &path, |from, to| {
+            renames += 1;
+            if renames == 2 {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            fs::rename(from, to)
+        })
+        .unwrap_err();
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        assert_eq!(names(&dir.0), ["state.json", "state.json.tmp"]);
+    }
+
+    #[test]
+    fn a_missing_temp_file_leaves_the_old_file_alone_on_the_card() {
+        let dir = TempDir::new();
+        let path = dir.0.join("state.json");
+        fs::write(&path, b"old").unwrap();
+        let _card = CardRules::new();
+        rename_replacing(&dir.0.join("state.json.tmp"), &path).unwrap_err();
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        assert_eq!(names(&dir.0), ["state.json"]);
+    }
+
+    /// Off the console a failed rename is only reported: the file in the way is never moved
+    /// aside or removed.
+    #[test]
+    fn an_existing_file_is_never_touched_first_off_the_console() {
+        let dir = TempDir::new();
+        let path = dir.0.join("state.json");
+        fs::write(&path, b"old").unwrap();
+        assert!(!card_rules_apply());
+        rename_replacing(&dir.0.join("state.json.tmp"), &path).unwrap_err();
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        assert_eq!(names(&dir.0), ["state.json"]);
+    }
+
+    /// The card has no file modes, so a write there must not copy the replaced file's mode,
+    /// which `craft_atomic` does.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_under_the_cards_rules_copies_no_file_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new();
+        let path = dir.0.join("record.json");
+        fs::write(&path, b"first").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+        let _card = CardRules::new();
+        write_bytes(&path, b"second").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"second");
+        assert_ne!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o400
+        );
     }
 }
