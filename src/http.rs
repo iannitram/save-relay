@@ -8,8 +8,7 @@
 //! connection, DNS, TLS or timeout failure is an error (`Error::Unreachable`).
 //!
 //! `CallbackTransport` and `parse_wire` are for a Rust app that sends each request through its
-//! own callback (#495, no feature needed). Their names and behaviour follow ACNH-Universal
-//! (MIT, `crates/runtime/src/relay_android_parts.rs`); see `NOTICE`.
+//! own callback (#495, no feature needed).
 
 use crate::error::{Error, Result};
 use std::fmt;
