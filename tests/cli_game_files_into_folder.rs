@@ -556,6 +556,34 @@ fn a_kill_between_the_two_renames_is_recovered_before_anything_is_copied() {
 }
 
 #[test]
+fn a_stub_made_over_a_killed_swap_does_not_cost_the_live_copy() {
+    let env = Env::new();
+    write(&env.prepared, "a.bin", b"first");
+    let (code, envelope) = env.publish(&[]);
+    assert_eq!(code, 0, "{envelope}");
+    fs::rename(env.target(), env.beside(".old")).unwrap();
+    write(&env.target(), ".DS_Store", b"clutter");
+
+    // A refused run changes nothing: the live copy waits where it was parked.
+    write(&env.prepared, "user/s.sav", b"mine");
+    let (code, envelope) = env.publish(&[]);
+    assert_eq!(code, 2, "{envelope}");
+    check_copy(&env.beside(".old"), &env.beside(".old").join("files"));
+    fs::remove_dir_all(env.prepared.join("user")).unwrap();
+
+    // One that fails while copying has put it back.
+    let scanned = Manifest::scan(&env.prepared, APP, None, None).unwrap();
+    write(&env.prepared, "a.bin", b"other");
+    into_folder(&env, &scanned).unwrap_err();
+    check_copy(&env.target(), &env.target().join("files"));
+    assert_eq!(
+        fs::read(env.target().join("files/a.bin")).unwrap(),
+        b"first"
+    );
+    assert!(!env.beside(".old").exists());
+}
+
+#[test]
 fn a_writer_in_the_leftover_folders_during_clean_up_leaves_nothing_behind() {
     let env = Env::new();
     write(&env.prepared, "a.bin", b"a");

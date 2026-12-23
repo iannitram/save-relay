@@ -325,7 +325,7 @@ pub fn publish_into_folder(
             Err(error) => return Err(Error::Io(format!("{}: {error}", path.display()))),
         }
     }
-    // First, so that a copy that fails below leaves the live folder where the sync client and the
+    // Before the copy, so that one that fails below leaves the live folder where the sync client and the
     // downloader look for it.
     swap::restore_parked(&target, &old, tries, wait)?;
     swap::remove_tree_retrying(&new, tries, wait)?;
@@ -380,6 +380,13 @@ fn copy_checked(source: &Path, copy: &Path, entry: &manifest::Entry) -> Result<(
     // A read-only source gives a read-only copy, which a later publish could not remove
     // everywhere.
     manifest::set_writable(copy).map_err(failed)?;
+    // On disk before the manifest is, and before the old copy goes: the hash below may be read
+    // from memory. Windows flushes only through a handle that can write.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(copy)
+        .and_then(|file| file.sync_all())
+        .map_err(failed)?;
     let size = fs::metadata(copy).map_err(failed)?.len();
     if size != entry.size || manifest::sha256_file(copy)? != entry.sha256 {
         return Err(Error::Io(format!(

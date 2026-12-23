@@ -4,7 +4,7 @@
 
 use save_relay::gamefiles::swap::{
     is_sync_clutter, remove_tree_retrying, remove_tree_retrying_with, rename_retrying_with,
-    swap_into_place, swap_into_place_with,
+    restore_parked, swap_into_place, swap_into_place_with,
 };
 use save_relay::Error;
 use std::fs;
@@ -357,4 +357,199 @@ fn a_rename_that_never_works_stops_after_the_tries() {
     .unwrap_err();
     assert_eq!(calls, 4);
     assert!(error.to_string().contains("held"), "{error}");
+}
+
+/// A published copy in the standard layout: one payload file and the manifest that lists it.
+fn game(folder: &Path, bytes: &[u8]) {
+    write(folder, "files/a.bin", bytes);
+    let manifest = format!(
+        r#"{{"version":1,"files":[{{"path":"a.bin","size":{}}}]}}"#,
+        bytes.len()
+    );
+    write(folder, "manifest.json", manifest.as_bytes());
+}
+
+fn payload(folder: &Path) -> Vec<u8> {
+    assert!(folder.join("manifest.json").exists());
+    fs::read(folder.join("files/a.bin")).unwrap()
+}
+
+/// #508: the sync client makes the target again right after it was parked.
+#[test]
+fn swap_replaces_a_target_made_again_between_the_renames() {
+    let base = temp_dir("swap-stub");
+    let (new, target, old) = (base.join("os.new"), base.join("os"), base.join("os.old"));
+    game(&new, b"new");
+    game(&target, b"live");
+    let (parked, stub) = (old.clone(), target.clone());
+    let warnings = swap_into_place_with(
+        &new,
+        &target,
+        &old,
+        3,
+        NO_WAIT,
+        &mut |path| fs::remove_dir_all(path),
+        &mut |from, to| {
+            fs::rename(from, to)?;
+            if to == parked {
+                write(&stub, ".DS_Store", b"clutter");
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(payload(&target), b"new");
+    assert!(!target.join(".DS_Store").exists());
+    assert!(!old.exists() && !new.exists());
+}
+
+#[test]
+fn swap_that_cannot_place_the_new_copy_puts_the_live_one_back_over_a_stub() {
+    let base = temp_dir("swap-stub-back");
+    let (new, target, old) = (base.join("os.new"), base.join("os"), base.join("os.old"));
+    game(&new, b"new");
+    game(&target, b"live");
+    let (built, stub) = (new.clone(), target.clone());
+    let error = swap_into_place_with(
+        &new,
+        &target,
+        &old,
+        2,
+        NO_WAIT,
+        &mut |path| fs::remove_dir_all(path),
+        &mut |from, to| {
+            if from == built {
+                write(&stub, ".DS_Store", b"clutter");
+                return Err(io::Error::other("held"));
+            }
+            fs::rename(from, to)
+        },
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("held"), "{error}");
+    assert_eq!(payload(&target), b"live");
+    assert!(!old.exists());
+}
+
+/// The target is a stub and nothing can be moved over it: the live copy stays parked, the error
+/// says where, and the next run treats it as the live one, whatever stops that run.
+#[test]
+fn the_parked_copy_survives_a_target_made_again_and_a_stopped_next_run() {
+    // Clutter only, a payload without its manifest, a half downloaded copy with its manifest,
+    // and an unreadable manifest.
+    let stubs: [&[(&str, &[u8])]; 4] = [
+        &[(".DS_Store", b"clutter")],
+        &[("files/a.bin", b"live")],
+        &[
+            (
+                "manifest.json",
+                br#"{"version":1,"files":[{"path":"a.bin","size":4}]}"#,
+            ),
+            ("files/a.bin", b"li"),
+        ],
+        &[("manifest.json", b"{")],
+    ];
+    for stub in stubs {
+        let base = temp_dir("swap-stub-stuck");
+        let (new, target, old) = (base.join("os.new"), base.join("os"), base.join("os.old"));
+        game(&new, b"new");
+        game(&target, b"live");
+        let (parked, made) = (old.clone(), target.clone());
+        let error = swap_into_place_with(
+            &new,
+            &target,
+            &old,
+            2,
+            NO_WAIT,
+            &mut |path| {
+                if path == made {
+                    return Err(io::Error::other("busy"));
+                }
+                fs::remove_dir_all(path)
+            },
+            &mut |from, to| {
+                fs::rename(from, to)?;
+                if to == parked {
+                    for (name, bytes) in stub {
+                        write(&made, name, bytes);
+                    }
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains(&old.display().to_string()),
+            "{error}"
+        );
+        assert_eq!(payload(&old), b"live");
+
+        // The next run is stopped at its first removal of anything but the stub, then at its
+        // first rename after the recovery: a live copy is in the target each time.
+        for stop_at_removal in [true, false] {
+            let (made, parked, built) = (target.clone(), old.clone(), new.clone());
+            swap_into_place_with(
+                &new,
+                &target,
+                &old,
+                1,
+                NO_WAIT,
+                &mut |path| {
+                    if stop_at_removal && path != made {
+                        return Err(io::Error::other("killed"));
+                    }
+                    fs::remove_dir_all(path)
+                },
+                &mut |from, to| {
+                    if to == parked || from == built {
+                        return Err(io::Error::other("killed"));
+                    }
+                    fs::rename(from, to)
+                },
+            )
+            .unwrap_err();
+            assert_eq!(payload(&target), b"live");
+        }
+        swap_into_place(&new, &target, &old, 3, NO_WAIT).unwrap();
+        assert_eq!(payload(&target), b"new");
+        assert!(!old.exists());
+    }
+}
+
+#[test]
+fn a_whole_target_is_never_replaced_by_a_leftover_parked_copy() {
+    let base = temp_dir("restore-whole");
+    let (target, old) = (base.join("os"), base.join("os.old"));
+    game(&target, b"live");
+    game(&old, b"stale");
+    restore_parked(&target, &old, 1, NO_WAIT).unwrap();
+    assert_eq!(payload(&target), b"live");
+    assert_eq!(payload(&old), b"stale");
+
+    // Neither has a manifest: the parked copy is no better, so the target stays.
+    fs::remove_file(old.join("manifest.json")).unwrap();
+    fs::remove_file(target.join("manifest.json")).unwrap();
+    restore_parked(&target, &old, 1, NO_WAIT).unwrap();
+    assert_eq!(fs::read(target.join("files/a.bin")).unwrap(), b"live");
+}
+
+#[test]
+fn a_parked_legacy_copy_is_put_back_over_a_stub() {
+    let base = temp_dir("restore-legacy");
+    let (target, old) = (base.join("os"), base.join("os.old"));
+    write(&old, "data/a.bin", b"live");
+    write(
+        &old,
+        "manifest.json",
+        br#"{"version":1,"files":[{"path":"data/a.bin","size":4}]}"#,
+    );
+    write(
+        &target,
+        "manifest.json",
+        &fs::read(old.join("manifest.json")).unwrap(),
+    );
+    restore_parked(&target, &old, 1, NO_WAIT).unwrap();
+    assert_eq!(fs::read(target.join("data/a.bin")).unwrap(), b"live");
+    assert!(!old.exists());
 }
