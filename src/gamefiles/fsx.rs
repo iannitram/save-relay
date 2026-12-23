@@ -50,6 +50,8 @@ pub(crate) struct Meta {
     pub len: u64,
     /// Hard link count (1 where the platform does not say).
     pub nlink: u64,
+    /// Modification time in nanoseconds since 1970, where the platform says and it fits.
+    pub mtime_ns: Option<i64>,
 }
 
 /// Platform file identity of a plain directory entry (device/volume + inode/file index).
@@ -223,8 +225,14 @@ mod imp {
                         FileType::Directory => Kind::Dir,
                         _ => Kind::Other,
                     };
+                    // The field types differ per platform.
+                    #[allow(clippy::unnecessary_cast)]
+                    let mtime_ns = (st.st_mtime as i64)
+                        .checked_mul(1_000_000_000)
+                        .and_then(|ns| ns.checked_add(st.st_mtime_nsec as i64));
                     Ok(Some(Meta {
                         kind,
+                        mtime_ns,
                         len: st.st_size as u64,
                         // nlink_t is u16 on macOS, u32 on Android, u64 on Linux x86_64.
                         nlink: u64::from(st.st_nlink),
@@ -533,6 +541,11 @@ mod imp {
                         kind,
                         len: md.len(),
                         nlink: 1,
+                        mtime_ns: md
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .and_then(|t| i64::try_from(t.as_nanos()).ok()),
                     }))
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),

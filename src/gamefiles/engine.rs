@@ -16,6 +16,8 @@
 //! placed.jsonl       what a first install has put in place so far (`update`)
 //! update.json, old/  an update being committed (`update`)
 //! safety/<stamp>/    a verified copy of the protected folders from before an update (#496)
+//! prepared-index.json
+//!                    a hint for the next hub pull's have-list (`prepared`, #531)
 //! kept/<n>/          the journal and `old/` of an update whose game folder is gone (`update`)
 //! ```
 //!
@@ -57,7 +59,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+pub mod prepared;
 mod update;
+use prepared::PreparedIndex;
 use update::{Action, Look, Record, Sig, Step};
 
 pub mod external;
@@ -334,6 +338,8 @@ pub(crate) fn is_state_name(name: &str) -> bool {
             | "parts"
             | "session.json"
             | "session.json.tmp"
+            | prepared::NAME
+            | prepared::TEMP
             | MARKER
             | update::RECORD
             | "installed.json.tmp"
@@ -1388,6 +1394,11 @@ pub fn cleanup(state_dir: &Path) -> Result<bool> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(io_in("cannot open", "parts", e)),
     }
+    for name in [prepared::NAME, prepared::TEMP] {
+        state
+            .remove(name)
+            .map_err(|e| io_in("cannot remove", name, e))?;
+    }
     state
         .remove("session.json")
         .and_then(|_| state.sync())
@@ -2026,8 +2037,21 @@ pub fn local_status(manifest: &Manifest, dest: &Path, state_dir: &Path) -> Resul
 /// Purely read-only: inspects `dest` and `state_dir` via `fsx::Dir` and never creates, links,
 /// copies, moves, or modifies anything.
 pub fn matching_in_dest(manifest: &Manifest, dest: &Path, state_dir: &Path) -> Result<Vec<usize>> {
+    matching_in_dest_with_index(manifest, dest, state_dir, None).map(|(matched, _)| matched)
+}
+
+/// [`matching_in_dest`] that takes a file `index` vouches for (same size, modification time and
+/// SHA-256 as `entry`) as matching without reading it, and also says how many files it did
+/// read. The index is a hint (#531): use the answer to say what need not be fetched, never to
+/// publish.
+pub fn matching_in_dest_with_index(
+    manifest: &Manifest,
+    dest: &Path,
+    state_dir: &Path,
+    index: Option<&PreparedIndex>,
+) -> Result<(Vec<usize>, usize)> {
     let Some(dest_dir) = open_existing(dest) else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     };
     let dest_id = std::fs::canonicalize(dest)
         .map(|p| p.to_string_lossy().into_owned())
@@ -2046,9 +2070,11 @@ pub fn matching_in_dest(manifest: &Manifest, dest: &Path, state_dir: &Path) -> R
         None => None,
     };
     let recorded = earlier.as_ref().map(|r| r.lookup(case_insensitive));
+    let index = index.filter(|i| i.is_for(&manifest.app_id, &dest_id));
 
     let mut matched = Vec::new();
-    for (index, entry) in manifest.files.iter().enumerate() {
+    let mut hashed = 0;
+    for (at, entry) in manifest.files.iter().enumerate() {
         let Found::Entry(meta) = probe(&dest_dir, &entry.path)? else {
             continue;
         };
@@ -2077,17 +2103,22 @@ pub fn matching_in_dest(manifest: &Manifest, dest: &Path, state_dir: &Path) -> R
                 }
             }
         }
+        if index.is_some_and(|i| i.vouches(entry, &meta)) {
+            matched.push(at);
+            continue;
+        }
         let Some((parent, leaf)) = existing_parent(&dest_dir, &entry.path) else {
             continue;
         };
+        hashed += 1;
         let Ok((len, hash)) = sha256_named(&parent, leaf) else {
             continue;
         };
         if len == entry.size && hash == entry.sha256 {
-            matched.push(index);
+            matched.push(at);
         }
     }
-    Ok(matched)
+    Ok((matched, hashed))
 }
 
 impl Run<'_> {
