@@ -485,6 +485,17 @@ impl Manifest {
     /// listed file exists on disk at its listed size; only then write `manifest.json.tmp`,
     /// fsync it, clear read-only on an existing `manifest.json` if needed, and rename into place.
     pub fn write_to_with(&self, root: &Path, mode: Mode<'_>) -> Result<PathBuf> {
+        self.write_over(root, root, mode)
+    }
+
+    /// `write_to_with`, for a layout that keeps the payload apart from the manifest (the
+    /// standard `files/` folder): the listed files are checked under `payload`.
+    pub(crate) fn write_over(
+        &self,
+        root: &Path,
+        payload: &Path,
+        mode: Mode<'_>,
+    ) -> Result<PathBuf> {
         if self.files.is_empty() {
             return Err(invalid("a manifest needs at least one file"));
         }
@@ -504,7 +515,7 @@ impl Manifest {
         }
         check_no_reserved_metadata(root)?;
         for file in &self.files {
-            let path = root.join(&file.path);
+            let path = payload.join(&file.path);
             let meta = fs::symlink_metadata(&path)
                 .map_err(|e| Error::Io(format!("{}: {e}", file.path)))?;
             if is_link(&meta) {
@@ -728,7 +739,7 @@ pub fn sha256_file(path: &Path) -> Result<String> {
     Ok(hash_and_exec(path)?.0)
 }
 
-fn is_link(meta: &std::fs::Metadata) -> bool {
+pub(crate) fn is_link(meta: &std::fs::Metadata) -> bool {
     meta.file_type().is_symlink() || is_reparse_point(meta)
 }
 
@@ -745,7 +756,7 @@ fn is_reparse_point(_meta: &std::fs::Metadata) -> bool {
 }
 
 #[cfg(unix)]
-fn set_writable(path: &Path) -> std::io::Result<()> {
+pub(crate) fn set_writable(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let mut perms = fs::metadata(path)?.permissions();
     let mode = perms.mode();
@@ -757,7 +768,7 @@ fn set_writable(path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn set_writable(path: &Path) -> std::io::Result<()> {
+pub(crate) fn set_writable(path: &Path) -> std::io::Result<()> {
     let mut perms = fs::metadata(path)?.permissions();
     if perms.readonly() {
         #[allow(clippy::permissions_set_readonly_false)]

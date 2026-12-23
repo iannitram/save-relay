@@ -270,7 +270,11 @@ function DeckyPanel({ run, picture }: {
       const btnRef = useRef<HTMLButtonElement | null>(null);
       const nodeRef = useRef<HTMLDivElement | null>(null);
       const navRef = useRef<SteamNavHandle | null>(null);
-      const navigable = !props.disabled && props["data-focus"] !== undefined;
+      const holdsFocus = useRef(false);
+      // A control that turns off while its own command runs keeps its node for as long as Steam's
+      // focus is on it: without the node the focus would jump to another control, which a second
+      // A would press (#896). `shouldActivateControl` drops A while it is off.
+      const navigable = props["data-focus"] !== undefined && (!props.disabled || holdsFocus.current);
 
       const setButtonRef = (el: HTMLButtonElement | null) => {
         btnRef.current = el;
@@ -301,6 +305,8 @@ function DeckyPanel({ run, picture }: {
             const btn = btnRef.current;
             if (!btn || !shouldActivateControl(e, btn)) return;
             withinPanel.current = true;
+            // A press is a user move too: a render it causes must not pull the focus elsewhere.
+            for (const listener of userMoveListeners) listener();
             returnToOpener.current = false;
             if (!root.current?.querySelector('[role="dialog"][aria-modal="true"]')) {
               modalOpener.current = btn.dataset.focus ?? null;
@@ -310,6 +316,7 @@ function DeckyPanel({ run, picture }: {
             btn.click();
           }}
           onGamepadFocus={() => {
+            holdsFocus.current = true;
             steamNavActive.current = true;
             withinPanel.current = true;
             markFocus(btnRef.current);
@@ -319,6 +326,7 @@ function DeckyPanel({ run, picture }: {
             }
           }}
           onGamepadBlur={() => {
+            holdsFocus.current = false;
             if (btnRef.current) delete btnRef.current.dataset.focused;
           }}
         >

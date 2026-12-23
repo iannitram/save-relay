@@ -35,7 +35,7 @@
 //! save-relay game-files installed <app-id> --dest <dir> --state <dir> [--verify] [--json]
 //! save-relay game-files cleanup  --state <dir> [--json]
 //! save-relay game-files manifest <app-id> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>] [--json]
-//! save-relay game-files publish  <app-id> <os> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>] [--json]
+//! save-relay game-files publish  <app-id> <os> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>] [--mirror | --into-folder <dir>] [--json]
 //! save-relay 3ds pack <file.cia> --title-id <16 hex> --version <n> --out <dir> [--piece-mib <n>] [--install-bytes <n>] [--json]
 //!                    (cut a CIA into pieces for the console and write install.json; no sign-in, no setup)
 //! save-relay 3ds list [--user-dir <dir>] [--json]
@@ -2441,6 +2441,7 @@ fn setup(
 
     cx.remote.list("")?;
     remote::ensure_dir(cx.remote, layout.root())?;
+    cx.remote.check_folder(layout.root())?;
     forget_other_sign_in(cx.store, cx.creds, server, user)?;
     clear_game_files_sign_in(cx.store, cx.creds)?;
     cx.creds.set(&account, &password)?;

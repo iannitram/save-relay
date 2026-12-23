@@ -78,7 +78,14 @@ pub trait Remote {
     }
     /// Create one folder. Already a folder: `Ok`. Missing parent: `Error::NotFound(parent)`.
     /// A file is there: `Error::Server`.
+    /// WebDAV cannot tell the last case from a folder: `check_folder`.
     fn mkcol(&self, dir: &str) -> Result<()>;
+    /// After `mkcol(dir)` was `Ok`: a file at `dir` is `Error::Server`. Only `setup` asks, for
+    /// the main folder, because on WebDAV it is a request more. The other backends' `mkcol`
+    /// refuses a file itself, so they keep the default.
+    fn check_folder(&self, _dir: &str) -> Result<()> {
+        Ok(())
+    }
     /// Copy a file or a whole folder. `from` missing: `Error::NotFound(from)`; `to` exists:
     /// `Error::Server`; `to`'s parent missing: `Error::NotFound(parent)`.
     fn copy(&self, from: &str, to: &str) -> Result<()>;
