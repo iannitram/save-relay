@@ -486,6 +486,15 @@ public final class SaveRelay {
         }
     }
 
+    /// Which copy a conflict resolves to, by the shared rule: the `resolve-conflict` envelope.
+    /// `reportJson` is the `data` of a pull, push or checkpoint report; the answer's `data` is
+    /// `keep-server`, `keep-local` or null (ask the player). No network.
+    public func resolveConflict(reportJson: String?) -> String {
+        withOptionalCString(reportJson) { reportPointer in
+            takeString(save_relay_resolve_conflict(reportPointer))
+        }
+    }
+
     /// The server's history of `game` (a manifest id), newest first: the `history` envelope.
     public func history(game: String?) -> String {
         withOptionalCString(game) { gamePointer in

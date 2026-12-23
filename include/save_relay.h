@@ -185,6 +185,14 @@ char *save_relay_history(const char *game);
  * with nothing replaced and the server unchanged (K6, #459). */
 char *save_relay_restore(const char *manifest_json, const char *saves_dir, const char *entry);
 
+/* Which copy a conflict resolves to (command "resolve-conflict"), by the rule the console app
+ * uses: the newer copy wins, and the service's copy on a first sync (the local side has no
+ * revision) and on a tie. `report_json` is the `data` of a pull, push or checkpoint report.
+ * data is "keep-server" or "keep-local" (pass it back as `resolve`), or null when the report is
+ * not a conflict with both sides or a time does not parse: ask the player. No network, no files;
+ * may be called before save_relay_init. A null or unreadable report is error code "usage". */
+char *save_relay_resolve_conflict(const char *report_json);
+
 /* `where` (command "where"): every game this device remembers, with the device that has it open
  * (data.games[].held, this device included) and the server's current side. */
 char *save_relay_where_open(void);

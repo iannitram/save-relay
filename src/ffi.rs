@@ -35,6 +35,7 @@ use crate::session::{
 };
 use crate::stamp;
 use crate::sync::{Game, Resolve};
+use crate::threeds::tie;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
@@ -946,6 +947,27 @@ pub unsafe extern "C" fn save_relay_restore(
         // `restore <game> <entry> ...`.
         args.insert(2, entry.to_string());
         run_json("restore", args, None)
+    })
+}
+
+/// Which copy a `conflict` report resolves to, by the one rule of `threeds::tie` (newest wins,
+/// the service's copy on a first sync and on a tie): the envelope `resolve-conflict` whose `data`
+/// is `"keep-server"`, `"keep-local"` or `null` (ask the player). `report_json` is the `data` of
+/// a `pull`, `push` or `checkpoint` report; its other fields are ignored. Pure: no network, no
+/// files and no lock, so it works before `save_relay_init`.
+///
+/// # Safety
+/// `report_json` is null (refused) or a NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn save_relay_resolve_conflict(report_json: *const c_char) -> *mut c_char {
+    guard("resolve-conflict", || {
+        let report: api::SyncData = serde_json::from_str(text(report_json, "report_json")?)
+            .map_err(|_| Error::Usage("report_json is not a sync report".into()))?;
+        let resolve = tie::resolve_conflict(&report).map(|resolve| match resolve {
+            Resolve::KeepServer => "keep-server",
+            Resolve::KeepLocal => "keep-local",
+        });
+        Ok(api::success("resolve-conflict", &resolve))
     })
 }
 

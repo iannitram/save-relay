@@ -145,6 +145,14 @@ class SaveRelay(
             ),
         )
 
+    /**
+     * Which copy a conflict resolves to, by the shared rule: the `resolve-conflict` envelope.
+     * [reportJson] is the `data` of a pull, push or checkpoint report; the answer's `data` is
+     * `keep-server`, `keep-local` or null (ask the player). No network.
+     */
+    fun resolveConflict(reportJson: String?): String =
+        take(nativeResolveConflict(reportJson?.encodeToByteArray()))
+
     /** The server's history of [game] (a manifest id), newest first: the `history` envelope. */
     fun history(game: String?): String = take(nativeHistory(game?.encodeToByteArray()))
 
@@ -822,6 +830,8 @@ class SaveRelay(
         savesDir: ByteArray?,
         resolve: ByteArray?,
     ): Long
+
+    private external fun nativeResolveConflict(reportJson: ByteArray?): Long
 
     private external fun nativeHistory(game: ByteArray?): Long
 
