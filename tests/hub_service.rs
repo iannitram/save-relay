@@ -311,8 +311,8 @@ fn unknown_operation_and_bad_magic_are_refused_without_calling_any_handler() {
     remember(dir.path(), &dir.1, peer("phone", 3)).unwrap();
     let w = wire();
 
-    // Unknown operations, explicitly including 2 (Bundle) and 4 (Report).
-    for op_byte in [0u8, 2, 4, 5, 255] {
+    // Unknown operations, explicitly including 2 (Bundle).
+    for op_byte in [0u8, 2, 5, 255] {
         let (mut server, mut client) = MemoryHubStream::pair();
         let mut raw = Vec::new();
         raw.extend_from_slice(w.magic());

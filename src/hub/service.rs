@@ -3,19 +3,20 @@
 // 1-87 (`ROUTE`, `REQUEST_TIMEOUT`, `Operation`, `name_ok`, `write_route`, `read_route`),
 // 88-195 (`pair_context`, `serve_pair`, `DevicePairing`, `pair_hub`), and 196-287
 // (`serve_request`, `serve_request_reported`, `connect`), plus the transcript-binding test at
-// 522-558, leaving out the Bundle and Report (fleet) operations and game-specific logic (routing
+// 522-558, leaving out the Bundle operation and game-specific logic (routing
 // originally adapted there from iannitram/totk-universal at 80148e16). See NOTICE. Changes here:
 // the 8-byte route magic comes
 // from a per-app `RouteWire`, targets map to `gamefiles::HostOs`, dispatch goes through the
 // `RequestHandler` trait, the request timeout is a parameter defaulting to `REQUEST_TIMEOUT`, and
-// errors are plain `Error::Hub` (or `Error::Pairing`) values.
+// errors are plain `Error::Hub` (or `Error::Pairing`) values. The Report operation and its client
+// (#530) are save-relay's own.
 //! TCP hub request routing: one short header opens every hub connection and names the operation,
 //! target platform and device name.
 //!
 //! Header layout on the wire:
 //!
 //! - 8-byte per-app route magic (`RouteWire`);
-//! - 1-byte operation (`Pair = 1`, `Files = 3`);
+//! - 1-byte operation (`Pair = 1`, `Files = 3`, `Report = 4`);
 //! - 1-byte target platform (`Linux = 0`, `Windows = 1`, `Macos = 2`, `Ios = 3`, `Android = 4`);
 //! - 1-byte UTF-8 device name length (`1..=128`);
 //! - the UTF-8 device name (no control characters).
@@ -24,16 +25,19 @@
 //! timeout (default [`REQUEST_TIMEOUT`], 10 seconds). The whole header has that long, as do the
 //! channel handshake and the pairing offer after it, so a silent or slow peer is dropped promptly.
 //! [`Operation::Pair`] is dispatched whether or not the device is paired; [`Operation::Files`]
-//! checks that the claimed name is in `peers.json` with its key in the credential store and only
-//! then calls the files handler. The claimed name proves nothing: the long
+//! and [`Operation::Report`] check that the claimed name is in `peers.json` with its key in the
+//! credential store and only then call their handler. The claimed name proves nothing: the long
 //! [`IO_TIMEOUT`](super::stream::IO_TIMEOUT) starts once the handshake has checked the device's
 //! key ([`handshake`](super::channel::handshake)).
 //!
 //! Wire values are per-app (`RouteWire`): an app that already shipped passes its own 8-byte magic
 //! (`RouteWire::new`), while a new one takes `RouteWire::for_app(app_id)`.
 
-use super::channel::transfer_error;
+use super::channel::{handshake_peer, transfer_error, ChannelWire, SAVE_RELAY_CHANNEL_TAG};
+use super::files::refusal_reason;
+use super::fleet::{save_record, DeviceRecord, MAX_LINE_BYTES};
 use super::host::{RequestHook, RequestRecord};
+use super::net::is_home_network;
 use super::pair::{DeviceAttempt, PairWire};
 use super::peers::{find_peer, remember_hub, HubPeers, Peer};
 use super::session::{Clock, PairingSession, SystemClock};
@@ -43,6 +47,7 @@ use crate::gamefiles::HostOs;
 use sha2_hub::{Digest, Sha256};
 use std::io::{self, Read, Write};
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -97,8 +102,8 @@ impl RouteWire {
 
 /// The operation requested in a hub routing header.
 ///
-/// Wire byte values match the original protocol (`Pair = 1`, `Files = 3`); any other value is
-/// refused as an unknown operation.
+/// Wire byte values match the original protocol (`Pair = 1`, `Files = 3`, `Report = 4`; `2` is
+/// its bundle operation, not used here); any other value is refused as an unknown operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Operation {
@@ -106,18 +111,21 @@ pub enum Operation {
     Pair = 1,
     /// Pull prepared game files from the hub (wire byte `3`).
     Files = 3,
+    /// Tell the hub about this device (wire byte `4`, #530).
+    Report = 4,
 }
 
 impl Operation {
-    /// Short stable name for logs and reports (`"pair"` or `"files"`).
+    /// Short stable name for logs and reports (`"pair"`, `"files"` or `"report"`).
     pub fn name(self) -> &'static str {
         match self {
             Operation::Pair => "pair",
             Operation::Files => "files",
+            Operation::Report => "report",
         }
     }
 
-    /// The operation byte sent on the wire (`1` for `Pair`, `3` for `Files`).
+    /// The operation byte sent on the wire (`1` for `Pair`, `3` for `Files`, `4` for `Report`).
     pub fn wire_byte(self) -> u8 {
         self as u8
     }
@@ -141,6 +149,13 @@ pub trait RequestHandler {
     /// [`IO_TIMEOUT`](super::stream::IO_TIMEOUT) once the device has proved that key. A handler
     /// with its own authentication calls [`Stream::configure_transfer`] after it.
     fn files(&mut self, stream: &mut dyn Stream, peer: &Peer, target: HostOs) -> Result<()>;
+
+    /// Handle an [`Operation::Report`] request from paired `peer` for `target` (#530), under the
+    /// same conditions as [`files`](RequestHandler::files). The default takes no reports.
+    fn report(&mut self, stream: &mut dyn Stream, peer: &Peer, target: HostOs) -> Result<()> {
+        let _ = (stream, peer, target);
+        Err(hub_error("unsupported hub request"))
+    }
 }
 
 /// What a served connection asked for, returned by [`serve_request_reported`] once a valid routing
@@ -240,7 +255,8 @@ pub fn write_route(
 
 /// Read and validate a routing header under `wire` from `stream`.
 ///
-/// Refuses a mismatched magic, any operation other than `Pair` (`1`) or `Files` (`3`), an unknown
+/// Refuses a mismatched magic, any operation other than `Pair` (`1`), `Files` (`3`) or `Report`
+/// (`4`), an unknown
 /// target byte, or an invalid device name (empty, longer than 128 bytes, invalid UTF-8, or
 /// containing control characters) with a plain `Error::Hub`.
 pub fn read_route(
@@ -258,6 +274,7 @@ pub fn read_route(
     let op = match prefix[8] {
         1 => Operation::Pair,
         3 => Operation::Files,
+        4 => Operation::Report,
         _ => return Err(hub_error("unsupported hub request")),
     };
     let target = byte_to_target(prefix[9])?;
@@ -297,9 +314,10 @@ pub fn serve_request(
 ///
 /// - [`Operation::Pair`]: dispatched to [`RequestHandler::pair`] whether or not the device is
 ///   paired, keeping `request_timeout` on the stream until the handler adjusts it.
-/// - [`Operation::Files`]: looks the exact claimed device name up in `peers` (its name and its
-///   key); an unpaired name is refused with `Error::Hub` without calling [`RequestHandler::files`]. For a
-///   paired device, calls [`RequestHandler::files`], still under `request_timeout`.
+/// - [`Operation::Files`] and [`Operation::Report`]: looks the exact claimed device name up in
+///   `peers` (its name and its key); an unpaired name is refused with `Error::Hub` without
+///   calling the handler. For a paired device, calls [`RequestHandler::files`] or
+///   [`RequestHandler::report`], still under `request_timeout`.
 ///
 /// The returned [`RequestReport`] names the device only when it is paired in `peers`
 /// after the request; otherwise it reports [`UNPAIRED_DEVICE`] (`"unpaired"`).
@@ -320,11 +338,15 @@ pub fn serve_request_reported(
             Operation::Pair => {
                 handler.pair(stream, &device, target)?;
             }
-            Operation::Files => {
+            Operation::Files | Operation::Report => {
                 let Some(peer) = find_peer(peers.hub_dir, peers.store, peers.app, &device)? else {
                     return Err(hub_error("this device is not paired"));
                 };
-                handler.files(stream, &peer, target)?;
+                if op == Operation::Files {
+                    handler.files(stream, &peer, target)?;
+                } else {
+                    handler.report(stream, &peer, target)?;
+                }
             }
         }
         Ok(())
@@ -456,6 +478,134 @@ pub fn connect(
     let mut stream = TcpHubStream::connect(addr).map_err(route_error)?;
     write_route(&mut stream, wire, op, name, target)?;
     Ok(stream)
+}
+
+/// The hub's answer to a report it kept.
+const REPORT_OK: &[u8] = b"ok";
+
+/// The largest answer a device reads to its report.
+const MAX_REPORT_REPLY: usize = 256;
+
+/// What makes one app's fleet report its own (#530): the sealed channel and the labels of the
+/// record frame and the answer frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FleetWire {
+    channel: ChannelWire,
+    report_aad: Vec<u8>,
+    reply_aad: Vec<u8>,
+}
+
+impl FleetWire {
+    /// Labels scoped under `save-relay/<app-id>/hub/fleet/v1`.
+    pub fn for_app(app_id: &str) -> FleetWire {
+        let prefix = format!("save-relay/{app_id}/hub/fleet/v1");
+        FleetWire {
+            channel: ChannelWire::new(SAVE_RELAY_CHANNEL_TAG, format!("{prefix}/")),
+            report_aad: format!("{prefix}/report").into_bytes(),
+            reply_aad: format!("{prefix}/reply").into_bytes(),
+        }
+    }
+}
+
+/// The hub's side of an already-routed [`Operation::Report`] request from paired `peer` for
+/// `target`: open the sealed channel, take one record line, keep it in `hub_dir`'s fleet file
+/// and answer `ok` or a short refusal. A record that names another device than `peer`, or
+/// another system than the request, is refused.
+pub fn serve_report(
+    stream: &mut dyn Stream,
+    wire: &FleetWire,
+    peer: &Peer,
+    hub_dir: &Path,
+    target: HostOs,
+) -> Result<()> {
+    let mut channel = handshake_peer(stream, &wire.channel, peer, target.token(), true)?;
+    // One small message each way: not the long transfer timeout the handshake switched to.
+    stream.set_read_timeout(Some(REQUEST_TIMEOUT))?;
+    let line = channel.receive(stream, &wire.report_aad, MAX_LINE_BYTES)?;
+    let kept = keep_report(&line, peer, hub_dir, target);
+    let reply = match &kept {
+        Ok(()) => REPORT_OK.to_vec(),
+        Err(error) => {
+            let reason = match error {
+                Error::Hub(message) => message.as_str(),
+                _ => "the hub could not keep the report",
+            };
+            serde_json::json!({ "refused": reason })
+                .to_string()
+                .into_bytes()
+        }
+    };
+    channel.send(stream, &wire.reply_aad, reply)?;
+    kept
+}
+
+fn keep_report(line: &[u8], peer: &Peer, hub_dir: &Path, target: HostOs) -> Result<()> {
+    let line = std::str::from_utf8(line).map_err(|_| hub_error("invalid device record"))?;
+    let record = DeviceRecord::from_line(line)?;
+    if record.device != peer.device {
+        return Err(hub_error("the report names another device"));
+    }
+    if record.os != target {
+        return Err(hub_error("the report names another system"));
+    }
+    save_record(hub_dir, &record)
+}
+
+/// The device's side of a report on an already-routed stream: `hub` is the peer this device
+/// paired with, holding their key.
+pub fn send_report(
+    stream: &mut dyn Stream,
+    wire: &FleetWire,
+    hub: &Peer,
+    record: &DeviceRecord,
+) -> Result<()> {
+    let line = record.to_line()?;
+    // A hub that does not take reports (an older one) or does not know this device just closes.
+    let not_taken = || {
+        hub_error(
+            "the hub did not take the report: if it runs an older save-relay, update it; \
+             otherwise check that this device is still paired with it",
+        )
+    };
+    let key = hub.key()?;
+    let mut channel =
+        super::channel::handshake(stream, &wire.channel, &key, record.os.token(), false)
+            .map_err(|_| not_taken())?;
+    channel.send(stream, &wire.report_aad, line.into_bytes())?;
+    let reply = channel
+        .receive(stream, &wire.reply_aad, MAX_REPORT_REPLY)
+        .map_err(|_| not_taken())?;
+    if reply == REPORT_OK {
+        return Ok(());
+    }
+    match refusal_reason(&reply) {
+        Some(reason) => Err(hub_error(&format!("the hub refused the report: {reason}"))),
+        None => Err(not_taken()),
+    }
+}
+
+/// Report `record` to the hub at `addr`: connect (a home-network address only), route under
+/// the record's device name and system, and [`send_report`].
+pub fn report_hub(
+    addr: SocketAddr,
+    route_wire: &RouteWire,
+    wire: &FleetWire,
+    hub: &Peer,
+    record: &DeviceRecord,
+) -> Result<()> {
+    if !is_home_network(addr.ip()) {
+        return Err(hub_error("hub address is outside the home network"));
+    }
+    record.to_line()?;
+    let mut stream = connect(
+        addr,
+        route_wire,
+        Operation::Report,
+        &record.device,
+        record.os,
+    )?;
+    stream.set_read_timeout(Some(REQUEST_TIMEOUT))?;
+    send_report(&mut stream, wire, hub, record)
 }
 
 fn peer_record_name_ok(name: &str) -> bool {
@@ -727,6 +877,7 @@ mod tests {
         let ops = [
             (Operation::Pair, 1u8, "pair"),
             (Operation::Files, 3, "files"),
+            (Operation::Report, 4, "report"),
         ];
         for (op, op_byte, op_name) in ops {
             assert_eq!(op.wire_byte(), op_byte);

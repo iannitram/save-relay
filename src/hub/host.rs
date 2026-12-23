@@ -22,7 +22,8 @@ use super::pair::PairWire;
 use super::peers::{HubPeers, Peer};
 use super::publish::newest;
 use super::service::{
-    name_ok, serve_pair, serve_request_hooked, RequestHandler, RouteWire, REQUEST_TIMEOUT,
+    name_ok, serve_pair, serve_report, serve_request_hooked, FleetWire, RequestHandler, RouteWire,
+    REQUEST_TIMEOUT,
 };
 use super::session::{PairingSession, WaitingDevice};
 use super::stream::{Stream, TcpHubStream, IO_TIMEOUT};
@@ -87,7 +88,8 @@ pub struct RequestRecord {
     pub addr: Option<SocketAddr>,
     /// The paired device's name, or `"unpaired"`; `None` when no routing header was read.
     pub device: Option<String>,
-    /// The routed operation's stable name (`"pair"` or `"files"`); `None` without a header.
+    /// The routed operation's stable name (`"pair"`, `"files"` or `"report"`); `None` without a
+    /// header.
     pub op: Option<&'static str>,
     /// Bytes the hub wrote back for this request.
     pub bytes_sent: u64,
@@ -513,6 +515,12 @@ impl RequestHandler for HostRequestHandler<'_> {
             )));
         }
         files(stream, peer, target)
+    }
+
+    /// Keep a paired device's fleet report (#530), whatever system this hub serves builds for.
+    fn report(&mut self, stream: &mut dyn Stream, peer: &Peer, target: HostOs) -> Result<()> {
+        let wire = FleetWire::for_app(self.peers.app);
+        serve_report(stream, &wire, peer, self.peers.hub_dir, target)
     }
 }
 
