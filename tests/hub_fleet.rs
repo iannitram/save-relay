@@ -135,6 +135,25 @@ fn a_build_only_report_keeps_the_earlier_sync_and_space_fields() {
     assert_eq!(kept[0].free_bytes, Some(1234));
 }
 
+#[test]
+fn a_report_without_a_build_keeps_the_earlier_one_only_for_the_same_version() {
+    let dir = TempDir::new();
+    save_record(dir.path(), &record("phone")).unwrap();
+    let no_build = DeviceRecord {
+        build_id: None,
+        ..record("phone")
+    };
+    save_record(dir.path(), &no_build).unwrap();
+    assert_eq!(read_fleet(dir.path()).unwrap(), [record("phone")]);
+
+    let updated = DeviceRecord {
+        version: "1.2.4".into(),
+        ..no_build
+    };
+    save_record(dir.path(), &updated).unwrap();
+    assert_eq!(read_fleet(dir.path()).unwrap(), [updated]);
+}
+
 #[cfg(unix)]
 #[test]
 fn the_fleet_file_is_private() {
@@ -217,6 +236,35 @@ fn drift_names_the_device_that_made_the_latest_save_or_nothing() {
     assert_eq!(drift(&records, &this, "my-phone"), None, "this device");
     assert_eq!(drift(&records, &this, "old-deck"), None, "same build");
     assert_eq!(drift(&records, &this, "never-reported"), None);
+}
+
+#[test]
+fn an_unknown_build_is_not_drift_but_another_version_still_is() {
+    let known = record("Living Room PC");
+    let unknown = DeviceRecord {
+        build_id: None,
+        ..known.clone()
+    };
+    let phone = |build: &DeviceRecord| DeviceRecord {
+        device: "My Phone".into(),
+        ..build.clone()
+    };
+    for (other, this) in [(&unknown, &known), (&known, &unknown), (&unknown, &unknown)] {
+        let records = std::slice::from_ref(other);
+        assert_eq!(drift(records, &phone(this), "living-room-pc"), None);
+        let newer = DeviceRecord {
+            version: "2.0.0".into(),
+            ..phone(this)
+        };
+        assert_eq!(
+            drift(records, &newer, "living-room-pc"),
+            Some(Drift {
+                device: "living-room-pc".into(),
+                version: other.version.clone(),
+                build_id: other.build_id.clone(),
+            })
+        );
+    }
 }
 
 #[test]

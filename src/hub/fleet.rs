@@ -164,8 +164,8 @@ fn update(hub_dir: &Path, change: impl FnOnce(&mut Vec<DeviceRecord>) -> Result<
 }
 
 /// Keep `record` as its device's one line. A report without a last sync or free bytes (a
-/// build-only one) keeps the values the line already had. A new device past [`MAX_RECORDS`] is
-/// refused.
+/// build-only one) keeps the values the line already had, and one without a build keeps the
+/// line's build while the version is the same. A new device past [`MAX_RECORDS`] is refused.
 pub fn save_record(hub_dir: &Path, record: &DeviceRecord) -> Result<()> {
     record.check()?;
     update(hub_dir, |records| {
@@ -178,6 +178,9 @@ pub fn save_record(hub_dir: &Path, record: &DeviceRecord) -> Result<()> {
             Some(old) => {
                 record.last_sync = record.last_sync.or_else(|| old.last_sync.clone());
                 record.free_bytes = record.free_bytes.or(old.free_bytes);
+                if record.version == old.version {
+                    record.build_id = record.build_id.or_else(|| old.build_id.clone());
+                }
                 *old = record;
             }
             None if full => {
@@ -212,8 +215,9 @@ pub struct Drift {
 }
 
 /// Compare `this` with the device whose save card says `latest_card_device`: that device's
-/// record when its version or build differs, else `None`. A card holds a device slug, so a
-/// record matches by `device_slug` of its paired name; no match is `None`.
+/// record when its version or build differs, else `None`. Builds differ only when both are
+/// known. A card holds a device slug, so a record matches by `device_slug` of its paired name;
+/// no match is `None`.
 pub fn drift(
     records: &[DeviceRecord],
     this: &DeviceRecord,
@@ -225,7 +229,11 @@ pub fn drift(
     let other = records
         .iter()
         .find(|record| device_slug(&record.device) == latest_card_device)?;
-    (other.version != this.version || other.build_id != this.build_id).then(|| Drift {
+    let other_build = matches!(
+        (&other.build_id, &this.build_id),
+        (Some(theirs), Some(ours)) if theirs != ours
+    );
+    (other.version != this.version || other_build).then(|| Drift {
         device: latest_card_device.to_string(),
         version: other.version.clone(),
         build_id: other.build_id.clone(),

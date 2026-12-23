@@ -540,7 +540,31 @@ fn a_device_that_accepts_at_its_deadline_is_still_recorded_within_the_grace() {
             }
         });
         assert_eq!(hub.dir.join("peers.json").exists(), recorded);
+        // The documented limit: the device had already sent its Accept, so it records either way.
+        assert!(device.dir.join("peers.json").exists());
     }
+}
+
+#[test]
+fn a_hub_that_cannot_store_leaves_a_record_on_the_device_only() {
+    let folders = Folders::new();
+    let (device, hub) = (folders.side("device"), folders.side("hub"));
+    // A file where the hub's folder should be.
+    fs::write(&hub.dir, b"").unwrap();
+    let session = Mutex::new(PairingSession::new());
+    let (mut left, mut right) = MemoryHubStream::pair();
+    thread::scope(|scope| {
+        let hub_side =
+            scope.spawn(|| pair_hub_in(&mut right, &v3(), &session, "client", &hub.peers()));
+        let attempt = DeviceAttempt::begin(&mut left, &v3()).unwrap();
+        answer(&session, true);
+        attempt
+            .finish(&mut left, true, "hub", &device.peers(), &|| false)
+            .unwrap();
+        assert!(hub_side.join().unwrap().is_err());
+    });
+    device.key("hub");
+    assert!(pairing_key(&hub.dir, &*hub.store, APP, "client").is_err());
 }
 
 #[test]
@@ -746,6 +770,43 @@ fn routed(
     assert_eq!(waiting.digits, digits);
     assert!(host.answer_pairing(waiting.id, accept));
     (pairing.finish(true, "hub", &device.peers()), digits)
+}
+
+/// Through `HubHost`, so both of its stream wrappers must say that they can time out.
+#[test]
+fn a_device_that_leaves_before_the_owner_answers_ends_the_hosts_attempt() {
+    for refuses in [true, false] {
+        let folders = Folders::new();
+        let (device, hub) = (folders.side("device"), folders.side("hub"));
+        let host = host(&hub, PairWire::for_app(APP));
+        let pairing = DevicePairing::connect(
+            host.address(),
+            &RouteWire::for_app(APP),
+            &PairWire::for_app(APP),
+            "client",
+            HostOs::Linux,
+        )
+        .unwrap();
+        host.wait_for_pairing(Duration::from_secs(10))
+            .expect("the hub shows digits");
+        if refuses {
+            assert!(pairing.finish(false, "hub", &device.peers()).is_err());
+        } else {
+            drop(pairing);
+        }
+        // Far below the two minutes the hub would otherwise wait for its owner.
+        let left = Instant::now();
+        while host.wait_for_pairing(Duration::ZERO).is_some() {
+            assert!(
+                left.elapsed() < Duration::from_secs(5),
+                "the hub still waits (device refused: {refuses})"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        device.assert_nothing("hub");
+        assert!(!hub.dir.join(APP).join("peers.json").exists());
+        assert!(pairing_key(&hub.dir.join(APP), &*hub.store, APP, "client").is_err());
+    }
 }
 
 fn hub_key(hub: &Side) -> [u8; 32] {

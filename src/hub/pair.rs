@@ -54,9 +54,10 @@
 //!    MAC'd device-accept. The device records once that is sent, the hub once it verifies it.
 //!
 //! So a Back after the owner accepted records nothing on either side. Two limits are left, both
-//! harmless and cleared by pairing again: if the connection dies while the last message is in
-//! flight, only the device holds a record; if the device cannot store its record after sending
-//! it, only the hub does.
+//! harmless and cleared by pairing again. Once the device has sent its Accept, only the device
+//! holds a record whenever the hub does not store one: the connection died with that message in
+//! flight, the hub's wait was already over, or the hub's own store failed. And if the device
+//! cannot store its record after sending it, only the hub does.
 //!
 //! A version 3 device that reaches a hub without version 3 connects again and runs version 2
 //! (`DevicePairing::connect`). A man in the middle can force that too; it brings back only the
