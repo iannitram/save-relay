@@ -1791,28 +1791,35 @@ fn a_sync_that_settles_nothing_keeps_the_question() {
 }
 
 /// #894 while a `wrap` waits on the question: an answer it has not read yet stays for it, and so
-/// does a hold a push says nothing about. A conflict nobody answered yet is settled and goes.
+/// does a hold a push says nothing about. A conflict nobody answered yet is settled and goes. A
+/// `wrap` waits only while it runs with its flag up: a killed one left the flag, and one that
+/// runs the game has none, so then an old answer goes too.
 #[test]
 fn a_sync_beside_a_waiting_wrap_never_takes_its_answer() {
     let mut answered = waiting_conflict();
     answered.answer = Some(Answer::KeepServer);
-    for (choice, command, stays) in [
-        (answered, "push --resolve keep-local", true),
-        (waiting_held(), "push --resolve keep-local", true),
-        (waiting_held(), "pull --anyway --resolve keep-local", false),
-        (waiting_conflict(), "push --resolve keep-local", false),
+    let push = "push --resolve keep-local";
+    let pull = "pull --anyway --resolve keep-local";
+    for (choice, command, runs, waits, stays) in [
+        (answered.clone(), push, true, true, true),
+        (answered.clone(), push, false, true, false),
+        (answered, push, true, false, false),
+        (waiting_held(), push, true, true, true),
+        (waiting_held(), pull, true, true, false),
+        (waiting_conflict(), push, true, true, false),
     ] {
         let (first, _second) = two_changed_machines(&Arc::new(MemoryRemote::new()));
-        let _running = save_relay::lock::wrap_running(&first.store.dirs().data, GAME).unwrap();
+        let data = &first.store.dirs().data;
+        let _running = runs.then(|| save_relay::lock::wrap_running(data, GAME).unwrap());
         first.store.save_pending(&choice).unwrap();
-        first.store.set_waiting(GAME, true).unwrap();
+        first.store.set_waiting(GAME, waits).unwrap();
         let (code, out) = first.json(&format!("{command} {}", first.game_flags()), T0 + 200);
         assert_eq!(code, 0, "{command}: {out}");
         assert_eq!(out["data"]["action"], "pushed", "{command}");
         assert_eq!(
             first.store.load_pending(GAME).unwrap(),
-            stays.then_some(choice),
-            "{command}"
+            stays.then_some(choice.clone()),
+            "{command}, runs {runs}, waits {waits}: {choice:?}"
         );
     }
 }
@@ -1939,20 +1946,24 @@ fn a_restore_that_fails_keeps_the_question() {
 }
 
 /// #894 while a `wrap` runs: as for a push, an answer a waiting `wrap` has not read yet stays for
-/// it, and so does a hold, because a restore leaves the other machine's mark. A conflict goes.
+/// it, and so does a hold, because a restore leaves the other machine's mark. A conflict goes, and
+/// so does an old answer when no `wrap` waits: a killed one left its flag, or one runs the game.
 #[test]
 fn a_restore_beside_a_wrap_never_takes_its_answer() {
     let mut answered = waiting_conflict();
     answered.answer = Some(Answer::KeepLocal);
-    for (choice, waits, stays) in [
-        (answered, true, true),
-        (waiting_held(), true, true),
-        (waiting_conflict(), true, false),
-        (waiting_conflict(), false, false),
+    for (choice, runs, waits, stays) in [
+        (answered.clone(), true, true, true),
+        (answered.clone(), false, true, false),
+        (answered, true, false, false),
+        (waiting_held(), true, true, true),
+        (waiting_conflict(), true, true, false),
+        (waiting_conflict(), true, false, false),
     ] {
         let (first, _second) = two_changed_machines(&Arc::new(MemoryRemote::new()));
         let entry = first_entry(&first);
-        let _running = save_relay::lock::wrap_running(&first.store.dirs().data, GAME).unwrap();
+        let data = &first.store.dirs().data;
+        let _running = runs.then(|| save_relay::lock::wrap_running(data, GAME).unwrap());
         first.store.save_pending(&choice).unwrap();
         first.store.set_waiting(GAME, waits).unwrap();
         let (code, out) = first.json(&format!("restore {} {entry}", first.game_flags()), T0 + 200);
@@ -1960,7 +1971,7 @@ fn a_restore_beside_a_wrap_never_takes_its_answer() {
         assert_eq!(
             first.store.load_pending(GAME).unwrap(),
             stays.then_some(choice.clone()),
-            "waits {waits}: {choice:?}"
+            "runs {runs}, waits {waits}: {choice:?}"
         );
     }
 }
