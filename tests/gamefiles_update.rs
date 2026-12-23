@@ -2480,6 +2480,82 @@ fn a_folder_in_place_of_the_game_folder_is_not_counted_for_lost_saves() {
     }
 }
 
+/// Every file of the manifest changes and the kill lands after the last move out, before the
+/// first move in: the game folder then holds nothing of the update, like an empty folder in its
+/// place. Recovery installs into either, so the folder in place is told apart before that, by
+/// the protected folder not being there at all.
+fn killed_with_every_file_out(name: &str) -> (Game, Arc<MemorySource>) {
+    let game = installed_v1(name);
+    let all_new = MemorySource::new(
+        APP,
+        &[
+            ("keep.bin", &game.b.added),
+            ("change.bin", &game.b.change2),
+            ("dir/change2.bin", &game.b.deep2),
+        ],
+    );
+    game.run(&all_new, &crash_at(&game.options, Boundary::MovedOut, 4))
+        .unwrap_err();
+    assert!(game.state.join("update.json").exists());
+    for path in ["keep.bin", "change.bin", "dir/change2.bin", "drop.bin"] {
+        assert_eq!(game.read(path), None, "{path} is still in the game folder");
+    }
+    assert_eq!(game.old_copies().len(), 4);
+    only_copy(&game.state);
+    (game, all_new)
+}
+
+#[test]
+fn a_folder_in_place_of_the_game_folder_is_not_counted_when_every_file_was_out() {
+    for caller in ["installed", "cleanup", "run"] {
+        let (game, all_new) = killed_with_every_file_out(&format!("safety-all-out-{caller}"));
+        let away = game.dest.with_file_name("away");
+        fs::rename(&game.dest, &away).unwrap();
+        fs::create_dir(&game.dest).unwrap();
+        match caller {
+            "installed" => {
+                engine::installed(APP, &game.dest, &game.state).unwrap();
+            }
+            "cleanup" => {
+                engine::cleanup(&game.state).unwrap();
+            }
+            _ => {
+                game.run(&all_new, &game.options).unwrap();
+            }
+        }
+        assert!(!game.state.join("update.json").exists(), "{caller}");
+        assert_eq!(
+            game.read("keep.bin"),
+            Some(game.b.added.clone()),
+            "{caller}"
+        );
+        assert_eq!(
+            fs::read(away.join("saves/slot1.sav")).unwrap(),
+            b"a protected saves folder"
+        );
+    }
+}
+
+/// The same kill in the game folder itself: a save lost there is still reported.
+#[test]
+fn the_game_folder_is_still_counted_when_every_file_was_out() {
+    let (game, _) = killed_with_every_file_out("safety-all-out-real");
+    let copy = only_copy(&game.state);
+    fs::remove_file(game.dest.join("saves/slot1.sav")).unwrap();
+    let error = engine::installed(APP, &game.dest, &game.state).unwrap_err();
+    assert!(error.to_string().contains("fewer files"), "{error}");
+    assert_restore(&error, &copy);
+    assert!(!game.state.join("update.json").exists());
+
+    let (game, _) = killed_with_every_file_out("safety-all-out-kept");
+    assert!(
+        engine::installed(APP, &game.dest, &game.state)
+            .unwrap()
+            .ready
+    );
+    game.assert_player_untouched();
+}
+
 /// The journal holds text, so a protected folder whose name is not text is copied but not
 /// counted again: no update reports saves lost that are all there.
 #[cfg(target_os = "linux")]

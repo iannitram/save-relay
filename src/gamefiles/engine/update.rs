@@ -116,6 +116,14 @@ impl Safety {
         }
         Ok(())
     }
+
+    /// Whether none of the counted folders is there at all, not even empty.
+    fn all_missing(&self) -> bool {
+        self.folders.iter().all(|folder| {
+            std::fs::symlink_metadata(&folder.path)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        })
+    }
 }
 
 /// `error` with the safety copy to restore from named at its end; the variant stays.
@@ -1431,6 +1439,18 @@ pub(super) fn recount(dest: &Dir, journal: &Journal) -> Result<()> {
         .map_err(|e| name_copy(Some(safety), e))
 }
 
+/// Whether a recovery of `journal` is about to work in a folder that stands in for the game
+/// folder. Asked before the recovery moves anything: it may install into that folder, which
+/// then holds the journal's files like the real one. Before, the real one can hold nothing at
+/// any path of the journal too (every file out in `old/`, none in yet), but its protected
+/// folders are there; with none of them there, no save was lost in this folder.
+fn stands_in(dest: &Dir, journal: &Journal) -> Result<bool> {
+    let Some(safety) = &journal.safety else {
+        return Ok(false);
+    };
+    Ok(safety.all_missing() && holds_none(dest, journal)?)
+}
+
 /// Whether `dest` has nothing at any path of `journal`: none of the files it installs, and
 /// none of those it moves out.
 fn holds_none(dest: &Dir, journal: &Journal) -> Result<bool> {
@@ -1610,6 +1630,7 @@ fn finish_or_undo(state: &Dir, dest: &Dir, journal: &Journal, crash_at: &Hook) -
         crash_at,
         case_insensitive,
     };
+    let stand_in = stands_in(dest, journal)?;
     let can_finish = !recorded && swap.can_finish(journal)?;
     if recorded {
         swap.finish_recorded(journal)
@@ -1618,7 +1639,11 @@ fn finish_or_undo(state: &Dir, dest: &Dir, journal: &Journal, crash_at: &Hook) -
     } else {
         swap.back(journal)
     }?;
-    let counted = recount(dest, journal);
+    let counted = if stand_in {
+        Ok(())
+    } else {
+        recount(dest, journal)
+    };
     // Whichever set is there now is locked again if its record says so, whatever the count
     // says. Best effort: the next run locks what this could not.
     if let Some(record) = read_record(state, &journal.app_id, &journal.to.dest) {
