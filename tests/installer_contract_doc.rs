@@ -73,7 +73,7 @@ fn the_header_documents_each_item_of_the_installer_contract() {
         "storage_full (class fatal",
         "account_full",
         // The version that carries them.
-        "The version of the game-files interface above: 5.",
+        "The version of the game-files interface above: 6.",
     ] {
         assert!(header.contains(needle), "the header lacks: {needle}");
     }
@@ -91,9 +91,10 @@ fn the_spec_and_the_design_name_the_same_layout_codes_and_calls() {
         "save_relay_game_files_plan_legacy",
         "save_relay_game_files_download_legacy",
         "gameFilesPlanLegacy",
+        "save_relay_game_files_publish_external",
         "storage_full",
         "account_full",
-        "game-files interface version 5",
+        "game-files interface version 6",
     ] {
         assert!(design.contains(needle), "docs/assets.md lacks: {needle}");
     }

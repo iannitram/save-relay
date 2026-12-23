@@ -350,7 +350,7 @@ char *save_relay_session_status(const char *manifest_json, const char *saves_dir
  * Game files (docs/assets.md, #305, #309, #310): resumable download of an app's files.
  *
  * VERSION. save_relay_game_files_version() returns the version of this part of the interface
- * (5). Within one version no signature, envelope command or error code listed here changes; a
+ * (6). Within one version no signature, envelope command or error code listed here changes; a
  * host built against this header may compare the number at start-up and refuse a library that
  * answers something else. Version 1 (1.0.0-rc.3) had the first seven functions below, read only
  * `game-files/<app_id>/`, and had no "storage_full". Version 2 adds, and changes no signature:
@@ -371,7 +371,9 @@ char *save_relay_session_status(const char *manifest_json, const char *saves_dir
  * 2026-12-15) adds, and changes no signature: save_relay_game_files_installed_with_verify, the
  * same offline check with an explicit `verify` flag that also hashes every recorded file
  * against installed.json. Version 5 (#733) adds, and changes no signature:
- * save_relay_game_files_list, the apps published for this system.
+ * save_relay_game_files_list, the apps published for this system. Version 6 (#370) adds, and
+ * changes no signature: save_relay_game_files_publish_external, which verifies and publishes
+ * one file the app downloaded itself.
  *
  * SERVICE. The files come from whichever service this device is signed in to or set up for, in
  * its folder: Dropbox's App folder, the Nextcloud account's WebDAV files root, or My Drive under
@@ -518,7 +520,7 @@ char *save_relay_session_status(const char *manifest_json, const char *saves_dir
  * one chunk in memory (4 MiB by default), never a file.
  * ------------------------------------------------------------------------------------------- */
 
-/* The version of the game-files interface above: 5. Not an envelope; no allocation. */
+/* The version of the game-files interface above: 6. Not an envelope; no allocation. */
 int save_relay_game_files_version(void);
 
 /* What is published for this system (command "game-files-list"): data.games, each
@@ -571,6 +573,44 @@ char *save_relay_game_files_installed(const char *app_id, const char *dest_dir,
  * 2026-12-15; the new function adds and changes no signature). */
 char *save_relay_game_files_installed_with_verify(const char *app_id, const char *dest_dir,
                                                   const char *state_dir, int verify);
+
+/* Verify one file the app downloaded itself (an iOS background URLSession, say) and take it
+ * into the install (command "game-files-publish-external"; since version 6). `manifest_json` is
+ * the app's manifest, the same text for every file of one install; `path` names one of its
+ * entries; `downloaded_file` is the absolute path of the whole file, outside dest_dir,
+ * state_dir and every saves folder. data: {path, state, files_done, files_total, ready,
+ * missing}, with state "published" (in dest_dir) or "staged" (verified and kept in state_dir).
+ * `missing` is there while ready is false: the first manifest path still to hand over.
+ *
+ * A first install publishes each file as it comes. Over an earlier install a file is only
+ * staged, because an update commits as one change: the call that brings the last file commits
+ * it and writes the install record. `ready` is true then. If that call finds another staged
+ * file damaged, it commits nothing, drops that file, keeps the one you passed ("staged") and
+ * answers ok with ready false and the damaged file's path in `missing`: hand that one over
+ * again. A file already in place or staged answers ok and the install is not touched; ready is
+ * false when an installed file has gone missing or has another size.
+ *
+ * A file in dest_dir that matches neither the manifest nor the install record (a player's own
+ * file, or an installed one changed since, another size included) is never overwritten. Handing
+ * over its path, also when `missing` named it, is "destination_conflict", and downloading it
+ * again does not help: that file has to be moved away or removed first
+ * (save_relay_game_files_cleanup never touches dest_dir). save_relay_game_files_download for the
+ * same folders drops what these calls staged.
+ *
+ * OWNERSHIP. Before the call the file is the app's. On ok the library owns it and it is gone
+ * from its old path (moved, or copied and removed across volumes). On an error it is still at
+ * that path and the app owns it, unless it had already reached dest_dir or an update that had
+ * begun its commit; then nothing is there, and the same call again works without it. A passed
+ * file with the wrong size or SHA-256 is "integrity_failed" and is never moved. A link, or a file
+ * with a second name, is refused.
+ *
+ * THREADING. Blocks while it hashes and, on the last file, publishes: never call it on a UI
+ * thread. It takes the one-download slot ("busy" while a download runs, and a download is
+ * "busy" meanwhile); save_relay_game_files_cancel does not stop it and no progress is
+ * reported. It makes no network request. */
+char *save_relay_game_files_publish_external(const char *app_id, const char *dest_dir,
+                                             const char *state_dir, const char *manifest_json,
+                                             const char *path, const char *downloaded_file);
 
 /* data: the latest progress of the running or last download (state, app_id, files_done,
  * files_total, bytes_done, bytes_total, current), or null before any. Cheap; poll it twice a

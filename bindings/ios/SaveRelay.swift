@@ -293,7 +293,7 @@ public final class SaveRelay {
 
     /// The game-file interface version this wrapper was written against
     /// (`save_relay_game_files_version`).
-    public static let gameFilesVersion: Int32 = 5
+    public static let gameFilesVersion: Int32 = 6
     /// The `error.code` of a game-files answer when the service answers but this network blocks
     /// the host that serves the file bytes (class "fatal"; `error.message` ends with the host
     /// name). A device that is only offline gets "server_unreachable" (class "retryable").
@@ -777,6 +777,37 @@ public final class SaveRelay {
                 withOptionalCString(stateDir) { statePointer in
                     takeString(save_relay_game_files_installed_with_verify(
                         appPointer, destPointer, statePointer, verify ? 1 : 0))
+                }
+            }
+        }
+    }
+
+    /// Verify one file the app downloaded itself (a background `URLSession`, say) and take it
+    /// into the install (since version 6): the entry `path` of `manifestJson`, with its bytes
+    /// at `downloadedFile` (an absolute path outside the game, state and saves folders). On ok
+    /// the library owns the file and it is gone from that path; on an error it is still there,
+    /// unless it had already reached the game folder or an update that had begun its commit.
+    /// While `data.ready` is false, `data.missing` names the first manifest file still to hand
+    /// over. A file in the game folder that matches neither the manifest nor the install record
+    /// is never replaced: its path answers `destination_conflict` until that file is moved away
+    /// or removed. Blocks while it hashes: never call it on the main thread.
+    public func gameFilesPublishExternal(
+        appId: String?, destDir: String?, stateDir: String?, manifestJson: String?,
+        path: String?, downloadedFile: String?
+    ) -> String {
+        withOptionalCString(appId) { appPointer in
+            withOptionalCString(destDir) { destPointer in
+                withOptionalCString(stateDir) { statePointer in
+                    withOptionalCString(manifestJson) { manifestPointer in
+                        withOptionalCString(path) { pathPointer in
+                            withOptionalCString(downloadedFile) { filePointer in
+                                takeString(
+                                    save_relay_game_files_publish_external(
+                                        appPointer, destPointer, statePointer,
+                                        manifestPointer, pathPointer, filePointer))
+                            }
+                        }
+                    }
                 }
             }
         }
