@@ -2202,7 +2202,47 @@ fn last_synced_records(dir: &Scratch) -> usize {
 /// nothing about Google Drive's, so they are dropped when it signs in to Google Drive alone.
 #[test]
 fn a_console_moved_from_dropbox_to_google_drive_drops_its_last_synced_records() {
-    let dir = Scratch::new("app-switch-dropbox-to-drive");
+    move_from_dropbox_to_google_drive("app-switch-dropbox-to-drive");
+}
+
+/// #398: the console's card may refuse a rename over an existing file. The move still starts
+/// fresh and syncs, with the services file already there from the first sign-in, and the save
+/// times written before are replaced too.
+#[test]
+fn a_move_to_another_service_works_on_a_card_that_refuses_a_rename_over_a_file() {
+    let _card = CardRules::new();
+    let dir = move_from_dropbox_to_google_drive("app-switch-refused-rename");
+    let services = dir.path().join("data").join("3ds-records-services.json");
+    let noted = fs::read_to_string(&services).unwrap();
+    assert!(
+        noted.contains("gdrive") && !noted.contains("dropbox"),
+        "{noted}"
+    );
+    assert!(!services.with_extension("json.tmp").exists());
+
+    let mut backend = FakeBackend::new(Arc::new(FakeDropbox::new()), new_fake_drive());
+    backend.console.set_files(
+        ArchiveKind::SaveData { title_id: TITLE_B },
+        btree(&[("main", b"v1")]),
+    );
+    backend.titles = vec![ConsoleTitleEntry {
+        title_id: TITLE_B,
+        name: "demo-quest".into(),
+        extdata_ids: vec![],
+    }];
+    let times = dir.path().join("data").join("3ds-title-times.json");
+    let before = fs::read_to_string(&times).unwrap();
+    set_clock(T0 + 500);
+    let mut app = App::new(AppPaths::under(dir.path()), test_config(), &mut backend);
+    assert!(app.is_drive_signed_in(), "{:?}", app.notice());
+    press_checked(&mut app, PadButton::A, &mut backend, "push to drive");
+    assert_eq!(app.selected_title().unwrap().status, TitleStatus::InSync);
+    assert_eq!(app.notice(), Some("Pushed demo-quest."));
+    assert_ne!(fs::read_to_string(&times).unwrap(), before);
+}
+
+fn move_from_dropbox_to_google_drive(name: &str) -> Scratch {
+    let dir = Scratch::new(name);
     let (mut app, mut backend) = synced_title_b(&dir, Arc::new(FakeDropbox::new()));
     assert_eq!(last_synced_records(&dir), 1);
 
@@ -2228,6 +2268,7 @@ fn a_console_moved_from_dropbox_to_google_drive_drops_its_last_synced_records() 
         app.selected_title().unwrap().status,
         TitleStatus::NewerOnConsole
     );
+    dir
 }
 
 /// The mirror holds the same entries on both clouds, so signing out of one of two keeps the

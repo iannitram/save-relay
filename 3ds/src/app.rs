@@ -1080,10 +1080,14 @@ impl App {
                 fs::create_dir_all(parent)?;
             }
             // The file goes last: a power loss before it leaves the old one, or none, and the
-            // records are dropped again at the next start.
+            // records are dropped again at the next start. Not a plain rename: the console's
+            // card may refuse one over the old file.
             let tmp = path.with_extension("json.tmp");
             fs::write(&tmp, json)?;
-            fs::rename(&tmp, &path)?;
+            if let Err(err) = crate::sync::rename_atomic(&tmp, &path) {
+                let _ = fs::remove_file(&tmp);
+                return Err(err.into());
+            }
             Ok(())
         });
         match res {

@@ -968,6 +968,29 @@ fn another_nextcloud_server_starts_fresh_and_the_consoles_save_is_kept() {
     switch_to_a_server_with_older_saves(false);
 }
 
+/// Host tests meet the rules of the console's card until this is dropped.
+struct CardRules(bool);
+
+impl CardRules {
+    fn new() -> Self {
+        Self(save_relay_3ds::sync::simulate_card_rules(true))
+    }
+}
+
+impl Drop for CardRules {
+    fn drop(&mut self) {
+        save_relay_3ds::sync::simulate_card_rules(self.0);
+    }
+}
+
+/// The console's card may refuse a rename over an existing file: the services file from the
+/// first server is still replaced, and the move syncs.
+#[test]
+fn another_nextcloud_server_starts_fresh_on_a_card_that_refuses_a_rename_over_a_file() {
+    let _card = CardRules::new();
+    switch_to_a_server_with_older_saves(false);
+}
+
 #[test]
 fn records_from_before_the_services_were_noted_are_not_used_for_nextcloud() {
     switch_to_a_server_with_older_saves(true);
