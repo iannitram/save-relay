@@ -224,6 +224,37 @@ fn prune_removes_a_staging_folder_and_never_counts_it() {
     assert!(left.iter().all(|n| !n.starts_with(".backup-staging-")));
 }
 
+/// Restoring is by hand, so people work in this folder: only names this module makes are its.
+#[test]
+fn prune_and_copy_leave_a_folder_they_did_not_name_and_never_count_it() {
+    let base = temp_dir("prune-foreign");
+    let source = base.join("saves");
+    write(&source, "a.bin", b"x");
+    let root = base.join("safety");
+    let stamp = entry_stamp(T0);
+    let foreign = [
+        "0-my-restore-notes".to_string(),
+        "notes".to_string(),
+        ".backup-staging-mine".to_string(),
+        format!("{stamp}-old"),
+        format!("{stamp}-1"),
+    ];
+    for name in &foreign {
+        write(&root.join(name), "keep.txt", b"mine");
+    }
+    for i in 0..12u64 {
+        copy_verified(&source, &root, T0 + i).unwrap();
+    }
+    prune(&root, GAMEFILES_SAFETY_KEEP).unwrap();
+    let left = names(&root);
+    for name in &foreign {
+        assert_eq!(fs::read(root.join(name).join("keep.txt")).unwrap(), b"mine");
+    }
+    assert_eq!(left.len(), 10 + foreign.len(), "{left:?}");
+    assert!(!left.contains(&entry_stamp(T0 + 1)), "{left:?}");
+    assert!(left.contains(&entry_stamp(T0 + 2)), "{left:?}");
+}
+
 #[test]
 fn prune_of_a_missing_root_is_fine() {
     let base = temp_dir("prune-missing");
@@ -245,4 +276,23 @@ fn count_files_of_a_missing_folder_is_an_io_error() {
     let base = temp_dir("count-missing");
     let error = count_files(&base.join("nope")).unwrap_err();
     assert!(matches!(error, Error::Io(_)), "{error:?}");
+}
+
+#[test]
+fn prune_orders_the_suffixes_of_one_second_by_number_and_never_reuses_one() {
+    let base = temp_dir("prune-suffix");
+    let source = base.join("saves");
+    write(&source, "a.bin", b"x");
+    let root = base.join("safety");
+    for _ in 0..11 {
+        copy_verified(&source, &root, T0).unwrap();
+    }
+    prune(&root, GAMEFILES_SAFETY_KEEP).unwrap();
+    let stamp = entry_stamp(T0);
+    let left = names(&root);
+    assert!(!left.contains(&stamp), "{left:?}");
+    assert!(left.contains(&format!("{stamp}-2")), "{left:?}");
+    assert!(left.contains(&format!("{stamp}-11")), "{left:?}");
+    let next = copy_verified(&source, &root, T0).unwrap();
+    assert_eq!(next, root.join(format!("{stamp}-12")));
 }

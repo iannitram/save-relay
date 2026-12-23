@@ -15,6 +15,8 @@
 //!                  and folder, then one per file, synced before that file moves into place
 //! update.json      the journal of an update being committed (absent otherwise)
 //! old/<id>         a replaced or retired file between its move out and the end of the commit
+//! safety/<stamp>/  verified copies of the protected folders in the game folder, taken before a
+//!                  commit (#496); the newest 10 are kept, and `cleanup` leaves them
 //! update.aside.<n>.json, kept/<n>/
 //!                  the journal and `old/` of an update whose game folder is gone, on their
 //!                  way to `kept/<n>/` and there: never deleted by the library, and read as
@@ -28,6 +30,123 @@ pub(super) const JOURNAL: &str = "update.json";
 pub(super) const OLD: &str = "old";
 pub(super) const PLACED: &str = "placed.jsonl";
 pub(super) const KEPT: &str = "kept";
+pub(super) const SAFETY: &str = "safety";
+
+/// The safety copy an update took before it moved anything (#496), kept in its journal.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub(super) struct Safety {
+    /// The copy's folder under `state/safety/`.
+    copy: String,
+    /// Each copied folder and the regular files it held then.
+    folders: Vec<Counted>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+struct Counted {
+    path: String,
+    files: u64,
+}
+
+/// The regular files below `folder`; none when it is not a folder any more.
+fn files_in(folder: &Path) -> Result<u64> {
+    match std::fs::symlink_metadata(folder) {
+        Ok(meta) if meta.is_dir() => crate::safety::count_files(folder),
+        Ok(_) => Ok(0),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(io("cannot read", folder, e)),
+    }
+}
+
+impl Safety {
+    /// Copy the `protected` folders that lie inside `dest` (the only ones an update can reach;
+    /// the list also holds other games' saves and this program's own folders) into
+    /// `state/safety/`, then keep the newest copies. `None` when none of them holds a file.
+    pub(super) fn take(state: &Path, dest: &Path, protected: &[PathBuf]) -> Result<Option<Safety>> {
+        let dest = fsx::resolve_lenient(dest).map_err(|e| io("cannot resolve", dest, e))?;
+        let depth = dest.components().count();
+        let mut folders: Vec<PathBuf> = Vec::new();
+        let mut counted = Vec::new();
+        for saves in protected {
+            let saves = fsx::resolve_lenient(saves).unwrap_or_else(|_| saves.clone());
+            if !within(&saves, &dest)
+                || saves.components().count() == depth
+                || folders.contains(&saves)
+            {
+                continue;
+            }
+            let files = files_in(&saves)?;
+            if files == 0 {
+                continue;
+            }
+            // The journal holds text: a folder whose name is not is copied and not recounted,
+            // since no path written there would find it again.
+            if let Some(path) = saves.to_str() {
+                counted.push(Counted {
+                    path: path.to_string(),
+                    files,
+                });
+            }
+            folders.push(saves);
+        }
+        if folders.is_empty() {
+            return Ok(None);
+        }
+        let root = state.join(SAFETY);
+        let copy = crate::safety::copy_all_verified(&folders, &root, crate::stamp::now())?;
+        fsx::sync_folder(state);
+        // Best effort: a copy too many is no reason to stop the update.
+        let _ =
+            crate::safety::prune_keeping(&root, crate::safety::GAMEFILES_SAFETY_KEEP, Some(&copy));
+        Ok(Some(Safety {
+            copy: copy.to_string_lossy().into_owned(),
+            folders: counted,
+        }))
+    }
+
+    /// Refuse an outcome that left a folder with fewer files than before the commit.
+    fn recount(&self) -> Result<()> {
+        for folder in &self.folders {
+            let now = files_in(Path::new(&folder.path))?;
+            if now < folder.files {
+                return Err(Error::Io(format!(
+                    "{} has fewer files than before the update ({now}, was {})",
+                    folder.path, folder.files
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether none of the counted folders is there at all, not even empty.
+    fn all_missing(&self) -> bool {
+        self.folders.iter().all(|folder| {
+            std::fs::symlink_metadata(&folder.path)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        })
+    }
+}
+
+/// `error` with the safety copy to restore from named at its end; the variant stays.
+pub(super) fn name_copy(safety: Option<&Safety>, error: Error) -> Error {
+    let Some(safety) = safety else {
+        return error;
+    };
+    let suffix = format!("; restore {}", safety.copy);
+    // Once: a recovery passes its errors through here at two levels.
+    let name = |text: String| {
+        if text.ends_with(&suffix) {
+            text
+        } else {
+            text + &suffix
+        }
+    };
+    match error {
+        Error::Io(text) => Error::Io(name(text)),
+        Error::DestinationConflict(text) => Error::DestinationConflict(name(text)),
+        Error::StorageFull(text) => Error::StorageFull(name(text)),
+        other => other,
+    }
+}
 
 /// The journal's name while it is on its way to `kept/<n>/`.
 fn aside_name(n: u32) -> String {
@@ -80,6 +199,10 @@ pub(super) struct Record {
     dest: String,
     pub manifest_sha256: String,
     pub files: Vec<Owned>,
+    /// Set when the install is kept read-only (#497): the protected folders inside the game
+    /// folder, which stay writable. A recovery has no `Options`, so they are recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<Vec<String>>,
 }
 
 impl Record {
@@ -97,6 +220,7 @@ impl Record {
                     sig: Sig::of(e),
                 })
                 .collect(),
+            read_only: None,
         }
     }
 
@@ -338,6 +462,7 @@ fn read_placed(state: &Dir, app_id: &str, dest: &str) -> Result<Option<Record>> 
         dest: dest.to_string(),
         manifest_sha256: String::new(),
         files: files.into_values().collect(),
+        read_only: None,
     }))
 }
 
@@ -407,6 +532,7 @@ pub(super) fn earlier_install(
                 dest: dest_id.to_string(),
                 manifest_sha256: String::new(),
                 files: Vec::new(),
+                read_only: None,
             });
             if add_returned(
                 &mut record,
@@ -617,6 +743,9 @@ pub(super) struct Journal {
     /// The record once the commit is done.
     pub to: Record,
     pub steps: Vec<Step>,
+    /// The safety copy taken before the commit, when there was anything to copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safety: Option<Safety>,
 }
 
 /// What is at a name, read without following anything.
@@ -705,11 +834,13 @@ impl Swap<'_> {
         Ok(false)
     }
 
-    /// Write the journal, then commit it.
+    /// Write the journal, then commit it. Every error names the safety copy; `recount` is the
+    /// caller's next step.
     pub(super) fn commit(&self, journal: &Journal) -> Result<()> {
-        write_json(self.state, JOURNAL, journal)?;
-        self.boundary(Boundary::JournalWritten)?;
-        self.forward(journal)
+        write_json(self.state, JOURNAL, journal)
+            .and_then(|_| self.boundary(Boundary::JournalWritten))
+            .and_then(|_| self.forward(journal))
+            .map_err(|e| name_copy(journal.safety.as_ref(), e))
     }
 
     /// Whether every file the journal moves in is still at hand: in its part, in `old/<id>` (for
@@ -799,6 +930,8 @@ impl Swap<'_> {
                 }
             }
             for id in &to_remove {
+                // Windows deletes no read-only file.
+                unlock_path(&old, id);
                 old.remove(id).map_err(|e| io_in("cannot remove", id, e))?;
             }
             old.sync().map_err(|e| io_in("cannot sync", OLD, e))?;
@@ -831,6 +964,7 @@ impl Swap<'_> {
             let here = look(self.dest, old_path)?;
             return match (&here, &kept) {
                 (Look::File(_), Look::Missing) if here.is(want) => {
+                    unlock_path(self.dest, old_path);
                     let (parent, leaf) = parent_of(self.dest, old_path)?;
                     parent
                         .publish(leaf, old, &id)
@@ -838,6 +972,7 @@ impl Swap<'_> {
                     self.boundary(Boundary::MovedOut)
                 }
                 (Look::File(_), Look::File(_)) if here.is(want) && kept.is(want) => {
+                    unlock_path(self.dest, old_path);
                     let (parent, leaf) = parent_of(self.dest, old_path)?;
                     parent
                         .remove(leaf)
@@ -855,6 +990,7 @@ impl Swap<'_> {
         let moved_in = step.new.as_ref().is_some_and(|new| here.is(new));
         match (&here, &kept) {
             (Look::File(_), Look::Missing) if here.is(want) => {
+                unlock_path(self.dest, old_path);
                 let (parent, leaf) = parent_of(self.dest, old_path)?;
                 parent
                     .publish(leaf, old, &id)
@@ -863,6 +999,7 @@ impl Swap<'_> {
             }
             // The hard-link fallback was killed between link and unlink: drop the extra name.
             (Look::File(_), Look::File(_)) if here.is(want) && kept.is(want) => {
+                unlock_path(self.dest, old_path);
                 let (parent, leaf) = parent_of(self.dest, old_path)?;
                 parent
                     .remove(leaf)
@@ -921,6 +1058,7 @@ impl Swap<'_> {
             }
             return match (&here, kept.is(new)) {
                 (Look::Missing, true) => {
+                    unlock_path(self.dest, &step.path);
                     let (parent, leaf) = parent_of(self.dest, &step.path)?;
                     match old.publish(&id, &parent, leaf) {
                         Ok(()) => self.boundary(Boundary::MovedIn),
@@ -959,6 +1097,7 @@ impl Swap<'_> {
                 // shares an inode with the installed file.
                 self.parts.remove(&json_name(&step.path)).map_err(sync)?;
                 self.parts.sync().map_err(sync)?;
+                unlock_path(self.dest, &step.path);
                 let (parent, leaf) = parent_of(self.dest, &step.path)?;
                 match self.parts.publish(&part, &parent, leaf) {
                     Ok(()) => self.boundary(Boundary::MovedIn),
@@ -1016,6 +1155,7 @@ impl Swap<'_> {
                         ..
                     })
                 ) {
+                    unlock_path(self.dest, &dir_rel);
                     match parent.remove_dir(leaf) {
                         Ok(()) => parent
                             .sync()
@@ -1044,6 +1184,7 @@ impl Swap<'_> {
             let new = step.new.as_ref().ok_or_else(|| bad_journal(&step.path))?;
             if look(self.dest, &step.path)?.is(new) {
                 // The manifest's own bytes: the next run fetches them again.
+                unlock_path(self.dest, &step.path);
                 let (parent, leaf) = parent_of(self.dest, &step.path)?;
                 parent
                     .remove(leaf)
@@ -1075,12 +1216,15 @@ impl Swap<'_> {
                             ));
                         }
                     } else if here_old == Look::Missing && kept.is(want) {
+                        unlock_path(self.dest, old_path);
                         let (parent, leaf) = parent_of(self.dest, old_path)?;
                         old.publish(&id, &parent, leaf)
                             .map_err(|e| io_in("cannot move back", old_path, e))?;
                     } else if exact_leaf_present(self.dest, &step.path)?
                         && look(self.dest, &step.path)?.is(want)
                     {
+                        unlock_path(self.dest, &step.path);
+                        unlock_path(self.dest, old_path);
                         if kept == Look::Missing {
                             let (new_parent, new_leaf) = parent_of(self.dest, &step.path)?;
                             new_parent
@@ -1113,6 +1257,7 @@ impl Swap<'_> {
                 let kept = look_in(&old, &id)?;
                 match (&here, &kept) {
                     (Look::Missing, Look::File(_)) if kept.is(want) => {
+                        unlock_path(self.dest, old_path);
                         let (parent, leaf) = parent_of(self.dest, old_path)?;
                         old.publish(&id, &parent, leaf)
                             .map_err(|e| io_in("cannot move back", old_path, e))?;
@@ -1280,11 +1425,35 @@ fn keep_file(from_dir: &Dir, from: &str, to_dir: &Dir, to: &str) -> Result<()> {
     Ok(())
 }
 
-/// Whether `dest` is not the folder `journal` was committing into, but one in its place: a mount
-/// point whose drive is away, or a folder made again after it was deleted, with or without files
-/// of others in it. It has nothing at any path of the journal, and the journal's own folder is
-/// like that only when every one of its files is out in `old/` or still staged.
-fn made_again(state: &Dir, dest: &Dir, journal: &Journal) -> Result<bool> {
+/// Count the protected folders again after a finished commit or recovery of `journal` (#496):
+/// fewer files than its safety copy counted is an error that names the copy. The journal is
+/// gone by then, so a loss is reported once. A folder that stands in for the game folder (a
+/// mount point whose drive is away, or one made again) is not the one the copy was taken from
+/// and is not counted.
+pub(super) fn recount(dest: &Dir, journal: &Journal) -> Result<()> {
+    let Some(safety) = &journal.safety else {
+        return Ok(());
+    };
+    holds_none(dest, journal)
+        .and_then(|stand_in| if stand_in { Ok(()) } else { safety.recount() })
+        .map_err(|e| name_copy(Some(safety), e))
+}
+
+/// Whether a recovery of `journal` is about to work in a folder that stands in for the game
+/// folder. Asked before the recovery moves anything: it may install into that folder, which
+/// then holds the journal's files like the real one. Before, the real one can hold nothing at
+/// any path of the journal too (every file out in `old/`, none in yet), but its protected
+/// folders are there; with none of them there, no save was lost in this folder.
+fn stands_in(dest: &Dir, journal: &Journal) -> Result<bool> {
+    let Some(safety) = &journal.safety else {
+        return Ok(false);
+    };
+    Ok(safety.all_missing() && holds_none(dest, journal)?)
+}
+
+/// Whether `dest` has nothing at any path of `journal`: none of the files it installs, and
+/// none of those it moves out.
+fn holds_none(dest: &Dir, journal: &Journal) -> Result<bool> {
     let steps = journal.steps.iter().flat_map(|s| [s.old_path(), &s.path]);
     for path in journal
         .to
@@ -1296,6 +1465,17 @@ fn made_again(state: &Dir, dest: &Dir, journal: &Journal) -> Result<bool> {
         if !matches!(probe(dest, path)?, Found::Missing) {
             return Ok(false);
         }
+    }
+    Ok(true)
+}
+
+/// Whether `dest` is not the folder `journal` was committing into, but one in its place: a mount
+/// point whose drive is away, or a folder made again after it was deleted, with or without files
+/// of others in it. It has nothing at any path of the journal, and the journal's own folder is
+/// like that only when every one of its files is out in `old/` or still staged.
+fn made_again(state: &Dir, dest: &Dir, journal: &Journal) -> Result<bool> {
+    if !holds_none(dest, journal)? {
+        return Ok(false);
     }
     let moved: HashSet<&str> = journal
         .steps
@@ -1423,14 +1603,20 @@ pub(super) fn recover(state: &Dir, app_id: Option<&str>, crash_at: &Hook) -> Res
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Recovery::DestMissing),
         Err(e) => return Err(io("cannot open", Path::new(&journal.to.dest), e)),
     };
+    finish_or_undo(state, &dest, &journal, crash_at)
+        .map_err(|e| name_copy(journal.safety.as_ref(), e))
+}
+
+/// `recover`, once the journal and its game folder are open.
+fn finish_or_undo(state: &Dir, dest: &Dir, journal: &Journal, crash_at: &Hook) -> Result<Recovery> {
     // After step 4, `installed.json` already records `journal.to`: only finish step 5
     // (deleting leftovers in `old/`, `update.json` and `old/`), never roll back.
     let recorded = read_record(state, &journal.app_id, &journal.to.dest)
         .is_some_and(|r| r.manifest_sha256 == journal.to.manifest_sha256);
     let case_insensitive = is_case_insensitive(state);
     if !recorded
-        && (made_again(state, &dest, &journal)?
-            || another_came_back(state, &dest, &journal, case_insensitive)?)
+        && (made_again(state, dest, journal)?
+            || another_came_back(state, dest, journal, case_insensitive)?)
     {
         return Ok(Recovery::DestMissing);
     }
@@ -1438,18 +1624,31 @@ pub(super) fn recover(state: &Dir, app_id: Option<&str>, crash_at: &Hook) -> Res
         .sub("parts", true)
         .map_err(|e| io_in("cannot open", "parts", e))?;
     let swap = Swap {
-        dest: &dest,
+        dest,
         state,
         parts: &parts,
         crash_at,
         case_insensitive,
     };
+    let stand_in = stands_in(dest, journal)?;
+    let can_finish = !recorded && swap.can_finish(journal)?;
     if recorded {
-        swap.finish_recorded(&journal)?;
-    } else if swap.can_finish(&journal)? {
-        swap.forward(&journal)?;
+        swap.finish_recorded(journal)
+    } else if can_finish {
+        swap.forward(journal)
     } else {
-        swap.back(&journal)?;
+        swap.back(journal)
+    }?;
+    let counted = if stand_in {
+        Ok(())
+    } else {
+        recount(dest, journal)
+    };
+    // Whichever set is there now is locked again if its record says so, whatever the count
+    // says. Best effort: the next run locks what this could not.
+    if let Some(record) = read_record(state, &journal.app_id, &journal.to.dest) {
+        let _ = lock_install(dest, &record);
     }
+    counted?;
     Ok(Recovery::Done)
 }
