@@ -62,8 +62,8 @@ fn camel(snake: &str) -> String {
 }
 
 /// Phone save-sync session controller C exports (#514): wrapped on Android by
-/// `SaveRelaySession.kt` and `save_relay_jni.c` (#519); the iOS Swift session lifecycle wrapper
-/// is tracked under #494 (after 1.0).
+/// `SaveRelaySession.kt` and `save_relay_jni.c` (#519). There is no Swift wrapper for them:
+/// `SaveRelayLifecycle.swift` (#494) routes the iOS lifecycle through the save-sync calls.
 const SWIFT_SESSION_EXEMPTIONS: &[&str] = &[
     "save_relay_session_after_game",
     "save_relay_session_background",

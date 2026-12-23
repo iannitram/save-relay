@@ -2,6 +2,8 @@ import SwiftUI
 import Foundation
 import Security
 import CryptoKit
+import Network
+import SafariServices
 
 // Test-only host. Credentials are kept in the app's Keychain, never in its documents.
 final class CheckCredentials: SaveRelayCredentials {
@@ -101,6 +103,134 @@ final class CheckTransfer: NSObject, URLSessionDataDelegate {
     }
 }
 
+// The loopback redirect registered for Dropbox (src/clients.rs, DROPBOX_REDIRECT); a Google
+// desktop client accepts any 127.0.0.1 port.
+let redirectPort: NWEndpoint.Port = 53710
+let redirectURI = "http://127.0.0.1:53710/"
+
+// Waits on the loopback address for the browser to come back with this sign-in's state. Use it
+// from the main queue, where it calls back. Nothing of a request is shown or logged.
+final class RedirectListener {
+    private let state: String
+    private let onReady: () -> Void
+    private let onRedirect: (String) -> Void
+    private let onStop: (String) -> Void
+    private var listener: NWListener?
+    private var finished = false
+
+    init(state: String, onReady: @escaping () -> Void, onRedirect: @escaping (String) -> Void,
+         onStop: @escaping (String) -> Void) {
+        self.state = state
+        self.onReady = onReady
+        self.onRedirect = onRedirect
+        self.onStop = onStop
+    }
+
+    func start() {
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: redirectPort)
+        parameters.allowLocalEndpointReuse = true
+        do {
+            let listener = try NWListener(using: parameters)
+            listener.stateUpdateHandler = { [weak self] update in
+                guard let self = self, !self.finished else { return }
+                switch update {
+                case .ready: self.onReady()
+                case .waiting(let error), .failed(let error): self.stop("Loopback listener: \(error)")
+                default: break
+                }
+            }
+            listener.newConnectionHandler = { [weak self] connection in
+                connection.start(queue: .main)
+                self?.read(connection, Data())
+            }
+            self.listener = listener
+            listener.start(queue: .main)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 15 * 60) { [weak self] in
+                self?.stop("Sign-in timed out after 15 minutes")
+            }
+        } catch {
+            stop("Loopback listener: \(error.localizedDescription)")
+        }
+    }
+
+    func stop(_ reason: String) {
+        guard !finished else { return }
+        finished = true
+        listener?.cancel()
+        onStop(reason)
+    }
+
+    private func read(_ connection: NWConnection, _ received: Data) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self] data, _, complete, error in
+            var request = received
+            if let data = data { request.append(data) }
+            if request.range(of: Data("\r\n\r\n".utf8)) != nil {
+                self?.answer(connection, request)
+            } else if error != nil || complete || request.count > 16384 {
+                connection.cancel()
+            } else {
+                self?.read(connection, request)
+            }
+        }
+    }
+
+    private func answer(_ connection: NWConnection, _ request: Data) {
+        guard !finished, let target = Self.target(of: request, state: state) else {
+            reply(connection, "404 Not Found", "This is not the current sign-in.")
+            return
+        }
+        finished = true
+        reply(connection, "200 OK", "Return to the app: tap Done.")
+        listener?.cancel()
+        onRedirect("http://127.0.0.1:\(redirectPort.rawValue)" + target)
+    }
+
+    // The request target of a GET that carries this sign-in's state; nil for anything else.
+    private static func target(of request: Data, state: String) -> String? {
+        let text = String(decoding: request, as: UTF8.self)
+        guard let line = text.components(separatedBy: "\r\n").first else { return nil }
+        let parts = line.split(separator: " ")
+        guard parts.count == 3, parts[0] == "GET" else { return nil }
+        let target = String(parts[1])
+        guard target.hasPrefix("/?"),
+              let items = URLComponents(string: "http://127.0.0.1" + target)?.queryItems,
+              items.first(where: { $0.name == "state" })?.value == state else { return nil }
+        return target
+    }
+
+    private func reply(_ connection: NWConnection, _ status: String, _ words: String) {
+        let body = "<!doctype html><meta name=viewport content=\"width=device-width\"><p>\(words)</p>"
+        let response = "HTTP/1.1 \(status)\r\nContent-Type: text/html; charset=utf-8\r\n"
+            + "Content-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n" + body
+        connection.send(content: Data(response.utf8),
+                        completion: .contentProcessed { _ in connection.cancel() })
+    }
+}
+
+// The sign-in page, shown inside the app so that the app stays in front and keeps listening.
+struct SignInPage: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+struct SafariPage: UIViewControllerRepresentable {
+    let url: URL
+    let onDone: () -> Void
+    final class Coordinator: NSObject, SFSafariViewControllerDelegate {
+        let onDone: () -> Void
+        init(onDone: @escaping () -> Void) { self.onDone = onDone }
+        func safariViewControllerDidFinish(_ controller: SFSafariViewController) { onDone() }
+    }
+    func makeCoordinator() -> Coordinator { Coordinator(onDone: onDone) }
+    func makeUIViewController(context: Context) -> SFSafariViewController {
+        let controller = SFSafariViewController(url: url)
+        controller.delegate = context.coordinator
+        return controller
+    }
+    func updateUIViewController(_ controller: SFSafariViewController, context: Context) {}
+}
+
 final class CheckModel: ObservableObject {
     @Published var server = ""
     @Published var user = ""
@@ -108,17 +238,111 @@ final class CheckModel: ObservableObject {
     @Published var content = "iPhone test save"
     @Published var output = "Ready"
     @Published var busy = false
+    @Published var awaitingRedirect = false
+    @Published var signInPage: SignInPage?
+    private var listener: RedirectListener?
     private let queue = DispatchQueue(label: "relay-check")
     private var relay: SaveRelay?
-    private let manifest = #"{"format":1,"id":"relay-check","name":"Relay Check","saves":{},"saves_from":"launcher","include":["**/*"]}"#
     private let root: URL
-    private let saves: URL
 
     init() {
         let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("relay-check", isDirectory: true)
         root = directory
-        saves = directory.appendingPathComponent("saves", isDirectory: true)
+    }
+    /// The test game of the service that is set up now. Dropbox and Google Drive each get their
+    /// own game id and saves folder: what was last synced is recorded per game, not per service,
+    /// so one game taken to a second service would answer `conflict` on its first pull there.
+    /// Nextcloud (#289) keeps `relay-check` and `saves`. Call on `queue`.
+    private func testGame(_ relay: SaveRelay) throws -> (id: String, manifest: String, saves: URL) {
+        let status = Self.json(relay.accountStatus())["data"] as? [String: Any]
+        let service = status?["service"] as? String
+        let suffix = service == "dropbox" || service == "gdrive" ? "-" + (service ?? "") : ""
+        let id = "relay-check" + suffix
+        let saves = root.appendingPathComponent("saves" + suffix, isDirectory: true)
+        try FileManager.default.createDirectory(at: saves, withIntermediateDirectories: true)
+        let manifest = #"{"format":1,"id":""# + id
+            + #"","name":"Relay Check","saves":{},"saves_from":"launcher","include":["**/*"]}"#
+        return (id, manifest, saves)
+    }
+    // Call on `queue`.
+    private func openRelay() throws -> SaveRelay {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        if relay == nil {
+            relay = SaveRelay(home: root.path, data: root.path, config: root.path,
+                              credentials: CheckCredentials(), network: CheckNetwork())
+        }
+        guard let relay = relay else { throw CheckError.initialization }
+        return relay
+    }
+    private static func json(_ envelope: String) -> [String: Any] {
+        let object = try? JSONSerialization.jsonObject(with: Data(envelope.utf8))
+        return object as? [String: Any] ?? [:]
+    }
+    func signIn(_ service: String) {
+        guard !busy else { return }
+        busy = true; output = "Starting sign-in"
+        queue.async {
+            do {
+                let envelope = try self.openRelay().signInStart(
+                    service: service, redirectUri: redirectURI,
+                    device: "iphone-check", root: "save-relay-ios-check")
+                let answer = Self.json(envelope)
+                // A successful envelope holds the sign-in URL and its state: never show it.
+                guard answer["ok"] as? Bool == true else { return self.show(envelope) }
+                guard let data = answer["data"] as? [String: Any],
+                      let address = data["url"] as? String, let url = URL(string: address),
+                      let state = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                          .queryItems?.first(where: { $0.name == "state" })?.value
+                else { return self.show("Test app error: no usable sign-in URL") }
+                DispatchQueue.main.async { self.listen(url: url, state: state) }
+            } catch { self.show("Test app error: \(error.localizedDescription)") }
+        }
+    }
+    func cancelSignIn() {
+        listener?.stop("Sign-in cancelled")
+    }
+    private func show(_ message: String) {
+        DispatchQueue.main.async { self.output = message; self.busy = false }
+    }
+    private func listen(url: URL, state: String) {
+        let listener = RedirectListener(
+            state: state,
+            onReady: {
+                self.output = "Waiting for the sign-in"
+                self.signInPage = SignInPage(url: url)
+            },
+            onRedirect: { redirect in
+                self.awaitingRedirect = false
+                self.output = "Redirect received, finishing"
+                self.finishSignIn(redirect)
+            },
+            onStop: { reason in
+                self.awaitingRedirect = false
+                self.signInPage = nil
+                self.output = reason
+                self.busy = false
+            })
+        self.listener = listener
+        awaitingRedirect = true
+        listener.start()
+    }
+    private func finishSignIn(_ redirect: String) {
+        queue.async {
+            do {
+                let relay = try self.openRelay()
+                var envelope = relay.signInFinish(redirectUrl: redirect)
+                // The library keeps the pending sign-in for these two, so the same redirect works.
+                for _ in 0..<2 {
+                    let error = Self.json(envelope)["error"] as? [String: Any]
+                    let code = error?["code"] as? String
+                    guard code == "server_unreachable" || code == "server_error" else { break }
+                    Thread.sleep(forTimeInterval: 3)
+                    envelope = relay.signInFinish(redirectUrl: redirect)
+                }
+                self.show("Redirect arrived at the loopback listener.\n" + envelope + "\n" + relay.accountStatus())
+            } catch { self.show("Test app error: \(error.localizedDescription)") }
+        }
     }
     func perform(_ operation: String) {
         guard !busy else { return }
@@ -127,29 +351,26 @@ final class CheckModel: ObservableObject {
         queue.async {
             let message: String
             do {
-                try FileManager.default.createDirectory(at: self.saves, withIntermediateDirectories: true)
-                if self.relay == nil {
-                    self.relay = SaveRelay(home: self.root.path, data: self.root.path,
-                                           config: self.root.path, credentials: CheckCredentials(),
-                                           network: CheckNetwork())
-                }
-                guard let relay = self.relay else { throw CheckError.initialization }
-                let file = self.saves.appendingPathComponent("check.txt")
+                let relay = try self.openRelay()
                 switch operation {
                 case "Setup":
                     message = relay.setup(server: url, user: account, password: secret,
                                           device: "iphone-check", root: "save-relay-ios-check")
                 case "Push":
+                    let game = try self.testGame(relay)
+                    let file = game.saves.appendingPathComponent("check.txt")
                     try Data(text.utf8).write(to: file, options: .atomic)
-                    let envelope = relay.push(manifestJson: self.manifest, savesDir: self.saves.path)
+                    let envelope = relay.push(manifestJson: game.manifest, savesDir: game.saves.path)
                     let hash = SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
-                    message = envelope + "\ncheck.txt SHA-256: " + hash
+                    message = "Game id: " + game.id + "\n" + envelope + "\ncheck.txt SHA-256: " + hash
                 default:
-                    let envelope = relay.pull(manifestJson: self.manifest, savesDir: self.saves.path)
+                    let game = try self.testGame(relay)
+                    let file = game.saves.appendingPathComponent("check.txt")
+                    let envelope = relay.pull(manifestJson: game.manifest, savesDir: game.saves.path)
                     if let data = try? Data(contentsOf: file) {
                         let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-                        message = envelope + "\ncheck.txt SHA-256: " + hash
-                    } else { message = envelope }
+                        message = "Game id: " + game.id + "\n" + envelope + "\ncheck.txt SHA-256: " + hash
+                    } else { message = "Game id: " + game.id + "\n" + envelope }
                 }
             } catch { message = "Test app error: \(error.localizedDescription)" }
             DispatchQueue.main.async { self.output = message; self.busy = false }
@@ -169,14 +390,21 @@ struct RelayCheckApp: App {
                     TextField("User", text: $model.user).textInputAutocapitalization(.never).autocorrectionDisabled()
                     SecureField("App password", text: $model.password)
                     Button("Setup") { model.perform("Setup") }
+                }.disabled(model.busy)
+                Section("Dropbox / Google Drive") {
+                    Button("Sign in to Dropbox") { model.signIn("dropbox") }.disabled(model.busy)
+                    Button("Sign in to Google Drive") { model.signIn("gdrive") }.disabled(model.busy)
+                    Button("Cancel") { model.cancelSignIn() }.disabled(!model.awaitingRedirect)
                 }
                 Section("relay-check") {
                     TextField("Contents for next push", text: $model.content)
                     Button("Pull") { model.perform("Pull") }
                     Button("Write and push") { model.perform("Push") }
-                }
+                }.disabled(model.busy)
                 Section("Result") { Text(model.output).textSelection(.enabled) }
-            }.disabled(model.busy)
+            }.fullScreenCover(item: $model.signInPage) { page in
+                SafariPage(url: page.url) { model.signInPage = nil }.ignoresSafeArea()
+            }
         }
     }
 }
