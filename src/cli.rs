@@ -45,6 +45,8 @@
 //! save-relay hub paired --app <id> [--wait-ms <n>] [--json]
 //! save-relay hub peers --app <id> [--json]
 //! save-relay hub forget --app <id> <name> [--json]
+//! save-relay hub report --app <id> [--address <ip:port>] [--build-id <id>] [--json]
+//! save-relay hub fleet --app <id> [--json]
 //! save-relay hub pull --app <id> [--address <ip:port>] [--wait-ms <n>] --dest <dir> --state <dir> [--json]
 //! save-relay help | --help | -h
 //! save-relay version | --version | -V
