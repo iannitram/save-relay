@@ -2300,6 +2300,7 @@ fn setup(
 
     cx.remote.list("")?;
     remote::ensure_dir(cx.remote, layout.root())?;
+    cx.remote.check_folder(layout.root())?;
     forget_other_sign_in(cx.store, cx.creds, server, user)?;
     clear_game_files_sign_in(cx.store, cx.creds)?;
     cx.creds.set(&account, &password)?;

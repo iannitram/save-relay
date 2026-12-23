@@ -617,6 +617,19 @@ impl crate::remote::Remote for WebDav {
         self.send("MKCOL", dir, &[], vec![], &[201, 405])?;
         Ok(())
     }
+    /// `MKCOL` answers 405 for a file and a folder alike, so a depth-0 `PROPFIND` tells them
+    /// apart.
+    fn check_folder(&self, dir: &str) -> Result<()> {
+        let response = self.send("PROPFIND", dir, &[("Depth", "0".into())], vec![], &[207])?;
+        // No folder href to leave out: the one entry is `dir` itself.
+        let entries = parse_propfind(&response.text(), "")?;
+        if entries.iter().any(|entry| !entry.is_dir) {
+            return Err(Error::Server(format!(
+                "a file named '{dir}' is in the way of the folder for your saves: rename or move that file, then run setup again"
+            )));
+        }
+        Ok(())
+    }
     fn copy(&self, from: &str, to: &str) -> Result<()> {
         self.transfer("COPY", from, to)
     }

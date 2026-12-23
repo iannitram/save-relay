@@ -1473,6 +1473,11 @@ impl Remote for SharedRemote {
         self.0.mkcol(dir)
     }
 
+    /// Forward the check that a folder is not a file to the shared `Remote`.
+    fn check_folder(&self, dir: &str) -> Result<()> {
+        self.0.check_folder(dir)
+    }
+
     /// Forward server-side object copy to the shared `Remote`.
     fn copy(&self, from: &str, to: &str) -> Result<()> {
         self.0.copy(from, to)
