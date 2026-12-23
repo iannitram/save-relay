@@ -38,6 +38,11 @@
 //! save-relay game-files publish  <app-id> <os> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>] [--json]
 //! save-relay 3ds pack <file.cia> --title-id <16 hex> --version <n> --out <dir> [--piece-mib <n>] [--install-bytes <n>] [--json]
 //!                    (cut a CIA into pieces for the console and write install.json; no sign-in, no setup)
+//! save-relay 3ds list [--user-dir <dir>] [--json]
+//! save-relay 3ds pull <title-id> [--user-dir <dir>] [--extdata-id <8 hex>]... [--anyway] [--json]
+//! save-relay 3ds push <title-id> [--user-dir <dir>] [--extdata-id <8 hex>]... [--json]
+//! save-relay 3ds wrap <title-id>... [--user-dir <dir>] [--extdata-id <8 hex>]... -- <command>...
+//!                    (desktop Azahar: pull, run it, push after it quits)
 //! save-relay hub publish --app <id> --os <os> --from <dir> [--build-id <id>] [--json]
 //! save-relay hub serve --app <id> --name <name> --address <ip:port> [--pair]
 //! save-relay hub find --app <id> [--wait-ms <n>] [--os <os>] [--json]
@@ -96,7 +101,7 @@ pub use game_files::{install_interrupt, request_interrupt, GameFilesCommand, EXI
 #[cfg(feature = "hub")]
 pub use hub::{answer_waiting, ask_yes_no, HubCommand};
 pub use parse::{command_name, parse, usage, Args, Command, GameArg, SignInStep};
-pub use threeds::ThreeDsCommand;
+pub use threeds::{ClientOptions, ThreeDsCommand, ThreeDsHost};
 
 use parse::{is_game_id, missing, require, split, split_with, Flags};
 
@@ -120,6 +125,7 @@ pub fn needs_server(command: &Command) -> bool {
             | Command::Restore { .. }
             | Command::Where
             | Command::Picture { .. }
+            | Command::ThreeDs(ThreeDsCommand::Pull { .. } | ThreeDsCommand::Push { .. })
     )
 }
 
@@ -196,6 +202,7 @@ struct Context<'a> {
     platform: Platform,
     now: u64,
     net: &'a Net<'a>,
+    threeds: &'a ThreeDsHost<'a>,
 }
 
 /// Route Unix `SIGTERM` to `request_interrupt` for `hub serve` so subprocess tests and service
@@ -363,7 +370,7 @@ fn run_with_paths(
             Ok((remote, Some(line)))
         }),
         Ok(Args {
-            command: Command::Wrap { .. },
+            command: Command::Wrap { .. } | Command::ThreeDs(ThreeDsCommand::Wrap { .. }),
             ..
         }) => Ok((wrap_remote(&store, &*creds), None)),
         Ok(Args { command, .. }) => {
@@ -400,6 +407,7 @@ fn run_with_paths(
                 now,
                 &net,
                 None,
+                &ThreeDsHost::system(),
             )
         }
         None => run_with_net_inner(
@@ -415,6 +423,7 @@ fn run_with_paths(
             now,
             &net,
             None,
+            &ThreeDsHost::system(),
         ),
     }
 }
@@ -474,6 +483,39 @@ pub fn run_with_net(
         now,
         net,
         None,
+        &ThreeDsHost::system(),
+    )
+}
+
+/// `run_with_net` with what the `3ds` commands read about this machine passed in, so
+/// `tests/cli_threeds_sync.rs` sets the platform, its folders and the running processes.
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_3ds(
+    args: &[String],
+    stdin: &mut dyn Read,
+    stdout: &mut dyn Write,
+    remote: &dyn Remote,
+    creds: &dyn CredentialStore,
+    store: &LocalStore,
+    vars: &PathVars,
+    now: u64,
+    net: &Net<'_>,
+    host: &ThreeDsHost<'_>,
+) -> i32 {
+    run_with_net_inner(
+        args,
+        stdin,
+        stdout,
+        remote,
+        creds,
+        #[cfg(feature = "hub")]
+        None,
+        store,
+        vars,
+        now,
+        net,
+        None,
+        host,
     )
 }
 
@@ -506,6 +548,7 @@ pub fn run_with_net_and_stderr(
         now,
         net,
         Some(stderr),
+        &ThreeDsHost::system(),
     )
 }
 
@@ -524,6 +567,7 @@ fn run_with_net_inner(
     now: u64,
     net: &Net<'_>,
     stderr: Option<&mut dyn Write>,
+    threeds_host: &ThreeDsHost<'_>,
 ) -> i32 {
     let parsed = match parse(args) {
         Ok(parsed) => parsed,
@@ -566,7 +610,16 @@ fn run_with_net_inner(
         platform: Platform::current(),
         now,
         net,
+        threeds: threeds_host,
     };
+    if let Command::ThreeDs(ThreeDsCommand::Wrap {
+        titles,
+        options,
+        command: child,
+    }) = &command
+    {
+        return threeds::wrap(titles, options, child, &context);
+    }
     // `wrap` starts the game itself: its stdout is the game's, and its exit code is the game's.
     if let Command::Wrap {
         game,
@@ -711,11 +764,15 @@ fn front_door_failure(stdout: &mut dyn Write, json: bool, args: &[String], error
     }
 }
 
-/// True when the first argument other than `--json` is `wrap` (the rule `parse` uses).
+/// True when the arguments other than `--json` start with `wrap` or `3ds wrap` (the rule
+/// `parse` uses).
 fn is_wrap(args: &[String]) -> bool {
-    args.iter()
-        .find(|arg| arg.as_str() != "--json")
-        .is_some_and(|arg| arg == "wrap")
+    let mut words = args.iter().filter(|arg| arg.as_str() != "--json");
+    match words.next().map(String::as_str) {
+        Some("wrap") => true,
+        Some("3ds") => words.next().is_some_and(|arg| arg == "wrap"),
+        _ => false,
+    }
 }
 
 /// The command after the first `--`, when there is one: what `wrap` starts after a front-door
@@ -1280,11 +1337,15 @@ fn with_remote<T>(
 }
 
 fn session<'a>(config: &Config, remote: &'a dyn Remote, cx: &Context) -> Result<Session<'a>> {
+    session_at(config, remote, cx.now)
+}
+
+fn session_at<'a>(config: &Config, remote: &'a dyn Remote, now: u64) -> Result<Session<'a>> {
     Ok(Session {
         remote,
         layout: Layout::new(&config.root)?,
         device: config.device.clone(),
-        now: cx.now,
+        now,
     })
 }
 
@@ -1305,34 +1366,34 @@ fn load_game(arg: &GameArg, cx: &Context) -> Result<Game> {
     Ok(game)
 }
 
-/// `pull` and `push`. `anyway` is `pull --anyway` (M11): play past another machine's open-elsewhere
-/// mark; a push decides without the mark and ignores it.
-fn sync_command(
+/// The engine's `pull`, `push` or `checkpoint` of one game at `now`, through the mirror when a
+/// second cloud is set up.
+fn engine_sync(
     command: &str,
-    arg: &GameArg,
+    config: &Config,
+    game: &Game,
     resolve: Option<Resolve>,
     anyway: bool,
+    now: u64,
     cx: &Context,
-) -> Result<Outcome> {
-    let config = load_config(cx)?;
-    let game = load_game(arg, cx)?;
+) -> Result<(SyncReport, Option<mirror::MirrorSummary>)> {
     let mirror_config = cx.store.load_mirror()?;
-    let (report, mirror_summary) = match &mirror_config {
+    let done = match &mirror_config {
         // X8, #776: with a second cloud, run through the mirror (X7), or degrade gracefully to
         // the primary when the second cloud has no usable stored credential.
         Some(mirror_config) => {
             let layout = Layout::new(&config.root)?;
             let scratch = mirror::scratch_dir(cx);
             std::fs::create_dir_all(&scratch)?;
-            mirror::with_optional_mirror(cx, &config, Some(mirror_config), |primary, secondary| {
+            mirror::with_optional_mirror(cx, config, Some(mirror_config), |primary, secondary| {
                 match secondary {
                     Some(secondary) => {
                         let pair = run::Pair { primary, secondary };
                         let ctx = run::Ctx {
                             layout: &layout,
                             device: &config.device,
-                            now: cx.now,
-                            game: &game,
+                            now,
+                            game,
                             store: cx.store,
                             scratch: &scratch,
                         };
@@ -1345,11 +1406,11 @@ fn sync_command(
                         Ok((mirrored.report, Some(summary)))
                     }
                     None => {
-                        let s = session(&config, primary, cx)?;
+                        let s = session_at(config, primary, now)?;
                         let report = match command {
-                            "pull" => sync::pull(&s, &game, cx.store, resolve, anyway)?,
-                            "checkpoint" => sync::checkpoint(&s, &game, cx.store, resolve)?,
-                            _ => sync::push(&s, &game, cx.store, resolve)?,
+                            "pull" => sync::pull(&s, game, cx.store, resolve, anyway)?,
+                            "checkpoint" => sync::checkpoint(&s, game, cx.store, resolve)?,
+                            _ => sync::push(&s, game, cx.store, resolve)?,
                         };
                         let _ = cx.store.mark_mirror_pending(&game.manifest.id);
                         Ok((report, Some(mirror::MirrorSummary::primary_pending())))
@@ -1358,17 +1419,34 @@ fn sync_command(
             })?
         }
         None => {
-            let report = with_remote(&config, cx, |remote| {
-                let s = session(&config, remote, cx)?;
+            let report = with_remote(config, cx, |remote| {
+                let s = session_at(config, remote, now)?;
                 match command {
-                    "pull" => sync::pull(&s, &game, cx.store, resolve, anyway),
-                    "checkpoint" => sync::checkpoint(&s, &game, cx.store, resolve),
-                    _ => sync::push(&s, &game, cx.store, resolve),
+                    "pull" => sync::pull(&s, game, cx.store, resolve, anyway),
+                    "checkpoint" => sync::checkpoint(&s, game, cx.store, resolve),
+                    _ => sync::push(&s, game, cx.store, resolve),
                 }
             })?;
             (report, None)
         }
     };
+    Ok(done)
+}
+
+/// `pull` and `push`. `anyway` is `pull --anyway` (M11): play past another machine's open-elsewhere
+/// mark; a push decides without the mark and ignores it.
+fn sync_command(
+    command: &str,
+    arg: &GameArg,
+    resolve: Option<Resolve>,
+    anyway: bool,
+    cx: &Context,
+) -> Result<Outcome> {
+    let config = load_config(cx)?;
+    let game = load_game(arg, cx)?;
+    let mirror_config = cx.store.load_mirror()?;
+    let (report, mirror_summary) =
+        engine_sync(command, &config, &game, resolve, anyway, cx.now, cx)?;
     // A checkpoint is `push --checkpoint`: its text and envelope are the push's.
     let command = if command == "checkpoint" {
         "push"
@@ -1440,7 +1518,12 @@ fn forget_command(game: &str, cx: &Context) -> Result<Outcome> {
     let data_dir = cx.store.dirs().data.clone();
     let removed = {
         let guard = crate::lock::acquire_with_wait(&data_dir, game, std::time::Duration::ZERO)?;
-        let removed = cx.store.forget_game(game)?;
+        let mut removed = cx.store.forget_game(game)?;
+        // A pull noted in an SD card's journal (desktop 3DS) holds a last-synced record too.
+        if threeds::forget(game, cx)? && !removed.iter().any(|kind| kind == "card-last") {
+            let at = removed.iter().position(|kind| kind == "safety");
+            removed.insert(at.unwrap_or(removed.len()), "card-last".to_string());
+        }
         drop(guard);
         removed
     };

@@ -59,6 +59,7 @@ Three of the engine cases (the round trip, the two changed copies and the interr
 | Interruption | `an_interrupted_pull_leaves_no_partial_save_and_the_next_one_completes` | on every backend: the connection is cut after every possible number of file reads (`Remote::get`, not inside one response): each cut leaves the staged save as it was; the next pull completes |
 | Corrupted data | `corrupted_data_on_the_service_is_refused_and_nothing_is_replaced` | a file changed on the service fails its hash; nothing local is replaced |
 | Desktop Azahar (#397) | `tests/threeds_emulator.rs` and the unit tests of `src/threeds/desktop.rs` | the folder table of each platform from an injected environment; the custom SD card folder; the running check; staging with file times; refusals while Azahar runs (before staging and again before the swap) and on symbolic links; a swap cut short after each step is undone; a card played on after the cut is kept, with the old folders set aside; the undo waits for an SD card that is away |
+| Desktop Azahar commands (#397) | `tests/cli_threeds_sync.rs` | `3ds list`, `pull`, `push` on each platform's folder, round trips on the Dropbox, Drive and Nextcloud fakes; first sync with the older copy restorable; newest wins and the tie; a running Azahar and a game never started refused; a refused pull not recorded; waiting extdata moved in once the game made its folder; a sync that starts on a cut-short apply, with and without play in between; two SD cards on one machine; a second cloud; `3ds wrap` around a stand-in emulator, which starts even when no sync can happen, and whose push waits for an AppImage's helper process. Its ignored test runs the binary against CI's Nextcloud |
 | No game data | `tests/no_game_data.rs` | the tracked tree and the generator's output pass the check; planted names, formats, sizes and title ids fail |
 
 ### The console app's host tests
@@ -130,6 +131,10 @@ With the gate release candidate (#387), `save-relay-3ds.3dsx` on the New 3DS XL,
 6. **Cancel and resume an interrupted install.** Start an install of a multi-piece published game in **Library**, press `B` during `Downloading` to cancel at a piece boundary, confirm the **Library** screen shows `Resume (<bytes> on card)`, and press `A` to finish downloading only the remaining pieces and complete the install.
 
 Record in `docs/device-gate.md` of the fork and on #399: app and fork versions, console system version, the services, each step's outcome, and any error text.
+
+### C. Desktop Azahar (#397, after 1.0)
+
+On Windows, on a Mac and on Linux (SteamOS), one title each: start the game once, `save-relay 3ds list` shows it; `3ds pull` brings a save from another device and the game loads it; play, `3ds push`, pull it elsewhere. Once with `3ds wrap` as the Steam launch option, and once with Azahar open (refused). Record pass or fail on the 3DS gate (#399): no title, file or path from the dump.
 
 ## The no-game-data check
 
