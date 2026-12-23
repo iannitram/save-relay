@@ -305,6 +305,15 @@ pub fn parse(args: &[String]) -> Result<Args> {
         return parse_launch_option(args);
     }
 
+    let second_non_json = args
+        .iter()
+        .filter(|arg| arg.as_str() != "--json")
+        .nth(1)
+        .map(String::as_str);
+    if first_non_json == Some("3ds") && second_non_json == Some("wrap") {
+        return threeds::parse_wrap(args);
+    }
+
     if first_non_json == Some("wrap") {
         let dash_pos = args.iter().position(|arg| arg.as_str() == "--");
         let before_dash = match dash_pos {
@@ -1170,6 +1179,11 @@ Commands:
   game-files publish  <app-id> <os> --folder <dir> [--build-id <label>] [--abi <label>] [--legacy-root <root>] [--mirror]
   3ds pack <file.cia> --title-id <16 hex> --version <n> --out <dir> [--piece-mib <n>] [--install-bytes <n>]
           (cut a CIA into pieces for the console and write install.json; no sign-in, no setup)
+  3ds list [--user-dir <dir>]
+  3ds (pull|push) <title-id> [--user-dir <dir>] [--extdata-id <8 hex>]... [--anyway (pull)]
+          (sync one title's save with desktop Azahar; close Azahar first)
+  3ds wrap <title-id>... [--user-dir <dir>] [--extdata-id <8 hex>]... -- <command>...
+          (pull, run Azahar, push after it quits)
 {HUB}  setup   [nextcloud] (--server|--url) <url> --user <name> [--password-stdin] [--device <name>] [--root <folder>]
           (reads the app password from the first line of standard input)
   setup   (gdrive|dropbox | --service gdrive|dropbox) [--mirror] [--no-browser | --finish] [--device <name>] [--root <folder>]

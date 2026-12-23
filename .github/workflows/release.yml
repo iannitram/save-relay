@@ -405,11 +405,11 @@ jobs:
 
   ios:
     # The iOS library (#288, F92, M18): the C interface as a static library for aarch64-apple-ios,
-    # with the header, the Swift wrapper and the module map in the repo's own layout (the module
-    # map's `../../include/save_relay.h` resolves), so an iOS port pins a tag instead of building
-    # from source. Needs no panel: the `ffi` build leaves out the embedded front end. The job checks
-    # its own zip before it uploads it. Like `build`, it reads secrets, so a tag waits for the
-    # gates and runs in the protected environment.
+    # with the header, the Swift wrapper, the lifecycle helper (#494) and the module map in the
+    # repo's own layout (the module map's `../../include/save_relay.h` resolves), so an iOS port
+    # pins a tag instead of building from source. Needs no panel: the `ffi` build leaves out the
+    # embedded front end. The job checks its own zip before it uploads it. Like `build`, it reads
+    # secrets, so a tag waits for the gates and runs in the protected environment.
     needs: [prepare, gates]
     environment: ${{ startsWith(github.ref, 'refs/tags/') && 'release' || '' }}
     timeout-minutes: 30
@@ -469,7 +469,7 @@ jobs:
           mkdir -p "$out" stage/lib stage/include stage/bindings/ios
           cp target/aarch64-apple-ios/release/libsave_relay.a stage/lib/
           cp include/save_relay.h stage/include/
-          cp bindings/ios/SaveRelay.swift bindings/ios/module.modulemap stage/bindings/ios/
+          cp bindings/ios/SaveRelay.swift bindings/ios/SaveRelayLifecycle.swift bindings/ios/module.modulemap stage/bindings/ios/
           cp LICENSE NOTICE stage/
           (cd stage && zip -r -X "$out/save-relay-${VERSION}-aarch64-apple-ios.zip" lib include bindings LICENSE NOTICE)
           unzip -l "$out/save-relay-${VERSION}-aarch64-apple-ios.zip"
@@ -479,7 +479,7 @@ jobs:
           set -euo pipefail
           check="$(mktemp -d)"
           unzip -q "dist/save-relay-${VERSION}-aarch64-apple-ios.zip" -d "$check"
-          for f in lib/libsave_relay.a include/save_relay.h bindings/ios/SaveRelay.swift bindings/ios/module.modulemap LICENSE NOTICE; do
+          for f in lib/libsave_relay.a include/save_relay.h bindings/ios/SaveRelay.swift bindings/ios/SaveRelayLifecycle.swift bindings/ios/module.modulemap LICENSE NOTICE; do
             test -f "$check/$f" || { echo "::error::the zip lacks $f"; exit 1; }
           done
           info="$(lipo -info "$check/lib/libsave_relay.a")"
@@ -492,7 +492,8 @@ jobs:
           mkdir -p "$check/obj"
           swiftc -target arm64-apple-ios15.0 -sdk "$sdk" -parse-as-library \
             -I "$check/bindings/ios" \
-            -c "$check/bindings/ios/SaveRelay.swift" \
+            -whole-module-optimization \
+            -c "$check/bindings/ios/SaveRelay.swift" "$check/bindings/ios/SaveRelayLifecycle.swift" \
             -o "$check/obj/SaveRelay.o"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
