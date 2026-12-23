@@ -473,12 +473,22 @@ pub fn run(
     now: Clock,
     sleep: &dyn Fn(u64),
 ) -> i32 {
+    let game = engine.game().to_string();
+    around(
+        command,
+        || before_play(engine, store, &game, now, sleep),
+        || after_play(engine, store, &game, now()),
+    )
+}
+
+/// `before`, the game, `after`, with `wrap`'s child and signal handling: what `run` and
+/// `3ds wrap` share. `after` is left out only when Windows leaves a game running.
+pub(crate) fn around(command: &[String], before: impl FnOnce(), after: impl FnOnce()) -> i32 {
     // Initialize before pull as well: a later run must not expose stale completion to
     // an already registered console handler while it is preparing the game.
     #[cfg(windows)]
     console::install();
-    let game = engine.game().to_string();
-    before_play(engine, store, &game, now, sleep);
+    before();
     let code = match play(command) {
         Ok(Played::Exited(code)) => code,
         Ok(Played::Signalled(signal)) => {
@@ -504,7 +514,7 @@ pub fn run(
             1
         }
     };
-    after_play(engine, store, &game, now());
+    after();
     code
 }
 

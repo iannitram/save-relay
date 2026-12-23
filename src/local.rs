@@ -154,6 +154,13 @@ pub struct MarkWaiting {
     pub since: u64,
 }
 
+/// The folder under the data folder where the desktop 3DS commands keep one folder per game
+/// and, in it, one per SD card.
+pub(crate) const CARD_STATE: &str = "3ds";
+/// The name of an SD card's own last-synced record in its folder, while another card of the
+/// game is the one last synced.
+pub(crate) const CARD_RECORD: &str = "last.json";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalStore {
     dirs: AppDirs,
@@ -220,6 +227,7 @@ impl LocalStore {
     /// `forget <game>`: remove this machine's local records for one game, leaving the server,
     /// save files, account-wide config and credentials, caches and other games alone. Returns the
     /// kind name of each record that existed, in a fixed order; missing entries are not an error.
+    /// `card-last` stands for the records filed per SD card by the desktop 3DS commands.
     pub fn forget_game(&self, game: &str) -> Result<Vec<String>> {
         let data = &self.dirs.data;
         let files = [
@@ -259,6 +267,31 @@ impl LocalStore {
         if self.mirror_pending()?.iter().any(|id| id == game) {
             self.clear_mirror_pending(game)?;
             removed.push("mirror-pending".to_string());
+        }
+        // The last-synced records the desktop 3DS commands file per SD card
+        // (`cli::threeds::CARD_RECORD`): left behind, a card's next sync would take its record
+        // out again and not be a first sync. A card's journal stays: it may still have a
+        // cut-short apply to undo.
+        let mut card_records = false;
+        match fs::read_dir(data.join(CARD_STATE).join(game)) {
+            Ok(cards) => {
+                for card in cards {
+                    match fs::remove_file(card?.path().join(CARD_RECORD)) {
+                        Ok(()) => card_records = true,
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                            ) => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        if card_records {
+            removed.push("card-last".to_string());
         }
         let safety = data.join("safety").join(game);
         match fs::remove_dir_all(&safety) {
@@ -453,6 +486,17 @@ impl LocalStore {
                 .join(format!("{}.json", last.game)),
             last,
         )
+    }
+
+    /// Forgets `game`'s last-synced record; none is no error.
+    pub fn clear_last(&self, game: &str) -> Result<()> {
+        let path = self.dirs.data.join("last").join(format!("{game}.json"));
+        match std::fs::remove_file(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                Err(Error::Io(format!("{}: {error}", path.display())))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// `None` when `game` was never seen here.

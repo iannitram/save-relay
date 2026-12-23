@@ -22,6 +22,11 @@ Used in bindings/android/src/main/kotlin/org/saverelay/LoopbackSignIn.kt: the
 loopback sign-in server, its foreground wait and retries, ported from
 android/java/io/github/acnhrecomp/DropboxAuth.java (#346).
 
+Used in bindings/ios/SaveRelayLifecycle.swift: the background task that ends once, and
+the background, terminate and Sync now routing, rewritten in Swift from
+crates/runtime/src/relay_ios.rs and crates/runtime/src/platform/unix_main.rs at commit
+d088071a0c69674ad3d38ca55c1cb2a9a44c6b2e (#494).
+
 Used in src/dropbox/upload.rs: the Dropbox upload session and content hash,
 ported from crates/core/src/relay/cloud_stream.rs at commit
 398266b50832eeed077a14756e1aa2743080a176.

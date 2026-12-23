@@ -189,6 +189,28 @@ Under the same direct-to-service route (ADR 0005), the console app installs a pu
   - Refresh tokens, access tokens, PKCE verifiers, device codes, typed authorization codes, and raw save or game-file bytes never appear on screen, in logs, or in error strings (locked by `3ds/tests/app.rs`).
 - **Not run on real hardware:** `3ds/src/app.rs` and `3ds/src/ui.rs` are host-tested (`cargo test --manifest-path 3ds/Cargo.toml app`) and CI-compiled (`threeds-console`) only, and **have not been run on a real 3DS console.**
 
+## Desktop Azahar (#397, after 1.0)
+
+`save-relay` syncs one title's save, and its extdata, between Azahar on Windows, macOS or Linux (SteamOS included) and the same relay game the console and the Android app use. Close Azahar first: `pull` and `push` refuse while it runs.
+
+```text
+save-relay 3ds list
+save-relay 3ds pull <title-id>
+save-relay 3ds push <title-id>
+save-relay 3ds wrap <title-id>... -- <command that starts Azahar>
+```
+
+- **Azahar's folder** is found by the table in `docs/3ds-layouts.md`. Pass `--user-dir <folder>` when it is somewhere else, when more than one exists, or for a portable install on Windows outside `wrap`.
+- **Start the game once first.** Without the save's `00000001.metadata` nothing is pulled.
+- **Conflicts** are not asked about: a first sync takes the service's copy, else the newer copy wins and a tie goes to the service. The other copy stays in history (`save-relay history 3ds-<title id>`).
+- **Extdata** is synced under the title's default id. A title whose exheader names others needs `--extdata-id <8 hex>` for each, on every command; reading exheaders is a follow-up. A title with no extdata folder yet keeps the pulled extdata waiting until the game makes one.
+- **Another device has the game open:** `pull` says so and does nothing; `pull --anyway` goes on.
+- **More than one Azahar on a machine** (two user folders, or two SD card folders): each keeps its own last sync, so they take turns like two devices.
+- **Starting over:** `save-relay forget 3ds-<title id>` forgets the last sync of every SD card of the title on this machine (`card-last` in what it lists), so each card's next sync is a first sync. Saves on the card and on the service stay.
+- **A sync that was cut short** (a power cut while a pulled save was put in place) is undone by the next sync, which then fetches the save again. If the game was played before that next sync, nothing played is removed: the card stays as it is, what the folder held before is kept beside it as `<folder>.save-relay-kept`, and the command names that folder (`kept_folders` with `--json`). Delete it once you are sure you do not need it. While the SD card folder of a cut-short sync is away, that card's sync waits for it.
+
+Tested with synthetic folders and fake services, not against a real Azahar: the owner checks one title on each desktop platform at the 3DS gate.
+
 ## TLS proof
 
 **Status: not yet device-verified.** `save-relay-tls-proof.3dsx` (`3ds/src/tls_proof.rs`, `3ds/src/bin/tls_proof.rs`, #623) is compiled in CI (`threeds-console`) and host-tested against local good, wrong-host, expired, and untrusted TLS certificates (`cargo test --manifest-path 3ds/Cargo.toml tls_proof`), and has **not** yet been run on a real Nintendo 3DS or New 3DS XL.

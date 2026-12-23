@@ -275,3 +275,43 @@ fn forget_game_drops_its_mirror_pending_id_and_keeps_the_others() {
     assert_eq!(store.forget_game(game).unwrap(), vec!["mirror-pending"]);
     assert_eq!(store.mirror_pending().unwrap(), vec!["other-game"]);
 }
+
+/// The desktop 3DS commands file one last-synced record per SD card: `forget` removes each of
+/// the game's, and leaves a card's journal and staged set, and other games' records.
+#[test]
+fn forget_game_removes_the_last_synced_record_of_each_sd_card() {
+    let root = TempRoot::new("cards");
+    let d = dirs(&root);
+    let store = LocalStore::new(d.clone());
+    let game = "3ds-00040000e0000000";
+    let cards = d.data.join("3ds").join(game);
+    let other = d.data.join("3ds").join("3ds-00040000e0000001");
+    write(&cards.join("0123456789abcdef").join("last.json"), b"one");
+    write(&cards.join("fedcba9876543210").join("last.json"), b"two");
+    write(&cards.join("fedcba9876543210").join("journal.json"), b"cut");
+    write(
+        &cards.join("fedcba9876543210").join("staging").join("main"),
+        b"staged",
+    );
+    write(&cards.join("0011223344556677").join("journal.json"), b"cut");
+    write(&cards.join("stray"), b"not a card");
+    write(&other.join("0123456789abcdef").join("last.json"), b"other");
+
+    assert_eq!(store.forget_game(game).unwrap(), vec!["card-last"]);
+    assert!(!cards.join("0123456789abcdef").join("last.json").exists());
+    assert!(!cards.join("fedcba9876543210").join("last.json").exists());
+    assert_eq!(
+        fs::read(cards.join("fedcba9876543210").join("journal.json")).unwrap(),
+        b"cut"
+    );
+    assert_eq!(
+        fs::read(cards.join("fedcba9876543210").join("staging").join("main")).unwrap(),
+        b"staged"
+    );
+    assert!(cards.join("0011223344556677").join("journal.json").exists());
+    assert_eq!(
+        fs::read(other.join("0123456789abcdef").join("last.json")).unwrap(),
+        b"other"
+    );
+    assert_eq!(store.forget_game(game).unwrap(), Vec::<String>::new());
+}
