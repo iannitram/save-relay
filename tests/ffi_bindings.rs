@@ -1238,9 +1238,35 @@ fn native_name(export: &str) -> String {
     format!("native{}{}", wrapped[..1].to_uppercase(), &wrapped[1..])
 }
 
-/// The public methods of the Kotlin `SaveRelay` class and its companion: name, parameter names,
-/// body text up to the next member.
-fn kotlin_public_methods(kotlin: &str) -> Vec<(String, Vec<String>, &str)> {
+struct KotlinMethod<'a> {
+    name: String,
+    /// The Java type a caller sees.
+    ret: String,
+    /// Java type and name, as in `JavaMethod`.
+    params: Vec<(String, String)>,
+    body: &'a str,
+}
+
+/// The Java type of a Kotlin one. A type this does not know stays as it is, so it matches only a
+/// Java type of the same name. Java has no nullable types: only a boxed primitive shows the `?`.
+fn java_type_of_kotlin(kotlin_type: &str) -> String {
+    match kotlin_type.trim() {
+        "" | "Unit" => "void",
+        "Int" => "int",
+        "Long" => "long",
+        "Boolean" => "boolean",
+        "Int?" => "Integer",
+        "Long?" => "Long",
+        "Boolean?" => "Boolean",
+        "ByteArray" | "ByteArray?" => "byte[]",
+        other => other.strip_suffix('?').unwrap_or(other),
+    }
+    .to_string()
+}
+
+/// The public methods of the Kotlin `SaveRelay` class and its companion: signature, and body
+/// text up to the next member.
+fn kotlin_public_methods(kotlin: &str) -> Vec<KotlinMethod<'_>> {
     let class = kotlin.split("internal class JniHostBridge").next().unwrap();
     class
         .lines()
@@ -1253,13 +1279,23 @@ fn kotlin_public_methods(kotlin: &str) -> Vec<(String, Vec<String>, &str)> {
         .map(|name| {
             let at = class.find(&format!("fun {name}(")).unwrap();
             let open = at + 4 + name.len();
-            let params = &class[open + 1..matching(&blank_literals(class), open)];
-            let params = top_level_parts(params)
+            let close = matching(&blank_literals(class), open);
+            let params = top_level_parts(&class[open + 1..close])
                 .iter()
-                .map(|p| p.split_once(':').unwrap().0.trim().to_string())
+                .map(|p| {
+                    let (param, rest) = p.split_once(':').unwrap();
+                    let kotlin_type = rest.split('=').next().unwrap();
+                    (java_type_of_kotlin(kotlin_type), param.trim().to_string())
+                })
                 .collect();
-            let body = kotlin_method_body(class, &name);
-            (name, params, body)
+            let after = &class[close + 1..];
+            let ret = after[..after.find(['=', '{']).unwrap()].trim();
+            KotlinMethod {
+                ret: java_type_of_kotlin(ret.strip_prefix(':').unwrap_or(ret)),
+                params,
+                body: kotlin_method_body(class, &name),
+                name,
+            }
         })
         .collect()
 }
@@ -1296,6 +1332,29 @@ fn native_calls(body: &str) -> BTreeMap<String, Vec<String>> {
         calls.insert(name, args);
     }
     calls
+}
+
+/// The arguments of the `host.name(...)` call in a host bridge, written one way for both languages
+/// (the UTF-8 decoding dropped).
+fn host_call(bridge: &str, name: &str) -> Option<Vec<String>> {
+    let blank = blank_literals(bridge);
+    let call = format!("host.{name}(");
+    let open = blank.find(&call)? + call.len() - 1;
+    let args = top_level_parts(&bridge[open + 1..matching(&blank, open)])
+        .iter()
+        .map(|arg| {
+            let arg: String = arg.split_whitespace().collect();
+            let arg = arg.strip_prefix("headers==null?null:").unwrap_or(&arg);
+            let arg = arg
+                .replace("?.decodeToString()", "")
+                .replace(".decodeToString()", "");
+            match arg.strip_prefix("text(").and_then(|a| a.strip_suffix(')')) {
+                Some(inner) => inner.to_string(),
+                None => arg,
+            }
+        })
+        .collect();
+    Some(args)
 }
 
 /// Each `trackedDownload("command"` of a method body.
@@ -1363,16 +1422,37 @@ fn java_parity_problems(sources: &JavaSources) -> Vec<String> {
         }
     }
 
-    // What an app sees: every public Kotlin method, with the same parameter names, the same
-    // native calls and arguments, and the same download command.
-    for (method, params, body) in kotlin_public_methods(kotlin) {
+    // What an app sees: every public Kotlin method, with the same parameter names and types, the
+    // same return type, native calls and arguments, and the same download command.
+    for kotlin_method in kotlin_public_methods(kotlin) {
+        let KotlinMethod {
+            name: method,
+            ret,
+            params,
+            body,
+        } = kotlin_method;
         let java = java_methods(relay, &method);
+        let names: Vec<&str> = params.iter().map(|p| p.1.as_str()).collect();
         let Some(java) = java.iter().find(|m| {
-            m.modifiers.starts_with("public") && m.params.iter().map(|p| &p.1).eq(params.iter())
+            m.modifiers.starts_with("public")
+                && m.params
+                    .iter()
+                    .map(|p| p.1.as_str())
+                    .eq(names.iter().copied())
         }) else {
-            problems.push(format!("Java lacks public {method}({})", params.join(", ")));
+            problems.push(format!("Java lacks public {method}({})", names.join(", ")));
             continue;
         };
+        let java_ret = java.modifiers.split_whitespace().last().unwrap_or_default();
+        if java_ret != ret {
+            problems.push(format!("Java {method} returns {java_ret}, Kotlin {ret}"));
+        }
+        if java.params != params {
+            problems.push(format!(
+                "Java {method} takes {:?}, Kotlin {params:?}",
+                java.params
+            ));
+        }
         let (kotlin_calls, java_calls) = (native_calls(body), native_calls(&java.body));
         if kotlin_calls != java_calls {
             problems.push(format!(
@@ -1419,6 +1499,15 @@ fn java_parity_problems(sources: &JavaSources) -> Vec<String> {
         });
         if !found {
             problems.push(format!("JniHostBridge.java has no {name}{descriptor}"));
+        }
+        let kotlin_bridge = kotlin
+            .split_once("internal class JniHostBridge")
+            .map_or("", |(_, rest)| rest);
+        let (java_args, kotlin_args) = (host_call(bridge, name), host_call(kotlin_bridge, name));
+        if java_args.is_none() || java_args != kotlin_args {
+            problems.push(format!(
+                "JniHostBridge.java calls host.{name} with {java_args:?}, Kotlin with {kotlin_args:?}"
+            ));
         }
     }
     if lookups != 4 {
@@ -1547,6 +1636,17 @@ fn java_parity_catches_each_mismatch() {
         "utf8(config),",
         "constructor passes nativeInit",
     );
+    // A public type that differs, though the names and the native call agree.
+    relay(
+        "public int hubVersion()",
+        "public long hubVersion()",
+        "Java hubVersion returns long, Kotlin int",
+    );
+    relay(
+        "String resolve, int timeoutMs)",
+        "String resolve, long timeoutMs)",
+        "Java pushBounded takes",
+    );
     // The host callbacks.
     for (from, to, expected) in [
         (
@@ -1560,6 +1660,11 @@ fn java_parity_catches_each_mismatch() {
             "no credentialSet",
         ),
         ("long maxResponseBytes", "int maxResponseBytes", "no http"),
+        (
+            "text(account), text(secret)",
+            "text(secret), text(account)",
+            "calls host.credentialSet with",
+        ),
     ] {
         let mut broken = real.clone();
         broken.bridge = replaced(&real.bridge, from, to);

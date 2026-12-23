@@ -171,13 +171,16 @@ public final class SaveRelayJavaTest {
     private static void hostBridge() {
         final FakeHost host = new FakeHost();
         final JniHostBridge bridge = new JniHostBridge(host);
-        byte[] secret = utf8(EMOJI);
-        check(bridge.credentialSet(utf8(EMOJI), secret), "set");
+        String account = "acct " + EMOJI;
+        String stored = "s3cret " + EMOJI;
+        byte[] secret = utf8(stored);
+        check(bridge.credentialSet(utf8(account), secret), "set");
         check(Arrays.equals(secret, new byte[secret.length]), "the secret is wiped");
-        equal(host.store.get(EMOJI), EMOJI, "a 4-byte character survives");
-        check(Arrays.equals(bridge.credentialGet(utf8(EMOJI)), utf8(EMOJI)), "get");
+        equal(host.store, Collections.singletonMap(account, stored),
+                "the secret is stored under its account, 4-byte characters whole");
+        check(Arrays.equals(bridge.credentialGet(utf8(account)), utf8(stored)), "get");
         check(bridge.credentialGet(utf8("absent")) == null, "absent");
-        check(bridge.credentialDelete(utf8(EMOJI)) && host.store.isEmpty(), "delete");
+        check(bridge.credentialDelete(utf8(account)) && host.store.isEmpty(), "delete");
 
         byte[] headers = utf8("A: b\n");
         bridge.http(utf8("GET"), utf8("https://example.test/"), headers, new byte[0], 5);

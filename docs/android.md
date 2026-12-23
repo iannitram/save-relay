@@ -32,7 +32,7 @@ This note records host-integration guidance for Android 10 through Android 17 (i
 
 ## The Java artifact (an app without Kotlin)
 
-An app that has no Kotlin compiler, stdlib or build step for it takes the Java twin instead of the Kotlin `.aar`: `save-relay-<version>-aarch64-linux-android-java.aar` (#507). It is a second release asset next to the Kotlin one, not an addition to it. **Use one of the two `.aar` files, never both:** each carries its own `libsave_relay.so` under the same name, so an app that ships both loads two copies of the native library, with two hosts (credentials, locks and download state), which the rule in "Embed in your own `.so`" forbids.
+An app that has no Kotlin compiler, stdlib or build step for it takes the Java twin instead of the Kotlin `.aar`: `save-relay-<version>-aarch64-linux-android-java.aar` (#507). It is a second release asset next to the Kotlin one, not an addition to it. **Use one of the two `.aar` files, never both:** they declare the same classes (`org.saverelay.SaveRelay` and the rest) and carry the same `jni/arm64-v8a/libsave_relay.so`, so an app with both fails to build on the duplicates.
 
 Pick the Java artifact when the app is written in Java, or its build compiles with `javac` and `d8` alone. Pick the Kotlin `.aar` when the app already uses Kotlin: it adds the ready pieces listed below, which the Java artifact does not carry.
 
@@ -75,14 +75,24 @@ relay.close();
 Java has no default arguments: pass `null` where the Kotlin wrapper has a default, and use the `hubDiscover` and `hubPull` overloads that take a `MulticastLockProvider` to hold a Wi-Fi multicast lock while the hub is browsed. The calls without that argument hold none. A remembered `hub.json` address or an explicit `ip:port` still connects, but on Wi-Fi the device may drop the multicast replies, so mDNS discovery can find fewer hubs. A lock provider with `WifiManager` (the permission is in the `.aar` manifest):
 
 ```java
-MulticastLockProvider wifi = () -> {
-    WifiManager.MulticastLock lock = wifiManager.createMulticastLock("save-relay");
-    lock.setReferenceCounted(false);
-    lock.acquire();
-    return lock::release;
+MulticastLockProvider wifi = new MulticastLockProvider() {
+    @Override
+    public HubMulticastLock acquire() {
+        final WifiManager.MulticastLock lock = wifiManager.createMulticastLock("save-relay");
+        lock.setReferenceCounted(false);
+        lock.acquire();
+        return new HubMulticastLock() {
+            @Override
+            public void release() {
+                lock.release();
+            }
+        };
+    }
 };
 String hubs = relay.hubDiscover(appId, 3000, wifi);
 ```
+
+The example uses anonymous classes because lambdas and method references, compiled with `javac` against `android.jar` alone, need build-tools' `core-lambda-stubs.jar` on the classpath; the wrapper itself uses none.
 
 A `SecurityException` from `acquire()` or a missing `WifiManager` is caught by the library, and the call goes on without the lock, as the Kotlin extension does.
 
