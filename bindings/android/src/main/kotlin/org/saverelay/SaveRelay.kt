@@ -392,6 +392,33 @@ class SaveRelay(
         }
 
     /**
+     * Verify one file the app downloaded itself and take it into the install
+     * (`save_relay_game_files_publish_external`, since version 6): the entry [path] of
+     * [manifestJson], with its bytes at [downloadedFile] (an absolute path outside the game,
+     * state and saves folders). On ok the library owns the file and it is gone from that path;
+     * on an error it is still there, unless it had already reached the game folder or an update
+     * that had begun its commit. Blocks while it hashes: call it off the main thread.
+     */
+    fun gameFilesPublishExternal(
+        appId: String?,
+        destDir: String?,
+        stateDir: String?,
+        manifestJson: String?,
+        path: String?,
+        downloadedFile: String?,
+    ): String =
+        take(
+            nativeGameFilesPublishExternal(
+                appId?.encodeToByteArray(),
+                destDir?.encodeToByteArray(),
+                stateDir?.encodeToByteArray(),
+                manifestJson?.encodeToByteArray(),
+                path?.encodeToByteArray(),
+                downloadedFile?.encodeToByteArray(),
+            ),
+        )
+
+    /**
      * Whether [appId] is installed in [destDir] with its state in [stateDir]. Offline: reads
      * those two folders only and makes no network request. It takes the state lock, so it may
      * block while it finishes an interrupted update; a download holding the lock answers `busy`.
@@ -907,6 +934,15 @@ class SaveRelay(
         stateDir: ByteArray?,
     ): Long
 
+    private external fun nativeGameFilesPublishExternal(
+        appId: ByteArray?,
+        destDir: ByteArray?,
+        stateDir: ByteArray?,
+        manifestJson: ByteArray?,
+        path: ByteArray?,
+        downloadedFile: ByteArray?,
+    ): Long
+
     private external fun nativeGameFilesInstalledWithVerify(
         appId: ByteArray?,
         destDir: ByteArray?,
@@ -1008,7 +1044,7 @@ class SaveRelay(
         const val INTERFACE_VERSION = 1
 
         /** The game-file interface version this wrapper was written against (`save_relay_game_files_version`). */
-        const val GAME_FILES_VERSION = 5
+        const val GAME_FILES_VERSION = 6
 
         /** The home-network hub interface version this wrapper was written against (`save_relay_hub_version`). */
         const val HUB_VERSION: Int = 1

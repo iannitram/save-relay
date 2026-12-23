@@ -2390,8 +2390,9 @@ pub const INTERFACE_VERSION: c_int = 1;
 /// (#818, PM ruling 2026-12-15) adds `save_relay_game_files_installed_with_verify`, the same
 /// check with an explicit `verify` flag that also hashes every recorded file against the record.
 /// 5 (#733) adds `save_relay_game_files_list`, the apps published for this system, so a host
-/// knows whether it can show a library.
-pub const GAME_FILES_ABI_VERSION: c_int = 5;
+/// knows whether it can show a library. 6 (#370) adds `save_relay_game_files_publish_external`,
+/// which verifies and publishes one file the app downloaded itself.
+pub const GAME_FILES_ABI_VERSION: c_int = 6;
 
 /// The version of the home-network hub part of the C interface (`save_relay_hub_version`):
 /// `1` when built with the `hub` feature, `0` when built without it (#532).
@@ -2977,6 +2978,56 @@ fn download_game_files(
     Ok(api::success("game-files-download", &done))
 }
 
+/// Verify one file the app downloaded itself and take it into the install: the entry `path` of
+/// `manifest_json`, with its bytes at `downloaded_file` (an absolute path outside `dest_dir`,
+/// `state_dir` and every saves folder). Returns the envelope `game-files-publish-external` whose
+/// `data` is `path`, `state` (`published`: in `dest_dir`; `staged`: verified and kept for the
+/// call that brings the last file), `files_done`, `files_total` and `ready`.
+///
+/// On ok the library owns the file and it is gone from its old path. On an error it is still at
+/// that path, unless it had already reached the game folder or an update that had begun its
+/// commit; the same call then works with nothing there. A file that fails the size or SHA-256
+/// check is `integrity_failed` and never moved. Blocks while it hashes, so never call it on a
+/// UI thread; it takes the one-download slot (`busy`), cannot be cancelled and makes no network
+/// request. Since version 6 (#370).
+///
+/// # Safety
+/// Each pointer is null (refused) or a NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn save_relay_game_files_publish_external(
+    app_id: *const c_char,
+    dest_dir: *const c_char,
+    state_dir: *const c_char,
+    manifest_json: *const c_char,
+    path: *const c_char,
+    downloaded_file: *const c_char,
+) -> *mut c_char {
+    guard("game-files-publish-external", || {
+        let (app_id, dest, state) = (
+            text(app_id, "app_id")?,
+            text(dest_dir, "dest_dir")?,
+            text(state_dir, "state_dir")?,
+        );
+        let (manifest, path, file) = (
+            text(manifest_json, "manifest_json")?,
+            text(path, "path")?,
+            text(downloaded_file, "downloaded_file")?,
+        );
+        let (host, _run, _stop) = claim_download(None)?;
+        let options = game_files_options(&host, game_files_layout(None)?, Vec::new(), None)?;
+        let manifest = gamefiles::manifest::parse(manifest.as_bytes(), app_id)?;
+        let done = engine::external::publish_file(
+            &manifest,
+            path,
+            std::path::Path::new(file),
+            std::path::Path::new(dest),
+            std::path::Path::new(state),
+            &options,
+        )?;
+        Ok(api::success("game-files-publish-external", &done))
+    })
+}
+
 /// The latest progress of the running or last game-file download: the envelope
 /// `game-files-progress` whose `data` has `state`, `files_done`, `files_total`, `bytes_done`,
 /// `bytes_total` and `current`, or `null` before any download. Cheap; poll it twice a second.
@@ -3020,7 +3071,7 @@ pub extern "C" fn save_relay_interface_version() -> c_int {
     INTERFACE_VERSION
 }
 
-/// The version of the game-files functions (`GAME_FILES_ABI_VERSION`, 5 today): a host built
+/// The version of the game-files functions (`GAME_FILES_ABI_VERSION`, 6 today): a host built
 /// against one header can check at start-up that the library it loaded speaks the same one.
 #[no_mangle]
 pub extern "C" fn save_relay_game_files_version() -> c_int {

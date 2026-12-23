@@ -694,7 +694,7 @@ fn progress_belongs_to_the_run_and_ends_terminal_after_an_early_failure() {
     assert_eq!(failed["data"]["state"], "error", "{failed}");
 
     // The version of the game-files interface is exported.
-    assert_eq!(save_relay_game_files_version(), 5);
+    assert_eq!(save_relay_game_files_version(), 6);
 }
 
 #[test]
@@ -1303,8 +1303,8 @@ fn ffi_installed_answers_verified_false_for_a_ready_install() {
 }
 
 #[test]
-fn game_files_version_is_5() {
-    assert_eq!(save_relay_game_files_version(), 5);
+fn game_files_version_is_6() {
+    assert_eq!(save_relay_game_files_version(), 6);
 }
 
 #[test]
@@ -1505,4 +1505,287 @@ fn ffi_installed_recovers_an_interrupted_update_like_the_engine() {
         serde_json::to_value(&engine_answer).unwrap(),
         "{answer}"
     );
+}
+
+// --- #370: one file the app downloaded itself ---
+
+/// The manifest of `files` for `ios-two`, as the app holds it.
+fn external_manifest(files: &[(&str, &[u8])]) -> CString {
+    c(std::str::from_utf8(&manifest("ios-two", files)).unwrap())
+}
+
+/// Write `bytes` where an app's own transfer would leave them.
+fn downloaded(rig: &Rig, name: &str, bytes: &[u8]) -> std::path::PathBuf {
+    let folder = rig.root.join("transfer");
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join(name);
+    std::fs::write(&file, bytes).unwrap();
+    file
+}
+
+fn publish_external(rig: &Rig, manifest: &CString, path: &str, file: &std::path::Path) -> Value {
+    let (app, path, file) = (c("ios-two"), c(path), c(file.to_str().unwrap()));
+    let (dest, state) = rig.folders("ios-two");
+    let answer = envelope(unsafe {
+        save_relay_game_files_publish_external(
+            app.as_ptr(),
+            dest.as_ptr(),
+            state.as_ptr(),
+            manifest.as_ptr(),
+            path.as_ptr(),
+            file.as_ptr(),
+        )
+    });
+    assert_eq!(answer["command"], "game-files-publish-external", "{answer}");
+    answer
+}
+
+fn modified(path: &std::path::Path) -> std::time::SystemTime {
+    std::fs::metadata(path).unwrap().modified().unwrap()
+}
+
+fn installed_ready(rig: &Rig) -> bool {
+    let (dest, state) = rig.folders("ios-two");
+    installed_envelope(&c("ios-two"), &dest, &state)["data"]["ready"] == true
+}
+
+fn code(answer: &Value) -> &str {
+    assert_eq!(answer["ok"], false, "{answer}");
+    answer["error"]["code"].as_str().unwrap()
+}
+
+#[test]
+fn external_files_are_published_one_by_one_until_the_install_is_ready() {
+    let rig = rig("ffi-external-one-by-one");
+    let files: &[(&str, &[u8])] = &[
+        ("big.bin", &rig.big),
+        ("sub/small.bin", &rig.small),
+        ("empty.txt", b""),
+    ];
+    let manifest = external_manifest(files);
+    let game = rig.root.join("game");
+
+    let big = downloaded(&rig, "one.tmp", &rig.big);
+    let first = publish_external(&rig, &manifest, "big.bin", &big);
+    assert_eq!(first["ok"], true, "{first}");
+    assert_eq!(
+        first["data"],
+        serde_json::json!({
+            "path": "big.bin", "state": "published",
+            "files_done": 2, "files_total": 3, "ready": false
+        })
+    );
+    assert!(!big.exists(), "the library owns it");
+    assert_eq!(std::fs::read(game.join("big.bin")).unwrap(), rig.big);
+    assert!(!installed_ready(&rig));
+
+    // Again, with the file gone: ok, and the published file is not touched.
+    let stamp = modified(&game.join("big.bin"));
+    let again = publish_external(&rig, &manifest, "big.bin", &big);
+    assert_eq!(again["data"]["state"], "published", "{again}");
+    assert_eq!(again["data"]["ready"], false);
+    assert_eq!(modified(&game.join("big.bin")), stamp);
+
+    let small = downloaded(&rig, "two.tmp", &rig.small);
+    let last = publish_external(&rig, &manifest, "sub/small.bin", &small);
+    assert_eq!(last["data"]["ready"], true, "{last}");
+    assert_eq!(last["data"]["files_done"], 3);
+    assert!(!small.exists());
+    assert_eq!(std::fs::read(game.join("empty.txt")).unwrap(), b"");
+    assert!(installed_ready(&rig));
+
+    // A second transfer of an installed file: ok, the install is untouched, the copy is taken.
+    let session = std::fs::read(rig.root.join("state").join("session.json")).unwrap();
+    let extra = downloaded(&rig, "three.tmp", &rig.big);
+    let ready = publish_external(&rig, &manifest, "big.bin", &extra);
+    assert_eq!(ready["data"]["ready"], true, "{ready}");
+    assert!(!extra.exists());
+    assert_eq!(modified(&game.join("big.bin")), stamp);
+    assert_eq!(
+        std::fs::read(rig.root.join("state").join("session.json")).unwrap(),
+        session
+    );
+
+    // A file that went missing is put back.
+    std::fs::remove_file(game.join("big.bin")).unwrap();
+    let repair = downloaded(&rig, "four.tmp", &rig.big);
+    let repaired = publish_external(&rig, &manifest, "big.bin", &repair);
+    assert_eq!(repaired["data"]["ready"], true, "{repaired}");
+    assert_eq!(std::fs::read(game.join("big.bin")).unwrap(), rig.big);
+    assert!(installed_ready(&rig));
+
+    let unknown = publish_external(&rig, &manifest, "other.bin", &repair);
+    assert_eq!(code(&unknown), "usage", "{unknown}");
+}
+
+#[test]
+fn external_files_that_fail_a_check_are_left_where_they_are() {
+    let rig = rig("ffi-external-refused");
+    let manifest = external_manifest(&[("big.bin", &rig.big), ("sub/small.bin", &rig.small)]);
+    let game = rig.root.join("game");
+
+    let short = downloaded(&rig, "short.tmp", &rig.big[..1000]);
+    let answer = publish_external(&rig, &manifest, "big.bin", &short);
+    assert_eq!(code(&answer), "integrity_failed", "{answer}");
+    assert_eq!(std::fs::read(&short).unwrap(), &rig.big[..1000]);
+
+    let wrong_bytes = body(9, rig.big.len());
+    let wrong = downloaded(&rig, "wrong.tmp", &wrong_bytes);
+    let answer = publish_external(&rig, &manifest, "big.bin", &wrong);
+    assert_eq!(code(&answer), "integrity_failed", "{answer}");
+    assert_eq!(std::fs::read(&wrong).unwrap(), wrong_bytes);
+    assert!(!game.join("big.bin").exists());
+    assert!(!rig.root.join("state").exists(), "nothing was begun");
+
+    // Inside the game folder or the state folder is not a place an app downloads to.
+    for folder in ["game", "state"] {
+        let folder = rig.root.join(folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let inside = folder.join("inside.tmp");
+        std::fs::write(&inside, &rig.big).unwrap();
+        let answer = publish_external(&rig, &manifest, "big.bin", &inside);
+        assert_eq!(code(&answer), "destination_conflict", "{answer}");
+        assert!(inside.exists());
+        std::fs::remove_file(inside).unwrap();
+    }
+
+    // Another name of one file is not a file of its own.
+    let original = downloaded(&rig, "original.tmp", &rig.big);
+    let linked = original.with_file_name("linked.tmp");
+    std::fs::hard_link(&original, &linked).unwrap();
+    let answer = publish_external(&rig, &manifest, "big.bin", &linked);
+    assert_eq!(code(&answer), "destination_conflict", "{answer}");
+    assert!(original.exists() && linked.exists());
+    std::fs::remove_file(linked).unwrap();
+
+    // A different file at the manifest's path is never overwritten.
+    std::fs::write(game.join("big.bin"), b"the player's own").unwrap();
+    let answer = publish_external(&rig, &manifest, "big.bin", &original);
+    assert_eq!(code(&answer), "destination_conflict", "{answer}");
+    assert!(original.exists());
+    assert_eq!(
+        std::fs::read(game.join("big.bin")).unwrap(),
+        b"the player's own"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_in_place_of_the_external_file_is_refused() {
+    let rig = rig("ffi-external-link");
+    let manifest = external_manifest(&[("big.bin", &rig.big)]);
+    let real = downloaded(&rig, "real.tmp", &rig.big);
+    let link = real.with_file_name("link.tmp");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let answer = publish_external(&rig, &manifest, "big.bin", &link);
+    assert_eq!(code(&answer), "destination_conflict", "{answer}");
+    assert!(real.exists() && link.symlink_metadata().is_ok());
+    assert!(!rig.root.join("game").join("big.bin").exists());
+}
+
+#[test]
+fn an_external_file_is_never_taken_from_or_written_into_a_saves_folder() {
+    let rig = rig("ffi-external-protected");
+    let root = rig.root.clone();
+    let saves = root.join("game").join("profile");
+    std::fs::create_dir_all(&saves).unwrap();
+    let store = save_relay::local::LocalStore::new(save_relay::platform::AppDirs::from_vars(
+        &save_relay::platform::PathVars {
+            home: root.join("h"),
+            data: root.join("d"),
+            config: root.join("c"),
+            documents: None,
+        },
+    ));
+    store
+        .save_game(&save_relay::local::GameRecord {
+            manifest: save_relay::manifest::Manifest::from_json(
+                r#"{"format":1,"id":"demo-game","name":"Demo Game","saves_from":"launcher","saves":{},"include":["**/*.sav"]}"#,
+            )
+            .unwrap(),
+            saves_dir: Some(saves.clone()),
+        })
+        .unwrap();
+
+    let inside = saves.join("slot.sav");
+    std::fs::write(&inside, &rig.big).unwrap();
+    let manifest = external_manifest(&[("big.bin", &rig.big)]);
+    let answer = publish_external(&rig, &manifest, "big.bin", &inside);
+    assert_eq!(code(&answer), "destination_conflict", "{answer}");
+    assert_eq!(std::fs::read(&inside).unwrap(), rig.big);
+
+    let into_saves = external_manifest(&[("profile/slot.sav", &rig.small)]);
+    let file = downloaded(&rig, "save.tmp", &rig.small);
+    let answer = publish_external(&rig, &into_saves, "profile/slot.sav", &file);
+    assert_eq!(code(&answer), "destination_conflict", "{answer}");
+    assert!(file.exists());
+    assert_eq!(std::fs::read(&inside).unwrap(), rig.big);
+}
+
+#[test]
+fn an_external_update_is_staged_and_committed_by_the_last_file() {
+    let rig = rig("ffi-external-update");
+    let old: &[(&str, &[u8])] = &[("big.bin", &rig.big), ("sub/small.bin", &rig.small)];
+    let manifest = external_manifest(old);
+    for (path, bytes) in old {
+        let file = downloaded(&rig, "old.tmp", bytes);
+        assert_eq!(publish_external(&rig, &manifest, path, &file)["ok"], true);
+    }
+    let game = rig.root.join("game");
+    let (new_big, new_small) = (body(6, 500_000), body(7, 900));
+    let update = external_manifest(&[("big.bin", &new_big), ("sub/small.bin", &new_small)]);
+
+    let file = downloaded(&rig, "big.tmp", &new_big);
+    // A player's change at the path itself refuses the file before it is taken.
+    std::fs::write(game.join("big.bin"), b"changed by hand").unwrap();
+    let answer = publish_external(&rig, &update, "big.bin", &file);
+    assert_eq!(code(&answer), "destination_conflict", "{answer}");
+    assert_eq!(std::fs::read(&file).unwrap(), new_big);
+    std::fs::write(game.join("big.bin"), &rig.big).unwrap();
+    let staged = publish_external(&rig, &update, "big.bin", &file);
+    assert_eq!(staged["data"]["state"], "staged", "{staged}");
+    assert_eq!(staged["data"]["files_done"], 1);
+    assert_eq!(staged["data"]["ready"], false);
+    assert!(!file.exists());
+    assert_eq!(std::fs::read(game.join("big.bin")).unwrap(), rig.big);
+    let again = publish_external(&rig, &update, "big.bin", &file);
+    assert_eq!(again["data"]["state"], "staged", "{again}");
+
+    // The last file meets a player's change to the other: nothing moves, and the app keeps it.
+    std::fs::write(game.join("big.bin"), b"changed by hand").unwrap();
+    let last = downloaded(&rig, "small.tmp", &new_small);
+    let answer = publish_external(&rig, &update, "sub/small.bin", &last);
+    assert_eq!(code(&answer), "destination_conflict", "{answer}");
+    assert_eq!(std::fs::read(&last).unwrap(), new_small);
+    assert_eq!(
+        std::fs::read(game.join("sub/small.bin")).unwrap(),
+        rig.small
+    );
+
+    std::fs::write(game.join("big.bin"), &rig.big).unwrap();
+    let done = publish_external(&rig, &update, "sub/small.bin", &last);
+    assert_eq!(done["data"]["ready"], true, "{done}");
+    assert_eq!(done["data"]["state"], "published");
+    assert!(!last.exists());
+    assert_eq!(std::fs::read(game.join("big.bin")).unwrap(), new_big);
+    assert_eq!(
+        std::fs::read(game.join("sub/small.bin")).unwrap(),
+        new_small
+    );
+    assert!(installed_ready(&rig));
+}
+
+#[test]
+fn an_external_publish_is_busy_while_a_download_runs() {
+    let rig = rig("ffi-external-busy");
+    let manifest = external_manifest(&[("one.bin", &rig.small)]);
+    let file = downloaded(&rig, "one.tmp", &rig.small);
+    rig.gate.arm();
+    let download = rig.download_on_thread("ios-two");
+    rig.gate.wait_reached();
+    let answer = publish_external(&rig, &manifest, "one.bin", &file);
+    assert_eq!(code(&answer), "busy", "{answer}");
+    assert!(file.exists());
+    rig.gate.release();
+    download.join().unwrap();
 }

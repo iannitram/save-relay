@@ -46,7 +46,7 @@ Before creating a `SaveRelay` instance (which calls `save_relay_init`), check th
 precondition(SaveRelay.interfaceVersion() == SaveRelay.expectedInterfaceVersion) // 1
 ```
 
-If the app uses the game-file installer, also check `relay.nativeGameFilesVersion() == SaveRelay.gameFilesVersion` (`5`).
+If the app uses the game-file installer, also check `relay.nativeGameFilesVersion() == SaveRelay.gameFilesVersion` (`6`).
 
 ## Host callbacks and lifetime
 
@@ -128,7 +128,7 @@ Follow the phone lifecycle (`SPEC.md` Q11 as amended by owner ruling 2026-12-05,
 - **Progress, pause, and cleanup:** `gameFilesDownload` blocks for minutes to hours. Run it on a background queue, poll `gameFilesProgress()` about twice a second from another queue, and stop it with `gameFilesCancel()`. **Pause is cancel:** there is no separate pause call and no `"paused"` state; cancel keeps resumable checkpoints, and the next `gameFilesDownload` resumes from them. `gameFilesCleanup(stateDir:)` explicitly discards checkpoints and `.part` files. The engine also removes completed, obsolete, corrupt, or identity-mismatched partials. One download runs at a time per process (`"busy"`).
 - **Storage and blocked networks:** Check `data.bytes_free` and `data.bytes_to_fetch` from `gameFilesPlan` before starting; running out of device space answers `"storage_full"` (class `"fatal"` until space is freed) and keeps the checkpoint. If a network blocks the service's content host while its API host still answers, the error code is `SaveRelay.errorDownloadHostBlocked` (`"download_host_blocked"`, class `"fatal"`).
 - **iOS background limits:** Downloads run synchronously on the caller's queue; `pushBounded` starts a worker thread. The library schedules no iOS background tasks. iOS background execution is not guaranteed, and the OS can suspend or kill the app during a download or a `"late"` final push. Each resumable chunk is synced before its checkpoint is updated; cancellation during final verification can require fetching the final chunk again. Call `gameFilesDownload` again at the next launch or when iOS grants execution time to continue. Kill and power-loss durability remain unverified on devices.
-- **Background `URLSession` verify-and-publish (not implemented):** `SPEC.md` Q8 notes a planned entry point (`#370`) to verify and publish files downloaded by iOS's own background `URLSession`. Issue `#370` moved to After 1.0 and is not implemented in this repo.
+- **Background `URLSession` downloads (not device-verified):** an app that transfers the files itself hands each finished one to `relay.gameFilesPublishExternal(appId:destDir:stateDir:manifestJson:path:downloadedFile:)` (`#370`), which checks size and SHA-256 and publishes it; see [`assets.md`](assets.md#one-file-the-app-downloaded-370). In `urlSession(_:downloadTask:didFinishDownloadingTo:)`, first move the file to a folder of your own outside the game, state and saves folders (iOS deletes the temporary file when that method returns), then call off the main thread. The library does the check and publication only: the transfer itself, its delegate and its scheduling are the app's.
 
 ## Device verification status
 

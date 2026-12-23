@@ -188,6 +188,7 @@ fn each_game_files_function_has_a_native_and_a_wrapper_in_both_languages() {
         "gameFilesProgress",
         "gameFilesCancel",
         "gameFilesCleanup",
+        "gameFilesPublishExternal",
         "downloadGameFiles",
         "gameFilesStatus",
     ] {
