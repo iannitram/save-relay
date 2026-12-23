@@ -145,6 +145,14 @@ class SaveRelay(
             ),
         )
 
+    /**
+     * Which copy a conflict resolves to, by the shared rule: the `resolve-conflict` envelope.
+     * [reportJson] is the `data` of a pull, push or checkpoint report; the answer's `data` is
+     * `keep-server`, `keep-local` or null (ask the player). No network.
+     */
+    fun resolveConflict(reportJson: String?): String =
+        take(nativeResolveConflict(reportJson?.encodeToByteArray()))
+
     /** The server's history of [game] (a manifest id), newest first: the `history` envelope. */
     fun history(game: String?): String = take(nativeHistory(game?.encodeToByteArray()))
 
@@ -329,6 +337,14 @@ class SaveRelay(
 
     /** The version of the game-file interface the loaded native library speaks (see [GAME_FILES_VERSION]). */
     fun gameFilesVersion(): Int = nativeGameFilesVersion()
+
+    /**
+     * What is published for this system, on the service and the second cloud: the
+     * `game-files-list` envelope (`data.games` with `app_id` and `clouds`, `data.unreachable`,
+     * `data.reauth_needed`).
+     * Makes network requests, so call it off the main thread.
+     */
+    fun gameFilesList(): String = take(nativeGameFilesList())
 
     /**
      * What a download would do, from file sizes only (nothing is written). Makes one network
@@ -823,6 +839,8 @@ class SaveRelay(
         resolve: ByteArray?,
     ): Long
 
+    private external fun nativeResolveConflict(reportJson: ByteArray?): Long
+
     private external fun nativeHistory(game: ByteArray?): Long
 
     private external fun nativeRestore(
@@ -952,6 +970,8 @@ class SaveRelay(
 
     private external fun nativeGameFilesVersion(): Int
 
+    private external fun nativeGameFilesList(): Long
+
     private external fun nativeDownloadGameFiles(manifestJson: ByteArray?, destDir: ByteArray?): Long
 
     private external fun nativeGameFilesStatus(manifestJson: ByteArray?, destDir: ByteArray?): Long
@@ -988,7 +1008,7 @@ class SaveRelay(
         const val INTERFACE_VERSION = 1
 
         /** The game-file interface version this wrapper was written against (`save_relay_game_files_version`). */
-        const val GAME_FILES_VERSION = 4
+        const val GAME_FILES_VERSION = 5
 
         /** The home-network hub interface version this wrapper was written against (`save_relay_hub_version`). */
         const val HUB_VERSION: Int = 1

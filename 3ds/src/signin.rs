@@ -24,6 +24,7 @@
 use save_relay::clients::{self, Client};
 use save_relay::creds::Secret;
 use save_relay::http::Transport;
+use save_relay::local::{aside_path, card_rules_apply};
 use save_relay::oauth::{self, Pending, Tokens, DROPBOX};
 use save_relay::service::Service;
 use save_relay::stamp::Clock;
@@ -227,7 +228,9 @@ pub fn finish(
 /// Single-token file store for the console's Dropbox refresh token on the SD card.
 ///
 /// Writes go to a sibling temporary file in the same folder, are flushed and synced, and are
-/// renamed into place so a crash mid-write never leaves a half-written file at `path`.
+/// renamed into place so a crash mid-write never leaves a half-written file at `path`. On the
+/// console's card the old token is set aside first (`save_relay::local::rename_replacing`): a
+/// power loss at that point leaves no token at `path`, and [`Self::load`] puts one back.
 ///
 /// Permissions:
 /// - On Unix hosts (including host tests), newly created parent folders get mode `0700`, and both
@@ -301,7 +304,7 @@ impl TokenStore {
             ));
         }
 
-        if let Err(err) = rename_into_place(&tmp, &self.path) {
+        if let Err(err) = crate::sync::rename_atomic(&tmp, &self.path) {
             let _ = fs::remove_file(&tmp);
             log::warn!("3ds token file rename failed: {:?}", err.kind());
             return Err(Error::Credentials(
@@ -314,62 +317,123 @@ impl TokenStore {
         Ok(())
     }
 
-    /// Read the stored refresh token, or `Ok(None)` when no token file exists.
+    /// Read the stored refresh token, or `Ok(None)` when no sign-in is stored.
     ///
-    /// Only `self.path` is read: a half-written sibling temp file is ignored. If `self.path`
-    /// itself is truncated or corrupt, returns `Error::Credentials` without echoing file bytes.
+    /// While a token file exists only that file is read; if it is truncated or corrupt, returns
+    /// `Error::Credentials` without echoing file bytes. When it is absent, a power loss while it
+    /// was being replaced may have left a whole token beside it: the newest one is put back as
+    /// the token file, and any other copy is deleted, so no sign-in stays on the card unseen.
     pub fn load(&self) -> Result<Option<Secret>> {
-        let mut file = match File::open(&self.path) {
-            Ok(file) => file,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(_) => {
-                log::warn!("3ds token file cannot be opened");
-                return Err(Error::Credentials("the token file cannot be read".into()));
-            }
-        };
-
-        let len = file
-            .metadata()
-            .map_err(|_| Error::Credentials("the token file cannot be read".into()))?
-            .len();
-        if len > MAX_TOKEN_FILE_BYTES {
-            log::warn!("3ds token file exceeds size limit");
-            return Err(Error::Credentials("the token file is too large".into()));
+        match read_token_file(&self.path)? {
+            Some(token) => Ok(Some(token)),
+            None => self.recover(),
         }
+    }
 
-        // Pre-sized and wrapped in `Secret` immediately so the raw file contents are wiped on
-        // drop whether parsing succeeds or fails.
-        let mut raw = String::with_capacity(len as usize);
-        if file.read_to_string(&mut raw).is_err() {
-            let _wipe = Secret::new(raw);
-            log::warn!("3ds token file is not readable UTF-8");
+    /// [`Self::load`] without a token file: put back a whole copy, or delete what is not one.
+    fn recover(&self) -> Result<Option<Secret>> {
+        for copy in self.copies_beside() {
+            let Ok(Some(token)) = read_token_file(&copy) else {
+                continue;
+            };
+            if crate::sync::rename_atomic(&copy, &self.path).is_ok() {
+                log::info!("3ds token file put back after an interrupted write");
+                if self.remove_beside().is_err() {
+                    log::warn!("3ds token copy cannot be removed");
+                }
+            } else {
+                // Still a sign-in: the app shows it, so sign-out can delete the copy.
+                log::warn!("3ds token file cannot be put back");
+            }
+            return Ok(Some(token));
+        }
+        self.remove_beside()?;
+        Ok(None)
+    }
+
+    /// Where a copy of a sign-in can be beside the token file, the newest first: the temporary
+    /// file, and the old token set aside on the console's card
+    /// ([`save_relay::local::aside_path`]).
+    fn copies_beside(&self) -> Vec<PathBuf> {
+        [self.temp_path().ok(), aside_path(&self.path)]
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
+    /// Whether the token file or any copy beside it is there, readable or not.
+    pub fn has_any_copy(&self) -> bool {
+        self.copies_beside()
+            .iter()
+            .chain([&self.path])
+            .any(|path| fs::symlink_metadata(path).is_ok())
+    }
+
+    /// Remove the stored token file and every other copy of a sign-in beside it: the temporary
+    /// file, and the old token set aside on the console's card. Missing files are `Ok`; all
+    /// three are tried.
+    pub fn remove(&self) -> Result<()> {
+        let beside = self.remove_beside();
+        remove_files(std::slice::from_ref(&self.path)).and(beside)
+    }
+
+    fn remove_beside(&self) -> Result<()> {
+        remove_files(&self.copies_beside())
+    }
+}
+
+/// Delete each of `paths`, trying all of them. A missing file is `Ok`.
+fn remove_files(paths: &[PathBuf]) -> Result<()> {
+    let mut failed = false;
+    for path in paths {
+        match fs::remove_file(path) {
+            Ok(()) => log::info!("3ds token file removed"),
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(_) => failed = true,
+        }
+    }
+    if failed {
+        log::warn!("3ds token file cannot be removed");
+        return Err(Error::Credentials(
+            "the token file cannot be removed".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The token in the file at `path`, or `Ok(None)` when there is no such file. No error or log
+/// line holds any byte of the file.
+fn read_token_file(path: &Path) -> Result<Option<Secret>> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => {
+            log::warn!("3ds token file cannot be opened");
             return Err(Error::Credentials("the token file cannot be read".into()));
         }
-        let raw = Secret::new(raw);
-        let token = parse_token_file(raw.expose())?;
-        log::debug!("3ds token file loaded");
-        Ok(Some(Secret::new(token.to_owned())))
+    };
+
+    let len = file
+        .metadata()
+        .map_err(|_| Error::Credentials("the token file cannot be read".into()))?
+        .len();
+    if len > MAX_TOKEN_FILE_BYTES {
+        log::warn!("3ds token file exceeds size limit");
+        return Err(Error::Credentials("the token file is too large".into()));
     }
 
-    /// Remove the stored token file (and any leftover sibling temp file). Missing files are `Ok`.
-    pub fn remove(&self) -> Result<()> {
-        if let Ok(tmp) = self.temp_path() {
-            let _ = fs::remove_file(tmp);
-        }
-        match fs::remove_file(&self.path) {
-            Ok(()) => {
-                log::info!("3ds token file removed");
-                Ok(())
-            }
-            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-            Err(_) => {
-                log::warn!("3ds token file cannot be removed");
-                Err(Error::Credentials(
-                    "the token file cannot be removed".into(),
-                ))
-            }
-        }
+    // Pre-sized and wrapped in `Secret` immediately so the raw file contents are wiped on
+    // drop whether parsing succeeds or fails.
+    let mut raw = String::with_capacity(len as usize);
+    if file.read_to_string(&mut raw).is_err() {
+        let _wipe = Secret::new(raw);
+        log::warn!("3ds token file is not readable UTF-8");
+        return Err(Error::Credentials("the token file cannot be read".into()));
     }
+    let raw = Secret::new(raw);
+    let token = parse_token_file(raw.expose())?;
+    log::debug!("3ds token file loaded");
+    Ok(Some(Secret::new(token.to_owned())))
 }
 
 fn is_valid_token_text(token: &str) -> bool {
@@ -432,52 +496,36 @@ fn sync_file(file: &File) -> std::io::Result<()> {
     }
 }
 
-fn rename_into_place(tmp: &Path, target: &Path) -> std::io::Result<()> {
-    match fs::rename(tmp, target) {
-        Ok(()) => Ok(()),
-        #[cfg(target_os = "horizon")]
-        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-            // FAT32 on devkitPro/libctru may refuse to rename over an existing file.
-            fs::remove_file(target)?;
-            fs::rename(tmp, target)
-        }
-        Err(err) => Err(err),
+/// Set the owner-only `mode` on `path` where files have Unix mode bits; nothing elsewhere. The
+/// console is in the `unix` family, but its card has no modes and `chmod` there only fails, so
+/// under the card's rules nothing asks for one.
+fn set_private_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    #[cfg(unix)]
+    if !card_rules_apply() {
+        use std::os::unix::fs::PermissionsExt;
+        return fs::set_permissions(path, fs::Permissions::from_mode(mode));
     }
+    let _ = (path, mode);
+    Ok(())
 }
 
-#[cfg(unix)]
 fn create_private_temp(path: &Path) -> std::io::Result<File> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    if !card_rules_apply() {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
     // Tighten in case a stale temp file already existed with looser mode bits.
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    set_private_mode(path, 0o600)?;
     Ok(file)
 }
 
-#[cfg(not(unix))]
-fn create_private_temp(path: &Path) -> std::io::Result<File> {
-    OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(path)
-}
-
-#[cfg(unix)]
 fn make_private(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+    set_private_mode(path, 0o600)
         .map_err(|_| Error::Credentials("the token file cannot be made private".into()))
-}
-
-#[cfg(not(unix))]
-fn make_private(_path: &Path) -> Result<()> {
-    Ok(())
 }
 
 fn create_private_dir(dir: &Path) -> Result<()> {
@@ -487,20 +535,15 @@ fn create_private_dir(dir: &Path) -> Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
-    {
+    if !card_rules_apply() {
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
     builder
         .create(dir)
         .map_err(|_| Error::Credentials("the token folder cannot be made".into()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-            .map_err(|_| Error::Credentials("the token folder cannot be made".into()))?;
-    }
-    Ok(())
+    set_private_mode(dir, 0o700)
+        .map_err(|_| Error::Credentials("the token folder cannot be made".into()))
 }
 
 #[cfg(test)]
@@ -951,6 +994,115 @@ mod tests {
         let mode = fs::metadata(store.path()).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         assert!(!tmp.exists());
+    }
+
+    /// Turns the console card's rules on for this thread until dropped.
+    struct CardRules(bool);
+
+    impl CardRules {
+        fn new() -> Self {
+            Self(crate::sync::simulate_card_rules(true))
+        }
+    }
+
+    impl Drop for CardRules {
+        fn drop(&mut self) {
+            crate::sync::simulate_card_rules(self.0);
+        }
+    }
+
+    #[test]
+    fn a_sign_in_is_stored_and_replaced_under_the_cards_rules() {
+        let dir = Scratch::new("card");
+        let store = TokenStore::new(dir.0.join("nested").join("dropbox.token"));
+        let _card = CardRules::new();
+        for token in ["first-token", "second-token"] {
+            store.save(&Secret::new(token)).unwrap();
+            assert_eq!(store.load().unwrap().unwrap().expose(), token);
+        }
+        let left: Vec<_> = fs::read_dir(store.path().parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["dropbox.token"]);
+        // No mode was asked for: the card has none, and `chmod` fails there.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            let plain = dir.0.join("plain");
+            fs::write(&plain, "x").unwrap();
+            assert_eq!(mode(store.path()), mode(&plain));
+            let plain_dir = dir.0.join("plain-dir");
+            fs::create_dir(&plain_dir).unwrap();
+            assert_eq!(
+                mode(store.path().parent().unwrap()),
+                mode(&plain_dir),
+                "the folder's mode"
+            );
+        }
+    }
+
+    /// What a power loss can leave when the token file itself is absent: the newest whole token
+    /// is put back, and nothing is left beside it.
+    #[test]
+    fn an_interrupted_replace_is_put_back_or_cleared() {
+        let whole = |token: &str| format!("{TOKEN_FILE_HEADER}\n{token}\n{TOKEN_FILE_FOOTER}\n");
+        let half = format!("{TOKEN_FILE_HEADER}\nhalf-tok");
+        let _card = CardRules::new();
+        for (name, temp, old, expected) in [
+            ("both", Some(whole("new")), Some(whole("old")), Some("new")),
+            ("half", Some(half.clone()), Some(whole("old")), Some("old")),
+            ("old", None, Some(whole("old")), Some("old")),
+            ("temp", Some(whole("new")), None, Some("new")),
+            ("none", Some(half.clone()), Some(half), None),
+        ] {
+            let dir = Scratch::new(&format!("interrupted-{name}"));
+            let store = TokenStore::new(dir.0.join("dropbox.token"));
+            if let Some(text) = temp {
+                fs::write(store.temp_path().unwrap(), text).unwrap();
+            }
+            if let Some(text) = old {
+                fs::write(dir.0.join(".dropbox.token.old"), text).unwrap();
+            }
+            // The second read finds what the first one put back.
+            for _ in 0..2 {
+                let token = store.load().unwrap();
+                assert_eq!(token.as_ref().map(Secret::expose), expected, "{name}");
+            }
+            assert_eq!(store.path().exists(), expected.is_some(), "{name}");
+            let left = fs::read_dir(&dir.0).unwrap().count();
+            assert_eq!(left, usize::from(expected.is_some()), "{name}");
+        }
+    }
+
+    /// A power loss or a failed remove can leave the old token set aside, and a half-written one
+    /// in the temporary file: sign-out deletes both, with or without a token file.
+    #[test]
+    fn sign_out_deletes_every_copy_of_a_sign_in() {
+        let dir = Scratch::new("sign-out");
+        let store = TokenStore::new(dir.0.join("dropbox.token"));
+        for signed_in in [true, false] {
+            if signed_in {
+                store.save(&Secret::new(REFRESH_TOKEN)).unwrap();
+            }
+            fs::write(dir.0.join(".dropbox.token.old"), "old-token").unwrap();
+            fs::write(store.temp_path().unwrap(), "half-token").unwrap();
+            store.remove().unwrap();
+            assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 0);
+        }
+    }
+
+    /// A copy that will not go is an error, and the token file is deleted all the same.
+    #[test]
+    fn sign_out_reports_a_copy_it_cannot_delete() {
+        let dir = Scratch::new("sign-out-refused");
+        let store = TokenStore::new(dir.0.join("dropbox.token"));
+        store.save(&Secret::new(REFRESH_TOKEN)).unwrap();
+        fs::create_dir(dir.0.join(".dropbox.token.old")).unwrap();
+        let error = store.remove().unwrap_err();
+        assert!(!error.to_string().contains(REFRESH_TOKEN));
+        assert!(!store.path().exists());
     }
 
     #[test]
