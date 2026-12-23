@@ -694,7 +694,7 @@ fn progress_belongs_to_the_run_and_ends_terminal_after_an_early_failure() {
     assert_eq!(failed["data"]["state"], "error", "{failed}");
 
     // The version of the game-files interface is exported.
-    assert_eq!(save_relay_game_files_version(), 4);
+    assert_eq!(save_relay_game_files_version(), 5);
 }
 
 #[test]
@@ -1303,8 +1303,8 @@ fn ffi_installed_answers_verified_false_for_a_ready_install() {
 }
 
 #[test]
-fn game_files_version_is_4() {
-    assert_eq!(save_relay_game_files_version(), 4);
+fn game_files_version_is_5() {
+    assert_eq!(save_relay_game_files_version(), 5);
 }
 
 #[test]

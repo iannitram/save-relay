@@ -35,7 +35,7 @@ Choose **Add games…** from the Games view to see installed Steam games, their 
 
 In the browser, Add and Remove call `install-wrap` for the selected app ids. Bulk Add confirms the selected eligible ids before calling it. Steam must be closed; if Steam is running, the panel says **Close Steam, then press Add again.**
 
-In Game Mode, the Decky bridge reads the current Launch Options through Steam's app-details callback, asks `save-relay launch-option` for the updated text, then sends it to Steam's client and waits for Steam to echo the requested value. The panel marks the row Added only after that echo. This callback and echo flow has automated tests; checking that Steam accepts it on a handheld is still pending.
+In Game Mode, the Decky bridge reads the current Launch Options through Steam's app-details callback, asks `save-relay launch-option` for the updated text, then sends it to Steam's client and waits for Steam to echo the requested value. The panel marks the row Added only after that echo. This callback and echo flow has automated tests, and on a handheld Steam accepted it in Big Picture under Desktop Mode (#696, Save Relay 1.0.0-rc.3); a check in true Game Mode on a handheld is still pending.
 
 ## Sign-in for Google Drive or Dropbox
 

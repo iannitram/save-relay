@@ -220,12 +220,33 @@ fn stage_downloads(
         let handle = buffered
             .into_inner()
             .map_err(|e| io_err(&part, e.into_error()))?;
-        handle
-            .set_modified(UNIX_EPOCH + Duration::from_secs(file.mtime))
+        set_file_time(&handle, UNIX_EPOCH + Duration::from_secs(file.mtime))
             .map_err(|e| io_err(&part, e))?;
         handle.sync_all().map_err(|e| io_err(&part, e))?;
     }
     Ok(())
+}
+
+/// Give the downloaded `file` its recorded modified time. The 3DS console's standard library
+/// cannot set a file's time, and a download there goes on without it: the console writes the
+/// bytes into a save archive, and its conflict rule is handed the save time directly.
+fn set_file_time(file: &fs::File, time: std::time::SystemTime) -> std::io::Result<()> {
+    let set = || {
+        #[cfg(not(target_os = "horizon"))]
+        if crate::local::card_rules_apply() {
+            return Err(std::io::ErrorKind::Unsupported.into());
+        }
+        file.set_modified(time)
+    };
+    match set() {
+        Err(error)
+            if error.kind() == std::io::ErrorKind::Unsupported
+                && crate::local::card_rules_apply() =>
+        {
+            Ok(())
+        }
+        result => result,
+    }
 }
 
 /// Whether the server's copy of `file` at `path` hashes to `file.sha256`, read as a stream and

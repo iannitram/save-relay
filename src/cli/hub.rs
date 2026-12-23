@@ -5,7 +5,8 @@
 // and `hub forget` commands over the shared hub store. Changes here: save-relay's
 // `hub::publish::publish`, `hub::HubHost`, `hub::discover`, `hub::pair_hub` and `hub::peers`
 // (keys in `CredentialStore`, names in `<hub>/<app-id>/peers.json`, remembered hub in `hub.json`,
-// rotating `<data>/save-relay/hub.log`), eight sub-commands and their envelopes; no
+// rotating `<data>/save-relay/hub.log`), eight sub-commands and their envelopes (plus
+// save-relay's own `hub report` and `hub fleet`, #530); no
 // SpeedFix/config block, `--hub` role, or `--prepared` flag.
 //! `save-relay hub publish` (#500): offer a prepared folder from this build computer on its hub.
 //! The store is `<data>/save-relay/hub/<app-id>/<os>/<build>/`; the envelope never names an
@@ -18,12 +19,14 @@
 //! this device with a home-network hub by six-digit numeric comparison, remember `hub.json`, and
 //! pick a paired hub. `save-relay hub pull` (#524): pull the published game files for this
 //! device's OS from a paired home-network hub into `--dest` staged under `--state`.
+//! `save-relay hub report` and `hub fleet` (#530): tell the paired hub about this device, and
+//! list on the hub what each device last reported.
 
 use super::game_files::EXIT_CANCELLED;
 use super::{outcome, Context, Outcome};
 use crate::api::{
-    HubFindData, HubForgetData, HubFound, HubPairData, HubPairPromptData, HubPairedData,
-    HubPeerEntry, HubPeersData, HubPullData,
+    HubDeviceRecord, HubFindData, HubFleetData, HubForgetData, HubFound, HubPairData,
+    HubPairPromptData, HubPairedData, HubPeerEntry, HubPeersData, HubPullData, HubReportData,
 };
 use crate::creds::{CredentialStore, Secret};
 use crate::error::{Error, Result};
@@ -32,8 +35,9 @@ use crate::hub::host::{
     bind_listeners, rotating_log_hook, ALL_HUB_TARGETS, HUB_LOG_KEEP, HUB_LOG_MAX_BYTES,
 };
 use crate::hub::{
-    discover, is_home_network, local_tailnet_address, name_ok, pair_hub, peers, publish, pull_hub,
-    FilesWire, HostConfig, HubHost, HubPeers, PairWire, PullOptions, RouteWire, WaitingDevice,
+    discover, hub_peer, is_home_network, local_tailnet_address, name_ok, pair_hub, peers, publish,
+    pull_hub, read_fleet, report_hub, DeviceRecord, FilesWire, FleetWire, HostConfig, HubHost,
+    HubPeers, PairWire, PullOptions, RouteWire, WaitingDevice,
 };
 use crate::platform::AppDirs;
 use serde::Serialize;
@@ -85,6 +89,14 @@ pub enum HubCommand {
         dest: PathBuf,
         state: PathBuf,
     },
+    /// `hub report --app <id> [--address <ip:port>] [--build-id <id>]`
+    Report {
+        app_id: String,
+        address: Option<SocketAddr>,
+        build_id: Option<String>,
+    },
+    /// `hub fleet --app <id>`
+    Fleet { app_id: String },
     /// `hub serve --app <id> --name <name> --address <ip:port> [--pair]`
     Serve {
         /// The app id whose published builds and paired peers this hub serves.
@@ -109,6 +121,8 @@ impl HubCommand {
             HubCommand::Forget { .. } => "hub-forget",
             HubCommand::Publish { .. } => "hub-publish",
             HubCommand::Pull { .. } => "hub-pull",
+            HubCommand::Report { .. } => "hub-report",
+            HubCommand::Fleet { .. } => "hub-fleet",
             HubCommand::Serve { .. } => "hub-serve",
         }
     }
@@ -128,6 +142,8 @@ pub(super) fn guess_name(args: &[String]) -> String {
         Some("publish") => "hub-publish".to_string(),
         Some("pull") => "hub-pull".to_string(),
         Some("serve") => "hub-serve".to_string(),
+        Some("report") => "hub-report".to_string(),
+        Some("fleet") => "hub-fleet".to_string(),
         _ => "hub".to_string(),
     }
 }
@@ -199,7 +215,8 @@ fn check_folder_flag(flags: &super::Flags<'_>, name: &str) -> Result<PathBuf> {
 pub(super) fn parse(args: &[&str]) -> Result<HubCommand> {
     let Some((sub, rest)) = args.split_first() else {
         return Err(Error::Usage(
-            "hub needs find, pair, paired, peers, forget, publish, pull or serve".into(),
+            "hub needs find, pair, paired, peers, forget, publish, pull, report, fleet or serve"
+                .into(),
         ));
     };
     match *sub {
@@ -339,6 +356,31 @@ pub(super) fn parse(args: &[&str]) -> Result<HubCommand> {
                 state,
             })
         }
+        "report" => {
+            let flags = super::split(rest, &["--app", "--address", "--build-id"], &[])?;
+            super::require(&flags.positionals, 0, &[])?;
+            let app_id = check_app_flag(&flags)?;
+            let address = match flags.flag("--address") {
+                Some(text) => Some(check_hub_address(text)?),
+                None => None,
+            };
+            let build_id = flags.flag("--build-id").map(str::to_owned);
+            if let Err(Error::ManifestInvalid(msg)) = manifest::check_label("--build-id", &build_id)
+            {
+                return Err(Error::Usage(msg));
+            }
+            Ok(HubCommand::Report {
+                app_id,
+                address,
+                build_id,
+            })
+        }
+        "fleet" => {
+            let flags = super::split(rest, &["--app"], &[])?;
+            super::require(&flags.positionals, 0, &[])?;
+            let app_id = check_app_flag(&flags)?;
+            Ok(HubCommand::Fleet { app_id })
+        }
         "serve" => {
             let flags = super::split(rest, &["--app", "--name", "--address"], &["--pair"])?;
             super::require(&flags.positionals, 0, &[])?;
@@ -360,7 +402,7 @@ pub(super) fn parse(args: &[&str]) -> Result<HubCommand> {
             })
         }
         other => Err(Error::Usage(format!(
-            "unknown hub command '{other}': use find, pair, paired, peers, forget, publish, pull or serve"
+            "unknown hub command '{other}': use find, pair, paired, peers, forget, publish, pull, report, fleet or serve"
         ))),
     }
 }
@@ -386,6 +428,17 @@ struct PairChallengeEnvelope<'a> {
     command: &'static str,
     stage: &'static str,
     data: &'a HubPairPromptData,
+}
+
+fn device_data(record: DeviceRecord) -> HubDeviceRecord {
+    HubDeviceRecord {
+        device: record.device,
+        os: record.os.token().to_string(),
+        version: record.version,
+        build_id: record.build_id,
+        last_sync: record.last_sync,
+        free_bytes: record.free_bytes,
+    }
 }
 
 fn app_hub_dir(cx: &Context, app_id: &str) -> PathBuf {
@@ -955,6 +1008,95 @@ pub(super) fn execute(
             };
             let text = format!("{app_id}: forgot paired device {name}.");
             Ok(outcome("hub-forget", &data, text, 0))
+        }
+        HubCommand::Report {
+            app_id,
+            address,
+            build_id,
+        } => {
+            let target = HostOs::current()
+                .filter(|os| *os != HostOs::Threeds)
+                .ok_or_else(|| Error::Hub("this platform cannot report to a hub".into()))?;
+            let raw_device = crate::platform::machine_name();
+            let device = if name_ok(&raw_device) {
+                raw_device
+            } else {
+                "device".to_string()
+            };
+            let app_dir = app_hub_dir(cx, app_id);
+            let hub_peers = HubPeers {
+                hub_dir: &app_dir,
+                store: cx.creds,
+                app: app_id,
+            };
+            let (address, hub) = match address {
+                Some(address) => (*address, hub_peer(&hub_peers)?),
+                None => {
+                    let choice =
+                        peers::find_paired(&app_dir, cx.creds, app_id, target, DEFAULT_WAIT_MS)?;
+                    let hub = peers::find_peer(&app_dir, cx.creds, app_id, &choice.hub_name)?
+                        .ok_or_else(|| {
+                            Error::Hub("this device is not paired with that hub".into())
+                        })?;
+                    (choice.hub_address, hub)
+                }
+            };
+            let dirs = AppDirs::from_vars(cx.vars);
+            let record = DeviceRecord {
+                device,
+                os: target,
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                build_id: build_id.clone(),
+                last_sync: cx.store.load_last(app_id)?.map(|last| last.time),
+                free_bytes: crate::gamefiles::fsx::free_bytes_near(&dirs.data),
+            };
+            report_hub(
+                address,
+                &RouteWire::for_app(app_id),
+                &FleetWire::for_app(app_id),
+                &hub,
+                &record,
+            )?;
+            let text = format!(
+                "{app_id}: reported {} to hub {} at {address}.",
+                record.device, hub.device
+            );
+            let data = HubReportData {
+                app_id: app_id.clone(),
+                hub: hub.device.clone(),
+                address: address.to_string(),
+                record: device_data(record),
+            };
+            Ok(outcome("hub-report", &data, text, 0))
+        }
+        HubCommand::Fleet { app_id } => {
+            let devices: Vec<HubDeviceRecord> = read_fleet(&app_hub_dir(cx, app_id))?
+                .into_iter()
+                .map(device_data)
+                .collect();
+            let text = if devices.is_empty() {
+                "no device has reported".to_string()
+            } else {
+                devices
+                    .iter()
+                    .map(|device| {
+                        format!(
+                            "{}: {} {}, build {}, last sync {}, free {}",
+                            device.device,
+                            device.os,
+                            device.version,
+                            device.build_id.as_deref().unwrap_or("unknown"),
+                            device.last_sync.as_deref().unwrap_or("unknown"),
+                            device
+                                .free_bytes
+                                .map_or_else(|| "unknown".to_string(), bytes),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let data = HubFleetData { devices };
+            Ok(outcome("hub-fleet", &data, text, 0))
         }
         HubCommand::Publish {
             app_id,

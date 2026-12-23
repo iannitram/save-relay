@@ -28,9 +28,11 @@
 //!   salts and target, then length-prefixed ChaCha20-Poly1305 frames with directional keys and
 //!   monotonic counter nonces), configured per app by `ChannelWire`.
 //! - `service`: TCP hub request routing (one header carrying a per-app `RouteWire` magic, the
-//!   operation `Pair` or `Files`, the target `HostOs` and the device name; `REQUEST_TIMEOUT`
-//!   before the header, `IO_TIMEOUT` for `Files` transfers, paired-device enforcement, and a
-//!   `RequestHandler` trait for pluggable handlers).
+//!   operation `Pair`, `Files` or `Report`, the target `HostOs` and the device name;
+//!   `REQUEST_TIMEOUT` before the header, `IO_TIMEOUT` for `Files` transfers, paired-device
+//!   enforcement, and a `RequestHandler` trait for pluggable handlers).
+//! - `fleet`: what each paired device last reported (`DeviceRecord`, the private `fleet` file) and
+//!   whether the device that made the latest save runs another build (`drift`).
 //! - `host`: what a running hub reports (`RequestRecord` and its one-line display, never the
 //!   pairing digits; `HostStatus`), and the `RequestHook` a routed request is reported to once.
 //! - `publish`: a build computer offers a prepared game (`publish`: copy it into
@@ -47,6 +49,7 @@
 pub mod channel;
 pub mod discover;
 pub mod files;
+pub mod fleet;
 pub mod host;
 pub mod net;
 pub mod pair;
@@ -67,6 +70,10 @@ pub use files::{
     serve_files, serve_files_in, sweep_hub_stage, FilesWire, PullOptions, PullOutcome, PullReport,
     HUB_STAGE_DIR, MAX_REFUSAL_CHARS, SAVE_RELAY_FILES_TAG,
 };
+pub use fleet::{
+    drift, latest_save_device, read_fleet, remove_record, save_record, DeviceRecord, Drift,
+    FLEET_FILE, MAX_FLEET_BYTES, MAX_RECORDS,
+};
 pub use host::{
     FilesHandler, HostConfig, HostStatus, HubHost, RequestHook, RequestRecord, MAX_CONNECTIONS,
     MAX_CONNECTIONS_PER_ADDRESS,
@@ -74,7 +81,7 @@ pub use host::{
 pub use net::{is_home_network, local_home_address, local_tailnet_address, pick_listen_addresses};
 pub use pair::{
     pair_device_in, pair_failure, pair_hub_in, DeviceAttempt, PairWire, PAIR_VERSION,
-    SAVE_RELAY_MAGIC,
+    PAIR_VERSION_3, SAVE_RELAY_MAGIC,
 };
 pub use peers::{
     find_paired, find_paired_with, find_peer, forget_peer, pairing_key, peers_path, read_hub,
@@ -83,10 +90,10 @@ pub use peers::{
 };
 pub use publish::{is_build_name, newest, Published};
 pub use service::{
-    connect, name_ok, pair_context, pair_hub, read_route, serve_pair, serve_request,
-    serve_request_hooked, serve_request_reported, write_route, DevicePairing, Operation,
-    RequestHandler, RequestReport, RouteWire, MAX_DEVICE_NAME_LEN, REQUEST_TIMEOUT,
-    SAVE_RELAY_ROUTE_PREFIX, UNPAIRED_DEVICE,
+    connect, name_ok, pair_context, pair_hub, read_route, report_hub, send_report, serve_pair,
+    serve_report, serve_request, serve_request_hooked, serve_request_reported, write_route,
+    DevicePairing, FleetWire, Operation, RequestHandler, RequestReport, RouteWire,
+    MAX_DEVICE_NAME_LEN, REQUEST_TIMEOUT, SAVE_RELAY_ROUTE_PREFIX, UNPAIRED_DEVICE,
 };
 pub use session::{
     Clock, PairingSession, Refused, SystemClock, WaitingDevice, CODE_LIFETIME, MAX_FAILED_ATTEMPTS,

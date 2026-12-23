@@ -951,6 +951,23 @@ impl save_relay::hub::RequestHandler for CliTestPairHandler<'_> {
         Ok(())
     }
 
+    fn pair_v3(
+        &mut self,
+        stream: &mut dyn save_relay::hub::Stream,
+        device: &str,
+        target: save_relay::gamefiles::HostOs,
+    ) -> Result<()> {
+        save_relay::hub::serve_pair(
+            stream,
+            &self.pair_wire.v3().unwrap(),
+            Some(self.session),
+            device,
+            target,
+            &self.peers,
+        )?;
+        Ok(())
+    }
+
     fn files(
         &mut self,
         _stream: &mut dyn save_relay::hub::Stream,
@@ -2392,4 +2409,113 @@ fn pull_without_address_discovers_paired_hub_over_mdns_on_loopback() {
     assert_eq!(hub_json["address"], stale_addr);
 
     host.stop();
+}
+
+#[test]
+fn hub_report_reaches_a_hub_over_loopback_and_hub_fleet_prints_it() {
+    let device = Machine::new();
+    let hub = Machine::new();
+    let name = save_relay::platform::machine_name();
+    let key = [5u8; 32];
+    remember_peer(
+        &hub.app_hub_dir("demo-game"),
+        &*hub.creds,
+        "demo-game",
+        &name,
+        &key,
+    )
+    .unwrap();
+    remember_peer(
+        &device.app_hub_dir("demo-game"),
+        &*device.creds,
+        "demo-game",
+        "studio",
+        &key,
+    )
+    .unwrap();
+    let store = Arc::new(MemoryStore::new());
+    store
+        .set(
+            &hub_account("demo-game", &name),
+            &hub.creds
+                .get(&hub_account("demo-game", &name))
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+    let host = save_relay::hub::HubHost::start(
+        vec![std::net::TcpListener::bind("127.0.0.1:0").unwrap()],
+        save_relay::hub::HostConfig {
+            app_id: "demo-game".into(),
+            name: "studio".into(),
+            targets: vec![save_relay::gamefiles::HostOs::Linux],
+            hub_dir: hub.vars.data.join("save-relay").join("hub"),
+            store,
+            files: None,
+            pair: false,
+            announce: false,
+            on_request: None,
+        },
+    )
+    .unwrap();
+    let address = host.address().to_string();
+
+    let (code, envelope) = hub.json(&["hub", "fleet", "--app", "demo-game"]);
+    assert_eq!(code, 0, "{envelope}");
+    assert_eq!(envelope["data"]["devices"], serde_json::json!([]));
+
+    let (code, envelope) = device.json(&[
+        "hub",
+        "report",
+        "--app",
+        "demo-game",
+        "--address",
+        &address,
+        "--build-id",
+        "build-7",
+    ]);
+    assert_eq!(code, 0, "{envelope}");
+    assert_eq!(envelope["command"], "hub-report");
+    assert_eq!(envelope["data"]["hub"], "studio");
+    assert_eq!(envelope["data"]["device"], name.as_str());
+    assert_eq!(envelope["data"]["build_id"], "build-7");
+    assert_eq!(envelope["data"]["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(envelope["data"]["last_sync"], Value::Null);
+    assert!(envelope["data"]["free_bytes"].is_u64(), "{envelope}");
+
+    let (code, envelope) = hub.json(&["hub", "fleet", "--app", "demo-game"]);
+    assert_eq!(code, 0, "{envelope}");
+    assert_eq!(envelope["command"], "hub-fleet");
+    let devices = envelope["data"]["devices"].as_array().unwrap();
+    assert_eq!(devices.len(), 1, "{envelope}");
+    assert_eq!(devices[0]["device"], name.as_str());
+    assert_eq!(devices[0]["build_id"], "build-7");
+    let (code, text) = hub.run(&hub.args(&["hub", "fleet", "--app", "demo-game"]));
+    assert_eq!(code, 0);
+    assert!(text.contains(&name) && text.contains("build-7"), "{text}");
+    host.stop();
+
+    for (words, command) in [
+        (&["hub", "report"][..], "hub-report"),
+        (
+            &["hub", "report", "--app", "demo-game", "--build-id", ""][..],
+            "hub-report",
+        ),
+        (
+            &[
+                "hub",
+                "report",
+                "--app",
+                "demo-game",
+                "--address",
+                "8.8.8.8:1",
+            ][..],
+            "hub-report",
+        ),
+        (&["hub", "fleet"][..], "hub-fleet"),
+    ] {
+        let (code, envelope) = device.json(words);
+        assert_eq!(code, 2, "{envelope}");
+        assert_eq!(envelope["command"], command);
+    }
 }
