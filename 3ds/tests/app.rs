@@ -326,6 +326,7 @@ impl ConsoleBackend for FakeBackend {
         match cloud {
             ConsoleCloud::Dropbox => Ok(self.dropbox_transport.clone()),
             ConsoleCloud::GoogleDrive => Ok(self.drive_transport.clone()),
+            ConsoleCloud::Nextcloud => Err(save_relay::error::Error::NotSetUp),
         }
     }
 
@@ -1288,6 +1289,9 @@ fn app_two_clouds_drive_signin_mirror_status_library_source_choice_cancel_resume
     // 7. Sign out of Google Drive in Settings: deletes `gdrive.token`, updates `clouds.json` to Dropbox-only!
     press_checked(&mut app, PadButton::R, &mut backend, "back to settings");
     assert_eq!(app.tab(), Tab::Settings);
+    // Three rows (#398): from wherever the cursor was left, to the top and one down.
+    press_checked(&mut app, PadButton::Up, &mut backend, "up to the top");
+    press_checked(&mut app, PadButton::Up, &mut backend, "up to the top");
     press_checked(
         &mut app,
         PadButton::Down,
@@ -2187,4 +2191,166 @@ fn a_pull_keeps_the_console_save_when_the_cloud_that_is_behind_holds_an_older_on
     );
     assert_eq!(console_main_save(&backend), b"console-r3");
     assert_eq!(app.selected_title().unwrap().status, TitleStatus::InSync);
+}
+
+/// How many titles the card holds a last-synced record for.
+fn last_synced_records(dir: &Scratch) -> usize {
+    fs::read_dir(dir.path().join("data").join("last")).map_or(0, |entries| entries.count())
+}
+
+/// #398: switching services starts fresh. The records a console kept of Dropbox's entries say
+/// nothing about Google Drive's, so they are dropped when it signs in to Google Drive alone.
+#[test]
+fn a_console_moved_from_dropbox_to_google_drive_drops_its_last_synced_records() {
+    move_from_dropbox_to_google_drive("app-switch-dropbox-to-drive");
+}
+
+/// #398: the console's card may refuse a rename over an existing file. The move still starts
+/// fresh and syncs, with the services file already there from the first sign-in, and the save
+/// times written before are replaced too. The second push of the same title replaces the
+/// last-synced record the first one wrote: that file is the core's, not this crate's.
+#[test]
+fn a_move_to_another_service_works_on_a_card_that_refuses_a_rename_over_a_file() {
+    let _card = CardRules::new();
+    let dir = move_from_dropbox_to_google_drive("app-switch-refused-rename");
+    let services = dir.path().join("data").join("3ds-records-services.json");
+    let noted = fs::read_to_string(&services).unwrap();
+    assert!(
+        noted.contains("gdrive") && !noted.contains("dropbox"),
+        "{noted}"
+    );
+    assert!(!services.with_extension("json.tmp").exists());
+
+    let mut backend = FakeBackend::new(Arc::new(FakeDropbox::new()), new_fake_drive());
+    backend.console.set_files(
+        ArchiveKind::SaveData { title_id: TITLE_B },
+        btree(&[("main", b"v1")]),
+    );
+    backend.titles = vec![ConsoleTitleEntry {
+        title_id: TITLE_B,
+        name: "demo-quest".into(),
+        extdata_ids: vec![],
+    }];
+    let times = dir.path().join("data").join("3ds-title-times.json");
+    let before = fs::read_to_string(&times).unwrap();
+    set_clock(T0 + 500);
+    let mut app = App::new(AppPaths::under(dir.path()), test_config(), &mut backend);
+    assert!(app.is_drive_signed_in(), "{:?}", app.notice());
+    press_checked(&mut app, PadButton::A, &mut backend, "push to drive");
+    assert_eq!(app.selected_title().unwrap().status, TitleStatus::InSync);
+    assert_eq!(app.notice(), Some("Pushed demo-quest."));
+    assert_ne!(fs::read_to_string(&times).unwrap(), before);
+
+    assert_eq!(last_synced_records(&dir), 1);
+    let last_dir = dir.path().join("data").join("last");
+    let last = fs::read_dir(&last_dir).unwrap().next().unwrap().unwrap();
+    let first_record = fs::read_to_string(last.path()).unwrap();
+    backend.console.set_files(
+        ArchiveKind::SaveData { title_id: TITLE_B },
+        btree(&[("main", b"v2")]),
+    );
+    set_clock(T0 + 600);
+    press_checked(&mut app, PadButton::A, &mut backend, "second push to drive");
+    assert_eq!(app.notice(), Some("Pushed demo-quest."));
+    assert_eq!(app.selected_title().unwrap().status, TitleStatus::InSync);
+    assert_ne!(fs::read_to_string(last.path()).unwrap(), first_record);
+    let left: Vec<_> = fs::read_dir(&last_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(left, [last.file_name()], "no temporary file is left");
+}
+
+/// #398: a damaged services file does not say that the records are Dropbox's, so they are not
+/// trusted as those of a card from before the file are. The console starts fresh, and its
+/// unpushed save, now a first-sync conflict, is kept in the history.
+#[test]
+fn a_damaged_services_file_on_a_dropbox_console_starts_fresh_and_keeps_the_save() {
+    let dir = Scratch::new("app-damaged-services");
+    let fake = Arc::new(FakeDropbox::new());
+    let (_, mut backend) = synced_title_b(&dir, fake.clone());
+    let services = dir.path().join("data").join("3ds-records-services.json");
+    let noted = fs::read(&services).unwrap();
+    fs::write(&services, b"[\"dropb").unwrap();
+    backend.console.set_files(
+        ArchiveKind::SaveData { title_id: TITLE_B },
+        btree(&[("main", b"unpushed")]),
+    );
+    set_clock(T0 + 500);
+
+    let mut app = App::new(AppPaths::under(dir.path()), test_config(), &mut backend);
+    assert_eq!(fs::read(&services).unwrap(), noted);
+    assert_eq!(last_synced_records(&dir), 0);
+    assert_eq!(
+        app.selected_title().unwrap().status,
+        TitleStatus::BothChanged
+    );
+    press_checked(&mut app, PadButton::A, &mut backend, "push");
+    assert_eq!(app.selected_title().unwrap().status, TitleStatus::InSync);
+    assert!(
+        history_mains(&fake).contains(&b"unpushed".to_vec()),
+        "{:?}",
+        app.notice()
+    );
+}
+
+fn move_from_dropbox_to_google_drive(name: &str) -> Scratch {
+    let dir = Scratch::new(name);
+    let (mut app, mut backend) = synced_title_b(&dir, Arc::new(FakeDropbox::new()));
+    assert_eq!(last_synced_records(&dir), 1);
+
+    press_checked(&mut app, PadButton::L, &mut backend, "settings");
+    press_checked(&mut app, PadButton::Up, &mut backend, "dropbox row");
+    press_checked(&mut app, PadButton::Up, &mut backend, "dropbox row");
+    press_checked(&mut app, PadButton::X, &mut backend, "sign out of dropbox");
+    assert!(!app.is_dropbox_signed_in());
+    app.refresh_titles(&mut backend);
+    assert_eq!(
+        last_synced_records(&dir),
+        1,
+        "signed out, the records wait for the same service"
+    );
+
+    press_checked(&mut app, PadButton::Down, &mut backend, "drive row");
+    press_checked(&mut app, PadButton::A, &mut backend, "start drive signin");
+    press_checked(&mut app, PadButton::A, &mut backend, "finish drive signin");
+    assert!(app.is_drive_signed_in(), "{:?}", app.notice());
+    assert_eq!(last_synced_records(&dir), 0);
+    press_checked(&mut app, PadButton::R, &mut backend, "titles");
+    assert_eq!(
+        app.selected_title().unwrap().status,
+        TitleStatus::NewerOnConsole
+    );
+    dir
+}
+
+/// The mirror holds the same entries on both clouds, so signing out of one of two keeps the
+/// records, and so does a restart.
+#[test]
+fn signing_out_of_one_of_two_clouds_keeps_the_last_synced_records() {
+    let dir = Scratch::new("app-switch-one-of-two");
+    let fake_dbx = Arc::new(FakeDropbox::new());
+    let fake_drv = new_fake_drive();
+    let (mut app, mut backend) = console_synced_on_both_clouds(&dir, &fake_dbx, &fake_drv);
+    assert_eq!(last_synced_records(&dir), 1);
+
+    press_checked(&mut app, PadButton::L, &mut backend, "settings");
+    press_checked(&mut app, PadButton::Up, &mut backend, "dropbox row");
+    press_checked(&mut app, PadButton::Up, &mut backend, "dropbox row");
+    press_checked(&mut app, PadButton::X, &mut backend, "sign out of dropbox");
+    assert!(!app.is_dropbox_signed_in() && app.is_drive_signed_in());
+    let mut app = App::new(AppPaths::under(dir.path()), test_config(), &mut backend);
+    assert_eq!(last_synced_records(&dir), 1);
+    assert_eq!(app.selected_title().unwrap().status, TitleStatus::InSync);
+
+    // Dropbox alone afterwards is another service than the one the records are kept for now.
+    press_checked(&mut app, PadButton::L, &mut backend, "settings");
+    press_checked(&mut app, PadButton::Down, &mut backend, "drive row");
+    press_checked(&mut app, PadButton::X, &mut backend, "sign out of drive");
+    press_checked(&mut app, PadButton::Up, &mut backend, "dropbox row");
+    press_checked(&mut app, PadButton::A, &mut backend, "start dropbox");
+    app.set_auth_code(SIGN_IN_CODE);
+    press_checked(&mut app, PadButton::A, &mut backend, "finish dropbox");
+    assert!(app.is_dropbox_signed_in(), "{:?}", app.notice());
+    assert_eq!(last_synced_records(&dir), 0);
 }

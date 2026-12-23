@@ -540,7 +540,7 @@ fn mirrored_world(test: &str, seed: u64) -> MirroredWorld {
             .collect(),
     };
     let lay = Layout::new("save-relay").unwrap();
-    let pair = ConsoleCloud::Dropbox.pair(&dropbox, &drive);
+    let pair = ConsoleCloud::Dropbox.pair(&dropbox, &drive).unwrap();
     push_title_mirrored(
         &pair,
         &lay,
@@ -597,7 +597,7 @@ fn primary_down_on_mirrored_pull_is_served_by_secondary() {
             .collect(),
     };
     let lay = Layout::new("save-relay").unwrap();
-    let pair = ConsoleCloud::Dropbox.pair(&w.dropbox, &w.drive);
+    let pair = ConsoleCloud::Dropbox.pair(&w.dropbox, &w.drive).unwrap();
     let out = pull_title_mirrored(
         &pair,
         &lay,
@@ -659,7 +659,7 @@ fn mirrored_pull_write_byte_sweep_and_commit_failure_leave_no_partial_save() {
     let total: usize = w.save.files.values().map(Vec::len).sum();
     assert!(total > 24, "the sweep needs more than one file");
     let lay = Layout::new("save-relay").unwrap();
-    let pair = ConsoleCloud::Dropbox.pair(&w.dropbox, &w.drive);
+    let pair = ConsoleCloud::Dropbox.pair(&w.dropbox, &w.drive).unwrap();
 
     // Test with primary down so even fallback pulls through secondary restore cleanly at every byte.
     w.dropbox_fake.set_reachable(false);
@@ -844,7 +844,7 @@ fn a_pull_onto_extdata_the_pulled_save_already_matches_keeps_no_safety_copy() {
 #[test]
 fn a_mirrored_pull_with_the_primary_down_keeps_play_not_yet_synced() {
     let w = mirrored_world("x22-pull-unsynced", 73);
-    let pair = ConsoleCloud::Dropbox.pair(&w.dropbox, &w.drive);
+    let pair = ConsoleCloud::Dropbox.pair(&w.dropbox, &w.drive).unwrap();
     let lay = Layout::new("save-relay").unwrap();
     let (save, extdata) = empty_mirrored_archives(&w, None, false);
     let title = TitleArchives {
@@ -882,7 +882,7 @@ fn revision_on(cloud: &dyn Remote, w: &MirroredWorld) -> u64 {
 #[test]
 fn a_mirrored_pull_that_uploads_brings_the_second_cloud_level() {
     let w = mirrored_world("x22-pull-upload-level", 74);
-    let pair = ConsoleCloud::Dropbox.pair(&w.dropbox, &w.drive);
+    let pair = ConsoleCloud::Dropbox.pair(&w.dropbox, &w.drive).unwrap();
     let lay = Layout::new("save-relay").unwrap();
     let (save, extdata) = empty_mirrored_archives(&w, None, false);
     let title = TitleArchives {
@@ -924,7 +924,7 @@ fn a_mirrored_pull_that_uploads_brings_the_second_cloud_level() {
 #[test]
 fn a_mirrored_pull_that_uploads_with_the_second_cloud_down_records_it_as_behind() {
     let w = mirrored_world("x22-pull-upload-behind", 75);
-    let pair = ConsoleCloud::Dropbox.pair(&w.dropbox, &w.drive);
+    let pair = ConsoleCloud::Dropbox.pair(&w.dropbox, &w.drive).unwrap();
     let lay = Layout::new("save-relay").unwrap();
     let (save, extdata) = empty_mirrored_archives(&w, None, false);
     let title = TitleArchives {
