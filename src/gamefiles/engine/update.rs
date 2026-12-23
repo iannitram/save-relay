@@ -78,10 +78,14 @@ impl Safety {
             if files == 0 {
                 continue;
             }
-            counted.push(Counted {
-                path: saves.to_string_lossy().into_owned(),
-                files,
-            });
+            // The journal holds text: a folder whose name is not is copied and not recounted,
+            // since no path written there would find it again.
+            if let Some(path) = saves.to_str() {
+                counted.push(Counted {
+                    path: path.to_string(),
+                    files,
+                });
+            }
             folders.push(saves);
         }
         if folders.is_empty() {
@@ -822,22 +826,13 @@ impl Swap<'_> {
         Ok(false)
     }
 
-    /// Write the journal, then commit it.
+    /// Write the journal, then commit it. Every error names the safety copy; `recount` is the
+    /// caller's next step.
     pub(super) fn commit(&self, journal: &Journal) -> Result<()> {
-        self.checked(journal, || {
-            write_json(self.state, JOURNAL, journal)?;
-            self.boundary(Boundary::JournalWritten)?;
-            self.forward(journal)
-        })
-    }
-
-    /// Run a commit or a recovery, then count the protected folders again: the journal is
-    /// gone by then, so a loss is reported once. Every error names the safety copy.
-    fn checked(&self, journal: &Journal, run: impl FnOnce() -> Result<()>) -> Result<()> {
-        let safety = journal.safety.as_ref();
-        run()
-            .and_then(|_| safety.map_or(Ok(()), Safety::recount))
-            .map_err(|e| name_copy(safety, e))
+        write_json(self.state, JOURNAL, journal)
+            .and_then(|_| self.boundary(Boundary::JournalWritten))
+            .and_then(|_| self.forward(journal))
+            .map_err(|e| name_copy(journal.safety.as_ref(), e))
     }
 
     /// Whether every file the journal moves in is still at hand: in its part, in `old/<id>` (for
@@ -1422,11 +1417,23 @@ fn keep_file(from_dir: &Dir, from: &str, to_dir: &Dir, to: &str) -> Result<()> {
     Ok(())
 }
 
-/// Whether `dest` is not the folder `journal` was committing into, but one in its place: a mount
-/// point whose drive is away, or a folder made again after it was deleted, with or without files
-/// of others in it. It has nothing at any path of the journal, and the journal's own folder is
-/// like that only when every one of its files is out in `old/` or still staged.
-fn made_again(state: &Dir, dest: &Dir, journal: &Journal) -> Result<bool> {
+/// Count the protected folders again after a finished commit or recovery of `journal` (#496):
+/// fewer files than its safety copy counted is an error that names the copy. The journal is
+/// gone by then, so a loss is reported once. A folder that stands in for the game folder (a
+/// mount point whose drive is away, or one made again) is not the one the copy was taken from
+/// and is not counted.
+pub(super) fn recount(dest: &Dir, journal: &Journal) -> Result<()> {
+    let Some(safety) = &journal.safety else {
+        return Ok(());
+    };
+    holds_none(dest, journal)
+        .and_then(|stand_in| if stand_in { Ok(()) } else { safety.recount() })
+        .map_err(|e| name_copy(Some(safety), e))
+}
+
+/// Whether `dest` has nothing at any path of `journal`: none of the files it installs, and
+/// none of those it moves out.
+fn holds_none(dest: &Dir, journal: &Journal) -> Result<bool> {
     let steps = journal.steps.iter().flat_map(|s| [s.old_path(), &s.path]);
     for path in journal
         .to
@@ -1438,6 +1445,17 @@ fn made_again(state: &Dir, dest: &Dir, journal: &Journal) -> Result<bool> {
         if !matches!(probe(dest, path)?, Found::Missing) {
             return Ok(false);
         }
+    }
+    Ok(true)
+}
+
+/// Whether `dest` is not the folder `journal` was committing into, but one in its place: a mount
+/// point whose drive is away, or a folder made again after it was deleted, with or without files
+/// of others in it. It has nothing at any path of the journal, and the journal's own folder is
+/// like that only when every one of its files is out in `old/` or still staged.
+fn made_again(state: &Dir, dest: &Dir, journal: &Journal) -> Result<bool> {
+    if !holds_none(dest, journal)? {
+        return Ok(false);
     }
     let moved: HashSet<&str> = journal
         .steps
@@ -1593,19 +1611,19 @@ fn finish_or_undo(state: &Dir, dest: &Dir, journal: &Journal, crash_at: &Hook) -
         case_insensitive,
     };
     let can_finish = !recorded && swap.can_finish(journal)?;
-    swap.checked(journal, || {
-        if recorded {
-            swap.finish_recorded(journal)
-        } else if can_finish {
-            swap.forward(journal)
-        } else {
-            swap.back(journal)
-        }
-    })?;
-    // Whichever set is there now is locked again if its record says so. Best effort: the next
-    // run locks what this could not.
+    if recorded {
+        swap.finish_recorded(journal)
+    } else if can_finish {
+        swap.forward(journal)
+    } else {
+        swap.back(journal)
+    }?;
+    let counted = recount(dest, journal);
+    // Whichever set is there now is locked again if its record says so, whatever the count
+    // says. Best effort: the next run locks what this could not.
     if let Some(record) = read_record(state, &journal.app_id, &journal.to.dest) {
         let _ = lock_install(dest, &record);
     }
+    counted?;
     Ok(Recovery::Done)
 }

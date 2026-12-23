@@ -1972,16 +1972,12 @@ fn download_falls_back_to_the_second_cloud_when_the_primary_is_down() {
 }
 
 /// #497: `--read-only` locks the installed files; a later download without it keeps them so.
-#[cfg(unix)]
 #[test]
 fn download_read_only_locks_the_installed_files() {
-    use std::os::unix::fs::PermissionsExt;
     let _turn = serial();
     let m = Machine::signed_in(&[("data/a.bin", b"payload")]);
-    let locked = |rel: &str| {
-        let mode = fs::metadata(m.dir(rel)).unwrap().permissions().mode();
-        mode & 0o222 == 0
-    };
+    // Unix: no write bit at all. Windows: the read-only attribute.
+    let locked = |rel: &str| fs::metadata(m.dir(rel)).unwrap().permissions().readonly();
     let (code, e) = m.json(&m.with("download", "--read-only"));
     assert_eq!(code, 0, "{e}");
     assert!(locked("game/data/a.bin") && locked("game/data"));

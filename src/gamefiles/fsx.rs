@@ -297,17 +297,29 @@ mod imp {
 
         /// The UTF-8 names in this folder (others are skipped: they are not ours).
         pub(crate) fn names(&self) -> io::Result<Vec<String>> {
+            Ok(self.list()?.0)
+        }
+
+        /// The names in this folder, or `None` when one of them is not UTF-8.
+        pub(crate) fn names_if_text(&self) -> io::Result<Option<Vec<String>>> {
+            let (names, all) = self.list()?;
+            Ok(all.then_some(names))
+        }
+
+        /// The UTF-8 names in this folder, and whether those are all its names.
+        fn list(&self) -> io::Result<(Vec<String>, bool)> {
             let mut dir = fs::Dir::read_from(&self.fd).map_err(io_err)?;
             let mut names = Vec::new();
+            let mut all = true;
             while let Some(entry) = dir.read() {
                 let entry = entry.map_err(io_err)?;
-                if let Ok(name) = entry.file_name().to_str() {
-                    if name != "." && name != ".." {
-                        names.push(name.to_string());
-                    }
+                match entry.file_name().to_str() {
+                    Ok("." | "..") => {}
+                    Ok(name) => names.push(name.to_string()),
+                    Err(_) => all = false,
                 }
             }
-            Ok(names)
+            Ok((names, all))
         }
 
         pub(crate) fn sync(&self) -> io::Result<()> {
@@ -599,13 +611,25 @@ mod imp {
         }
 
         pub(crate) fn names(&self) -> io::Result<Vec<String>> {
+            Ok(self.list()?.0)
+        }
+
+        /// The names in this folder, or `None` when one of them is not valid UTF-16.
+        pub(crate) fn names_if_text(&self) -> io::Result<Option<Vec<String>>> {
+            let (names, all) = self.list()?;
+            Ok(all.then_some(names))
+        }
+
+        fn list(&self) -> io::Result<(Vec<String>, bool)> {
             let mut names = Vec::new();
+            let mut all = true;
             for entry in std::fs::read_dir(&self.path)? {
-                if let Ok(name) = entry?.file_name().into_string() {
-                    names.push(name);
+                match entry?.file_name().into_string() {
+                    Ok(name) => names.push(name),
+                    Err(_) => all = false,
                 }
             }
-            Ok(names)
+            Ok((names, all))
         }
 
         /// Windows has no folder `fsync` through `std`; NTFS journals its metadata.
@@ -775,6 +799,9 @@ mod imp {
             unsupported()
         }
         pub(crate) fn names(&self) -> io::Result<Vec<String>> {
+            unsupported()
+        }
+        pub(crate) fn names_if_text(&self) -> io::Result<Option<Vec<String>>> {
             unsupported()
         }
         pub(crate) fn sync(&self) -> io::Result<()> {
@@ -953,28 +980,65 @@ mod free_space_tests {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 mod read_only_tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     struct Scratch(PathBuf);
+    impl Scratch {
+        fn new(name: &str) -> Scratch {
+            let path =
+                std::env::temp_dir().join(format!("sr-fsx-ro-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&path).unwrap();
+            Scratch(path)
+        }
+        fn dir(&self) -> Dir {
+            Dir::open(&std::fs::canonicalize(&self.0).unwrap()).unwrap()
+        }
+    }
     impl Drop for Scratch {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
+    fn read_only(path: &Path) -> bool {
+        std::fs::symlink_metadata(path)
+            .unwrap()
+            .permissions()
+            .readonly()
+    }
+
+    #[test]
+    fn a_file_and_a_folder_are_locked_and_unlocked_by_name() {
+        let root = Scratch::new("plain");
+        std::fs::write(root.0.join("file"), b"x").unwrap();
+        std::fs::create_dir(root.0.join("folder")).unwrap();
+        let dir = root.dir();
+        for name in ["file", "folder"] {
+            let path = root.0.join(name);
+            assert!(!read_only(&path), "{name}");
+            // Twice each: one that already fits is left as it is.
+            for locked in [true, true, false, false] {
+                dir.set_read_only(name, locked).unwrap();
+                assert_eq!(read_only(&path), locked, "{name}");
+            }
+        }
+        assert_eq!(std::fs::read(root.0.join("file")).unwrap(), b"x");
+        assert!(dir.set_read_only("missing", true).is_err());
+    }
+
+    #[cfg(unix)]
     #[test]
     fn a_link_is_never_locked_and_its_target_keeps_its_mode() {
-        let root = Scratch(std::env::temp_dir().join(format!("sr-fsx-ro-{}", std::process::id())));
-        std::fs::create_dir_all(&root.0).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let root = Scratch::new("link");
         let target = root.0.join("target");
         std::fs::write(&target, b"x").unwrap();
         std::os::unix::fs::symlink(&target, root.0.join("link")).unwrap();
         let mode = || std::fs::metadata(&target).unwrap().permissions().mode();
         let before = mode();
-        let dir = Dir::open(&std::fs::canonicalize(&root.0).unwrap()).unwrap();
+        let dir = root.dir();
         for locked in [true, false] {
             let error = dir.set_read_only("link", locked).unwrap_err();
             assert!(is_not_plain(&error), "{error:?}");
@@ -984,5 +1048,47 @@ mod read_only_tests {
         assert_eq!(mode() & 0o222, 0);
         dir.set_read_only("target", false).unwrap();
         assert_eq!(mode() & 0o222, 0o200);
+    }
+
+    /// A junction needs no privilege to make, unlike a Windows symlink.
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_is_never_locked_and_its_target_keeps_its_attribute() {
+        let root = Scratch::new("junction");
+        let target = root.0.join("target");
+        std::fs::create_dir(&target).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(root.0.join("link"))
+            .arg(&target)
+            .output()
+            .unwrap();
+        if !made.status.success() {
+            eprintln!("cannot make a junction here; skipped");
+            return;
+        }
+        let dir = root.dir();
+        for locked in [true, false] {
+            let error = dir.set_read_only("link", locked).unwrap_err();
+            assert!(is_not_plain(&error), "{error:?}");
+            assert!(!read_only(&target));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_name_that_is_not_text_makes_the_listing_incomplete() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = Scratch::new("names");
+        std::fs::write(root.0.join("plain"), b"x").unwrap();
+        let dir = root.dir();
+        assert_eq!(
+            dir.names_if_text().unwrap(),
+            Some(vec!["plain".to_string()])
+        );
+        let odd = std::ffi::OsStr::from_bytes(b"odd-\xff");
+        std::fs::write(root.0.join(odd), b"x").unwrap();
+        assert_eq!(dir.names_if_text().unwrap(), None);
+        assert_eq!(dir.names().unwrap(), ["plain"]);
     }
 }

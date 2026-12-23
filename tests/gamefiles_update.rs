@@ -2449,26 +2449,137 @@ fn a_link_in_a_saves_folder_stops_the_update_before_any_move() {
     assert!(safety_copies(&game.state).is_empty());
 }
 
+/// #864 with #496: a folder in place of the game folder is not the one the copy was taken
+/// from, so a recovery that only has leftovers to clear does not count its saves as lost.
+#[test]
+fn a_folder_in_place_of_the_game_folder_is_not_counted_for_lost_saves() {
+    for at in [Boundary::Recorded, Boundary::OldRemoved] {
+        for caller in ["installed", "cleanup", "run"] {
+            let game = installed_v1(&format!("safety-stand-in-{at:?}-{caller}"));
+            let v2 = game.b.v2();
+            game.run(&v2, &crash_at(&game.options, at, 1)).unwrap_err();
+            assert!(game.state.join("update.json").exists(), "{at:?}");
+            only_copy(&game.state);
+            fs::rename(&game.dest, game.dest.with_file_name("away")).unwrap();
+            fs::create_dir(&game.dest).unwrap();
+            match caller {
+                "installed" => {
+                    let answer = engine::installed(APP, &game.dest, &game.state).unwrap();
+                    assert!(!answer.ready, "{at:?}");
+                }
+                "cleanup" => {
+                    engine::cleanup(&game.state).unwrap();
+                }
+                _ => {
+                    game.run(&v2, &game.options).unwrap();
+                    assert_eq!(game.read("add/new.bin"), Some(game.b.added.clone()));
+                }
+            }
+            assert!(!game.state.join("update.json").exists(), "{at:?} {caller}");
+        }
+    }
+}
+
+/// The journal holds text, so a protected folder whose name is not text is copied but not
+/// counted again: no update reports saves lost that are all there.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_protected_folder_whose_name_is_not_text_is_copied_and_loses_nothing() {
+    use std::os::unix::ffi::OsStrExt;
+    let mut game = installed_v1("safety-not-text");
+    let odd = game.dest.join(std::ffi::OsStr::from_bytes(b"sav\xe9s"));
+    fs::create_dir(&odd).unwrap();
+    fs::write(odd.join("slot.sav"), b"an odd folder's save").unwrap();
+    game.options.protected.push(odd.clone());
+    game.run(&game.b.v2(), &game.options).unwrap();
+    game.assert_v2_and_clean();
+    assert_eq!(
+        fs::read(odd.join("slot.sav")).unwrap(),
+        b"an odd folder's save"
+    );
+    let mut copied = Vec::new();
+    all_bytes(&only_copy(&game.state), &mut copied);
+    assert!(copied.contains(&b"an odd folder's save".to_vec()));
+    assert!(copied.contains(&b"a protected saves folder".to_vec()));
+}
+
+/// Restoring is by hand, so a person may keep a folder of their own next to the copies: the
+/// update never removes it and never counts it as one of the ten.
+#[test]
+fn a_folder_someone_put_next_to_the_copies_is_left_and_not_counted() {
+    let game = installed_v1("safety-foreign");
+    let safety = game.state.join("safety");
+    for name in ["0-my-restore-notes", "notes", ".backup-staging-mine"] {
+        fs::create_dir_all(safety.join(name)).unwrap();
+        fs::write(safety.join(name).join("keep.txt"), b"mine").unwrap();
+    }
+    let (v1, v2) = (game.b.v1(), game.b.v2());
+    for i in 0..11 {
+        game.run(if i % 2 == 0 { &v2 } else { &v1 }, &game.options)
+            .unwrap();
+    }
+    for name in ["0-my-restore-notes", "notes", ".backup-staging-mine"] {
+        assert_eq!(
+            fs::read(safety.join(name).join("keep.txt")).unwrap(),
+            b"mine"
+        );
+    }
+    assert_eq!(safety_copies(&game.state).len(), 10 + 3);
+}
+
 // #497: the optional read-only install.
 
-#[cfg(unix)]
 mod read_only {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
+    #[cfg(unix)]
     fn mode(path: &Path) -> u32 {
         fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
     }
 
+    #[cfg(unix)]
     fn set_mode(path: &Path, mode: u32) {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
     }
 
+    /// Unix: no write bit at all. Windows: the read-only attribute.
     fn locked(path: &Path) -> bool {
-        mode(path) & 0o222 == 0
+        fs::symlink_metadata(path).unwrap().permissions().readonly()
+    }
+
+    /// Lock or unlock `path` the way a person would, for the tests that set a scene.
+    fn set_locked(path: &Path, locked: bool) {
+        let mut permissions = fs::metadata(path).unwrap().permissions();
+        #[cfg(unix)]
+        permissions.set_mode(if locked {
+            permissions.mode() & !0o222
+        } else {
+            permissions.mode() | 0o200
+        });
+        #[cfg(not(unix))]
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(locked);
+        fs::set_permissions(path, permissions).unwrap();
+    }
+
+    /// Every entry below `dir` with whether it is locked.
+    fn locks(dir: &Path) -> Vec<(PathBuf, bool)> {
+        let mut found = vec![(dir.to_path_buf(), locked(dir))];
+        for entry in fs::read_dir(dir).unwrap().flatten() {
+            if entry.file_type().unwrap().is_dir() {
+                found.extend(locks(&entry.path()));
+            } else {
+                found.push((entry.path(), locked(&entry.path())));
+            }
+        }
+        found.sort();
+        found
     }
 
     /// Every entry below `dir` with its mode.
+    #[cfg(unix)]
     fn modes(dir: &Path) -> Vec<(PathBuf, u32)> {
         let mut found = vec![(dir.to_path_buf(), mode(dir))];
         for entry in fs::read_dir(dir).unwrap().flatten() {
@@ -2556,6 +2667,21 @@ mod read_only {
     }
 
     #[test]
+    fn without_the_flag_nothing_is_locked_or_unlocked() {
+        let game = installed_v1("lock-no-flag-any");
+        set_locked(&game.dest.join("keep.bin"), true);
+        let before = locks(&game.dest);
+        game.run(&game.b.v1(), &game.options).unwrap();
+        assert_eq!(locks(&game.dest), before);
+        assert!(before
+            .iter()
+            .all(|(path, locked)| *locked == path.ends_with("keep.bin")));
+        let record = fs::read_to_string(game.state.join("installed.json")).unwrap();
+        assert!(!record.contains("read_only"), "{record}");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn without_the_flag_no_mode_changes() {
         let game = installed_v1("lock-no-flag");
         set_mode(&game.dest.join("change.bin"), 0o664);
@@ -2569,6 +2695,31 @@ mod read_only {
         assert!(!record.contains("read_only"), "{record}");
     }
 
+    /// The same with a Windows junction, which needs no privilege to make.
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_in_the_game_folder_is_not_followed() {
+        let game = installed_v1("lock-junction");
+        let outside = game.dest.parent().unwrap().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("file"), b"not ours").unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(game.dest.join("dir/link"))
+            .arg(&outside)
+            .output()
+            .unwrap();
+        if !made.status.success() {
+            eprintln!("cannot make a junction here; skipped");
+            return;
+        }
+        game.run(&game.b.v1(), &flag(&game.options)).unwrap();
+        assert!(!locked(&outside) && !locked(&outside.join("file")));
+        assert!(locked(&game.dest.join("dir/change2.bin")));
+        assert!(!locked(&game.dest.join("dir")), "it holds a link");
+    }
+
+    #[cfg(unix)]
     #[test]
     fn a_link_in_the_game_folder_is_not_followed() {
         let game = installed_v1("lock-link");
@@ -2621,9 +2772,10 @@ mod read_only {
     #[test]
     fn a_file_that_went_missing_from_a_locked_folder_is_put_back_and_locked() {
         let game = locked_v1("lock-missing");
-        set_mode(&game.dest.join("dir"), 0o755);
+        set_locked(&game.dest.join("dir"), false);
+        set_locked(&game.dest.join("dir/change2.bin"), false);
         fs::remove_file(game.dest.join("dir/change2.bin")).unwrap();
-        set_mode(&game.dest.join("dir"), 0o555);
+        set_locked(&game.dest.join("dir"), true);
         game.run(&game.b.v1(), &game.options).unwrap();
         game.assert_v1();
         assert_locked(&game, &V1, &["dir"]);
@@ -2667,6 +2819,104 @@ mod read_only {
         engine::cleanup(&game.state).unwrap();
         game.assert_v1();
         assert_locked(&game, &V1, &["dir"]);
+    }
+
+    /// The two-file install of `a_first_install_with_the_flag_ends_locked`, with these options.
+    fn small(dest: &Path, state: &Path, lib: &[u8], options: &Options) {
+        let source = MemorySource::new(APP, &[("data/a.bin", b"a"), ("lib/b.bin", lib)]);
+        engine::run(
+            &*source,
+            APP,
+            dest,
+            state,
+            options,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .unwrap();
+    }
+
+    /// A game is often remembered, and its saves folder protected, after its files were
+    /// downloaded: the folder above that saves folder is given back then, and stays so.
+    #[test]
+    fn a_folder_protected_after_the_install_was_locked_unlocks_what_is_above_it() {
+        for update_first in [false, true] {
+            let root = folder(&format!("lock-protected-later-{update_first}"));
+            let (dest, state) = (root.join("game"), root.join("state"));
+            let plain = Options {
+                read_only: true,
+                ..Options::default()
+            };
+            small(&dest, &state, b"b", &plain);
+            assert!(locked(&dest.join("data")) && locked(&dest.join("lib")));
+            let protecting = Options {
+                protected: vec![dest.join("data/saves")],
+                ..plain.clone()
+            };
+            let builds: [&[u8]; 2] = if update_first {
+                [b"b2", b"b3"]
+            } else {
+                [b"b", b"b2"]
+            };
+            for lib in builds {
+                small(&dest, &state, lib, &protecting);
+                assert!(!locked(&dest.join("data")), "above a saves folder");
+                for rel in ["data/a.bin", "lib/b.bin", "lib"] {
+                    assert!(locked(&dest.join(rel)), "{rel}");
+                }
+                assert_eq!(fs::read(dest.join("lib/b.bin")).unwrap(), lib);
+            }
+            // The game can make its saves folder now.
+            fs::create_dir(dest.join("data/saves")).unwrap();
+        }
+    }
+
+    /// A folder is the manifest's own only when every name in it is: one that is not even
+    /// text is somebody's file.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_holding_a_name_that_is_not_text_is_not_locked() {
+        use std::os::unix::ffi::OsStrExt;
+        let game = installed_v1("lock-not-text");
+        let mine = game
+            .dest
+            .join("dir")
+            .join(std::ffi::OsStr::from_bytes(b"mine-\xff.sav"));
+        fs::write(mine, b"mine").unwrap();
+        game.run(&game.b.v1(), &flag(&game.options)).unwrap();
+        assert!(locked(&game.dest.join("dir/change2.bin")));
+        assert!(!locked(&game.dest.join("dir")), "it holds someone's file");
+    }
+
+    /// The count of the saves fails the run after the install is complete and recorded: it is
+    /// locked all the same, in the run and in a recovery.
+    #[test]
+    fn an_install_whose_saves_count_fails_is_still_locked_again() {
+        let game = locked_v1("lock-count-run");
+        let victim = game.dest.join("saves/slot1.sav");
+        let error = game
+            .run(
+                &game.b.v2(),
+                &delete_at(&game.options, Boundary::MovedIn, victim),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("fewer files"), "{error}");
+        for rel in V2.iter().chain(&["dir", "add"]) {
+            assert!(locked(&game.dest.join(rel)), "{rel} is writable");
+        }
+        assert!(!locked(&game.dest) && !locked(&game.dest.join("saves")));
+
+        let game = locked_v1("lock-count-recovery");
+        assert!(game
+            .run(&game.b.v2(), &crash_at(&game.options, Boundary::MovedIn, 3))
+            .is_err());
+        fs::remove_file(game.dest.join("saves/slot1.sav")).unwrap();
+        let error = engine::cleanup(&game.state).unwrap_err();
+        assert!(error.to_string().contains("fewer files"), "{error}");
+        for rel in V2.iter().chain(&["dir", "add"]) {
+            assert!(locked(&game.dest.join(rel)), "{rel} is writable");
+        }
+        assert!(!locked(&game.dest) && !locked(&game.dest.join("saves")));
     }
 
     #[test]

@@ -21,6 +21,26 @@ pub(crate) fn above(rel: &str) -> impl Iterator<Item = &str> {
     rel.match_indices('/').map(|(at, _)| &rel[..at])
 }
 
+/// The folders above `files` that are in or above one of `keep` (the protected folders inside
+/// the game folder), outermost first. A read-only install never locks them, and gives the
+/// owner's write back to one an earlier run locked before the folder below it was protected.
+pub(crate) fn open_set(files: &[&str], keep: &[String]) -> Vec<String> {
+    let fold = |path: &str| -> Vec<String> { path.split('/').map(fold_segment).collect() };
+    let kept: Vec<Vec<String>> = keep.iter().map(|k| fold(k)).collect();
+    files
+        .iter()
+        .flat_map(|f| above(f))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter(|folder| {
+            let key = fold(folder);
+            kept.iter()
+                .any(|k| k.starts_with(&key) || key.starts_with(k))
+        })
+        .map(str::to_string)
+        .collect()
+}
+
 /// What a read-only install locks: `(files, folders)`, the folders deepest first. `files` are
 /// the manifest's paths; `listings` holds the names found in each folder above one of them;
 /// `keep` are the protected folders inside the game folder. A file in the player's own paths or
@@ -211,6 +231,23 @@ mod lock_set_tests {
         );
         assert_eq!(files, "a.bin d/e/f.bin d/g.bin h/i.bin");
         assert_eq!(folders, "d/e d");
+    }
+
+    #[test]
+    fn folders_in_or_above_a_protected_folder_are_the_open_set_outermost_first() {
+        let keep = vec!["Data/saves".to_string(), "mods/own".to_string()];
+        let open = open_set(
+            &[
+                "data/a.bin",
+                "data/x/b.bin",
+                "mods/own/deep/c.bin",
+                "lib/d.bin",
+                "user/e.bin",
+            ],
+            &keep,
+        );
+        assert_eq!(open, ["data", "mods", "mods/own", "mods/own/deep"]);
+        assert!(open_set(&["data/a.bin"], &[]).is_empty());
     }
 
     #[test]

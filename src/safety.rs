@@ -3,8 +3,9 @@
 //! source, then renames the staging folder into place under `root/<stamp>` (`-2`, `-3`, ...
 //! after the highest already there). A link or any other entry that is not a plain folder or
 //! file is refused, never followed. `prune` drops staging leftovers and keeps only the newest
-//! `keep` copies; `count_files` counts the regular files below a folder. Plain std plus
-//! `crate::{Error, Result}`; no new crate.
+//! `keep` copies, and touches no folder under `root` whose name it did not make; `count_files`
+//! counts the regular files below a folder. Plain std plus `crate::{Error, Result}`; no new
+//! crate.
 
 use crate::error::{Error, Result};
 use crate::gamefiles::fsx;
@@ -38,16 +39,36 @@ fn not_plain(path: &Path) -> Error {
     )
 }
 
-/// The stamp and suffix number of a copy's name (`<stamp>` is 1, `<stamp>-7` is 7).
-fn order(name: &str) -> (&str, u64) {
-    match name.rsplit_once('-') {
-        Some((stamp, n)) => n.parse().map_or((name, 1), |n| (stamp, n)),
+/// Whether `text` has the shape of `stamp::entry_stamp`: `20261031T195100Z`.
+fn is_stamp(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() == 16
+        && bytes[8] == b'T'
+        && bytes[15] == b'Z'
+        && bytes[..8]
+            .iter()
+            .chain(&bytes[9..15])
+            .all(u8::is_ascii_digit)
+}
+
+/// The stamp and suffix number of a name this module gives a copy (`<stamp>` is 1,
+/// `<stamp>-7` is 7); `None` for any other name, which is somebody else's.
+fn order(name: &str) -> Option<(&str, u64)> {
+    let (stamp, n) = match name.split_once('-') {
+        Some((stamp, n)) => (
+            stamp,
+            n.parse()
+                .ok()
+                .filter(|v: &u64| *v >= 2 && v.to_string() == n)?,
+        ),
         None => (name, 1),
-    }
+    };
+    is_stamp(stamp).then_some((stamp, n))
 }
 
 /// Remove every staging folder under `root` (a killed run left it) and give the names of the
-/// copies, oldest first.
+/// copies, oldest first. Only names this module makes are removed or listed: a folder a person
+/// put there (restoring is by hand, so people work here) is left alone and never counted.
 fn sweep_and_list(root: &Path) -> Result<Vec<String>> {
     let mut copies: Vec<String> = Vec::new();
     for entry in fs::read_dir(root).map_err(|e| io_error(root, e))? {
@@ -55,11 +76,13 @@ fn sweep_and_list(root: &Path) -> Result<Vec<String>> {
         if !entry.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
         }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with(STAGING) {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if name.strip_prefix(STAGING).is_some_and(is_stamp) {
             let path = entry.path();
             fs::remove_dir_all(&path).map_err(|e| io_error(&path, e))?;
-        } else {
+        } else if order(&name).is_some() {
             copies.push(name);
         }
     }
@@ -110,7 +133,7 @@ fn copy_into(sources: &[(&Path, Option<String>)], root: &Path, now: u64) -> Resu
     // sort as the oldest.
     let name = match copies
         .iter()
-        .map(|c| order(c))
+        .filter_map(|c| order(c))
         .filter(|(s, _)| *s == stamp)
         .map(|(_, n)| n)
         .max()
@@ -223,6 +246,24 @@ fn count_files_inner(dir: &Path) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_stamp_with_an_optional_number_is_a_copys_name() {
+        assert_eq!(order("20261031T195100Z"), Some(("20261031T195100Z", 1)));
+        assert_eq!(order("20261031T195100Z-12"), Some(("20261031T195100Z", 12)));
+        for other in [
+            "notes",
+            "0-my-restore-notes",
+            "20261031T195100Z-old",
+            "20261031T195100Z-1",
+            "20261031T195100Z-02",
+            "20261031T195100Z-2-3",
+            "20261031 195100Z",
+            "2026-10-31",
+        ] {
+            assert_eq!(order(other), None, "{other}");
+        }
+    }
 
     #[test]
     fn a_full_volume_is_storage_full() {

@@ -2310,7 +2310,11 @@ impl Run<'_> {
             case_insensitive,
         }
         .commit(&journal)?;
-        self.lock(&journal.to)?;
+        // The install is complete and recorded whatever the count says: lock it first.
+        let counted = update::recount(&self.dirs.dest, &journal);
+        let locked = self.lock(&journal.to);
+        counted?;
+        locked?;
         Ok(self.completed())
     }
 
@@ -2458,7 +2462,9 @@ impl Run<'_> {
 
 /// Lock the install `record` describes (#497): the manifest's files, then the folders that
 /// hold nothing else (`readonly::lock_set`). Only plain files and folders that are there are
-/// touched, through no-follow handles. Every entry is tried; the first failure is returned.
+/// touched, through no-follow handles. A folder in or above a protected folder gets its
+/// owner's write back first, if an earlier run locked it before that folder was protected.
+/// Every entry is tried; the first failure is returned.
 /// A record that does not ask for it, or `keep` of none, locks nothing.
 fn lock_install(dest: &Dir, record: &Record) -> Result<()> {
     let Some(keep) = &record.read_only else {
@@ -2473,12 +2479,26 @@ fn lock_install(dest: &Dir, record: &Record) -> Result<()> {
         let Some((parent, leaf)) = existing_parent(dest, folder) else {
             continue;
         };
-        if let Ok(names) = parent.sub(leaf, false).and_then(|dir| dir.names()) {
+        // A folder with a name that is not text holds something that is not the manifest's:
+        // without a listing it is never locked.
+        if let Ok(Some(names)) = parent.sub(leaf, false).and_then(|dir| dir.names_if_text()) {
             listings.insert(folder.to_string(), names);
         }
     }
-    let (files, folders) = readonly::lock_set(&files, &listings, keep);
     let mut failed = Ok(());
+    // A folder an earlier run locked before a protected folder was named in or below it.
+    for rel in readonly::open_set(&files, keep) {
+        let Some((parent, leaf)) = existing_parent(dest, &rel) else {
+            continue;
+        };
+        if !matches!(parent.stat(leaf), Ok(Some(meta)) if meta.kind == Kind::Dir) {
+            continue;
+        }
+        if let Err(e) = parent.set_read_only(leaf, false) {
+            failed = failed.and(Err(io_in("cannot unlock", &rel, e)));
+        }
+    }
+    let (files, folders) = readonly::lock_set(&files, &listings, keep);
     for (rel, kind) in files
         .iter()
         .map(|f| (f, Kind::File))
