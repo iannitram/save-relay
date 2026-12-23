@@ -2834,6 +2834,51 @@ mod files_pull {
         assert_eq!(fs::read(dest.join("data/core.bin")).unwrap(), honest);
     }
 
+    /// #497: a hub pull installs read-only when `PullOptions.engine` says so, and only then.
+    #[test]
+    fn a_pull_whose_engine_options_ask_for_read_only_ends_locked() {
+        /// Dropped before the scratch folder: a locked folder cannot be emptied otherwise.
+        struct Unlock(PathBuf);
+        impl Drop for Unlock {
+            fn drop(&mut self) {
+                let _ = save_relay::gamefiles::readonly::unlock_tree(&self.0);
+            }
+        }
+        let locked = |path: &Path| fs::symlink_metadata(path).unwrap().permissions().readonly();
+        let os = target_os();
+        let shared = test_key(0x35);
+        let peer = Peer::new("paired", &shared);
+        for read_only in [true, false] {
+            let temp = TempDir::new(&format!("read-only-{read_only}"));
+            let (builds_root, _) =
+                publish_tree(temp.path(), os, None, &[("data/core.bin", b"core")]);
+            let dest = temp.path().join("dest");
+            let state = temp.path().join("state");
+            let _unlock = Unlock(dest.clone());
+            let wire = FilesWire::for_app(APP);
+            let (server, mut client) = MemoryHubStream::pair();
+            let outcome = thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    let mut server = server;
+                    serve_files(&mut server, &wire, &peer, &builds_root, APP, os)
+                });
+                let cancel = AtomicBool::new(false);
+                let mut noop = |_, _| {};
+                let mut opts = PullOptions::new(&cancel, &mut noop);
+                opts.engine.read_only = read_only;
+                let res = pull_files(&mut client, &wire, &peer, APP, os, &dest, &state, &mut opts)
+                    .unwrap();
+                worker.join().unwrap().unwrap();
+                res
+            });
+            assert!(outcome.is_complete());
+            assert_eq!(fs::read(dest.join("data/core.bin")).unwrap(), b"core");
+            assert_eq!(locked(&dest.join("data/core.bin")), read_only);
+            assert_eq!(locked(&dest.join("data")), read_only);
+            assert!(!locked(&dest));
+        }
+    }
+
     #[test]
     fn cancel_mid_pull_returns_cancelled_and_keeps_old_install_and_staged_files() {
         let temp = TempDir::new("cancel-mid-pull");

@@ -143,9 +143,10 @@ jobs:
     # are the crate's unsafe and platform-specific parts, and nothing ran a memory checker over
     # them. Two runs on Linux, on a pinned nightly (`MEMCHECK_NIGHTLY` below; the rest of the
     # workflow stays on `RUST_TOOLCHAIN`): Miri over the library tests of the two modules, then
-    # AddressSanitizer over the C interface's integration tests. Miri has no network and no
-    # statfs, so a test it cannot run carries `#[cfg_attr(miri, ignore)]` with a one-line reason
-    # in the source (one today, in `src/gamefiles/fsx.rs`); none are silent. Runs on pull
+    # AddressSanitizer over the C interface's integration tests and `gamefiles::fsx`. Miri has no
+    # network, no statfs and no folder handles (O_PATH), so a test it cannot run carries
+    # `#[cfg_attr(miri, ignore)]` with a one-line reason in the source (all in
+    # `src/gamefiles/fsx.rs`); none are silent, and AddressSanitizer runs them. Runs on pull
     # requests and on the nightly schedule, not on pushes to `main`.
     if: github.event_name == 'pull_request' || github.event_name == 'schedule'
     runs-on: ubuntu-latest
@@ -183,6 +184,11 @@ jobs:
           RUSTFLAGS: -Zsanitizer=address
           ASAN_OPTIONS: detect_leaks=0
         run: bash .github/scripts/run-logged.sh "cargo test (ASan ffi)" cargo test --locked --features ffi --target x86_64-unknown-linux-gnu --test ffi --test ffi_game_files
+      - name: AddressSanitizer over the file-system tests Miri cannot run
+        env:
+          RUSTFLAGS: -Zsanitizer=address
+        run: |
+          bash .github/scripts/run-logged.sh "cargo test (ASan gamefiles::fsx)" cargo test --locked --features ffi --target x86_64-unknown-linux-gnu --lib gamefiles::fsx::
       - name: Post CI failure summary comment
         if: failure() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
         uses: ./.github/actions/ci-failure-comment

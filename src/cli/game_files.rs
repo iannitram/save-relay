@@ -49,7 +49,7 @@ pub enum GameFilesCommand {
         expect_abi: Option<String>,
     },
     /// `game-files download <app-id> --dest <dir> --state <dir> [--chunk <bytes>]
-    /// [--retries <n>] [--legacy-root <root>]`
+    /// [--retries <n>] [--legacy-root <root>] [--read-only]`
     Download {
         app_id: String,
         dest: PathBuf,
@@ -59,6 +59,7 @@ pub enum GameFilesCommand {
         legacy_root: Option<String>,
         expect_build_ids: Vec<String>,
         expect_abi: Option<String>,
+        read_only: bool,
     },
     /// `game-files installed <app-id> --dest <dir> --state <dir> [--verify]`
     Installed {
@@ -161,7 +162,7 @@ pub(super) fn parse(args: &[&str]) -> Result<GameFilesCommand> {
                     "--expect-build-id",
                     "--expect-abi",
                 ],
-                &[],
+                &["--read-only"],
                 &["--expect-build-id"],
             )?;
             super::require(&flags.positionals, 1, &["<app-id>"])?;
@@ -196,6 +197,7 @@ pub(super) fn parse(args: &[&str]) -> Result<GameFilesCommand> {
                 legacy_root: legacy_root(&flags)?,
                 expect_build_ids: expect_build_ids(&flags)?,
                 expect_abi: expect_abi(&flags)?,
+                read_only: flags.has("--read-only"),
             })
         }
         "installed" => {
@@ -515,9 +517,9 @@ fn same_volume(a: &Path, b: &Path) -> bool {
 /// deleted. The names are the engine's own (`engine::is_state_name`, `engine::is_part_name`,
 /// `engine::is_old_name`: the ownership marker, `lock`, `session.json`, `installed.json`,
 /// `placed.jsonl`, `update.json`, `update.aside.<n>.json`, `parts/<32 hex>.part` and `.json`,
-/// `old/<32 hex>`, the `kept/` folder, and an interrupted atomic
+/// `old/<32 hex>`, the `kept/` and `safety/` folders, and an interrupted atomic
 /// write's `.tmp`), so this early refusal never contradicts the engine's ownership rules; it is
-/// stricter only in kind: `parts`, `old` and `kept` must be real folders (not links or junctions) and
+/// stricter only in kind: `parts`, `old`, `kept` and `safety` must be real folders (not links or junctions) and
 /// every other name a plain file. The engine judges ownership again (marker or adoption) with the
 /// same `destination_conflict` code. A missing folder is fine.
 pub(super) fn refuse_foreign_state(state: &Path) -> Result<()> {
@@ -542,7 +544,7 @@ pub(super) fn refuse_foreign_state(state: &Path) -> Result<()> {
                 return Err(foreign_state());
             }
             refuse_foreign_old(&entry.path())?;
-        } else if name == "kept" || is_hub_stage_dir(name) {
+        } else if name == "kept" || name == "safety" || is_hub_stage_dir(name) {
             if !kind.is_dir() || is_link(&kind) {
                 return Err(foreign_state());
             }
@@ -1008,6 +1010,7 @@ pub(super) fn execute(
             legacy_root,
             expect_build_ids,
             expect_abi,
+            read_only,
         } => {
             let protected = refuse_overlaps(Some(dest), state, cx.store, cx)?;
             refuse_foreign_state(state)?;
@@ -1023,6 +1026,7 @@ pub(super) fn execute(
                 expect_abi.clone(),
                 protected,
             );
+            run_options.read_only = *read_only;
             // The engine's callback must be `'static`, so a caller's writer cannot be reached from
             // it: with a writer the lines queue up and go out at the next progress line and when
             // the run ends; with none they go straight to the process's standard error.
@@ -1424,6 +1428,25 @@ mod tests {
         assert!(!engine::is_old_name("0123456789ABCDEF0123456789abcdef"));
         assert!(!engine::is_old_name("notes.txt"));
         assert!(!engine::is_old_name(&format!("{id}.part")));
+    }
+
+    #[test]
+    fn a_state_folder_may_hold_the_safety_folder_but_no_file_of_that_name() {
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let state =
+            Scratch(std::env::temp_dir().join(format!("sr-cli-safety-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&state.0);
+        std::fs::create_dir_all(state.0.join("safety/20261031T195100Z/1")).unwrap();
+        refuse_foreign_state(&state.0).unwrap();
+        std::fs::remove_dir_all(state.0.join("safety")).unwrap();
+        std::fs::write(state.0.join("safety"), b"x").unwrap();
+        let file = refuse_foreign_state(&state.0);
+        assert_eq!(file.unwrap_err().code(), "destination_conflict");
     }
 
     #[cfg(windows)]
