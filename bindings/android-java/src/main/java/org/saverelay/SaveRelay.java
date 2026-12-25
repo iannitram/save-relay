@@ -596,11 +596,11 @@ public final class SaveRelay implements AutoCloseable {
      * {@link #gameFilesDownload} with the game files installed read-only (since game-files version
      * 7): once the download is complete the files the manifest names, and the folders that hold
      * only them, have no write permission. A null {@code legacyRoot} is the standard layout, and
-     * null expectations check nothing. Later downloads keep the install locked and there is no
-     * unlock. A cancelled download locks nothing, so call this one until a download has completed.
-     * A lock that cannot be set answers {@code io}, with the files already installed. {@code
-     * include/save_relay.h} says what is never locked and how to remove a locked install. Blocks:
-     * call it off the main thread.
+     * null expectations check nothing. Use it for every download of an install that should stay
+     * read-only: a plain one keeps the lock only once a read-only one has completed and only while
+     * the folder paths stay the same. There is no unlock. A lock that cannot be set answers {@code
+     * io}, with the files already installed. {@code include/save_relay.h} says what is never locked
+     * and how to remove a locked install. Blocks: call it off the main thread.
      */
     public String gameFilesDownloadReadOnly(
             final String appId,

@@ -1974,10 +1974,12 @@ fn download_read_only(
     app: &str,
     legacy_root: Option<&str>,
     expect_build_ids: Option<&str>,
+    expect_abi: Option<&str>,
 ) -> Value {
     let (dest, state) = rig.folders(app);
     let app = c(app);
     let (root, ids) = (legacy_root.map(c), expect_build_ids.map(c));
+    let abi = expect_abi.map(c);
     let raw = |text: &Option<CString>| text.as_ref().map_or(std::ptr::null(), |t| t.as_ptr());
     let answer = envelope(unsafe {
         save_relay_game_files_download_read_only(
@@ -1986,7 +1988,7 @@ fn download_read_only(
             state.as_ptr(),
             raw(&root),
             raw(&ids),
-            std::ptr::null(),
+            raw(&abi),
         )
     });
     assert_eq!(answer["command"], "game-files-download", "{answer}");
@@ -1996,7 +1998,7 @@ fn download_read_only(
 #[test]
 fn a_read_only_download_locks_the_install_and_a_plain_one_keeps_it_locked() {
     let rig = rig("ffi-read-only");
-    let done = download_read_only(&rig, "ios-two", None, None);
+    let done = download_read_only(&rig, "ios-two", None, None, None);
     assert_eq!(done["data"]["state"], "complete", "{done}");
     for rel in ["big.bin", "sub/small.bin", "sub"] {
         assert!(locked(&rig, rel), "{rel}");
@@ -2042,7 +2044,7 @@ fn a_plain_download_locks_nothing_until_a_read_only_one_asks() {
         .unwrap()
         .contains("read_only"));
     rig.server.clear_log();
-    let done = download_read_only(&rig, "ios-two", None, None);
+    let done = download_read_only(&rig, "ios-two", None, None, None);
     assert_eq!(done["data"]["state"], "complete", "{done}");
     assert!(rig
         .server
@@ -2050,6 +2052,43 @@ fn a_plain_download_locks_nothing_until_a_read_only_one_asks() {
         .iter()
         .all(|(p, _)| p.ends_with("manifest.json")));
     assert!(locked(&rig, "big.bin") && locked(&rig, "sub/small.bin") && locked(&rig, "sub"));
+}
+
+/// The three other plain download calls, like `save_relay_game_files_download` above, still
+/// lock and record nothing.
+#[test]
+fn the_legacy_and_expecting_downloads_lock_nothing() {
+    for call in ["legacy", "expecting", "legacy_expecting"] {
+        let rig = rig(&format!("ffi-writable-{call}"));
+        let listing = format!(
+            r#"{{"version":1,"files":[{{"path":"lib/big.bin","size":{},"sha256":"{}"}}]}}"#,
+            rig.big.len(),
+            sha(&rig.big)
+        );
+        rig.server
+            .put(&format!("{LEGACY}/manifest.json"), listing.into_bytes());
+        rig.server
+            .put(&format!("{LEGACY}/lib/big.bin"), rig.big.clone());
+        rig.server.put_game("acnh", &[("lib/big.bin", &rig.big)]);
+        let (d, s) = rig.folders("acnh");
+        let (app, root, none) = (c("acnh"), c(LEGACY), std::ptr::null());
+        let (a, d, s, r) = (app.as_ptr(), d.as_ptr(), s.as_ptr(), root.as_ptr());
+        let done = envelope(unsafe {
+            match call {
+                "legacy" => save_relay_game_files_download_legacy(a, d, s, r),
+                "expecting" => save_relay_game_files_download_expecting(a, d, s, none, none),
+                _ => save_relay_game_files_download_legacy_expecting(a, d, s, r, none, none),
+            }
+        });
+        assert_eq!(done["data"]["state"], "complete", "{call}: {done}");
+        for rel in ["lib/big.bin", "lib"] {
+            let path = rig.root.join("game-acnh").join(rel);
+            let permissions = std::fs::symlink_metadata(path).unwrap().permissions();
+            assert!(!permissions.readonly(), "{call}: {rel}");
+        }
+        let record = std::fs::read_to_string(rig.root.join("state-acnh/installed.json")).unwrap();
+        assert!(!record.contains("read_only"), "{call}: {record}");
+    }
 }
 
 #[test]
@@ -2081,7 +2120,7 @@ fn a_cancelled_read_only_download_locks_nothing_and_has_to_be_asked_for_again() 
         let first = worker.join().unwrap();
         assert_eq!(first["data"]["state"], "cancelled", "{first}");
         let second = if read_only_again {
-            download_read_only(&rig, "ios-two", None, None)
+            download_read_only(&rig, "ios-two", None, None, None)
         } else {
             rig.download("ios-two")
         };
@@ -2094,7 +2133,7 @@ fn a_cancelled_read_only_download_locks_nothing_and_has_to_be_asked_for_again() 
 #[test]
 fn an_external_update_of_a_read_only_install_ends_read_only() {
     let rig = rig("ffi-read-only-external");
-    let done = download_read_only(&rig, "ios-two", None, None);
+    let done = download_read_only(&rig, "ios-two", None, None, None);
     assert_eq!(done["data"]["state"], "complete", "{done}");
     let (big, small) = (body(6, 500_000), body(7, 900));
     let update = external_manifest(&[("big.bin", &big), ("sub/small.bin", &small)]);
@@ -2111,15 +2150,17 @@ fn an_external_update_of_a_read_only_install_ends_read_only() {
 #[test]
 fn a_read_only_download_checks_its_arguments_like_the_calls_it_joins() {
     let rig = rig("ffi-read-only-arguments");
-    let empty_root = download_read_only(&rig, "ios-two", Some(""), None);
+    let empty_root = download_read_only(&rig, "ios-two", Some(""), None, None);
     assert_eq!(code(&empty_root), "usage", "{empty_root}");
-    let up = download_read_only(&rig, "ios-two", Some("../up"), None);
+    let up = download_read_only(&rig, "ios-two", Some("../up"), None, None);
     assert_eq!(code(&up), "usage", "{up}");
-    let ids = download_read_only(&rig, "ios-two", None, Some("{}"));
+    let ids = download_read_only(&rig, "ios-two", None, Some("{}"), None);
     assert_eq!(code(&ids), "usage", "{ids}");
-    let other = download_read_only(&rig, "ios-two", None, Some(r#"["abc"]"#));
+    let other = download_read_only(&rig, "ios-two", None, Some(r#"["abc"]"#), None);
     assert_eq!(code(&other), "incompatible_game_files", "{other}");
-    let absent = download_read_only(&rig, "ios-two", Some("old/ios"), None);
+    let abi = download_read_only(&rig, "ios-two", None, None, Some("made-up-abi"));
+    assert_eq!(code(&abi), "incompatible_game_files", "{abi}");
+    let absent = download_read_only(&rig, "ios-two", Some("old/ios"), None, None);
     assert_eq!(code(&absent), "not_yet_uploaded", "{absent}");
     assert!(!rig.root.join("game/big.bin").exists());
 }
@@ -2137,7 +2178,7 @@ fn a_read_only_download_reads_and_locks_a_legacy_folder() {
         .put(&format!("{LEGACY}/manifest.json"), listing.into_bytes());
     rig.server
         .put(&format!("{LEGACY}/lib/big.bin"), rig.big.clone());
-    let done = download_read_only(&rig, "acnh", Some(LEGACY), None);
+    let done = download_read_only(&rig, "acnh", Some(LEGACY), None, None);
     assert_eq!(done["data"]["state"], "complete", "{done}");
     let game = rig.root.join("game-acnh");
     assert_eq!(std::fs::read(game.join("lib/big.bin")).unwrap(), rig.big);

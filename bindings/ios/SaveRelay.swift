@@ -974,10 +974,11 @@ public final class SaveRelay {
     /// `gameFilesDownload` with the game files installed read-only (since version 7): once the
     /// download is complete the files the manifest names, and the folders that hold only them,
     /// have no write permission. `legacyRoot`, `expectBuildIds` and `expectAbi` are those of
-    /// `gameFilesDownloadLegacyExpecting`; a nil `legacyRoot` is the standard layout. Later
-    /// downloads keep the install locked and there is no unlock. A cancelled download locks
-    /// nothing, so call this one until a download has completed. A lock that cannot be set
-    /// answers `io`, with the files already installed. `include/save_relay.h` says what is
+    /// `gameFilesDownloadLegacyExpecting`; a nil `legacyRoot` is the standard layout. Use it
+    /// for every download of an install that should stay read-only: a plain one keeps the lock
+    /// only once a read-only one has completed and only while the folder paths stay the same
+    /// (iOS can give the app container a new path). There is no unlock. A lock that cannot be
+    /// set answers `io`, with the files already installed. `include/save_relay.h` says what is
     /// never locked and how to remove a locked install. Blocks: call it off the main thread.
     public func gameFilesDownloadReadOnly(
         appId: String?,

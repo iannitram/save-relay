@@ -2946,18 +2946,19 @@ pub unsafe extern "C" fn save_relay_game_files_download_legacy_expecting(
 
 /// `save_relay_game_files_download` with the game files installed read-only, as
 /// `game-files download --read-only` does (#497): once the download is complete every file the
-/// manifest names, and every folder under `dest_dir` that holds one, has no write permission
-/// (the read-only attribute on Windows). `dest_dir` itself, `user/`, `root/user/`,
+/// manifest names, and every folder under `dest_dir` that holds nothing else, has no write
+/// permission (the read-only attribute on Windows). `dest_dir` itself, `user/`, `root/user/`,
 /// `root/config.ini`, `logs/` and saves folders are never changed. One function for all four
 /// plain forms: a null `legacy_root` is the standard layout (otherwise as
 /// `save_relay_game_files_download_legacy`, so an empty one is `usage`), and `expect_build_ids`
 /// and `expect_abi` are those of `save_relay_game_files_download_expecting`. Same envelope,
 /// `game-files-download`, data, progress, cancel, one-download slot and errors.
 ///
-/// The lock is recorded when an install completes, and every later download, updates included,
-/// keeps it; there is no unlock. Until one call that asked has completed nothing is recorded,
-/// so ask on every call until then. A lock that cannot be set is `io` (class `fatal`), with the
-/// files already installed. Blocks, so never call it on a UI thread. Since version 7 (#882).
+/// The lock is recorded when an install completes, and every later download with the same folder
+/// paths, updates included, keeps it; there is no unlock. A call that did not complete records
+/// nothing, and a folder that moved is not recognised, so ask on every download. A lock that
+/// cannot be set is `io` (class `fatal`), with the files already installed. Blocks, so never
+/// call it on a UI thread. Since version 7 (#882).
 ///
 /// # Safety
 /// `app_id`, `dest_dir`, `state_dir` must each be a NUL-terminated string (a null one is

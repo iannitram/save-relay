@@ -660,10 +660,12 @@ char *save_relay_game_files_download_legacy_expecting(const char *app_id, const 
  * functions, NULL for none. The other three arguments are required. Same envelope command
  * ("game-files-download"), data, progress, cancel, download slot and errors.
  *
- * The lock is recorded as the install completes, and from then on every later download with the
- * same folders, updates included, keeps it locked; there is no unlock (the compatibility call
+ * Use this call for every download of an install that should stay read-only. The lock is
+ * recorded as the install completes, and from then on every later download with the same folder
+ * paths, updates included, keeps it locked; there is no unlock (the compatibility call
  * save_relay_download_game_files does not know the lock). A download cancelled or stopped before
- * that leaves nothing locked and nothing recorded, so ask on every call until one has completed.
+ * that records nothing, and an install whose folders have moved (an iOS app container can get a
+ * new path) is not recognised: a download that does not ask then leaves the files writable.
  * save_relay_game_files_publish_external and save_relay_hub_pull take no such argument: they
  * keep an install locked, but a first install through them is not. A file or folder that cannot
  * be locked is "io" (class "fatal"), only for a call that asked; the files are installed by

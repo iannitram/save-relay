@@ -209,6 +209,53 @@ fn each_game_files_function_has_a_native_and_a_wrapper_in_both_languages() {
     assert!(swift.contains("func nativeGameFilesVersion("));
 }
 
+/// All six arguments have one type, so a swap in the JNI shim or the Swift wrapper compiles:
+/// both must pass them in the header's order.
+#[test]
+fn the_read_only_download_passes_its_arguments_in_the_headers_order() {
+    let compact = |text: &str| -> String { text.chars().filter(|c| !c.is_whitespace()).collect() };
+    let header = compact(&read("include/save_relay.h"));
+    assert!(header.contains(
+        "save_relay_game_files_download_read_only(constchar*app_id,constchar*dest_dir,\
+         constchar*state_dir,constchar*legacy_root,constchar*expect_build_ids,\
+         constchar*expect_abi);"
+    ));
+    let jni = compact(&read("bindings/android/src/main/cpp/save_relay_jni.c"));
+    let shim = jni
+        .split("Java_org_saverelay_SaveRelay_nativeGameFilesDownloadReadOnly(")
+        .nth(1)
+        .expect("save_relay_jni.c lacks nativeGameFilesDownloadReadOnly");
+    let shim = shim.split("JNIEXPORT").next().unwrap();
+    for part in [
+        "jbyteArrayapp,jbyteArraydest,jbyteArraystate,jbyteArrayroot,\
+         jbyteArrayexpect_build_ids,jbyteArrayexpect_abi)",
+        "{enter_utf8(env,app),enter_utf8(env,dest),enter_utf8(env,state),enter_utf8(env,root),\
+         enter_utf8(env,expect_build_ids),enter_utf8(env,expect_abi),}",
+        "save_relay_game_files_download_read_only(args[0].text,args[1].text,args[2].text,\
+         args[3].text,args[4].text,args[5].text)",
+    ] {
+        assert!(shim.contains(part), "the JNI shim lacks {part}");
+    }
+    let swift = compact(&read("bindings/ios/SaveRelay.swift"));
+    let wrapper = swift
+        .split("funcgameFilesDownloadReadOnly(")
+        .nth(1)
+        .expect("SaveRelay.swift lacks gameFilesDownloadReadOnly");
+    let wrapper = wrapper.split("publicfunc").next().unwrap();
+    for part in [
+        "withOptionalCString(appId){appPointerin",
+        "withOptionalCString(destDir){destPointerin",
+        "withOptionalCString(stateDir){statePointerin",
+        "withOptionalCString(legacyRoot){rootPointerin",
+        "withOptionalCString(jsonStringArray(expectBuildIds)){expectBuildIdsPointerin",
+        "withOptionalCString(expectAbi){expectAbiPointerin",
+        "save_relay_game_files_download_read_only(appPointer,destPointer,statePointer,\
+         rootPointer,expectBuildIdsPointer,expectAbiPointer)",
+    ] {
+        assert!(wrapper.contains(part), "the Swift wrapper lacks {part}");
+    }
+}
+
 /// The Android job and service path goes through `SaveRelayGameFilesEngine`, so it can ask
 /// for a read-only install too, and still makes the plain call by default.
 #[test]
