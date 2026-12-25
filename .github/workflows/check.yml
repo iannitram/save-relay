@@ -430,6 +430,24 @@ jobs:
             bindings/android/src/test/kotlin/org/saverelay/HubMulticastLockTest.kt \
             -include-runtime -d build/bindings/hub-multicast-lock-test.jar
           "$JAVA_HOME_17_X64/bin/java" -cp build/bindings/hub-multicast-lock-test.jar org.saverelay.HubMulticastLockTestKt
+      - name: Run the Kotlin close test (JVM)
+        # #904: SaveRelay over a stand-in library (src/test/cpp), so a download can be held inside
+        # its native call while close() runs on an interrupted thread (latches, no sleeps).
+        if: matrix.name == 'android'
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          mkdir -p build/bindings/close-test
+          gcc -shared -fPIC -Wall -Werror -I "$JAVA_HOME/include" -I "$JAVA_HOME/include/linux" \
+            bindings/android/src/test/cpp/close_test_jni.c -o build/bindings/close-test/libclose_test.so
+          "$RUNNER_TEMP/kotlin/kotlinc/bin/kotlinc" \
+            bindings/android/src/main/kotlin/org/saverelay/SaveRelay.kt \
+            bindings/android/src/main/kotlin/org/saverelay/SaveRelayHost.kt \
+            bindings/android/src/main/kotlin/org/saverelay/SaveRelayLibrary.kt \
+            bindings/android/src/test/kotlin/org/saverelay/SaveRelayCloseTest.kt \
+            -include-runtime -d build/bindings/close-test/close-test.jar
+          "$JAVA_HOME/bin/java" -Xcheck:jni -cp build/bindings/close-test/close-test.jar \
+            org.saverelay.SaveRelayCloseTestKt build/bindings/close-test/libclose_test.so
       - name: Build the debug harness APK (Android)
         # #484: the Gradle-free harness in bindings/android/example. It builds the release .aar
         # (the way release.yml's `android` job does) and then the APK with the same pinned kotlinc

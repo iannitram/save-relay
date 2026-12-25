@@ -767,9 +767,11 @@ class SaveRelay(
      * that is after the current chunk plus, at worst, a retry wait) and then releases the native
      * host. Because it returns only after the host is released, a new [SaveRelay] created right
      * afterwards is accepted. It can therefore block: call it off the main thread whenever a
-     * download may be running. Without a running download it returns at once. Idempotent.
+     * download may be running. Without a running download it returns at once. An interrupt does
+     * not cut the wait short; the thread's interrupt flag is set again on return. Idempotent.
      */
     override fun close() {
+        var interrupted = false
         synchronized(lifecycle) {
             if (closeRequested) return
             closeRequested = true
@@ -777,10 +779,15 @@ class SaveRelay(
             // is not remembered, so keep asking until the call has returned.
             while (activeDownloads > 0) {
                 take(nativeGameFilesCancel())
-                lifecycle.wait(CANCEL_REPEAT_MS)
+                try {
+                    lifecycle.wait(CANCEL_REPEAT_MS)
+                } catch (_: InterruptedException) {
+                    interrupted = true
+                }
             }
         }
         releaseHost()
+        if (interrupted) Thread.currentThread().interrupt()
     }
 
     /** Runs a download call, counting it so [close] cannot release the host under it. */
