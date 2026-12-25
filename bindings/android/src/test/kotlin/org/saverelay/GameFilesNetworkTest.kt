@@ -17,8 +17,9 @@ private class LatchWait : NetworkWait {
     val entered = CountDownLatch(1)
 
     override fun awaitChange() {
-        entered.countDown()
+        // Take the latch before saying so: a [release] in between would swap it, and be missed.
         val current = synchronized(lock) { latch }
+        entered.countDown()
         check(current.await(WAIT_SECONDS, TimeUnit.SECONDS)) { "network wait was not released" }
     }
 
