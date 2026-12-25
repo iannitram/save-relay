@@ -1226,6 +1226,32 @@ Java_org_saverelay_SaveRelay_nativeGameFilesDownloadLegacyExpecting(
   return result;
 }
 
+JNIEXPORT jlong JNICALL
+Java_org_saverelay_SaveRelay_nativeGameFilesDownloadReadOnly(
+    JNIEnv *env, jobject thiz, jbyteArray app, jbyteArray dest,
+    jbyteArray state, jbyteArray root, jbyteArray expect_build_ids,
+    jbyteArray expect_abi) {
+  (void)thiz;
+  Utf8Arg args[6] = {
+      enter_utf8(env, app),
+      enter_utf8(env, dest),
+      enter_utf8(env, state),
+      enter_utf8(env, root),
+      enter_utf8(env, expect_build_ids),
+      enter_utf8(env, expect_abi),
+  };
+  jlong result = 0;
+  if (args_ok("game-files-download", args, 6, &result)) {
+    result = wrap_rust_line(save_relay_game_files_download_read_only(
+        args[0].text, args[1].text, args[2].text, args[3].text, args[4].text,
+        args[5].text));
+  }
+  for (size_t i = 0; i < 6; i++) {
+    leave_utf8(&args[i]);
+  }
+  return result;
+}
+
 JNIEXPORT jlong JNICALL Java_org_saverelay_SaveRelay_nativeGameFilesProgress(
     JNIEnv *env, jobject thiz) {
   (void)env;

@@ -105,7 +105,7 @@ pub enum Boundary {
     Reopened,
 }
 
-/// How a run behaves; `Options::default()` is what the C interface uses.
+/// How a run behaves. The C interface takes the defaults for what its host does not name.
 #[derive(Clone)]
 pub struct Options {
     /// Bytes asked for per request, 1 to `MAX_CHUNK`.

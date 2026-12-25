@@ -199,6 +199,7 @@ GameFilesDownload.install(context, engine, host)
 GameFilesDownload.start(context) // the job on 14+, else the service
 ```
 
+- **Read-only install.** `SaveRelayGameFilesEngine(relay, appId, destDir, stateDir, readOnly = true)` makes every run call `gameFilesDownloadReadOnly`, so the installed files are left without write permission; pass it on every start: the lock is remembered only once a download has completed, and only while the folder paths stay the same. To remove the game, give the folders back their write permission first. Keep `destDir` under `getFilesDir()`: shared or external storage may ignore permissions without an error. Not device-verified; see [`assets.md`](assets.md#read-only-install-497).
 - **One per process.** The worker's companion guard refuses a second live one; create it once, alongside the `SaveRelay` singleton, and keep it.
 - **Start, stop, restart in place.** A `start` while the old run is winding down marks a restart instead of launching a second run. A stopped run reports `interrupted` to its sink; a restarted run reports nothing so the fresh run speaks for it.
 - **The stuck rule.** A run that reports no new bytes for 60 s (`GameFilesWorker.STUCK_MILLIS`) is stuck. `restartIfStuck()` cancels it and relaunches for the same sink once its download call returns. A fresh run counts as moving before its first byte. Poll it while a download may be running; it answers `false` when the run is moving, already stopping, or gone (the caller then starts a run itself).

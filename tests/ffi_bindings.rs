@@ -191,6 +191,7 @@ fn each_game_files_function_has_a_native_and_a_wrapper_in_both_languages() {
         "gameFilesInstalled",
         "gameFilesPlanLegacy",
         "gameFilesDownloadLegacy",
+        "gameFilesDownloadReadOnly",
         "gameFilesProgress",
         "gameFilesCancel",
         "gameFilesCleanup",
@@ -206,6 +207,68 @@ fn each_game_files_function_has_a_native_and_a_wrapper_in_both_languages() {
     }
     assert!(kotlin.contains("fun gameFilesVersion("));
     assert!(swift.contains("func nativeGameFilesVersion("));
+}
+
+/// All six arguments have one type, so a swap in the JNI shim or the Swift wrapper compiles:
+/// both must pass them in the header's order.
+#[test]
+fn the_read_only_download_passes_its_arguments_in_the_headers_order() {
+    let compact = |text: &str| -> String { text.chars().filter(|c| !c.is_whitespace()).collect() };
+    let header = compact(&read("include/save_relay.h"));
+    assert!(header.contains(
+        "save_relay_game_files_download_read_only(constchar*app_id,constchar*dest_dir,\
+         constchar*state_dir,constchar*legacy_root,constchar*expect_build_ids,\
+         constchar*expect_abi);"
+    ));
+    let jni = compact(&read("bindings/android/src/main/cpp/save_relay_jni.c"));
+    let shim = jni
+        .split("Java_org_saverelay_SaveRelay_nativeGameFilesDownloadReadOnly(")
+        .nth(1)
+        .expect("save_relay_jni.c lacks nativeGameFilesDownloadReadOnly");
+    let shim = shim.split("JNIEXPORT").next().unwrap();
+    for part in [
+        "jbyteArrayapp,jbyteArraydest,jbyteArraystate,jbyteArrayroot,\
+         jbyteArrayexpect_build_ids,jbyteArrayexpect_abi)",
+        "{enter_utf8(env,app),enter_utf8(env,dest),enter_utf8(env,state),enter_utf8(env,root),\
+         enter_utf8(env,expect_build_ids),enter_utf8(env,expect_abi),}",
+        "save_relay_game_files_download_read_only(args[0].text,args[1].text,args[2].text,\
+         args[3].text,args[4].text,args[5].text)",
+    ] {
+        assert!(shim.contains(part), "the JNI shim lacks {part}");
+    }
+    let swift = compact(&read("bindings/ios/SaveRelay.swift"));
+    let wrapper = swift
+        .split("funcgameFilesDownloadReadOnly(")
+        .nth(1)
+        .expect("SaveRelay.swift lacks gameFilesDownloadReadOnly");
+    let wrapper = wrapper.split("publicfunc").next().unwrap();
+    for part in [
+        "withOptionalCString(appId){appPointerin",
+        "withOptionalCString(destDir){destPointerin",
+        "withOptionalCString(stateDir){statePointerin",
+        "withOptionalCString(legacyRoot){rootPointerin",
+        "withOptionalCString(jsonStringArray(expectBuildIds)){expectBuildIdsPointerin",
+        "withOptionalCString(expectAbi){expectAbiPointerin",
+        "save_relay_game_files_download_read_only(appPointer,destPointer,statePointer,\
+         rootPointer,expectBuildIdsPointer,expectAbiPointer)",
+    ] {
+        assert!(wrapper.contains(part), "the Swift wrapper lacks {part}");
+    }
+}
+
+/// The Android job and service path goes through `SaveRelayGameFilesEngine`, so it can ask
+/// for a read-only install too, and still makes the plain call by default.
+#[test]
+fn the_worker_engine_can_ask_for_a_read_only_download() {
+    let worker = read("bindings/android/src/main/kotlin/org/saverelay/GameFilesWorker.kt");
+    let engine = worker
+        .split("class SaveRelayGameFilesEngine")
+        .nth(1)
+        .expect("GameFilesWorker.kt lacks SaveRelayGameFilesEngine");
+    let engine = engine.split("companion object").next().unwrap();
+    assert!(engine.contains("readOnly: Boolean = false"));
+    assert!(engine.contains("relay.gameFilesDownloadReadOnly(appId, destDir, stateDir)"));
+    assert!(engine.contains("relay.gameFilesDownload(appId, destDir, stateDir)"));
 }
 
 #[test]
@@ -1553,10 +1616,10 @@ fn java_descriptor(java_type: &str) -> String {
 #[test]
 fn the_java_wrapper_matches_the_header_the_jni_shim_and_the_kotlin_wrapper() {
     let sources = java_sources();
-    assert_eq!(java_natives(&sources.relay).0.len(), 51);
+    assert_eq!(java_natives(&sources.relay).0.len(), 52);
     assert_eq!(
         jni_signatures(&sources.jni, "Java_org_saverelay_SaveRelay_").len(),
-        51
+        52
     );
     let methods = kotlin_public_methods(&sources.kotlin);
     assert!(methods.len() >= 50, "read only {} methods", methods.len());
@@ -1824,8 +1887,8 @@ fn the_java_and_kotlin_constants_equal_the_header() {
     );
     for (from, to, expected) in [
         (
-            "GAME_FILES_VERSION = 6;",
-            "GAME_FILES_VERSION = 60;",
+            "GAME_FILES_VERSION = 7;",
+            "GAME_FILES_VERSION = 70;",
             "Java GAME_FILES_VERSION",
         ),
         (
@@ -1843,12 +1906,12 @@ fn the_java_and_kotlin_constants_equal_the_header() {
     }
     let moved = replaced(
         &header,
-        "game-files interface above: 6.",
         "game-files interface above: 7.",
+        "game-files interface above: 8.",
     );
     let problems = constant_problems(&moved, &kotlin, &java);
-    assert!(problems.contains(&"Java GAME_FILES_VERSION is not 7".to_string()));
-    assert!(problems.contains(&"Kotlin GAME_FILES_VERSION is not 7".to_string()));
+    assert!(problems.contains(&"Java GAME_FILES_VERSION is not 8".to_string()));
+    assert!(problems.contains(&"Kotlin GAME_FILES_VERSION is not 8".to_string()));
 }
 
 /// What a source text check can hold the other Java files to: the host interface, the library

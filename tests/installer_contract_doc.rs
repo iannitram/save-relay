@@ -67,13 +67,14 @@ fn the_header_documents_each_item_of_the_installer_contract() {
         "there is no migration",
         "save_relay_game_files_plan_legacy(",
         "save_relay_game_files_download_legacy(",
+        "save_relay_game_files_download_read_only(",
         "A partial legacy folder",
         // Free space and a full account.
         "FREE SPACE.",
         "storage_full (class fatal",
         "account_full",
         // The version that carries them.
-        "The version of the game-files interface above: 6.",
+        "The version of the game-files interface above: 7.",
     ] {
         assert!(header.contains(needle), "the header lacks: {needle}");
     }
@@ -90,11 +91,12 @@ fn the_spec_and_the_design_name_the_same_layout_codes_and_calls() {
         "game-files/<app-id>/<os>/manifest.json",
         "save_relay_game_files_plan_legacy",
         "save_relay_game_files_download_legacy",
+        "save_relay_game_files_download_read_only",
         "gameFilesPlanLegacy",
         "save_relay_game_files_publish_external",
         "storage_full",
         "account_full",
-        "game-files interface version 6",
+        "game-files interface version 7",
     ] {
         assert!(design.contains(needle), "docs/assets.md lacks: {needle}");
     }

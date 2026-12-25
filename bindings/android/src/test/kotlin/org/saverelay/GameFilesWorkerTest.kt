@@ -137,6 +137,16 @@ private fun started(gate: DownloadGate) {
     check(gate.started.await(WAIT_SECONDS, TimeUnit.SECONDS)) { "download did not start" }
 }
 
+/**
+ * The engine an app built against takes four arguments; `readOnly` adds a five-argument
+ * form beside it. Read by reflection, so it needs no native library.
+ */
+private fun testEngineKeepsItsFourArgumentConstructor() {
+    val arities = SaveRelayGameFilesEngine::class.java.constructors.map { it.parameterCount }
+    check(4 in arities) { "no 4-argument constructor: $arities" }
+    check(5 in arities) { "no 5-argument constructor: $arities" }
+}
+
 private fun testStartAndFinish() {
     val engine = FakeEngine()
     val gate = engine.add()
@@ -636,6 +646,7 @@ private fun testJsonParsing() {
 }
 
 fun main() {
+    testEngineKeepsItsFourArgumentConstructor()
     testStartAndFinish()
     testStop()
     testStuckRestartLeavesOneRun()

@@ -108,6 +108,7 @@ fn every_named_c_function_in_assets_exists_in_ffi() {
         "save_relay_game_files_cleanup",
         "save_relay_game_files_plan_legacy",
         "save_relay_game_files_download_legacy",
+        "save_relay_game_files_download_read_only",
         "save_relay_game_files_publish_external",
         "save_relay_game_files_version",
     ] {
@@ -132,7 +133,7 @@ fn assets_example_and_chunk_limits_match_the_engine() {
         "state_dir/lock",
         "no account identifier or tokens",
         "without first hashing the prefix",
-        "game-files interface version 6",
+        "game-files interface version 7",
     ] {
         assert!(doc.contains(fact), "assets guide lacks {fact}");
     }

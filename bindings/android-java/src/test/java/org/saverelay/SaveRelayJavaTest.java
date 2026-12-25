@@ -304,6 +304,10 @@ public final class SaveRelayJavaTest {
         envelope(r.gameFilesList(), "game-files-list");
         envelope(r.gameFilesPlan(app, dest, state), "game-files-plan");
         envelope(r.gameFilesDownload(app, dest, state), "game-files-download");
+        envelope(r.gameFilesDownloadReadOnly(app, dest, state, null, null, null),
+                "game-files-download");
+        envelope(r.gameFilesDownloadReadOnly(app, dest, state, "old/android", ids, null),
+                "game-files-download");
         envelope(r.gameFilesPublishExternal(app, dest, state, null, null, null),
                 "game-files-publish-external");
         envelope(r.gameFilesInstalled(app, dest, state), "game-files-installed");
