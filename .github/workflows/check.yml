@@ -24,10 +24,13 @@ permissions:
 # (the run id), so every `main` commit ends with a completed check (#376, K14). A shared group
 # without cancel-in-progress would not do: GitHub keeps one pending run per group and cancels
 # the older pending one.
-# MAC_RUNNER (owner ruling 2026-12-09): every macOS job runs on the self-hosted Mac mini runner
-# (labels self-hosted, macOS), not GitHub's hosted macOS, whose free tier runs five jobs at a time
-# across the account. The matrix value stays `macos-latest` so the job names, which `main`'s branch
-# protection requires, do not change. Outside contributors' runs wait for the owner's approval
+# MAC_RUNNER: a repository variable that picks where the macOS jobs run. Unset, they run on GitHub's
+# hosted macOS (owner decision 2026-12-25: the Mac mini is down, and jobs queued for it are cancelled
+# after a day). Set to `self-hosted`, they run on the self-hosted Mac mini runner (labels
+# self-hosted, macOS; owner ruling 2026-12-09), because the hosted free tier runs five macOS jobs at
+# a time across the account. A queued job does not move when the variable changes: re-run the check.
+# The matrix value stays `macos-latest` so the job names, which `main`'s branch protection
+# requires, do not change. Outside contributors' runs wait for the owner's approval
 # (repository setting: approval for all external contributors), so a stranger's pull request never
 # runs on the Mac mini unreviewed; and a pull request from a fork always uses hosted macos-latest,
 # so code from outside this repository never runs on the Mac mini even after approval.
@@ -73,13 +76,13 @@ jobs:
 
   rust:
     # Linux, Windows and macOS are all 1.0 platforms (macOS is a Must, M17), so each one builds
-    # and runs the whole suite. The macOS leg runs on the owner's Mac mini (see MAC_RUNNER below).
+    # and runs the whole suite. Where the macOS leg runs: MAC_RUNNER, above.
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ matrix.os == 'macos-latest' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS"]') || matrix.os }}
+    runs-on: ${{ matrix.os == 'macos-latest' && vars.MAC_RUNNER == 'self-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS"]') || matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
@@ -246,7 +249,7 @@ jobs:
           - name: ios
             os: macos-latest
             target: aarch64-apple-ios
-    runs-on: ${{ matrix.os == 'macos-latest' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS"]') || matrix.os }}
+    runs-on: ${{ matrix.os == 'macos-latest' && vars.MAC_RUNNER == 'self-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS"]') || matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
@@ -515,7 +518,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os == 'macos-latest' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS"]') || matrix.os }}
+    runs-on: ${{ matrix.os == 'macos-latest' && vars.MAC_RUNNER == 'self-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS"]') || matrix.os }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -741,7 +744,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ matrix.os == 'macos-latest' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS"]') || matrix.os }}
+    runs-on: ${{ matrix.os == 'macos-latest' && vars.MAC_RUNNER == 'self-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS"]') || matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable

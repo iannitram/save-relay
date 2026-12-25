@@ -59,10 +59,11 @@ on:
 permissions:
   contents: read
 
-# macOS jobs (owner ruling 2026-12-09): a pull request, manual or `main` dry run uses the
-# self-hosted Mac mini runner, as check.yml does; a `v*` tag push, the only run that reads a
-# secret or signs, stays on GitHub's hosted macos-latest so no signing key ever touches the Mac
-# mini.
+# macOS jobs: a pull request, manual or `main` dry run uses GitHub's hosted macOS, or the
+# self-hosted Mac mini runner when the repository variable MAC_RUNNER is `self-hosted`, as
+# check.yml does (owner ruling 2026-12-09, decision 2026-12-25); a `v*` tag push, the only run
+# that reads a secret or signs, always uses hosted macos-latest, so no signing key ever touches
+# the Mac mini.
 # A newer push to a pull request cancels that pull request's running dry run. A tag push, a
 # `main` push and a manual run are never cancelled and never wait for another run: each has a
 # group of its own.
@@ -188,7 +189,7 @@ jobs:
             target: aarch64-apple-darwin
             ext: ""
     timeout-minutes: 45
-    runs-on: ${{ matrix.os == 'macos-latest' && !startsWith(github.ref, 'refs/tags/') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS"]') || matrix.os }}
+    runs-on: ${{ matrix.os == 'macos-latest' && vars.MAC_RUNNER == 'self-hosted' && !startsWith(github.ref, 'refs/tags/') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS"]') || matrix.os }}
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       TARGET: ${{ matrix.target }}
@@ -413,7 +414,7 @@ jobs:
     needs: [prepare, gates]
     environment: ${{ startsWith(github.ref, 'refs/tags/') && 'release' || '' }}
     timeout-minutes: 30
-    runs-on: ${{ !startsWith(github.ref, 'refs/tags/') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS"]') || 'macos-latest' }}
+    runs-on: ${{ vars.MAC_RUNNER == 'self-hosted' && !startsWith(github.ref, 'refs/tags/') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS"]') || 'macos-latest' }}
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       # The oldest iOS the library supports; the Swift checks below compile for the same.
@@ -520,7 +521,7 @@ jobs:
             target: aarch64-apple-darwin
             suffix: ".zip"
     timeout-minutes: 10
-    runs-on: ${{ matrix.os == 'macos-latest' && !startsWith(github.ref, 'refs/tags/') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS"]') || matrix.os }}
+    runs-on: ${{ matrix.os == 'macos-latest' && vars.MAC_RUNNER == 'self-hosted' && !startsWith(github.ref, 'refs/tags/') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS"]') || matrix.os }}
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       CARGO_VERSION: ${{ needs.prepare.outputs.cargo_version }}

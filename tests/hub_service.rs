@@ -665,7 +665,15 @@ fn loopback_tcp_read_timeout_is_request_timeout_before_and_after_the_header_unti
         )
     });
 
-    assert_eq!(before_read, Some(Some(request_timeout)));
+    // The header has one deadline (#867), so its first read gets the time left: just under
+    // `request_timeout`. macOS reports that exactly; Linux and Windows round it back up.
+    let before_read = before_read
+        .flatten()
+        .expect("the header read has a timeout");
+    assert!(
+        before_read <= request_timeout && before_read > request_timeout - Duration::from_secs(1),
+        "header read timeout {before_read:?}, expected just under {request_timeout:?}"
+    );
     assert_eq!(before_write, Some(Some(request_timeout)));
     assert_eq!(
         report,
