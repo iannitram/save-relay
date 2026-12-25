@@ -285,7 +285,7 @@ private func hostHttp(
 /// The game-file methods are meant to be used from several threads at once: run
 /// `gameFilesDownload` on one background queue and call `gameFilesProgress` and
 /// `gameFilesCancel` from others; they return at once. One download runs at a time per process.
-/// `include/save_relay.h` is the reference for the contract (game-files version 1).
+/// `include/save_relay.h` is the reference for the contract (game-files version 7).
 public final class SaveRelay {
     /// The version of the whole C interface (save sync and game files) this wrapper was written
     /// against (`save_relay_interface_version`).
@@ -293,7 +293,7 @@ public final class SaveRelay {
 
     /// The game-file interface version this wrapper was written against
     /// (`save_relay_game_files_version`).
-    public static let gameFilesVersion: Int32 = 6
+    public static let gameFilesVersion: Int32 = 7
     /// The `error.code` of a game-files answer when the service answers but this network blocks
     /// the host that serves the file bytes (class "fatal"; `error.message` ends with the host
     /// name). A device that is only offline gets "server_unreachable" (class "retryable").
@@ -960,6 +960,41 @@ public final class SaveRelay {
                             withOptionalCString(expectAbi) { expectAbiPointer in
                                 takeString(
                                     save_relay_game_files_download_legacy_expecting(
+                                        appPointer, destPointer, statePointer,
+                                        rootPointer, expectBuildIdsPointer,
+                                        expectAbiPointer))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// `gameFilesDownload` with the game files installed read-only (since version 7): once the
+    /// download is complete the files the manifest names, and the folders that hold only them,
+    /// have no write permission. `legacyRoot`, `expectBuildIds` and `expectAbi` are those of
+    /// `gameFilesDownloadLegacyExpecting`; a nil `legacyRoot` is the standard layout. Later
+    /// downloads keep the install locked and there is no unlock. A cancelled download locks
+    /// nothing, so call this one until a download has completed. A lock that cannot be set
+    /// answers `io`, with the files already installed. `include/save_relay.h` says what is
+    /// never locked and how to remove a locked install. Blocks: call it off the main thread.
+    public func gameFilesDownloadReadOnly(
+        appId: String?,
+        destDir: String?,
+        stateDir: String?,
+        legacyRoot: String? = nil,
+        expectBuildIds: [String]? = nil,
+        expectAbi: String? = nil
+    ) -> String {
+        withOptionalCString(appId) { appPointer in
+            withOptionalCString(destDir) { destPointer in
+                withOptionalCString(stateDir) { statePointer in
+                    withOptionalCString(legacyRoot) { rootPointer in
+                        withOptionalCString(jsonStringArray(expectBuildIds)) { expectBuildIdsPointer in
+                            withOptionalCString(expectAbi) { expectAbiPointer in
+                                takeString(
+                                    save_relay_game_files_download_read_only(
                                         appPointer, destPointer, statePointer,
                                         rootPointer, expectBuildIdsPointer,
                                         expectAbiPointer))

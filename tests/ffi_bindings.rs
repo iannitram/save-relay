@@ -191,6 +191,7 @@ fn each_game_files_function_has_a_native_and_a_wrapper_in_both_languages() {
         "gameFilesInstalled",
         "gameFilesPlanLegacy",
         "gameFilesDownloadLegacy",
+        "gameFilesDownloadReadOnly",
         "gameFilesProgress",
         "gameFilesCancel",
         "gameFilesCleanup",
@@ -206,6 +207,21 @@ fn each_game_files_function_has_a_native_and_a_wrapper_in_both_languages() {
     }
     assert!(kotlin.contains("fun gameFilesVersion("));
     assert!(swift.contains("func nativeGameFilesVersion("));
+}
+
+/// The Android job and service path goes through `SaveRelayGameFilesEngine`, so it can ask
+/// for a read-only install too, and still makes the plain call by default.
+#[test]
+fn the_worker_engine_can_ask_for_a_read_only_download() {
+    let worker = read("bindings/android/src/main/kotlin/org/saverelay/GameFilesWorker.kt");
+    let engine = worker
+        .split("class SaveRelayGameFilesEngine")
+        .nth(1)
+        .expect("GameFilesWorker.kt lacks SaveRelayGameFilesEngine");
+    let engine = engine.split("companion object").next().unwrap();
+    assert!(engine.contains("readOnly: Boolean = false"));
+    assert!(engine.contains("relay.gameFilesDownloadReadOnly(appId, destDir, stateDir)"));
+    assert!(engine.contains("relay.gameFilesDownload(appId, destDir, stateDir)"));
 }
 
 #[test]
@@ -1553,10 +1569,10 @@ fn java_descriptor(java_type: &str) -> String {
 #[test]
 fn the_java_wrapper_matches_the_header_the_jni_shim_and_the_kotlin_wrapper() {
     let sources = java_sources();
-    assert_eq!(java_natives(&sources.relay).0.len(), 51);
+    assert_eq!(java_natives(&sources.relay).0.len(), 52);
     assert_eq!(
         jni_signatures(&sources.jni, "Java_org_saverelay_SaveRelay_").len(),
-        51
+        52
     );
     let methods = kotlin_public_methods(&sources.kotlin);
     assert!(methods.len() >= 50, "read only {} methods", methods.len());
@@ -1824,8 +1840,8 @@ fn the_java_and_kotlin_constants_equal_the_header() {
     );
     for (from, to, expected) in [
         (
-            "GAME_FILES_VERSION = 6;",
-            "GAME_FILES_VERSION = 60;",
+            "GAME_FILES_VERSION = 7;",
+            "GAME_FILES_VERSION = 70;",
             "Java GAME_FILES_VERSION",
         ),
         (
@@ -1843,12 +1859,12 @@ fn the_java_and_kotlin_constants_equal_the_header() {
     }
     let moved = replaced(
         &header,
-        "game-files interface above: 6.",
         "game-files interface above: 7.",
+        "game-files interface above: 8.",
     );
     let problems = constant_problems(&moved, &kotlin, &java);
-    assert!(problems.contains(&"Java GAME_FILES_VERSION is not 7".to_string()));
-    assert!(problems.contains(&"Kotlin GAME_FILES_VERSION is not 7".to_string()));
+    assert!(problems.contains(&"Java GAME_FILES_VERSION is not 8".to_string()));
+    assert!(problems.contains(&"Kotlin GAME_FILES_VERSION is not 8".to_string()));
 }
 
 /// What a source text check can hold the other Java files to: the host interface, the library

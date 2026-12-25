@@ -349,15 +349,26 @@ data class GameFilesProgress(
     val filesTotal: Int,
 )
 
-/** The real engine: the adapter over [SaveRelay]'s game-file calls for one target. */
-class SaveRelayGameFilesEngine(
+/**
+ * The real engine: the adapter over [SaveRelay]'s game-file calls for one target. With
+ * [readOnly] every download asks for a read-only install
+ * ([SaveRelay.gameFilesDownloadReadOnly]).
+ */
+class SaveRelayGameFilesEngine @JvmOverloads constructor(
     private val relay: SaveRelay,
     private val appId: String?,
     private val destDir: String?,
     private val stateDir: String?,
+    private val readOnly: Boolean = false,
 ) : GameFilesEngine {
     override fun download(): GameFilesOutcome =
-        parseDownloadOutcome(relay.gameFilesDownload(appId, destDir, stateDir))
+        parseDownloadOutcome(
+            if (readOnly) {
+                relay.gameFilesDownloadReadOnly(appId, destDir, stateDir)
+            } else {
+                relay.gameFilesDownload(appId, destDir, stateDir)
+            },
+        )
 
     override fun progress(): GameFilesProgress =
         parseProgress(relay.gameFilesProgress())

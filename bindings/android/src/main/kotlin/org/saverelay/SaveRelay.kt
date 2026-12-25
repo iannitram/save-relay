@@ -607,6 +607,37 @@ class SaveRelay(
         }
 
     /**
+     * [gameFilesDownload] with the game files installed read-only (since version 7): once the
+     * download is complete the files the manifest names, and the folders that hold only them,
+     * have no write permission. `legacyRoot`, `expectBuildIds` and `expectAbi` are those of
+     * [gameFilesDownloadLegacyExpecting]; a null `legacyRoot` is the standard layout. Later
+     * downloads keep the install locked and there is no unlock. A cancelled download locks
+     * nothing, so call this one until a download has completed. A lock that cannot be set
+     * answers `io`, with the files already installed. `include/save_relay.h` says what is
+     * never locked and how to remove a locked install. Blocks: call it off the main thread.
+     */
+    fun gameFilesDownloadReadOnly(
+        appId: String?,
+        destDir: String?,
+        stateDir: String?,
+        legacyRoot: String? = null,
+        expectBuildIds: List<String>? = null,
+        expectAbi: String? = null,
+    ): String =
+        trackedDownload("game-files-download") {
+            take(
+                nativeGameFilesDownloadReadOnly(
+                    appId?.encodeToByteArray(),
+                    destDir?.encodeToByteArray(),
+                    stateDir?.encodeToByteArray(),
+                    legacyRoot?.encodeToByteArray(),
+                    jsonStringArray(expectBuildIds)?.encodeToByteArray(),
+                    expectAbi?.encodeToByteArray(),
+                ),
+            )
+        }
+
+    /**
      * The latest progress of the running or last download (`data` is null before any): `state`
      * (`running`, `complete`, `cancelled` or `error`), `app_id`, `files_done`, `files_total`,
      * `bytes_done`, `bytes_total`, `current`. Returns at once; poll about twice a second from a
@@ -1002,6 +1033,15 @@ class SaveRelay(
         expectAbi: ByteArray?,
     ): Long
 
+    private external fun nativeGameFilesDownloadReadOnly(
+        appId: ByteArray?,
+        destDir: ByteArray?,
+        stateDir: ByteArray?,
+        legacyRoot: ByteArray?,
+        expectBuildIds: ByteArray?,
+        expectAbi: ByteArray?,
+    ): Long
+
     private external fun nativeGameFilesProgress(): Long
 
     private external fun nativeGameFilesCancel(): Long
@@ -1048,7 +1088,7 @@ class SaveRelay(
         const val INTERFACE_VERSION = 1
 
         /** The game-file interface version this wrapper was written against (`save_relay_game_files_version`). */
-        const val GAME_FILES_VERSION = 6
+        const val GAME_FILES_VERSION = 7
 
         /** The home-network hub interface version this wrapper was written against (`save_relay_hub_version`). */
         const val HUB_VERSION: Int = 1

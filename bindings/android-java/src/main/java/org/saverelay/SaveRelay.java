@@ -34,7 +34,7 @@ public final class SaveRelay implements AutoCloseable {
     public static final int INTERFACE_VERSION = 1;
 
     /** The game-file interface version this wrapper was written against. */
-    public static final int GAME_FILES_VERSION = 6;
+    public static final int GAME_FILES_VERSION = 7;
 
     /** The home-network hub interface version this wrapper was written against. */
     public static final int HUB_VERSION = 1;
@@ -593,6 +593,38 @@ public final class SaveRelay implements AutoCloseable {
     }
 
     /**
+     * {@link #gameFilesDownload} with the game files installed read-only (since game-files version
+     * 7): once the download is complete the files the manifest names, and the folders that hold
+     * only them, have no write permission. A null {@code legacyRoot} is the standard layout, and
+     * null expectations check nothing. Later downloads keep the install locked and there is no
+     * unlock. A cancelled download locks nothing, so call this one until a download has completed.
+     * A lock that cannot be set answers {@code io}, with the files already installed. {@code
+     * include/save_relay.h} says what is never locked and how to remove a locked install. Blocks:
+     * call it off the main thread.
+     */
+    public String gameFilesDownloadReadOnly(
+            final String appId,
+            final String destDir,
+            final String stateDir,
+            final String legacyRoot,
+            final List<String> expectBuildIds,
+            final String expectAbi) {
+        return trackedDownload("game-files-download", new DownloadCall() {
+            @Override
+            public String run() {
+                return take(
+                        nativeGameFilesDownloadReadOnly(
+                                utf8(appId),
+                                utf8(destDir),
+                                utf8(stateDir),
+                                utf8(legacyRoot),
+                                utf8(jsonStringArray(expectBuildIds)),
+                                utf8(expectAbi)));
+            }
+        });
+    }
+
+    /**
      * The latest progress of the running or last download ({@code data} is null before any).
      * Returns at once; poll about twice a second from another thread.
      */
@@ -1049,6 +1081,14 @@ public final class SaveRelay implements AutoCloseable {
             byte[] expectAbi);
 
     private native long nativeGameFilesDownloadLegacyExpecting(
+            byte[] appId,
+            byte[] destDir,
+            byte[] stateDir,
+            byte[] legacyRoot,
+            byte[] expectBuildIds,
+            byte[] expectAbi);
+
+    private native long nativeGameFilesDownloadReadOnly(
             byte[] appId,
             byte[] destDir,
             byte[] stateDir,

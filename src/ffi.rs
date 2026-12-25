@@ -2378,8 +2378,10 @@ pub const INTERFACE_VERSION: c_int = 1;
 /// check with an explicit `verify` flag that also hashes every recorded file against the record.
 /// 5 (#733) adds `save_relay_game_files_list`, the apps published for this system, so a host
 /// knows whether it can show a library. 6 (#370) adds `save_relay_game_files_publish_external`,
-/// which verifies and publishes one file the app downloaded itself.
-pub const GAME_FILES_ABI_VERSION: c_int = 6;
+/// which verifies and publishes one file the app downloaded itself. 7 (#882) adds
+/// `save_relay_game_files_download_read_only`, the download that installs the game files
+/// read-only.
+pub const GAME_FILES_ABI_VERSION: c_int = 7;
 
 /// The version of the home-network hub part of the C interface (`save_relay_hub_version`):
 /// `1` when built with the `hub` feature, `0` when built without it (#532).
@@ -2655,7 +2657,7 @@ pub unsafe extern "C" fn save_relay_game_files_download(
             text(dest_dir, "dest_dir")?,
             text(state_dir, "state_dir")?,
         );
-        download_game_files(app_id, dest, state, None, Vec::new(), None)
+        download_game_files(app_id, dest, state, None, Vec::new(), None, false)
     })
 }
 
@@ -2787,7 +2789,7 @@ pub unsafe extern "C" fn save_relay_game_files_download_legacy(
             text(state_dir, "state_dir")?,
             text(legacy_root, "legacy_root")?,
         );
-        download_game_files(app_id, dest, state, Some(root), Vec::new(), None)
+        download_game_files(app_id, dest, state, Some(root), Vec::new(), None, false)
     })
 }
 
@@ -2891,7 +2893,15 @@ pub unsafe extern "C" fn save_relay_game_files_download_expecting(
             optional_text(expect_build_ids, "expect_build_ids")?,
             optional_text(expect_abi, "expect_abi")?,
         )?;
-        download_game_files(app_id, dest, state, None, expect_build_ids, expect_abi)
+        download_game_files(
+            app_id,
+            dest,
+            state,
+            None,
+            expect_build_ids,
+            expect_abi,
+            false,
+        )
     })
 }
 
@@ -2929,6 +2939,58 @@ pub unsafe extern "C" fn save_relay_game_files_download_legacy_expecting(
             Some(root),
             expect_build_ids,
             expect_abi,
+            false,
+        )
+    })
+}
+
+/// `save_relay_game_files_download` with the game files installed read-only, as
+/// `game-files download --read-only` does (#497): once the download is complete every file the
+/// manifest names, and every folder under `dest_dir` that holds one, has no write permission
+/// (the read-only attribute on Windows). `dest_dir` itself, `user/`, `root/user/`,
+/// `root/config.ini`, `logs/` and saves folders are never changed. One function for all four
+/// plain forms: a null `legacy_root` is the standard layout (otherwise as
+/// `save_relay_game_files_download_legacy`, so an empty one is `usage`), and `expect_build_ids`
+/// and `expect_abi` are those of `save_relay_game_files_download_expecting`. Same envelope,
+/// `game-files-download`, data, progress, cancel, one-download slot and errors.
+///
+/// The lock is recorded when an install completes, and every later download, updates included,
+/// keeps it; there is no unlock. Until one call that asked has completed nothing is recorded,
+/// so ask on every call until then. A lock that cannot be set is `io` (class `fatal`), with the
+/// files already installed. Blocks, so never call it on a UI thread. Since version 7 (#882).
+///
+/// # Safety
+/// `app_id`, `dest_dir`, `state_dir` must each be a NUL-terminated string (a null one is
+/// refused with a `usage` envelope); `legacy_root`, `expect_build_ids` and `expect_abi` may
+/// each be null.
+#[no_mangle]
+pub unsafe extern "C" fn save_relay_game_files_download_read_only(
+    app_id: *const c_char,
+    dest_dir: *const c_char,
+    state_dir: *const c_char,
+    legacy_root: *const c_char,
+    expect_build_ids: *const c_char,
+    expect_abi: *const c_char,
+) -> *mut c_char {
+    guard("game-files-download", || {
+        let (app_id, dest, state) = (
+            text(app_id, "app_id")?,
+            text(dest_dir, "dest_dir")?,
+            text(state_dir, "state_dir")?,
+        );
+        let root = optional_text(legacy_root, "legacy_root")?;
+        let (expect_build_ids, expect_abi) = parse_expectations(
+            optional_text(expect_build_ids, "expect_build_ids")?,
+            optional_text(expect_abi, "expect_abi")?,
+        )?;
+        download_game_files(
+            app_id,
+            dest,
+            state,
+            root,
+            expect_build_ids,
+            expect_abi,
+            true,
         )
     })
 }
@@ -2940,17 +3002,19 @@ fn download_game_files(
     legacy_root: Option<&str>,
     expect_build_ids: Vec<String>,
     expect_abi: Option<String>,
+    read_only: bool,
 ) -> Result<String> {
     let (host, _run, stop) = claim_download(Some(app_id))?;
     let mut observe = |progress: &Progress| {
         *lock(&GAME_FILES_PROGRESS) = Some(progress.clone());
     };
-    let options = game_files_options(
+    let mut options = game_files_options(
         &host,
         game_files_layout(legacy_root)?,
         expect_build_ids,
         expect_abi,
     )?;
+    options.read_only = read_only;
     let done = with_game_source(&host, |source| {
         engine::run(
             source,
@@ -3061,7 +3125,7 @@ pub extern "C" fn save_relay_interface_version() -> c_int {
     INTERFACE_VERSION
 }
 
-/// The version of the game-files functions (`GAME_FILES_ABI_VERSION`, 6 today): a host built
+/// The version of the game-files functions (`GAME_FILES_ABI_VERSION`, 7 today): a host built
 /// against one header can check at start-up that the library it loaded speaks the same one.
 #[no_mangle]
 pub extern "C" fn save_relay_game_files_version() -> c_int {

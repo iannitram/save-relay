@@ -350,7 +350,7 @@ char *save_relay_session_status(const char *manifest_json, const char *saves_dir
  * Game files (docs/assets.md, #305, #309, #310): resumable download of an app's files.
  *
  * VERSION. save_relay_game_files_version() returns the version of this part of the interface
- * (6). Within one version no signature, envelope command or error code listed here changes; a
+ * (7). Within one version no signature, envelope command or error code listed here changes; a
  * host built against this header may compare the number at start-up and refuse a library that
  * answers something else. Version 1 (1.0.0-rc.3) had the first seven functions below, read only
  * `game-files/<app_id>/`, and had no "storage_full". Version 2 adds, and changes no signature:
@@ -373,7 +373,8 @@ char *save_relay_session_status(const char *manifest_json, const char *saves_dir
  * against installed.json. Version 5 (#733) adds, and changes no signature:
  * save_relay_game_files_list, the apps published for this system. Version 6 (#370) adds, and
  * changes no signature: save_relay_game_files_publish_external, which verifies and publishes
- * one file the app downloaded itself.
+ * one file the app downloaded itself. Version 7 (#882) adds, and changes no signature:
+ * save_relay_game_files_download_read_only, the download that installs the game files read-only.
  *
  * SERVICE. The files come from whichever service this device is signed in to or set up for, in
  * its folder: Dropbox's App folder, the Nextcloud account's WebDAV files root, or My Drive under
@@ -435,7 +436,7 @@ char *save_relay_session_status(const char *manifest_json, const char *saves_dir
  * schedules work: the app owns foreground and background execution, and decides when to call
  * download again after the OS stopped it.
  *
- * ONE DOWNLOAD AT A TIME PER PROCESS. A second download (either download function) while one
+ * ONE DOWNLOAD AT A TIME PER PROCESS. A second download (any download function) while one
  * runs answers error code "busy" (class "retryable") and leaves the running one untouched.
  * While a download runs, save_relay_game_files_cleanup and save_relay_init also answer "busy".
  *
@@ -520,7 +521,7 @@ char *save_relay_session_status(const char *manifest_json, const char *saves_dir
  * one chunk in memory (4 MiB by default), never a file.
  * ------------------------------------------------------------------------------------------- */
 
-/* The version of the game-files interface above: 6. Not an envelope; no allocation. */
+/* The version of the game-files interface above: 7. Not an envelope; no allocation. */
 int save_relay_game_files_version(void);
 
 /* What is published for this system (command "game-files-list"): data.games, each
@@ -648,6 +649,32 @@ char *save_relay_game_files_plan_expecting(const char *app_id, const char *dest_
 char *save_relay_game_files_download_expecting(const char *app_id, const char *dest_dir, const char *state_dir, const char *expect_build_ids, const char *expect_abi);
 char *save_relay_game_files_plan_legacy_expecting(const char *app_id, const char *dest_dir, const char *state_dir, const char *legacy_root, const char *expect_build_ids, const char *expect_abi);
 char *save_relay_game_files_download_legacy_expecting(const char *app_id, const char *dest_dir, const char *state_dir, const char *legacy_root, const char *expect_build_ids, const char *expect_abi);
+
+/* The download that installs the game files read-only, as `game-files download --read-only`
+ * does: once it is complete every file the manifest names, and every folder under `dest_dir`
+ * that holds nothing else, has no write permission (the read-only attribute on Windows).
+ * `dest_dir` itself is never locked, nor is anything in or above `user/`, `root/user/`,
+ * `root/config.ini`, `logs/` or a saves folder inside it. One function for the four downloads
+ * above: a NULL `legacy_root` is the standard layout (otherwise LEGACY ROOT applies, and an
+ * empty one is "usage"), and `expect_build_ids` and `expect_abi` are those of the expecting
+ * functions, NULL for none. The other three arguments are required. Same envelope command
+ * ("game-files-download"), data, progress, cancel, download slot and errors.
+ *
+ * The lock is recorded as the install completes, and from then on every later download with the
+ * same folders, updates included, keeps it locked; there is no unlock (the compatibility call
+ * save_relay_download_game_files does not know the lock). A download cancelled or stopped before
+ * that leaves nothing locked and nothing recorded, so ask on every call until one has completed.
+ * save_relay_game_files_publish_external and save_relay_hub_pull take no such argument: they
+ * keep an install locked, but a first install through them is not. A file or folder that cannot
+ * be locked is "io" (class "fatal"), only for a call that asked; the files are installed by
+ * then. A volume that ignores permissions (Android shared storage may) can leave them writable
+ * without any error. To remove a locked install, give yourself write permission on its folders
+ * first (on Windows clear the read-only attribute of its files); the library has no call for
+ * that. Blocks: never call it on a UI thread. Since version 7. */
+char *save_relay_game_files_download_read_only(const char *app_id, const char *dest_dir,
+                                               const char *state_dir, const char *legacy_root,
+                                               const char *expect_build_ids,
+                                               const char *expect_abi);
 
 /* Compatibility wrappers (#324), kept with the same signatures and envelope commands
  * ("game-files", "game-files-status"); they run the same engine as the functions above.
